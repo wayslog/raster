@@ -7,13 +7,14 @@
 //! compaction point is rounded down to a page boundary.
 use super::address::Address;
 use super::kv::{Key, Value};
-use super::store::FasterKv;
+use super::store::{FasterKv, FasterKvCore};
+use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AutoCompactionConfig {
     /// Log size, in bytes, the store aims to stay under.
     pub log_size_budget: u64,
@@ -37,17 +38,89 @@ impl AutoCompactionConfig {
         }
     }
 
-    pub(crate) fn cutoff<K: Key, V: Value>(&self, store: &FasterKv<K, V>) -> Option<Address> {
+    /// C++ FASTER `DEFAULT_F2_COMPACTION_CONFIG.hot_store`:
+    /// check every 250ms, trigger at 80% of 1 GiB, compact min(20%, 256 MiB), 4 threads.
+    pub fn default_f2_hot() -> Self {
+        Self {
+            log_size_budget: 1 << 30,
+            check_interval: Duration::from_millis(250),
+            trigger_fraction: 0.8,
+            compact_fraction: 0.2,
+            max_compacted_bytes: 256 << 20,
+            threads: 4,
+        }
+    }
+
+    /// C++ FASTER `DEFAULT_F2_COMPACTION_CONFIG.cold_store`:
+    /// check every 250ms, trigger at 90% of 8 GiB, compact min(10%, 1 GiB), 4 threads.
+    pub fn default_f2_cold() -> Self {
+        Self {
+            log_size_budget: 8 << 30,
+            check_interval: Duration::from_millis(250),
+            trigger_fraction: 0.9,
+            compact_fraction: 0.1,
+            max_compacted_bytes: 1 << 30,
+            threads: 4,
+        }
+    }
+
+    pub(crate) fn validate(&self) -> io::Result<()> {
+        if self.log_size_budget == 0
+            || self.max_compacted_bytes == 0
+            || self.check_interval.is_zero()
+            || self.threads == 0
+            || !self.trigger_fraction.is_finite()
+            || self.trigger_fraction <= 0.0
+            || self.trigger_fraction > 1.0
+            || !self.compact_fraction.is_finite()
+            || self.compact_fraction <= 0.0
+            || self.compact_fraction > 1.0
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "auto compaction requires positive budget, max_compacted_bytes, check_interval, threads >= 1, and fractions in (0, 1]",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn cutoff<K: Key, V: Value>(&self, store: &FasterKvCore<K, V>) -> Option<Address> {
+        self.cutoff_with_limit(store, store.hlog.safe_head.load())
+    }
+
+    pub(crate) fn cutoff_with_limit<K: Key, V: Value>(
+        &self,
+        store: &FasterKvCore<K, V>,
+        limit: Address,
+    ) -> Option<Address> {
         let size = store.log_size();
         if (size as f64) < self.log_size_budget as f64 * self.trigger_fraction {
             return None;
         }
         let amount = ((size as f64 * self.compact_fraction) as u64).min(self.max_compacted_bytes);
         let begin = store.hlog.begin.load();
-        let target = store.hlog.device_offset(begin) + amount;
+        let target = store.hlog.device_offset(begin).saturating_add(amount);
         let page_bits = store.hlog.page_size().trailing_zeros();
-        let until = Address::new(target >> page_bits, 0).min(store.hlog.safe_head.load());
+        let page_aligned = Address::new(target >> page_bits, 0);
+        let until = if page_aligned > begin {
+            page_aligned.min(limit)
+        } else {
+            Address::new(begin.page() + 1, 0).min(limit)
+        };
         (until > begin).then_some(until)
+    }
+}
+
+pub(crate) struct ScheduledGuard<'a>(&'a AtomicBool);
+impl<'a> ScheduledGuard<'a> {
+    pub(crate) fn enter(flag: &'a AtomicBool) -> Self {
+        flag.store(true, Ordering::Release);
+        Self(flag)
+    }
+}
+impl Drop for ScheduledGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 
@@ -87,18 +160,81 @@ impl Drop for AutoCompaction {
     }
 }
 
+impl<K: Key, V: Value> FasterKvCore<K, V> {
+    /// Log size in bytes between the begin address and the tail.
+    pub(crate) fn log_size(&self) -> u64 {
+        self.hlog
+            .device_offset(self.hlog.tail())
+            .saturating_sub(self.hlog.device_offset(self.hlog.begin.load()))
+    }
+
+    pub(crate) fn auto_compaction_scheduled(&self) -> bool {
+        self.compaction_scheduled.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn complete_pending_compactions(&self) {
+        while self.auto_compaction_scheduled() {
+            std::thread::yield_now();
+        }
+    }
+
+    pub(crate) fn auto_compact_once(&self, config: &AutoCompactionConfig) -> bool {
+        let Some(until) = config.cutoff(self) else {
+            return false;
+        };
+        let _scheduled = ScheduledGuard::enter(&self.compaction_scheduled);
+        let Some(mut session) = self.try_start_session() else {
+            return false;
+        };
+        session.compact(until, true, config.threads, false).is_ok()
+    }
+}
+
 impl<K: Key, V: Value> FasterKv<K, V> {
     /// Log size in bytes between the begin address and the tail.
     pub fn log_size(&self) -> u64 {
-        self.hlog.device_offset(self.hlog.tail()) - self.hlog.device_offset(self.hlog.begin.load())
+        self.inner.log_size()
     }
 
-    /// Starts background compaction; it stops when the handle is dropped.
+    /// True when a log size budget is configured (via `log_size_budget` or
+    /// `auto_compaction`) and `log_size()` has reached or exceeded it.
+    pub fn hlog_max_size_reached(&self) -> bool {
+        let budget = self
+            .inner
+            .maintenance
+            .budget
+            .max(self.auto_compaction_config.map_or(0, |c| c.log_size_budget))
+            .max(self.inner.auto_compaction_budget.load(Ordering::Relaxed));
+        budget > 0 && self.log_size() >= budget
+    }
+
+    /// True while an automatic background compaction cycle is currently running.
+    pub fn auto_compaction_scheduled(&self) -> bool {
+        self.inner.auto_compaction_scheduled()
+    }
+
+    /// Waits until any in-progress automatic background compaction finishes.
+    ///
+    /// Callers holding an active `Session` on the current thread should call
+    /// `Session::complete_pending_compactions()` instead so epoch/GC barriers advance.
+    pub fn complete_pending_compactions(&self) {
+        self.inner.complete_pending_compactions();
+    }
+
+    /// Starts caller-owned background compaction; it stops when the handle is dropped.
+    /// Stops any store-owned background compaction worker first so there are never
+    /// duplicate compaction threads.
+    ///
+    /// Must not be called while holding an active un-refreshed `Session` on the
+    /// current thread if a store-owned background compaction worker is active.
     pub fn spawn_auto_compaction(self: &Arc<Self>, config: AutoCompactionConfig) -> AutoCompaction {
-        assert!(
-            config.log_size_budget > 0,
-            "auto compaction needs a log size budget"
-        );
+        config
+            .validate()
+            .expect("invalid auto compaction configuration");
+        self.stop_background_compaction();
+        self.inner
+            .auto_compaction_budget
+            .fetch_max(config.log_size_budget, Ordering::Relaxed);
         let store = self.clone();
         AutoCompaction::spawn(config.check_interval, move || {
             store.auto_compact_once(&config);
@@ -107,12 +243,6 @@ impl<K: Key, V: Value> FasterKv<K, V> {
 
     /// Compacts once if the log exceeds the trigger size; returns whether it did.
     pub fn auto_compact_once(&self, config: &AutoCompactionConfig) -> bool {
-        let Some(until) = config.cutoff(self) else {
-            return false;
-        };
-        let Some(mut session) = self.try_start_session() else {
-            return false;
-        };
-        session.compact(until, true, config.threads, false).is_ok()
+        self.inner.auto_compact_once(config)
     }
 }

@@ -13,7 +13,9 @@ use super::hlog::{Allocation, HybridLog, LogConfig};
 use super::index::Slot;
 use super::kv::{Key, KeyContext, ReadContext, Value};
 use super::record::{Layout, Record, RecordInfo};
-use super::store::{FasterKv, Status};
+#[cfg(test)]
+use super::store::FasterKv;
+use super::store::{FasterKvCore, Status};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, Debug)]
@@ -62,7 +64,7 @@ impl ReadCache {
     }
 }
 
-impl<K: Key, V: Value> FasterKv<K, V> {
+impl<K: Key, V: Value> FasterKvCore<K, V> {
     #[inline(always)]
     fn cache(&self) -> &ReadCache {
         self.read_cache

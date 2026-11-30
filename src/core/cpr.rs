@@ -8,7 +8,7 @@ use super::checkpoint_locks::CheckpointLocks;
 use super::guid::Guid;
 use super::kv::{Key, Value};
 use super::state::{Action, Phase, SystemState};
-use super::store::{FasterKv, Status};
+use super::store::{FasterKv, FasterKvCore, Status};
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -59,19 +59,41 @@ impl<K: Key, V: Value> FasterKv<K, V> {
         index: Option<IndexCallback>,
         log: Option<LogCallback>,
     ) -> Option<Guid> {
-        self.start_checkpoint(Action::CheckpointFull, index, log)
+        self.inner.checkpoint(index, log)
     }
 
     pub fn checkpoint_index(&self, index: Option<IndexCallback>) -> Option<Guid> {
-        self.start_checkpoint(Action::CheckpointIndex, index, None)
+        self.inner.checkpoint_index(index)
     }
 
     pub fn checkpoint_hybrid_log(&self, log: Option<LogCallback>) -> Option<Guid> {
-        self.start_checkpoint(Action::CheckpointHybridLog, None, log)
+        self.inner.checkpoint_hybrid_log(log)
     }
 
     /// Current `{action, phase, version}`.
     pub fn system_state(&self) -> SystemState {
+        self.inner.system_state()
+    }
+}
+
+impl<K: Key, V: Value> FasterKvCore<K, V> {
+    pub(crate) fn checkpoint(
+        &self,
+        index: Option<IndexCallback>,
+        log: Option<LogCallback>,
+    ) -> Option<Guid> {
+        self.start_checkpoint(Action::CheckpointFull, index, log)
+    }
+
+    pub(crate) fn checkpoint_index(&self, index: Option<IndexCallback>) -> Option<Guid> {
+        self.start_checkpoint(Action::CheckpointIndex, index, None)
+    }
+
+    pub(crate) fn checkpoint_hybrid_log(&self, log: Option<LogCallback>) -> Option<Guid> {
+        self.start_checkpoint(Action::CheckpointHybridLog, None, log)
+    }
+
+    pub(crate) fn system_state(&self) -> SystemState {
         self.state.load()
     }
 
@@ -272,7 +294,7 @@ impl<K: Key, V: Value> FasterKv<K, V> {
     }
 }
 
-impl<K: Key, V: Value> Drop for FasterKv<K, V> {
+impl<K: Key, V: Value> Drop for FasterKvCore<K, V> {
     fn drop(&mut self) {
         // No sessions remain (they borrow the store); run deferred actions
         // such as freeing the lock table while the log is still alive.

@@ -203,11 +203,14 @@ fn concurrent_high_churn_reads_writes_deletes_and_gc_reclaims_overflow_buckets()
     // Workers concurrently upsert, RMW, delete, and read across overlapping key ranges
     // while `block_allocate` wraps pages and triggers epoch refreshes.
     const WORKERS: u64 = 4;
+    let ready = Arc::new(std::sync::Barrier::new(WORKERS as usize + 1));
     let workers: Vec<_> = (0..WORKERS)
         .map(|tid| {
             let store = store.clone();
+            let ready = ready.clone();
             std::thread::spawn(move || {
                 let mut session = store.start_session();
+                ready.wait();
                 let mut serial = 0u64;
                 for round in 0..8u64 {
                     let base = tid * 10_000 + round * 300;
@@ -258,8 +261,10 @@ fn concurrent_high_churn_reads_writes_deletes_and_gc_reclaims_overflow_buckets()
         let store = store.clone();
         let stop = stop.clone();
         let gc_runs = gc_runs.clone();
+        let ready = ready.clone();
         std::thread::spawn(move || {
             let mut session = store.start_session();
+            ready.wait();
             while !stop.load(Ordering::Acquire) {
                 let safe_ro = store.hlog.safe_read_only.load();
                 let begin = store.hlog.begin.load();
@@ -746,10 +751,13 @@ fn f2_concurrent_churn_delete_and_compact_hot_preserves_tombstones_and_reclaims_
     }
 
     let stop = Arc::new(AtomicBool::new(false));
+    let ready = Arc::new(std::sync::Barrier::new(4));
     let compactor = {
         let store = store.clone();
         let stop = stop.clone();
+        let ready = ready.clone();
         std::thread::spawn(move || {
+            ready.wait();
             while !stop.load(Ordering::Acquire) {
                 let limit = store.hot_compaction_limit();
                 let _ = store.compact_hot(limit, 1);
@@ -763,8 +771,10 @@ fn f2_concurrent_churn_delete_and_compact_hot_preserves_tombstones_and_reclaims_
     let workers: Vec<_> = (0..3u64)
         .map(|tid| {
             let store = store.clone();
+            let ready = ready.clone();
             std::thread::spawn(move || {
                 let mut session = store.try_start_session().unwrap();
+                ready.wait();
                 let mut serial = 0u64;
                 for round in 0..4u64 {
                     for i in 0..120u64 {

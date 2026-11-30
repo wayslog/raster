@@ -200,6 +200,7 @@ fn shift_begin_address_truncates_segments_and_index() {
                 memory_pages: 8,
                 mutable_fraction: 0.5,
             },
+            ..StoreConfig::default()
         },
         device,
     );
@@ -276,6 +277,7 @@ fn gc_completes_while_sessions_keep_writing() {
                 memory_pages: 8,
                 mutable_fraction: 0.5,
             },
+            ..StoreConfig::default()
         },
         device,
     );

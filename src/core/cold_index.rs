@@ -2,6 +2,7 @@
 
 use super::address::Address;
 use super::cpr::{IndexCallback, LogCallback};
+use super::device::DeviceOptions;
 use super::f2::DiskPin;
 use super::guid::Guid;
 use super::hlog::{FIRST_VALID_OFFSET, LogConfig};
@@ -92,6 +93,24 @@ impl ColdIndex {
         log: LogConfig,
         pre_allocate: bool,
     ) -> io::Result<Self> {
+        Self::open_with_options(
+            root,
+            buckets,
+            log,
+            DeviceOptions {
+                pre_allocate,
+                ..DeviceOptions::default()
+            },
+        )
+    }
+
+    /// Opens the index with explicit device and frame allocation options.
+    pub fn open_with_options(
+        root: &Path,
+        buckets: u64,
+        log: LogConfig,
+        options: DeviceOptions,
+    ) -> io::Result<Self> {
         if !buckets.is_power_of_two() || buckets > i32::MAX as u64 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -103,7 +122,10 @@ impl ColdIndex {
                 index_buckets: buckets,
                 filepath: Some(root.join("log")),
                 checkpoint_dir: Some(root.join("checkpoints")),
-                pre_allocate,
+                pre_allocate: options.pre_allocate,
+                direct: options.direct,
+                segment_bits: options.segment_bits,
+                io_threads: options.io_threads,
                 log,
                 ..StoreConfig::default()
             })?,
@@ -185,6 +207,11 @@ impl ColdIndex {
 
     pub fn recover(&mut self, token: Guid) -> Result<RecoveryInfo, Status> {
         self.store.recover(token, token)
+    }
+
+    /// Bucket chain-head histogram for the cold index's in-memory hash table.
+    pub fn index_distribution(&self) -> Result<std::collections::BTreeMap<usize, usize>, Status> {
+        self.store.index_distribution()
     }
 }
 

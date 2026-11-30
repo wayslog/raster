@@ -1,9 +1,10 @@
 //! Explicit F2 log compaction and migration.
 
 use super::{
-    Address, F2Kv, F2Session, Guid, Key, KeyContext, Session, Status, UpsertContext, Value,
+    Address, F2Kv, F2KvCore, F2Session, Guid, Key, KeyContext, Session, Status, UpsertContext,
+    Value,
 };
-use crate::core::auto_compact::{AutoCompaction, AutoCompactionConfig};
+use crate::core::auto_compact::{AutoCompaction, AutoCompactionConfig, ScheduledGuard};
 use crate::core::cold_index::{ColdIndexEntry, ColdIndexOutcome};
 use crate::core::maintenance::CompactionWork;
 use crate::core::pending::{DiskError, DiskRecord};
@@ -12,48 +13,129 @@ use crate::core::{CompactionResult, FasterKv, ValueSlot};
 use std::cell::Cell;
 use std::marker::PhantomData;
 use std::rc::Rc;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc};
 
+/// Options for [`F2Kv::compact_hot_with_options`] and [`F2Kv::compact_cold_with_options`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct F2CompactionOptions {
+    /// Advance the source log's `begin` address and reclaim index entries /
+    /// disk segments after copying. When `false`, live records are copied
+    /// without advancing `begin` (matching C++ `shift_begin_address = false`).
+    pub shift_begin: bool,
+    /// Number of compaction worker threads (clamped to `>= 1`).
+    pub threads: usize,
+}
+
+impl Default for F2CompactionOptions {
+    fn default() -> Self {
+        Self {
+            shift_begin: true,
+            threads: 4,
+        }
+    }
+}
+
 impl<K: Key, V: Value> F2Kv<K, V> {
-    /// The end of the hot prefix eligible for migration.
+    /// The end of the disk-evicted hot prefix eligible for migration (`safe_head`).
     pub fn hot_compaction_limit(&self) -> Address {
-        self.hot.hlog.safe_head.load()
+        self.inner.hot.hlog.safe_head.load()
     }
 
-    /// The end of the cold prefix eligible for compaction.
+    /// The end of the disk-evicted cold prefix eligible for compaction (`safe_head`).
     pub fn cold_compaction_limit(&self) -> Address {
-        self.cold.data_store().hlog.safe_head.load()
+        self.inner.cold.data_store().hlog.safe_head.load()
     }
 
-    /// Copies the live hot prefix to cold storage, including tombstones.
+    /// The end of the immutable hot prefix eligible for migration (`safe_read_only`),
+    /// including in-memory read-only pages.
+    pub fn hot_read_only_compaction_limit(&self) -> Address {
+        self.inner.hot.hlog.safe_read_only.load()
+    }
+
+    /// The end of the immutable cold prefix eligible for compaction (`safe_read_only`),
+    /// including in-memory read-only pages.
+    pub fn cold_read_only_compaction_limit(&self) -> Address {
+        self.inner.cold.data_store().hlog.safe_read_only.load()
+    }
+
+    /// Copies the live hot prefix to cold storage (including tombstones) and
+    /// shifts `hot.hlog.begin` to the compacted cutoff.
     pub fn compact_hot(&self, until: Address, threads: usize) -> Result<CompactionResult, Status> {
-        self.compact_prefix(until, true, threads)
+        self.compact_hot_with_options(
+            until,
+            F2CompactionOptions {
+                shift_begin: true,
+                threads,
+            },
+        )
     }
 
-    /// Rewrites the live records in the cold prefix to its tail.
+    /// Copies the live hot prefix to cold storage (including tombstones) with
+    /// explicit `shift_begin` and worker-thread options.
+    pub fn compact_hot_with_options(
+        &self,
+        until: Address,
+        options: F2CompactionOptions,
+    ) -> Result<CompactionResult, Status> {
+        self.inner.compact_prefix(until, true, options)
+    }
+
+    /// Rewrites the live records in the cold prefix to its tail and shifts
+    /// `cold.data.hlog.begin` to the compacted cutoff.
     pub fn compact_cold(&self, until: Address, threads: usize) -> Result<CompactionResult, Status> {
-        self.compact_prefix(until, false, threads)
+        self.compact_cold_with_options(
+            until,
+            F2CompactionOptions {
+                shift_begin: true,
+                threads,
+            },
+        )
+    }
+
+    /// Rewrites the live records in the cold prefix to its tail with explicit
+    /// `shift_begin` and worker-thread options.
+    pub fn compact_cold_with_options(
+        &self,
+        until: Address,
+        options: F2CompactionOptions,
+    ) -> Result<CompactionResult, Status> {
+        self.inner.compact_prefix(until, false, options)
     }
 
     /// Compacts each configured layer when it crosses its log budget.
-    /// At least one layer must be configured.
+    /// At least one layer must be configured. Stops any store-owned background
+    /// compaction worker first so there are never duplicate compaction threads.
+    ///
+    /// Must not be called while holding an active un-refreshed session on the
+    /// current thread if a store-owned background compaction worker is active.
     pub fn spawn_auto_compaction(
         self: &Arc<Self>,
         hot: Option<AutoCompactionConfig>,
         cold: Option<AutoCompactionConfig>,
     ) -> AutoCompaction {
-        assert!(
-            hot.iter()
-                .chain(cold.iter())
-                .all(|config| config.log_size_budget > 0),
-            "auto compaction needs a log size budget"
-        );
+        for config in hot.iter().chain(cold.iter()) {
+            config
+                .validate()
+                .expect("invalid auto compaction configuration");
+        }
         let interval = hot
             .iter()
             .chain(cold.iter())
             .map(|config| config.check_interval)
             .min()
             .expect("F2 auto compaction needs at least one log budget");
+        self.stop_background_compaction();
+        if let Some(cfg) = hot {
+            self.inner
+                .hot_budget
+                .fetch_max(cfg.log_size_budget, Ordering::Relaxed);
+        }
+        if let Some(cfg) = cold {
+            self.inner
+                .cold_budget
+                .fetch_max(cfg.log_size_budget, Ordering::Relaxed);
+        }
         let store = self.clone();
         let now = std::time::Instant::now();
         let mut hot_due = now;
@@ -63,34 +145,49 @@ impl<K: Key, V: Value> F2Kv<K, V> {
             if let Some(config) = hot
                 && now >= hot_due
             {
-                store.auto_compact_layer(&config, true);
+                store.inner.auto_compact_layer(&config, true);
                 hot_due = now + config.check_interval;
             }
             if let Some(config) = cold
                 && now >= cold_due
             {
-                store.auto_compact_layer(&config, false);
+                store.inner.auto_compact_layer(&config, false);
                 cold_due = now + config.check_interval;
             }
         })
     }
+}
 
-    fn auto_compact_layer(&self, config: &AutoCompactionConfig, hot_source: bool) {
+impl<K: Key, V: Value> F2KvCore<K, V> {
+    pub(super) fn auto_compact_layer(&self, config: &AutoCompactionConfig, hot_source: bool) {
         let source = if hot_source {
             &self.hot
         } else {
             self.cold.data_store()
         };
-        if let Some(until) = config.cutoff(source) {
-            let _ = self.compact_prefix(until, hot_source, config.threads);
+        let limit = if hot_source && self.hot_memory_only {
+            source.hlog.safe_read_only.load()
+        } else {
+            source.hlog.safe_head.load()
+        };
+        if let Some(until) = config.cutoff_with_limit(&source.inner, limit) {
+            let _scheduled = ScheduledGuard::enter(&self.compaction_scheduled);
+            let _ = self.compact_prefix(
+                until,
+                hot_source,
+                F2CompactionOptions {
+                    shift_begin: true,
+                    threads: config.threads,
+                },
+            );
         }
     }
 
-    fn compact_prefix(
+    pub(super) fn compact_prefix(
         &self,
         until: Address,
         hot_source: bool,
-        threads: usize,
+        options: F2CompactionOptions,
     ) -> Result<CompactionResult, Status> {
         if !self.ready {
             return Err(Status::Aborted);
@@ -102,7 +199,7 @@ impl<K: Key, V: Value> F2Kv<K, V> {
             self.cold.data_store()
         };
         let begin = source.hlog.begin.load();
-        let until = until.min(source.hlog.safe_head.load()).max(begin);
+        let until = until.min(source.hlog.safe_read_only.load()).max(begin);
         if until == begin {
             return Ok(CompactionResult {
                 until,
@@ -110,8 +207,9 @@ impl<K: Key, V: Value> F2Kv<K, V> {
                 checkpoint: None,
             });
         }
+        let threads = options.threads.max(1);
         let mut session = self
-            .start_session(Guid::new(), 0, false)
+            .start_session_inner(Guid::new(), 0, false)
             .ok_or(Status::OutOfMemory)?;
         let source_session = if hot_source {
             &session.hot
@@ -127,7 +225,7 @@ impl<K: Key, V: Value> F2Kv<K, V> {
             for _ in 1..threads {
                 let work = &work;
                 scope.spawn(move || {
-                    if let Some(mut session) = self.start_session(Guid::new(), 0, false)
+                    if let Some(mut session) = self.start_session_inner(Guid::new(), 0, false)
                         && let Err(status) = copy_pages(&mut session, source, work, hot_source)
                     {
                         work.fail(status);
@@ -146,35 +244,35 @@ impl<K: Key, V: Value> F2Kv<K, V> {
         // an index compaction failure leaves the source boundary intact.
         session.cold.compact_index_prefix(threads)?;
 
-        if hot_source {
-            let mut retired = crate::core::index::RetiredBuckets::default();
-            {
-                let _cut = self.hot_cut.write().unwrap();
-                if until > source.hlog.begin.load() {
-                    // Bump truncations strictly before advancing `begin` so concurrent
-                    // lookups that observed an old entry retry instead of returning NotFound.
-                    source
-                        .truncations
-                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                    if source.hlog.begin.monotonic_update(until) {
-                        session.with_hot(|_| {
-                            for chunk in 0..source.index.chunks() {
-                                source.index.garbage_collect_chunk(
-                                    chunk,
-                                    until,
-                                    &|entry| source.skip_read_cache(entry),
-                                    &mut retired,
-                                );
-                            }
-                        });
+        if options.shift_begin {
+            if hot_source {
+                let mut retired = crate::core::index::RetiredBuckets::default();
+                {
+                    let _cut = self.hot_cut.write().unwrap();
+                    if until > source.hlog.begin.load() {
+                        // Bump truncations strictly before advancing `begin` so concurrent
+                        // lookups that observed an old entry retry instead of returning NotFound.
+                        source.truncations.fetch_add(1, Ordering::AcqRel);
+                        if source.hlog.begin.monotonic_update(until) {
+                            session.with_hot(|_| {
+                                for chunk in 0..source.index.chunks() {
+                                    source.index.garbage_collect_chunk(
+                                        chunk,
+                                        until,
+                                        &|entry| source.skip_read_cache(entry),
+                                        &mut retired,
+                                    );
+                                }
+                            });
+                        }
                     }
                 }
+                source.index.retire_buckets(&source.epoch, retired);
+            } else {
+                source.hlog.begin.monotonic_update(until);
             }
-            source.index.retire_buckets(&source.epoch, retired);
-        } else {
-            source.hlog.begin.monotonic_update(until);
+            self.try_truncate_logs();
         }
-        self.try_truncate_logs();
         Ok(CompactionResult {
             until,
             begin_address: source.hlog.begin.load(),

@@ -100,6 +100,7 @@ fn main() {
                 mutable_fraction: 0.5,
             },
             checkpoint_dir: Some(dir.join("checkpoints")),
+            ..StoreConfig::default()
         },
         device,
     );

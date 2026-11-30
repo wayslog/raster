@@ -87,6 +87,55 @@ impl SendPtr {
 /// Alignment and length granularity of unbuffered I/O.
 pub const SECTOR: u64 = 512;
 
+/// Minimum allowed `segment_bits` (512-byte sector alignment for `O_DIRECT`).
+pub const MIN_SEGMENT_BITS: u32 = 9;
+/// Maximum allowed `segment_bits` (avoids shift overflow).
+pub const MAX_SEGMENT_BITS: u32 = 62;
+/// Maximum allowed `io_threads` for `FileDevice`.
+pub const MAX_IO_THREADS: usize = 256;
+
+/// Device and frame allocation options for `FileDevice`-backed stores.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeviceOptions {
+    /// Allocate and zero all log frames upfront when `true`; lazily on demand when `false`.
+    pub pre_allocate: bool,
+    /// Enable unbuffered direct I/O (`O_DIRECT` on Linux). Default: `false`.
+    pub direct: bool,
+    /// log2 of segment file size in bytes (range `9..=62`). Default: `30` (1 GiB).
+    pub segment_bits: u32,
+    /// Number of I/O worker threads (range `1..=256`). Default: `8`.
+    pub io_threads: usize,
+}
+
+impl Default for DeviceOptions {
+    fn default() -> Self {
+        Self {
+            pre_allocate: false,
+            direct: false,
+            segment_bits: 30,
+            io_threads: 8,
+        }
+    }
+}
+
+pub(crate) fn validate_device_params(segment_bits: u32, io_threads: usize) -> io::Result<()> {
+    if !(MIN_SEGMENT_BITS..=MAX_SEGMENT_BITS).contains(&segment_bits) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "segment_bits must be between {MIN_SEGMENT_BITS} and {MAX_SEGMENT_BITS}, got {segment_bits}"
+            ),
+        ));
+    }
+    if !(1..=MAX_IO_THREADS).contains(&io_threads) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("io_threads must be between 1 and {MAX_IO_THREADS}, got {io_threads}"),
+        ));
+    }
+    Ok(())
+}
+
 impl FileInner {
     fn segment(&self, index: u64) -> io::Result<Arc<File>> {
         let mut segments = self.segments.lock().unwrap();

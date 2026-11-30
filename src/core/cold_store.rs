@@ -9,16 +9,18 @@ use super::checkpoint::write_durable;
 use super::cold_index::{
     ColdIndex, ColdIndexEntry, ColdIndexOutcome, ColdIndexResult, ColdIndexSession, ColdIndexUpdate,
 };
+use super::device::DeviceOptions;
 use super::f2::DiskPin;
 use super::guid::Guid;
 use super::hlog::LogConfig;
 use super::recovery::RecoveryInfo;
 use super::{
-    DeleteContext, DeleteOptions, FasterKv, Key, KeyContext, ReadContext, Session, Status,
-    StoreConfig, UpsertContext, Value, ValueSlot,
+    DeleteContext, DeleteOptions, FasterKv, Key, KeyContext, ReadContext, RmwContext, RmwOptions,
+    Session, Status, StoreConfig, UpsertContext, Value, ValueSlot,
 };
 use std::cell::{Cell, RefCell};
 use std::io;
+use std::mem::MaybeUninit;
 use std::ops::ControlFlow;
 use std::path::Path;
 use std::rc::Rc;
@@ -50,19 +52,47 @@ impl<K: Key, V: Value> ColdStore<K, V> {
         data_log: LogConfig,
         data_pre_allocate: bool,
     ) -> io::Result<Self> {
+        Self::open_with_options(
+            root,
+            index_buckets,
+            index_log,
+            DeviceOptions {
+                pre_allocate: index_pre_allocate,
+                ..DeviceOptions::default()
+            },
+            data_log,
+            DeviceOptions {
+                pre_allocate: data_pre_allocate,
+                ..DeviceOptions::default()
+            },
+        )
+    }
+
+    /// Opens separate cold data and index logs with explicit device and frame options.
+    pub fn open_with_options(
+        root: &Path,
+        index_buckets: u64,
+        index_log: LogConfig,
+        index_options: DeviceOptions,
+        data_log: LogConfig,
+        data_options: DeviceOptions,
+    ) -> io::Result<Self> {
         Ok(Self {
-            index: ColdIndex::open_with_pre_allocate(
+            index: ColdIndex::open_with_options(
                 &root.join("index"),
                 index_buckets,
                 index_log,
-                index_pre_allocate,
+                index_options,
             )?,
             data: FasterKv::open(StoreConfig {
                 // The cold index owns all record-chain heads.
                 index_buckets: 1,
                 filepath: Some(root.join("data").join("log")),
                 checkpoint_dir: Some(root.join("data").join("checkpoints")),
-                pre_allocate: data_pre_allocate,
+                pre_allocate: data_options.pre_allocate,
+                direct: data_options.direct,
+                segment_bits: data_options.segment_bits,
+                io_threads: data_options.io_threads,
                 log: data_log,
                 ..StoreConfig::default()
             })?,
@@ -125,20 +155,48 @@ impl<K: Key, V: Value> ColdStore<K, V> {
         )))
     }
 
+    /// Cold data log size in bytes between begin and tail.
+    pub fn log_size(&self) -> u64 {
+        self.data.log_size()
+    }
+
+    /// Active sessions on this cold store.
+    pub fn num_active_sessions(&self) -> usize {
+        self.data.num_active_sessions()
+    }
+
+    /// Bucket chain-head histogram for the cold index's in-memory hash table.
+    pub fn index_distribution(&self) -> Result<std::collections::BTreeMap<usize, usize>, Status> {
+        self.index.index_distribution()
+    }
+
+    /// Starts a cold store session; panics if unrecovered, not in REST, or slots exhausted.
+    pub fn start_session(&self) -> ColdStoreSession<'_, K, V> {
+        self.try_start_session()
+            .expect("cold store sessions start only when ready in REST with available slots")
+    }
+
+    /// Starts a cold store session with a caller-supplied GUID; panics if unrecovered,
+    /// not in REST, slots exhausted, or `guid` is already active.
+    pub fn start_session_with_guid(&self, guid: Guid) -> ColdStoreSession<'_, K, V> {
+        self.try_start_session_with_guid(guid).expect(
+            "cold store sessions start only when ready in REST with a unique GUID and available slots",
+        )
+    }
+
     pub fn try_start_session(&self) -> Option<ColdStoreSession<'_, K, V>> {
         self.try_start_session_with_guid(Guid::new())
     }
 
-    pub(crate) fn try_start_session_with_guid(
-        &self,
-        guid: Guid,
-    ) -> Option<ColdStoreSession<'_, K, V>> {
+    /// Starts a cold store session with a caller-supplied GUID, returning `None` if
+    /// unrecovered, not in REST, slots exhausted, or `guid` is already active.
+    pub fn try_start_session_with_guid(&self, guid: Guid) -> Option<ColdStoreSession<'_, K, V>> {
         if !self.ready {
             return None;
         }
         let index = self.index.try_start_session()?;
         index.park_epoch();
-        let data = Session::try_new(&self.data, guid, 0)?;
+        let data = Session::try_new(&self.data.inner, guid, 0)?;
         data.park_epoch();
         Some(ColdStoreSession {
             index,
@@ -200,7 +258,7 @@ impl<K: Key, V: Value> ColdStore<K, V> {
     /// Restores the cold index before replaying the data log. A partial
     /// recovery requires a fresh store before accepting more sessions.
     pub fn recover(&mut self, token: Guid) -> Result<RecoveryInfo, Status> {
-        if !self.ready || !self.data.hlog.recovery_ready() {
+        if !self.ready || !self.data.recovery_ready() {
             return Err(Status::Aborted);
         }
         let index_token = self.paired_index_token(token)?;
@@ -323,6 +381,61 @@ impl<K: Key, V: Value, C: KeyContext<K>, F: FnMut(&mut C, Status)> ReadContext<K
     }
 }
 
+#[derive(Clone)]
+struct ColdRmwRead<C, F> {
+    ctx: C,
+    words: Vec<MaybeUninit<u64>>,
+    complete: F,
+}
+
+// SAFETY: The owned context supplies the complete key or all shallow-key
+// operations, and its clone retains the key for deferred completion.
+unsafe impl<K: Key, C: KeyContext<K>, F> KeyContext<K> for ColdRmwRead<C, F> {
+    fn key(&self) -> &K {
+        self.ctx.key()
+    }
+    fn key_hash(&self) -> u64 {
+        self.ctx.key_hash()
+    }
+    fn key_size(&self) -> u32 {
+        self.ctx.key_size()
+    }
+    fn key_equals(&self, key: &K) -> bool {
+        self.ctx.key_equals(key)
+    }
+    unsafe fn write_key(&self, dst: *mut K) {
+        // SAFETY: The caller supplies the unpublished key allocation.
+        unsafe { self.ctx.write_key(dst) };
+    }
+}
+
+impl<K: Key, V: Value, C: KeyContext<K>, F: FnMut(&mut C, Vec<MaybeUninit<u64>>, Status)>
+    ReadContext<K, V> for ColdRmwRead<C, F>
+{
+    fn get(&mut self, _: &V) {
+        unreachable!("cold reads supply the complete record allocation");
+    }
+
+    unsafe fn get_from_log(&mut self, value: *const V, _: bool) {
+        // SAFETY: The caller protects the complete initialized value.
+        let len = unsafe { (*value).size() } as usize;
+        self.words.resize(len.div_ceil(8), MaybeUninit::uninit());
+        // SAFETY: ColdStore writes are strictly append-only. The complete
+        // immutable allocation is readable during this callback and buffers are disjoint.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                value.cast::<u8>(),
+                self.words.as_mut_ptr().cast::<u8>(),
+                len,
+            );
+        }
+    }
+
+    fn on_complete(&mut self, status: Status) {
+        (self.complete)(&mut self.ctx, std::mem::take(&mut self.words), status);
+    }
+}
+
 type Continuation<K, V> = Box<dyn FnOnce(&mut ColdStoreSession<'_, K, V>)>;
 
 pub struct ColdStoreSession<'a, K: Key, V: Value> {
@@ -435,6 +548,228 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
         C: UpsertContext<K, V> + Clone + 'static,
     {
         self.mutate(ctx, serial, Mutation::Upsert)
+    }
+
+    /// Reads the current value (if any), appends the modified value, and publishes
+    /// it via `ColdIndex` CAS. Retries automatically on concurrent slot updates.
+    pub fn rmw<C>(&mut self, ctx: &mut C, serial: u64) -> Status
+    where
+        C: RmwContext<K, V> + Clone + 'static,
+    {
+        self.rmw_with_options(ctx, serial, RmwOptions::default())
+    }
+
+    /// Like [`ColdStoreSession::rmw`], honoring [`RmwOptions::create_if_not_exists`].
+    pub fn rmw_with_options<C>(&mut self, ctx: &mut C, serial: u64, options: RmwOptions) -> Status
+    where
+        C: RmwContext<K, V> + Clone + 'static,
+    {
+        let begin_before = self.data.store().hlog.begin.load();
+        let ready = self.ready.clone();
+        let mut pending = ctx.clone();
+        let result = self.with_index(|index| {
+            index.lookup(ctx.key_hash(), serial, move |result| {
+                ready.borrow_mut().push(Box::new(move |session| {
+                    let status = session.rmw_after_index(
+                        &mut pending,
+                        serial,
+                        options,
+                        begin_before,
+                        result,
+                    );
+                    if status != Status::Pending {
+                        pending.on_complete(status);
+                    }
+                }));
+            })
+        });
+        self.rmw_after_index(ctx, serial, options, begin_before, result)
+    }
+
+    fn rmw_after_index<C>(
+        &mut self,
+        ctx: &mut C,
+        serial: u64,
+        options: RmwOptions,
+        mut begin_before: Address,
+        mut result: ColdIndexResult,
+    ) -> Status
+    where
+        C: RmwContext<K, V> + Clone + 'static,
+    {
+        loop {
+            let expected = match result {
+                Ok(ColdIndexOutcome::Entry(entry) | ColdIndexOutcome::Conflict(entry)) => entry,
+                Err(status) => return status,
+            };
+            match expected {
+                ColdIndexEntry::Empty | ColdIndexEntry::Reserved => {
+                    if !options.create_if_not_exists {
+                        return Status::NotFound;
+                    }
+                    match self.publish_rmw_record(ctx, expected, None, serial, options) {
+                        ControlFlow::Continue(observed) => {
+                            begin_before = self.data.store().hlog.begin.load();
+                            result = Ok(ColdIndexOutcome::Conflict(observed));
+                        }
+                        ControlFlow::Break(status) => return status,
+                    }
+                }
+                ColdIndexEntry::Published(head) => {
+                    let ready = self.ready.clone();
+                    let mut read = ColdRmwRead {
+                        ctx: ctx.clone(),
+                        words: Vec::new(),
+                        complete: move |ctx: &mut C, mut words: Vec<MaybeUninit<u64>>, status| {
+                            let mut pending = ctx.clone();
+                            ready.borrow_mut().push(Box::new(move |session| {
+                                let status = session.rmw_after_read(
+                                    &mut pending,
+                                    expected,
+                                    serial,
+                                    options,
+                                    status,
+                                    &mut words,
+                                );
+                                if status != Status::Pending {
+                                    pending.on_complete(status);
+                                }
+                            }));
+                        },
+                    };
+                    let read_flow =
+                        self.with_data(|data| data.read_cold(&mut read, head, begin_before));
+                    match read_flow {
+                        ControlFlow::Continue(()) => {
+                            return self.rmw_with_options(ctx, serial, options);
+                        }
+                        ControlFlow::Break(Status::Pending) => return Status::Pending,
+                        ControlFlow::Break(status) => {
+                            match self.rmw_finish_read(
+                                ctx,
+                                expected,
+                                serial,
+                                options,
+                                status,
+                                &mut read.words,
+                            ) {
+                                ControlFlow::Continue(observed) => {
+                                    begin_before = self.data.store().hlog.begin.load();
+                                    result = Ok(ColdIndexOutcome::Conflict(observed));
+                                }
+                                ControlFlow::Break(final_status) => return final_status,
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn rmw_after_read<C>(
+        &mut self,
+        ctx: &mut C,
+        expected: ColdIndexEntry,
+        serial: u64,
+        options: RmwOptions,
+        status: Status,
+        words: &mut [MaybeUninit<u64>],
+    ) -> Status
+    where
+        C: RmwContext<K, V> + Clone + 'static,
+    {
+        match self.rmw_finish_read(ctx, expected, serial, options, status, words) {
+            ControlFlow::Break(status) => status,
+            ControlFlow::Continue(observed) => {
+                let begin = self.data.store().hlog.begin.load();
+                self.rmw_after_index(
+                    ctx,
+                    serial,
+                    options,
+                    begin,
+                    Ok(ColdIndexOutcome::Conflict(observed)),
+                )
+            }
+        }
+    }
+
+    fn rmw_finish_read<C>(
+        &mut self,
+        ctx: &mut C,
+        expected: ColdIndexEntry,
+        serial: u64,
+        options: RmwOptions,
+        status: Status,
+        words: &mut [MaybeUninit<u64>],
+    ) -> ControlFlow<Status, ColdIndexEntry>
+    where
+        C: RmwContext<K, V> + Clone + 'static,
+    {
+        match status {
+            Status::Ok => {
+                // SAFETY: A successful cold read copied a complete `V` into
+                // 8-byte-aligned mutable storage (`as_mut_ptr()` preserves
+                // provenance for `V` with `UnsafeCell`) that lives through the append.
+                let value = unsafe { &*words.as_mut_ptr().cast::<V>() };
+                self.publish_rmw_record(ctx, expected, Some(value), serial, options)
+            }
+            Status::NotFound => {
+                if !options.create_if_not_exists {
+                    ControlFlow::Break(Status::NotFound)
+                } else {
+                    self.publish_rmw_record(ctx, expected, None, serial, options)
+                }
+            }
+            other => ControlFlow::Break(other),
+        }
+    }
+
+    fn publish_rmw_record<C>(
+        &mut self,
+        ctx: &mut C,
+        expected: ColdIndexEntry,
+        source: Option<&V>,
+        serial: u64,
+        options: RmwOptions,
+    ) -> ControlFlow<Status, ColdIndexEntry>
+    where
+        C: RmwContext<K, V> + Clone + 'static,
+    {
+        let previous = match expected {
+            ColdIndexEntry::Published(address) => address,
+            ColdIndexEntry::Empty | ColdIndexEntry::Reserved => Address::INVALID,
+        };
+        let address = self.with_data(|data| data.append_cold_rmw_record(ctx, previous, source));
+        let ready = self.ready.clone();
+        let mut pending = ctx.clone();
+        let result = self.with_index(|index| {
+            index.update(
+                ctx.key_hash(),
+                ColdIndexUpdate::CompareExchange { expected, address },
+                serial,
+                move |result| {
+                    ready.borrow_mut().push(Box::new(move |session| {
+                        let status = match session.finish_publication(address, result) {
+                            ControlFlow::Continue(observed) => {
+                                let begin = session.data.store().hlog.begin.load();
+                                session.rmw_after_index(
+                                    &mut pending,
+                                    serial,
+                                    options,
+                                    begin,
+                                    Ok(ColdIndexOutcome::Conflict(observed)),
+                                )
+                            }
+                            ControlFlow::Break(status) => status,
+                        };
+                        if status != Status::Pending {
+                            pending.on_complete(status);
+                        }
+                    }));
+                },
+            )
+        });
+        self.finish_publication(address, result)
     }
 
     pub fn delete<C>(&mut self, ctx: &C, serial: u64, options: DeleteOptions) -> Status

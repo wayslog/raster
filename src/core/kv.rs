@@ -307,3 +307,32 @@ unsafe impl Key for u32 {
         (*self as u64).hash()
     }
 }
+
+/// Computes FASTER's multiplicative hash over a byte slice
+/// (matching C++ `Utility::FasterHash::compute(const uint8_t*, size_t)`).
+#[inline]
+pub fn faster_hash(bytes: &[u8]) -> u64 {
+    const MAGIC: u64 = 40343;
+    let mut state = bytes.len() as u64;
+    for &byte in bytes {
+        state = MAGIC.wrapping_mul(state).wrapping_add(byte as u64);
+    }
+    MAGIC.wrapping_mul(state).rotate_right(6)
+}
+
+/// Computes FASTER's multiplicative hash for a 64-bit integer
+/// (matching C++ `Utility::FasterHash::compute(uint64_t)`).
+#[inline]
+pub fn faster_hash_u64(input: u64) -> u64 {
+    const MAGIC: u64 = 40343;
+    let mut state = 8u64;
+    state = MAGIC.wrapping_mul(state).wrapping_add(input & 0xFFFF);
+    state = MAGIC
+        .wrapping_mul(state)
+        .wrapping_add((input >> 16) & 0xFFFF);
+    state = MAGIC
+        .wrapping_mul(state)
+        .wrapping_add((input >> 32) & 0xFFFF);
+    state = MAGIC.wrapping_mul(state).wrapping_add(input >> 48);
+    MAGIC.wrapping_mul(state).rotate_right(43)
+}

@@ -8,7 +8,7 @@ use super::kv::{Key, Value};
 use super::record::{Record, RecordInfo};
 use super::session::Session;
 use super::state::{Action, Phase, SystemState, record_newer};
-use super::store::{FasterKv, Status};
+use super::store::{FasterKv, FasterKvCore, Status};
 use std::sync::mpsc;
 
 /// What a successful recovery restored.
@@ -51,6 +51,30 @@ impl<K: Key, V: Value> FasterKv<K, V> {
         self.recover_with_index(index_token, log_token, None)
     }
 
+    pub(crate) fn recover_with_index(
+        &mut self,
+        index_token: Guid,
+        log_token: Guid,
+        replay: Option<&mut ReplayUpdate<'_>>,
+    ) -> Result<RecoveryInfo, Status> {
+        let was_running = self.stop_background_compaction();
+        let result = self
+            .core_mut()
+            .recover_with_index(index_token, log_token, replay);
+        if was_running && (result.is_ok() || self.inner.state.load().action != Action::Recover) {
+            self.start_background_compaction();
+        }
+        result
+    }
+
+    /// Resumes a recovered session and returns it with its persisted serial
+    /// number: every operation up to that serial survived the checkpoint.
+    pub fn continue_session(&self, guid: Guid) -> Option<(Session<'_, K, V>, u64)> {
+        self.inner.continue_session(guid)
+    }
+}
+
+impl<K: Key, V: Value> FasterKvCore<K, V> {
     pub(crate) fn recover_with_index(
         &mut self,
         index_token: Guid,
@@ -295,9 +319,12 @@ impl<K: Key, V: Value> FasterKv<K, V> {
 
     /// Resumes a recovered session and returns it with its persisted serial
     /// number: every operation up to that serial survived the checkpoint.
-    pub fn continue_session(&self, guid: Guid) -> Option<(Session<'_, K, V>, u64)> {
-        let serial = self.continue_tokens.lock().unwrap().remove(&guid)?;
-        Some((Session::new(self, guid, serial), serial))
+    pub(crate) fn continue_session(&self, guid: Guid) -> Option<(Session<'_, K, V>, u64)> {
+        let mut tokens = self.continue_tokens.lock().unwrap();
+        let serial = *tokens.get(&guid)?;
+        let session = Session::try_new(self, guid, serial)?;
+        tokens.remove(&guid);
+        Some((session, serial))
     }
 }
 
@@ -342,19 +369,21 @@ mod tests {
             device.clone(),
         );
         for tail in [Address::new(32, 0), Address::new(32, 72)] {
-            assert_eq!(store.restore_hybrid_log(tail, tail), Ok(()));
+            assert_eq!(store.core_mut().restore_hybrid_log(tail, tail), Ok(()));
             assert_eq!(store.hlog.begin.load(), tail);
             assert_eq!(store.hlog.head.load(), tail);
             assert_eq!(store.hlog.tail(), tail);
         }
         assert_eq!(device.0.load(Ordering::Relaxed), 0);
         assert_eq!(
-            store.restore_hybrid_log(Address::new(33, 0), Address::new(32, 0)),
+            store
+                .core_mut()
+                .restore_hybrid_log(Address::new(33, 0), Address::new(32, 0)),
             Err(Status::Corruption)
         );
         for boundary in [Address::new(0, 4097), Address::new(1, 0).to_read_cache()] {
             assert_eq!(
-                store.restore_hybrid_log(boundary, boundary),
+                store.core_mut().restore_hybrid_log(boundary, boundary),
                 Err(Status::Corruption)
             );
         }
@@ -414,9 +443,9 @@ mod tests {
             let mut store = FasterKv::<u64, u64>::new(config.clone());
             let start = store.hlog.tail();
             if reset {
-                store.hlog.recovery_reset(start, start, start);
+                store.core_mut().hlog.recovery_reset(start, start, start);
             } else {
-                store.hlog.load_page(0, &[0; 64]);
+                store.core_mut().hlog.load_page(0, &[0; 64]);
             }
             assert_eq!(store.hlog.tail(), start);
             assert_eq!(
