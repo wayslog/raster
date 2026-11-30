@@ -105,12 +105,13 @@ impl<K: Key, V: Value> FasterKv<K, V> {
                     None => Outcome::Shift,
                 };
             }
-            let new_address = self.block_allocate(slot_id, (request.words.len() * 8) as u64);
+            let (new_address, refreshed) =
+                self.block_allocate_tracked(slot_id, (request.words.len() * 8) as u64);
             let record = self.record(new_address);
             let info = RecordInfo::new(entry, mode.version, false);
             // SAFETY: freshly allocated and not yet published.
             unsafe { record.initialize_from(info, request.words) };
-            if slot.try_update(new_address) {
+            if self.try_update_after_alloc(slot, new_address, refreshed, || hash) {
                 return Outcome::Done(Status::Ok);
             }
             record.set_invalid();

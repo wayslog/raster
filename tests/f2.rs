@@ -4,7 +4,7 @@ use common::varlen::{TestDirectory, VarKey, VarRequest, VarValue};
 use raster::core::cold_store::ColdStore;
 use raster::core::f2::{F2Kv, F2Session};
 use raster::core::hlog::LogConfig;
-use raster::core::{FasterKv, ReadCacheConfig, ReadContext, Status, StoreConfig};
+use raster::core::{DeleteOptions, FasterKv, ReadCacheConfig, ReadContext, Status, StoreConfig};
 
 type Store = F2Kv<VarKey, VarValue>;
 
@@ -40,7 +40,16 @@ fn seeded_store(dir: &TestDirectory, seed_hot: bool) -> Store {
         let mut session = hot.start_session();
         let mut key = VarRequest::<false>::new(0, 73, 0);
         assert_eq!(session.upsert(&mut key, 1), Status::Ok);
-        assert_eq!(session.delete(&key, 2), Status::Ok);
+        assert_eq!(
+            session.delete_with_options(
+                &key,
+                2,
+                DeleteOptions {
+                    force_tombstone: true,
+                },
+            ),
+            Status::Ok
+        );
         for id in 200..328 {
             let mut filler = VarRequest::<false>::new(id, 73, 400);
             assert_eq!(session.upsert(&mut filler, id), Status::Ok);

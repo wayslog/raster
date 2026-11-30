@@ -238,13 +238,16 @@ impl<'a> ColdIndexSession<'a> {
         // lookups that read an old entry retry instead of returning NotFound.
         store.truncations.fetch_add(1, Ordering::AcqRel);
         if store.hlog.begin.monotonic_update(result.until) {
+            let mut retired = super::index::RetiredBuckets::default();
             for chunk in 0..store.index.chunks() {
-                store
-                    .index
-                    .garbage_collect_chunk(chunk, result.until, &|entry| {
-                        store.skip_read_cache(entry)
-                    });
+                store.index.garbage_collect_chunk(
+                    chunk,
+                    result.until,
+                    &|entry| store.skip_read_cache(entry),
+                    &mut retired,
+                );
             }
+            store.index.retire_buckets(&store.epoch, retired);
         }
         Ok(store.hlog.begin.load())
     }

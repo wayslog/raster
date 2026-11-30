@@ -5,7 +5,7 @@ use super::checkpoint_locks::CheckpointLocks;
 use super::cpr::CprRun;
 use super::epoch::{LightEpoch, SlotId};
 use super::hlog::{Allocation, HybridLog, LogConfig};
-use super::index::HashIndex;
+use super::index::{HashIndex, IndexStats};
 use super::kv::{DeleteContext, Key, KeyContext, ReadContext, RmwContext, UpsertContext, Value};
 use super::record::{Layout, Record, RecordInfo};
 use super::session::Session;
@@ -134,6 +134,26 @@ impl<K: Key, V: Value> FasterKv<K, V> {
         self.epoch.release(slot);
         Ok(distribution)
     }
+
+    /// Number of overflow buckets currently linked into the hash index.
+    /// Returns OutOfMemory when no helper epoch slot is available.
+    pub fn index_overflow_buckets(&self) -> Result<u64, Status> {
+        let slot = self.epoch.reserve_helper().ok_or(Status::OutOfMemory)?;
+        self.epoch.protect_and_drain(&slot);
+        let count = self.index.overflow_bucket_count();
+        self.epoch.release(slot);
+        Ok(count)
+    }
+
+    /// Point-in-time structural and reclamation counters for the hash index.
+    /// Returns OutOfMemory when no helper epoch slot is available.
+    pub fn index_stats(&self) -> Result<IndexStats, Status> {
+        let slot = self.epoch.reserve_helper().ok_or(Status::OutOfMemory)?;
+        self.epoch.protect_and_drain(&slot);
+        let stats = self.index.stats();
+        self.epoch.release(slot);
+        Ok(stats)
+    }
     /// Opens buffered local storage for a configured filepath, or a memory-only
     /// store for an empty path. Background compaction is started explicitly.
     pub fn open(config: StoreConfig) -> std::io::Result<Self> {
@@ -230,24 +250,67 @@ impl<K: Key, V: Value> FasterKv<K, V> {
         address
     }
 
+    #[cfg(test)]
     pub(crate) fn block_allocate(&self, slot: &SlotId, size: u64) -> Address {
+        self.block_allocate_tracked(slot, size).0
+    }
+
+    /// Allocates `size` bytes from the hybrid log, returning `(address, refreshed)`
+    /// where `refreshed` is true iff the session advanced its epoch while
+    /// waiting for a log frame (in which case any previously located index
+    /// `Slot` must not be dereferenced directly).
+    pub(crate) fn block_allocate_tracked(&self, slot: &SlotId, size: u64) -> (Address, bool) {
+        let mut refreshed = false;
         loop {
             // SAFETY: the session retains its reserved epoch slot throughout
             // this synchronous call and cannot reserve concurrently with it.
             // Waiting for the closed page also avoids repeated rejected work.
             match unsafe { self.hlog.reserve_for_session(size) } {
-                Allocation::Ok(address) => return address,
+                Allocation::Ok(address) => return (address, refreshed),
                 Allocation::PageFull(page) | Allocation::Retry(page) => {
                     while !self.hlog.new_page(page) {
                         assert!(
                             !self.hlog.flush_failed(),
                             "hybrid log flush failed; no frame can be freed for a new page"
                         );
+                        refreshed = true;
                         self.epoch.protect_and_drain(slot);
                     }
                 }
             }
         }
+    }
+
+    /// Publishes `new_address` into `slot` when `block_allocate_tracked` did
+    /// not advance the epoch; otherwise re-locates the entry by `hash()` to
+    /// avoid touching an overflow bucket that may have been reclaimed during
+    /// the epoch refresh.
+    #[inline(always)]
+    pub(crate) fn try_update_after_alloc(
+        &self,
+        slot: super::index::Slot<'_>,
+        new_address: Address,
+        refreshed: bool,
+        hash: impl FnOnce() -> u64,
+    ) -> bool {
+        if !refreshed {
+            slot.try_update(new_address)
+        } else {
+            self.try_update_after_refresh(hash(), slot.entry, new_address)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn try_update_after_refresh(
+        &self,
+        hash: u64,
+        expected: super::index::Entry,
+        new_address: Address,
+    ) -> bool {
+        self.index
+            .find(hash)
+            .is_some_and(|fresh| fresh.entry == expected && fresh.try_update(new_address))
     }
 
     /// Version of the newest in-memory record at the index entry, or 0.
@@ -535,8 +598,9 @@ impl<K: Key, V: Value> FasterKv<K, V> {
         previous: Address,
         version: u32,
     ) -> Attempt {
-        let new_address = self.append_upsert_record(slot_id, ctx, previous, version, false);
-        if slot.try_update(new_address) {
+        let (new_address, refreshed) =
+            self.append_upsert_record_tracked(slot_id, ctx, previous, version, false);
+        if self.try_update_after_alloc(slot, new_address, refreshed, || ctx.key_hash()) {
             Attempt::Done(Status::Ok)
         } else {
             self.record(new_address).set_invalid();
@@ -553,8 +617,21 @@ impl<K: Key, V: Value> FasterKv<K, V> {
         version: u32,
         tombstone: bool,
     ) -> Address {
+        self.append_upsert_record_tracked(slot_id, ctx, previous, version, tombstone)
+            .0
+    }
+
+    #[inline(always)]
+    fn append_upsert_record_tracked<C: UpsertContext<K, V>>(
+        &self,
+        slot_id: &SlotId,
+        ctx: &mut C,
+        previous: Address,
+        version: u32,
+        tombstone: bool,
+    ) -> (Address, bool) {
         let value_size = ctx.value_size();
-        let new_address = self.block_allocate(
+        let (new_address, refreshed) = self.block_allocate_tracked(
             slot_id,
             Layout::<K, V>::size(ctx.key_size(), value_size) as u64,
         );
@@ -566,7 +643,7 @@ impl<K: Key, V: Value> FasterKv<K, V> {
             ctx.put(value);
             record.publish(info);
         };
-        new_address
+        (new_address, refreshed)
     }
 
     #[inline(always)]
@@ -713,7 +790,7 @@ impl<K: Key, V: Value> FasterKv<K, V> {
     ) -> bool {
         let value_size =
             source.map_or_else(|| ctx.initial_value_size(), |old| ctx.copy_value_size(old));
-        let new_address = self.block_allocate(
+        let (new_address, refreshed) = self.block_allocate_tracked(
             slot_id,
             Layout::<K, V>::size(ctx.key_size(), value_size) as u64,
         );
@@ -728,7 +805,7 @@ impl<K: Key, V: Value> FasterKv<K, V> {
             }
             record.publish(info);
         };
-        if slot.try_update(new_address) {
+        if self.try_update_after_alloc(slot, new_address, refreshed, || ctx.key_hash()) {
             true
         } else {
             record.set_invalid();
@@ -841,7 +918,7 @@ impl<K: Key, V: Value> FasterKv<K, V> {
                 ctx.copy_value_size(unsafe { old.value() })
             },
         );
-        let new_address = self.block_allocate(
+        let (new_address, refreshed) = self.block_allocate_tracked(
             slot_id,
             Layout::<K, V>::size(ctx.key_size(), value_size) as u64,
         );
@@ -863,7 +940,7 @@ impl<K: Key, V: Value> FasterKv<K, V> {
             }
             record.publish(info);
         };
-        if slot.try_update(new_address) {
+        if self.try_update_after_alloc(slot, new_address, refreshed, || ctx.key_hash()) {
             Attempt::Done(Status::Ok)
         } else {
             record.set_invalid();
@@ -906,14 +983,19 @@ impl<K: Key, V: Value> FasterKv<K, V> {
             }
             let address = self.trace_back(ctx, entry, head);
             if gate == Gate::Normal && address >= read_only {
-                self.record(address).set_tombstone();
+                let record = self.record(address);
+                let previous = record.info().previous();
+                record.set_tombstone();
+                if !FORCE && slot.entry.address() == address && previous < self.hlog.begin.load() {
+                    let _ = slot.try_clear();
+                }
                 return Outcome::Done(Status::Ok);
             }
             if !FORCE && address < self.hlog.begin.load() {
                 return Outcome::Done(Status::NotFound);
             }
             let value_size = ctx.value_size().unwrap_or(size_of::<V>() as u32);
-            let new_address = self.block_allocate(
+            let (new_address, refreshed) = self.block_allocate_tracked(
                 slot_id,
                 Layout::<K, V>::size(ctx.key_size(), value_size) as u64,
             );
@@ -921,7 +1003,7 @@ impl<K: Key, V: Value> FasterKv<K, V> {
             let info = RecordInfo::new(entry, mode.version, true);
             // SAFETY: freshly allocated and not yet published.
             unsafe { record.initialize_tombstone(info, ctx, value_size) };
-            if slot.try_update(new_address) {
+            if self.try_update_after_alloc(slot, new_address, refreshed, || hash) {
                 return Outcome::Done(Status::Ok);
             }
             record.set_invalid();
@@ -1122,5 +1204,69 @@ mod tests {
         );
         assert_eq!(old_value, 1);
         assert_eq!(new_value, 2);
+    }
+
+    #[test]
+    fn try_update_after_refresh_handles_reclaimed_overflow_bucket() {
+        let store = FasterKv::<u64, AtomicU64>::new(StoreConfig {
+            index_buckets: 1,
+            log: LogConfig {
+                page_bits: 12,
+                memory_pages: 4,
+                mutable_fraction: 0.5,
+            },
+            ..StoreConfig::default()
+        });
+        let slot_id = store.epoch.reserve_helper().unwrap();
+        store.epoch.protect_and_drain(&slot_id);
+
+        // 14 distinct tags in 1 primary bucket => primary (tags 0..7) + 1 overflow bucket (tags 7..14).
+        // Tags 0..7 live at page 5; tags 7..14 expire below page 3.
+        for tag in 0..14u64 {
+            let hash = tag << 48;
+            let addr = if tag < 7 {
+                Address::new(5, 64 + tag * 8)
+            } else {
+                Address::new(1, 64 + tag * 8)
+            };
+            assert!(store.index.find_or_create(hash).try_update(addr));
+        }
+        assert_eq!(store.index.overflow_bucket_count(), 1);
+
+        let hash_live = 0u64 << 48;
+        let hash_expired = 10u64 << 48;
+        let slot_live = store.index.find(hash_live).unwrap();
+        let slot_expired = store.index.find(hash_expired).unwrap();
+
+        // Reclaim the overflow bucket containing `slot_expired` and drain the epoch
+        // so the underlying `Bucket` allocation is physically freed.
+        let mut retired = super::super::index::RetiredBuckets::default();
+        store
+            .index
+            .garbage_collect_chunk(0, Address::new(3, 0), &|a| a, &mut retired);
+        assert_eq!(retired.len(), 1);
+        store.index.retire_buckets(&store.epoch, retired);
+        store.epoch.protect_and_drain(&slot_id);
+        let stats = store.index.stats();
+        assert_eq!(stats.overflow_buckets, 0);
+        assert_eq!(stats.pending_reclaim_overflow_buckets, 0);
+        assert_eq!(stats.reclaimed_overflow_buckets, 1);
+
+        // `slot_expired` points into the freed overflow bucket; with `refreshed = true`,
+        // `try_update_after_alloc` must not dereference it and must return `false`.
+        assert!(
+            !store
+                .try_update_after_alloc(slot_expired, Address::new(6, 64), true, || hash_expired,)
+        );
+        assert!(store.index.find(hash_expired).is_none());
+
+        // `slot_live` is still present with its expected entry; re-resolving succeeds.
+        assert!(store.try_update_after_alloc(slot_live, Address::new(6, 128), true, || hash_live));
+        assert_eq!(
+            store.index.find(hash_live).unwrap().entry.address(),
+            Address::new(6, 128)
+        );
+
+        store.epoch.release(slot_id);
     }
 }

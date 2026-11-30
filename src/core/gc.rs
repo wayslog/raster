@@ -79,18 +79,25 @@ impl<K: Key, V: Value> FasterKv<K, V> {
         );
     }
 
-    /// Clears index chunks until none are left (FASTER `GarbageCollect`).
+    /// Clears index chunks until none are left (FASTER `GarbageCollect`) and
+    /// schedules epoch-safe reclamation of any emptied overflow buckets.
     pub(crate) fn gc_collect_all(&self) {
         let begin = self.gc.lock().unwrap().begin;
         let chunks = self.index.chunks();
+        let mut retired = super::index::RetiredBuckets::default();
         loop {
             let chunk = self.gc_next_chunk.fetch_add(1, Ordering::AcqRel);
             if chunk >= chunks {
-                return;
+                break;
             }
-            self.index
-                .garbage_collect_chunk(chunk, begin, &|entry| self.skip_read_cache(entry));
+            self.index.garbage_collect_chunk(
+                chunk,
+                begin,
+                &|entry| self.skip_read_cache(entry),
+                &mut retired,
+            );
         }
+        self.index.retire_buckets(&self.epoch, retired);
     }
 
     pub(crate) fn gc_complete(&self) {
