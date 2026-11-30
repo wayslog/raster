@@ -11,6 +11,7 @@ RasterKV 是 FASTER 的 Rust 实现，按 FASTER C++ 契约重写，性能目标
 | [FASTER 契约重写计划](05-FASTER契约重写计划.md) | 当前执行计划：模块结构、阶段 A–E、验收门槛 |
 | [变长键值与收尾计划](06-变长键值与收尾计划.md) | V0–V5、D+、E 的范围、执行记录与验收状态 |
 | [审查修复与重新验收](07-审查修复与重新验收.md) | 并发与健全性修复、资源边界、检查点结果语义及新测量方案 |
+| [C++ FASTER 完整功能对齐路线图](11-C++FASTER完整功能对齐路线图.md) | 相对 C++ `321d872e` 的完整功能缺口审计、完成目标与 M1–M4 路线图 |
 | [ADR 0001](adr/0001-adopt-faster-cpp-contract.md) | 采用 FASTER C++ 契约并重写引擎的决策 |
 | [ADR 0002](adr/0002-variable-length-records.md) | KeyContext、ValueSlot、变长记录与默认操作快路径 |
 | [ADR 0003](adr/0003-deferred-log-ownership.md) | 延迟日志任务的所有权、扫描借用边界与审查修复 |
