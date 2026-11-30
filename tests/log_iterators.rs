@@ -435,6 +435,58 @@ fn partial_tail_page_canonical_end_and_empty_ranges() {
         assert!(worker.next_page().unwrap().is_none());
     }
     drop(sessions);
+
+    // 4. `Address::INVALID` as `begin` clamps up to `hlog.begin`; as `until` clamps to empty.
+    let expected_all = collect_via_scanner(&store, begin, end);
+    for mode in [
+        LogBuffering::UnBuffered,
+        LogBuffering::SinglePage,
+        LogBuffering::DoublePage,
+    ] {
+        assert_eq!(
+            collect_via_record_iter(&store, Address::INVALID, end, mode),
+            expected_all
+        );
+        let mut empty_until = store.scan_records(begin, Address::INVALID, mode);
+        assert!(empty_until.next_record().unwrap().is_none());
+    }
+    assert_eq!(
+        collect_via_concurrent_iter(&store, Address::INVALID, end, 3, 2),
+        expected_all
+    );
+    let empty_concurrent = store.scan_concurrent(begin, Address::INVALID);
+    assert!(
+        empty_concurrent
+            .worker()
+            .unwrap()
+            .next_page()
+            .unwrap()
+            .is_none()
+    );
+
+    // 5. Unaligned `begin > hlog.begin` (e.g., offset 68) never causes alignment UB
+    //    and reports corruption cleanly on truncated misaligned slices.
+    let unaligned = Address::new(0, 68);
+    let short_end = Address::new(0, 88);
+    for mode in [
+        LogBuffering::UnBuffered,
+        LogBuffering::SinglePage,
+        LogBuffering::DoublePage,
+    ] {
+        let mut iter = store.scan_records(unaligned, short_end, mode);
+        assert_eq!(iter.next_record().err(), Some(Status::Corruption));
+        // Spanning full range with unaligned start also finishes cleanly without panic.
+        let mut full = store.scan_records(unaligned, end, mode);
+        while let Ok(Some(_)) = full.next_record() {}
+    }
+    let concurrent_short = store.scan_concurrent(unaligned, short_end);
+    let mut worker = concurrent_short.worker().unwrap();
+    let page = worker.next_page().unwrap().unwrap();
+    assert_eq!(page.base(), unaligned);
+    assert_eq!(page.error(), Some(Status::Corruption));
+    assert!(page.next_record().is_none());
+    drop(page);
+    assert!(worker.next_page().unwrap().is_none());
 }
 
 #[test]

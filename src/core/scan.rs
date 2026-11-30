@@ -1110,9 +1110,7 @@ impl<'i, 'a, K: Key, V: Value> ConcurrentLogWorker<'i, 'a, K, V> {
             let slot_state = slot.state.load(Ordering::Acquire);
 
             if self.last_page == Some(head_page) {
-                if slot_state == encode_slot_state(TAG_FAILED, head_page) {
-                    return Err(Status::IoError);
-                }
+                debug_assert_ne!(slot_state, encode_slot_state(TAG_FAILED, head_page));
                 let next_head = if head_page == state.until.page() {
                     state.until
                 } else {
