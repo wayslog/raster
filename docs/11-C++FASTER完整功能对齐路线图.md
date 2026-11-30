@@ -1,21 +1,21 @@
 # C++ FASTER 完整功能对齐目标与路线图
 
-日期：2026-11-30。基线提交：`main`（`8dfa580`）。参考上游 C++ `FASTER` 提交：`321d872eabda6a0345c8bd76419f89723ed864ae`。
+日期：2026-11-30。基线提交：`main`（`7879b87`，M1 已完成）。参考上游 C++ `FASTER` 提交：`321d872eabda6a0345c8bd76419f89723ed864ae`。
 
 本文基于对 `FASTER/cc/src`、`FASTER/cc/test` 与当前 RasterKV 仓库的逐模块源码审计，确立达成与 C++ `FASTER` 完整功能性对齐的完成目标、缺口清单、验收门槛与 GitHub Issue 追踪映射。
 
 ---
 
-## 1. 当前对齐基线（`8dfa580`）
+## 1. 当前对齐基线（`7879b87`）
 
-本地执行 `cargo test --locked`：共 **192 项通过、0 项失败、1 项忽略**（73 项单元测试 + 1 项忽略的 `core::index::checkpoint_timing::time_large_index_checkpoint`；15 个集成测试集共 108 项；11 项 `compile_fail` 文档测试）。
+本地与 CI 执行 `cargo test --locked`：共 **216 项通过、0 项失败、1 项忽略**（87 项单元测试 + 1 项忽略的 `core::index::checkpoint_timing::time_large_index_checkpoint`；15 个集成测试集共 118 项；11 项 `compile_fail` 文档测试）。
 
-Linux x86-64（Skylake-SP，`8626f63`）双端性能验收结果已归档于 [性能基准结果](../tools/performance/README.md#L587-L630)：变长（12/12）、定长磁盘与读缓存（8/8）、定长压缩、单层检查点 C++ 四项门槛（4/4）、定长驻留吞吐（18/18）与非豁免 P99（16/16）、单线程 F2 五项负载及 `oracle` 模型交叉校验（240/240）全部通过。
+Linux x86-64（Skylake-SP）双端性能验收结果已归档于 [性能基准结果](../tools/performance/README.md)：单存储变长（12/12）、定长磁盘与读缓存（8/8）、定长压缩、单层检查点 C++ 四项门槛（4/4）、定长驻留吞吐（18/18）与非豁免 P99（16/16）、`oracle` 模型交叉校验（240/240），以及 M1 后的单线程与 4 线程 F2 绑定核心回归全部通过。
 
 ### 已实现对齐模块
 
 - **单存储核心（`FasterKv`）**：48 位 `Address`、缓存行对齐 `LightEpoch`、8 字节 `RecordInfo` 与变长对齐内联布局、`unsafe trait Key`/`Value`/`KeyContext`/`UpsertContext`/`RmwContext`/`DeleteContext` + `ReadContext`、`ValueSlot`、操作选项（`ReadOptions`、`RmwOptions`、`DeleteOptions`）、分级磁盘重读与延迟日志所有权（ADR 0001–0003）、在线 `HashIndex`（64 字节桶 + 溢出桶 + 并发扩容 `grow_index` + GC `shift_begin_address`）、查找式压缩 `compact`（含写侧协作与可选检查点）、自动压缩 `spawn_auto_compaction`、读缓存 `ReadCache`、在线 fold-over 检查点与恢复（`checkpoint`、`checkpoint_index`、`checkpoint_hybrid_log`、`recover`、`continue_session`）、`FileDevice`/`NullDevice`、TOML 配置解析。
-- **F2 分层核心（`F2Kv` / `ColdStore` / `ColdIndex`）**：32 槽位块式磁盘冷索引（嵌套 `FasterKv<ChunkKey, Chunk>`）、热冷路由（读、写、强墓碑删除与跨层 RMW 重试）、热→冷迁移（`compact_hot`）与冷层压缩（`compact_cold`）、F2 后台自动压缩、`F2Config` TOML 解析，以及静态双代目录联合检查点与崩溃恢复。
+- **F2 分层核心（`F2Kv` / `ColdStore` / `ColdIndex`）**：32 槽位块式磁盘冷索引（嵌套 `FasterKv<ChunkKey, Chunk>`）、热冷路由（读、写、强墓碑删除与跨层 RMW 重试）、冷层命中回填热层 `ReadCache`（`in_cold_hlog` 位，PR #21）、热→冷迁移（`compact_hot`）与冷层压缩（`compact_cold`）、无检查点安全段截断与冷索引前缀压缩、淘汰检查点目录自动清理与有界 `SessionHistory`（PR #22）、F2 后台自动压缩、`F2Config` TOML 解析、静态双代目录联合检查点与崩溃恢复（PR #6、ADR-0004），以及多线程 F2 基准与文档同步（PR #23）。
 
 ---
 
@@ -32,13 +32,13 @@ Linux x86-64（Skylake-SP，`8626f63`）双端性能验收结果已归档于 [�
 
 ## 3. 分阶段路线图与缺口清单
 
-### 阶段 1（M1）：F2 ReadCache、资源生命周期与文档对齐
+### 阶段 1（M1）：F2 ReadCache、资源生命周期与文档对齐（✅ 已完成并关闭）
 
-| 编号 | 工作项 | C++ 对照源码 | Rust 现状与缺口 | 完成目标与验收标准 |
+| 编号 | 工作项 | C++ 对照源码 | 交付结果与状态 | 完成目标与验收标准 |
 |---|---|---|---|---|
-| **M1-1** | F2 冷命中回填热层 ReadCache | `f2.h:335-352, 384-397`；`read_cache_utils.h:18-66`；`read_cache.h:198-200, 285-373`；`read_cache_test.cc:541` | `F2Kv::read` 从 `ColdStore` 读中后未回填 `hot.read_cache`；`ReadCache` 未区分 `in_cold_hlog`（第 63 位）与冷前驱校验 | 冷层读取命中且满足 `orig_hlog_tail >= hot.hlog.begin` 时安全插入 `hot.read_cache`；`CopyToTail`、`Skip`、`Evict` 正确处理 `in_cold_hlog`；热层覆盖写入/删除后不返回旧缓存；移植 `F2UpsertReadParameterizedTestParam` 等测试 |
-| **M1-2** | F2 资源回收与目录/历史清理 | `faster.h:3585-3798`；`cold_index.h:560-639` | ① 无检查点时 `compact_hot`/`compact_cold` 与 `ColdIndex::reclaim_prefix` 未截断设备段；② 多代联合检查点不删除已被替换代的 `{hot,cold/data,cold/index}/checkpoints/*/<old_token>` 目录；③ `F2Session::drop` 将全部会话无界写入 `SessionHistory.completed` | 保留两代恢复边界的同时在安全边界截断分段与清理 `ColdIndex`；淘汰检查点目录自动清理；修复/收敛 `SessionHistory` 增长策略并补齐磁盘体积与目录不膨胀的集成测试 |
-| **M1-3** | 单上下文文档与 ADR 同步及 4 线程 F2 基准 | `f2_test.cc`；`f2_recovery_test.cc` | `CONTEXT.md`、`docs/02`、`docs/03`、`docs/05`、`docs/06` 与 `tests/config.rs` 仍标记 F2 暂缓；缺少 F2 ADR；`f2_run.py` 仅测单线程 | 同步上述文档定义 F2/`ColdIndex`/`ColdStore` 术语；新增 `ADR-0004` 记录静态双代检查点决策与已知取舍；扩展 `f2.cc`、`examples/f2_bench.rs`、`f2_run.py` 增加 4 线程并发测试及吞吐/P99 双端回归 |
+| **M1-1** | F2 冷命中回填热层 ReadCache | `f2.h:335-352, 384-397`；`read_cache_utils.h:18-66`；`read_cache.h:198-200, 285-373`；`read_cache_test.cc:541` | ✅ 已合并（PR #21，`9197c58`） | 冷层读取命中且满足 `orig_hlog_tail >= hot.hlog.begin` 时安全插入 `hot.read_cache`；`CopyToTail`、`Skip`、`Evict` 正确处理 `in_cold_hlog`；热层覆盖写入/删除后不返回旧缓存；移植 `F2UpsertReadParameterizedTestParam` 等测试 |
+| **M1-2** | F2 资源回收与目录/历史清理 | `faster.h:3585-3798`；`cold_index.h:560-639` | ✅ 已合并（PR #22，`9ea88ce`） | 保留两代恢复边界的同时在安全边界截断分段与清理 `ColdIndex`；淘汰检查点目录自动清理；修复/收敛 `SessionHistory` 增长策略并补齐磁盘体积与目录不膨胀的集成测试 |
+| **M1-3** | 单上下文文档与 ADR 同步及 4 线程 F2 基准 | `f2_test.cc`；`f2_recovery_test.cc` | ✅ 已合并（PR #23，`7879b87`） | 同步上述文档定义 F2/`ColdIndex`/`ColdStore` 术语；新增 `ADR-0004` 记录静态双代检查点决策与已知取舍；扩展 `f2.cc`、`examples/f2_bench.rs`、`f2_run.py` 增加 4 线程并发测试及吞吐/P99 双端回归 |
 
 ### 阶段 2（M2）：核心 API、惰性页分配与迭代器对齐
 
@@ -77,26 +77,26 @@ Linux x86-64（Skylake-SP，`8626f63`）双端性能验收结果已归档于 [�
 
 ## 5. GitHub Issue 追踪映射
 
-- **总览 Wayfinding Map Issue**：[#7](https://github.com/wayslog/raster/issues/7)（标签：`wayfinder:map`、`roadmap`、`enhancement`、`documentation`、`needs-triage`）
+- **总览 Wayfinding Map Issue**：[#7](https://github.com/wayslog/raster/issues/7)（当前进度：3/13 子任务已完成，M1 已关闭）
 - **Milestones**：
-  - [M1: F2 ReadCache, Lifecycle & Docs Alignment](https://github.com/wayslog/raster/milestone/1)
-  - [M2: Core API, Lazy Allocation & Iterators](https://github.com/wayslog/raster/milestone/2)
-  - [M3: Concurrent F2 Checkpoints & Kernel Async I/O](https://github.com/wayslog/raster/milestone/3)
-  - [M4: Platform, Stats & Extended Storage Triage](https://github.com/wayslog/raster/milestone/4)
+  - [M1: F2 ReadCache, Lifecycle & Docs Alignment](https://github.com/wayslog/raster/milestone/1)（✅ 已关闭，3/3）
+  - [M2: Core API, Lazy Allocation & Iterators](https://github.com/wayslog/raster/milestone/2)（进行中，0/4）
+  - [M3: Concurrent F2 Checkpoints & Kernel Async I/O](https://github.com/wayslog/raster/milestone/3)（未开始，0/3）
+  - [M4: Platform, Stats & Extended Storage Triage](https://github.com/wayslog/raster/milestone/4)（未开始，0/3）
 
-| 阶段编号 | GitHub Issue | 里程碑 | Triage 标签 | 阻塞依赖 |
-|---|---|---|---|---|
-| **M1-1** | [#8](https://github.com/wayslog/raster/issues/8) Support caching cold-store reads in F2 hot read cache (`in_cold_hlog`) | M1 | `ready-for-agent` | — |
-| **M1-2** | [#9](https://github.com/wayslog/raster/issues/9) Reclaim retired F2 checkpoint directories, uncheckpointed segments, and bound session history | M1 | `ready-for-agent` | — |
-| **M1-3** | [#10](https://github.com/wayslog/raster/issues/10) Sync `CONTEXT.md`, `docs/`, and ADR-0004 for shipped F2 layer and add multi-worker F2 benchmarks | M1 | `ready-for-agent` | — |
-| **M2-1** | [#11](https://github.com/wayslog/raster/issues/11) Implement lazy `HybridLog` frame allocation when `pre_allocate` is false | M2 | `ready-for-agent` | — |
-| **M2-2** | [#12](https://github.com/wayslog/raster/issues/12) Implement buffered `LogRecordIterator` and `ConcurrentLogPageIterator` parity | M2 | `ready-for-agent` | — |
-| **M2-3** | [#13](https://github.com/wayslog/raster/issues/13) Align `FasterKv`, `ColdStore`, and `F2Kv` public APIs, custom-GUID sessions, and TOML config parity | M2 | `ready-for-agent` | — |
-| **M2-4** | [#14](https://github.com/wayslog/raster/issues/14) Reclaim empty index overflow buckets on GC and align single-store delete elision | M2 | `ready-for-agent` | — |
-| **M3-1** | [#15](https://github.com/wayslog/raster/issues/15) Support concurrent non-blocking F2 checkpoints with lazy compaction window and persistence callbacks | M3 | `needs-triage` | blocked by #8, #9, #10 |
-| **M3-2** | [#16](https://github.com/wayslog/raster/issues/16) Add Linux `io_uring` / `libaio` async `Device` backend, buffer pool reuse, and pending I/O throttling | M3 | `ready-for-agent` | — |
-| **M3-3** | [#17](https://github.com/wayslog/raster/issues/17) Run `O_DIRECT` and async I/O parity acceptance on real NVMe/SSD hardware | M3 | `ready-for-human` | blocked by #13, #16 |
-| **M4-1** | [#18](https://github.com/wayslog/raster/issues/18) Add opt-in `'stats'` Cargo feature for FASTER `STATISTICS` and `IO_STATISTICS` counters | M4 | `ready-for-agent` | — |
-| **M4-2** | [#19](https://github.com/wayslog/raster/issues/19) Implement Windows async `FileDevice` backend (IOCP / ThreadPool parity) | M4 | `needs-triage` | — |
-| **M4-3** | [#20](https://github.com/wayslog/raster/issues/20) Triage scope for `StorageDevice`/Azure Blob tiered storage and C++ binary checkpoint compatibility | M4 | `needs-triage` | — |
+| 阶段编号 | GitHub Issue | 里程碑 | 状态 | Triage 标签 | 阻塞依赖 |
+|---|---|---|---|---|---|
+| **M1-1** | [#8](https://github.com/wayslog/raster/issues/8) Support caching cold-store reads in F2 hot read cache (`in_cold_hlog`) | M1 | ✅ 已关闭（PR #21） | `ready-for-agent` | — |
+| **M1-2** | [#9](https://github.com/wayslog/raster/issues/9) Reclaim retired F2 checkpoint directories, uncheckpointed segments, and bound session history | M1 | ✅ 已关闭（PR #22） | `ready-for-agent` | — |
+| **M1-3** | [#10](https://github.com/wayslog/raster/issues/10) Sync `CONTEXT.md`, `docs/`, and ADR-0004 for shipped F2 layer and add multi-worker F2 benchmarks | M1 | ✅ 已关闭（PR #23） | `ready-for-agent` | — |
+| **M2-1** | [#11](https://github.com/wayslog/raster/issues/11) Implement lazy `HybridLog` frame allocation when `pre_allocate` is false | M2 | 开放 | `ready-for-agent` | — |
+| **M2-2** | [#12](https://github.com/wayslog/raster/issues/12) Implement buffered `LogRecordIterator` and `ConcurrentLogPageIterator` parity | M2 | 开放 | `ready-for-agent` | — |
+| **M2-3** | [#13](https://github.com/wayslog/raster/issues/13) Align `FasterKv`, `ColdStore`, and `F2Kv` public APIs, custom-GUID sessions, and TOML config parity | M2 | 开放 | `ready-for-agent` | — |
+| **M2-4** | [#14](https://github.com/wayslog/raster/issues/14) Reclaim empty index overflow buckets on GC and align single-store delete elision | M2 | 开放 | `ready-for-agent` | — |
+| **M3-1** | [#15](https://github.com/wayslog/raster/issues/15) Support concurrent non-blocking F2 checkpoints with lazy compaction window and persistence callbacks | M3 | 开放 | `needs-triage` | 已解除（#8, #9, #10 已关闭） |
+| **M3-2** | [#16](https://github.com/wayslog/raster/issues/16) Add Linux `io_uring` / `libaio` async `Device` backend, buffer pool reuse, and pending I/O throttling | M3 | 开放 | `ready-for-agent` | — |
+| **M3-3** | [#17](https://github.com/wayslog/raster/issues/17) Run `O_DIRECT` and async I/O parity acceptance on real NVMe/SSD hardware | M3 | 开放 | `ready-for-human` | blocked by #13, #16 |
+| **M4-1** | [#18](https://github.com/wayslog/raster/issues/18) Add opt-in `'stats'` Cargo feature for FASTER `STATISTICS` and `IO_STATISTICS` counters | M4 | 开放 | `ready-for-agent` | — |
+| **M4-2** | [#19](https://github.com/wayslog/raster/issues/19) Implement Windows async `FileDevice` backend (IOCP / ThreadPool parity) | M4 | 开放 | `needs-triage` | — |
+| **M4-3** | [#20](https://github.com/wayslog/raster/issues/20) Triage scope for `StorageDevice`/Azure Blob tiered storage and C++ binary checkpoint compatibility | M4 | 开放 | `needs-triage` | — |
 
