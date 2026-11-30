@@ -473,28 +473,81 @@ fn single_store_delete_preserves_collision_chain_force_tombstone_and_read_cache(
         Status::Aborted
     );
 
-    // Case C: Read-cache entry in front of a mutable head must not be elided
-    // (slot.entry.address() != address). Push key 1 to disk, read it into read cache,
-    // then verify deleting key 2 (or key 1) preserves cached/disk state cleanly.
-    let mut serial = 10u64;
-    for pad in 100..600u64 {
+    // Case C: Read-cache entry in front of a mutable head whose `previous < begin`.
+    // Every elision condition except `slot.entry.address() == address` holds; deleting
+    // the mutable key must NOT elide the read-cache head.
+    let dir_rc = TestDirectory::new("index-delete-elision-rc");
+    let store_rc = FasterKv::<CollidingKey, u64>::with_read_cache(
+        StoreConfig {
+            index_buckets: 16,
+            log,
+            ..Default::default()
+        },
+        Arc::new(FileDevice::open(dir_rc.0.join("log"), 14, 1).unwrap()),
+        ReadCacheConfig {
+            pre_allocate: false,
+            log,
+        },
+    );
+    let mut rc_session = store_rc.start_session();
+    assert_eq!(
+        rc_session.upsert(&mut CollidingOp::new(1, 111), 1),
+        Status::Ok
+    );
+    // Pad with unrelated keys so key 1 flushes to disk (`< head <= safe_read_only`).
+    let mut serial = 1u64;
+    let mut pad = 100u64;
+    while store_rc.hlog.head.load() <= store_rc.hlog.begin.load() {
         serial += 1;
+        pad += 1;
         assert_eq!(
-            session.upsert(&mut CollidingOp::new(pad, pad), serial),
+            rc_session.upsert(&mut CollidingOp::new(pad, pad), serial),
             Status::Ok
         );
+        rc_session.refresh();
     }
+    let cut_after_k1 = store_rc.hlog.safe_read_only.load();
+    // Insert colliding key 2 in the mutable region (`>= read_only`, `previous = disk(key 1) < cut`).
+    serial += 1;
+    assert_eq!(
+        rc_session.upsert(&mut CollidingOp::new(2, 222), serial),
+        Status::Ok
+    );
+    // Read key 1 from disk to install `RC(key 1)` at the bucket head in front of mutable key 2.
+    serial += 1;
     let mut r1_disk = CollidingOp::new(1, 0);
     let out = r1_disk.out.clone();
-    if session.read(&mut r1_disk, serial + 1) == Status::Pending {
-        assert!(session.complete_pending(true));
-        assert_eq!(out.get(), Some((Status::Ok, 111)));
-    } else {
-        assert_eq!(r1_disk.value, 111);
+    assert_eq!(rc_session.read(&mut r1_disk, serial), Status::Pending);
+    assert!(rc_session.complete_pending(true));
+    assert_eq!(out.get(), Some((Status::Ok, 111)));
+
+    // Advance `begin` past key 1's disk address while keeping mutable key 2 `>= begin`
+    // and `>= read_only`, so `key 2.previous < begin` while `RC(key 1)` stays valid.
+    let gc_done = Arc::new(AtomicBool::new(false));
+    let flag = gc_done.clone();
+    assert!(store_rc.shift_begin_address(
+        cut_after_k1,
+        None,
+        Some(Box::new(move || flag.store(true, Ordering::Release))),
+    ));
+    while !gc_done.load(Ordering::Acquire) {
+        rc_session.complete_pending(false);
+        rc_session.refresh();
     }
-    // Re-read hits the read cache without losing key 1.
+
+    // Delete mutable key 2 (`FORCE == false`, `previous < begin`, `address >= read_only`,
+    // `slot.entry.address() == RC(key 1) != address`): MUST NOT elide `RC(key 1)`.
+    serial += 1;
+    assert_eq!(
+        rc_session.delete(&CollidingOp::new(2, 0), serial),
+        Status::Ok
+    );
+    serial += 1;
+    let mut r2_after = CollidingOp::new(2, 0);
+    assert_eq!(rc_session.read(&mut r2_after, serial), Status::NotFound);
+    serial += 1;
     let mut r1_rc = CollidingOp::new(1, 0);
-    assert_eq!(session.read(&mut r1_rc, serial + 2), Status::Ok);
+    assert_eq!(rc_session.read(&mut r1_rc, serial), Status::Ok);
     assert_eq!(r1_rc.value, 111);
 }
 

@@ -1205,4 +1205,68 @@ mod tests {
         assert_eq!(old_value, 1);
         assert_eq!(new_value, 2);
     }
+
+    #[test]
+    fn try_update_after_refresh_handles_reclaimed_overflow_bucket() {
+        let store = FasterKv::<u64, AtomicU64>::new(StoreConfig {
+            index_buckets: 1,
+            log: LogConfig {
+                page_bits: 12,
+                memory_pages: 4,
+                mutable_fraction: 0.5,
+            },
+            ..StoreConfig::default()
+        });
+        let slot_id = store.epoch.reserve_helper().unwrap();
+        store.epoch.protect_and_drain(&slot_id);
+
+        // 14 distinct tags in 1 primary bucket => primary (tags 0..7) + 1 overflow bucket (tags 7..14).
+        // Tags 0..7 live at page 5; tags 7..14 expire below page 3.
+        for tag in 0..14u64 {
+            let hash = tag << 48;
+            let addr = if tag < 7 {
+                Address::new(5, 64 + tag * 8)
+            } else {
+                Address::new(1, 64 + tag * 8)
+            };
+            assert!(store.index.find_or_create(hash).try_update(addr));
+        }
+        assert_eq!(store.index.overflow_bucket_count(), 1);
+
+        let hash_live = 0u64 << 48;
+        let hash_expired = 10u64 << 48;
+        let slot_live = store.index.find(hash_live).unwrap();
+        let slot_expired = store.index.find(hash_expired).unwrap();
+
+        // Reclaim the overflow bucket containing `slot_expired` and drain the epoch
+        // so the underlying `Bucket` allocation is physically freed.
+        let mut retired = super::super::index::RetiredBuckets::default();
+        store
+            .index
+            .garbage_collect_chunk(0, Address::new(3, 0), &|a| a, &mut retired);
+        assert_eq!(retired.len(), 1);
+        store.index.retire_buckets(&store.epoch, retired);
+        store.epoch.protect_and_drain(&slot_id);
+        let stats = store.index.stats();
+        assert_eq!(stats.overflow_buckets, 0);
+        assert_eq!(stats.pending_reclaim_overflow_buckets, 0);
+        assert_eq!(stats.reclaimed_overflow_buckets, 1);
+
+        // `slot_expired` points into the freed overflow bucket; with `refreshed = true`,
+        // `try_update_after_alloc` must not dereference it and must return `false`.
+        assert!(
+            !store
+                .try_update_after_alloc(slot_expired, Address::new(6, 64), true, || hash_expired,)
+        );
+        assert!(store.index.find(hash_expired).is_none());
+
+        // `slot_live` is still present with its expected entry; re-resolving succeeds.
+        assert!(store.try_update_after_alloc(slot_live, Address::new(6, 128), true, || hash_live));
+        assert_eq!(
+            store.index.find(hash_live).unwrap().entry.address(),
+            Address::new(6, 128)
+        );
+
+        store.epoch.release(slot_id);
+    }
 }

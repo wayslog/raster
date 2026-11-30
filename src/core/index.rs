@@ -557,7 +557,8 @@ impl Table {
                 }
                 match self.try_retire_overflow_bucket(primary, prev, curr_ptr, retired) {
                     RetireOutcome::Kept(next_ptr) => {
-                        // SAFETY: retirement aborted; `curr_ptr` stays linked.
+                        // SAFETY: retirement aborted; `curr_ptr` stays
+                        // epoch-protected even if another GC thread unlinks it.
                         prev = unsafe { &*curr_ptr };
                         curr_ptr = next_ptr;
                     }
