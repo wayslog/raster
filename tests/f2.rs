@@ -523,3 +523,542 @@ fn pending_cold_collision_chain_survives_compaction_cutoff() {
         Some((Status::Ok, vec![1; 400]))
     );
 }
+
+fn seeded_cold_store(
+    dir: &TestDirectory,
+    keys: u64,
+    value_len: usize,
+    with_read_cache: bool,
+) -> Store {
+    let log = LogConfig {
+        page_bits: 12,
+        memory_pages: 4,
+        mutable_fraction: 0.5,
+    };
+    let cold = ColdStore::open(&dir.0, 256, log, log).unwrap();
+    {
+        let mut session = cold.try_start_session().unwrap();
+        for key in 0..keys {
+            let mut request = VarRequest::<false>::new(key, 73, value_len);
+            request.data.fill(key as u8);
+            let status = session.upsert(&mut request, key + 1);
+            assert!(matches!(status, Status::Ok | Status::Pending));
+            assert!(session.complete_pending(true));
+        }
+    }
+    let hot = FasterKv::open(StoreConfig {
+        index_buckets: 256,
+        filepath: Some(dir.0.join("hot")),
+        read_cache: with_read_cache.then_some(ReadCacheConfig {
+            pre_allocate: false,
+            log,
+        }),
+        log,
+        ..StoreConfig::default()
+    })
+    .unwrap();
+    F2Kv::new(hot, cold)
+}
+
+#[test]
+fn f2_read_cache_caches_cold_reads_with_zero_cold_io_varlen() {
+    // Non-8-byte-multiple value size (373 bytes) to exercise variable-length padding.
+    const VALUE_LEN: usize = 373;
+
+    // Baseline without hot_read_cache: repeated reads of a cold-evicted key always go Pending.
+    {
+        let dir = TestDirectory::new("f2-rc-disabled");
+        let store = seeded_cold_store(&dir, 128, VALUE_LEN, false);
+        let mut session = store.try_start_session().unwrap();
+        assert_eq!(
+            read(&mut session, 0, 1),
+            (true, Status::Ok, vec![0; VALUE_LEN])
+        );
+        assert_eq!(
+            read(&mut session, 0, 2),
+            (true, Status::Ok, vec![0; VALUE_LEN])
+        );
+    }
+
+    // With hot_read_cache: 1st read goes Pending (cold disk I/O), 2nd+ hit hot ReadCache synchronously.
+    let dir = TestDirectory::new("f2-rc-enabled");
+    let store = seeded_cold_store(&dir, 128, VALUE_LEN, true);
+    let mut session = store.try_start_session().unwrap();
+
+    // Async cold read -> cached in hot ReadCache -> zero cold I/O on repeat.
+    assert_eq!(
+        read(&mut session, 0, 1),
+        (true, Status::Ok, vec![0; VALUE_LEN])
+    );
+    assert_eq!(
+        read(&mut session, 0, 2),
+        (false, Status::Ok, vec![0; VALUE_LEN])
+    );
+
+    // Sync cold-in-memory read (key 127) also backfills hot ReadCache:
+    // read key 127 while resident in cold memory, then spill cold via
+    // hot upserts + compact_hot so key 127's cold page is evicted to disk.
+    assert_eq!(
+        read(&mut session, 127, 3),
+        (false, Status::Ok, vec![127; VALUE_LEN])
+    );
+    for filler in 1000..1128u64 {
+        let mut req = VarRequest::<false>::new(filler, 73, VALUE_LEN);
+        req.data.fill(7);
+        assert_eq!(session.upsert(&mut req, filler), Status::Ok);
+    }
+    let hot_cut = store.hot_compaction_limit();
+    assert!(hot_cut.page() > 0);
+    assert_eq!(
+        store.compact_hot(hot_cut, 2).unwrap().begin_address,
+        hot_cut
+    );
+    // Uncached neighbor key 126 from the same cold page now requires cold disk I/O.
+    assert_eq!(
+        read(&mut session, 126, 1200),
+        (true, Status::Ok, vec![126; VALUE_LEN])
+    );
+    // Key 127 still completes synchronously from hot ReadCache (proving sync backfill).
+    assert_eq!(
+        read(&mut session, 127, 1201),
+        (false, Status::Ok, vec![127; VALUE_LEN])
+    );
+
+    // Hot upsert invalidates cached cold entry.
+    let mut update = VarRequest::<false>::new(0, 73, 53);
+    update.data.fill(42);
+    assert_eq!(session.upsert(&mut update, 5), Status::Ok);
+    assert_eq!(read(&mut session, 0, 6), (false, Status::Ok, vec![42; 53]));
+
+    // Hot RMW invalidates cached cold entry.
+    assert_eq!(
+        read(&mut session, 1, 7),
+        (true, Status::Ok, vec![1; VALUE_LEN])
+    );
+    assert_eq!(
+        read(&mut session, 1, 8),
+        (false, Status::Ok, vec![1; VALUE_LEN])
+    );
+    let mut rmw = VarRequest::<false>::new(1, 73, 0);
+    rmw.increment = 5;
+    rmw.suffix.push(99);
+    let status = session.rmw(&mut rmw, 9);
+    if status == Status::Pending {
+        assert!(session.complete_pending(true));
+        assert_eq!(rmw.out.borrow_mut().take(), Some((Status::Ok, vec![])));
+    } else {
+        assert_eq!(status, Status::Ok);
+    }
+    let (pending, status, value) = read(&mut session, 1, 10);
+    assert!(!pending);
+    assert_eq!(status, Status::Ok);
+    assert_eq!(value.len(), VALUE_LEN + 1);
+    assert_eq!(*value.last().unwrap(), 99);
+
+    // Hot delete (tombstone) invalidates cached cold entry and masks cold store.
+    assert_eq!(
+        read(&mut session, 2, 11),
+        (true, Status::Ok, vec![2; VALUE_LEN])
+    );
+    assert_eq!(
+        read(&mut session, 2, 12),
+        (false, Status::Ok, vec![2; VALUE_LEN])
+    );
+    let delete = VarRequest::<false>::new(2, 73, 0);
+    assert_eq!(session.delete(&delete, 13), Status::Ok);
+    assert_eq!(read(&mut session, 2, 14), (false, Status::NotFound, vec![]));
+}
+
+#[test]
+fn f2_read_cache_eviction_and_copy_to_tail_preserve_hot_cold_keys() {
+    const KEYS: u64 = 160;
+    const VALUE_LEN: usize = 311;
+    let dir = TestDirectory::new("f2-rc-evict-copy");
+    let store = seeded_cold_store(&dir, KEYS, VALUE_LEN, true);
+    let mut session = store.try_start_session().unwrap();
+    let mut serial = 1u64;
+
+    // Warm up hot subset 0..4 into hot ReadCache.
+    for key in 0..4 {
+        assert_eq!(
+            read(&mut session, key, serial),
+            (true, Status::Ok, vec![key as u8; VALUE_LEN])
+        );
+        serial += 1;
+    }
+
+    // Cycle the 4-page read cache many times while touching 0..4 frequently
+    // so CopyToTail keeps them resident with `in_cold_hlog = true` even if an
+    // individual CopyToTail hits a PageFull boundary.
+    for key in 4..KEYS {
+        let (_, status, data) = read(&mut session, key, serial);
+        serial += 1;
+        assert_eq!(status, Status::Ok);
+        assert_eq!(data, vec![key as u8; VALUE_LEN]);
+        if key % 3 == 0 {
+            for hot_key in 0..4 {
+                assert_eq!(
+                    read(&mut session, hot_key, serial),
+                    (false, Status::Ok, vec![hot_key as u8; VALUE_LEN])
+                );
+                serial += 1;
+            }
+        }
+    }
+
+    // Hot subset survived eviction via CopyToTail; evicted cold keys re-read cleanly.
+    for hot_key in 0..4 {
+        assert_eq!(
+            read(&mut session, hot_key, serial),
+            (false, Status::Ok, vec![hot_key as u8; VALUE_LEN])
+        );
+        serial += 1;
+    }
+    for key in [10u64, 20, 30] {
+        let (_, status, data) = read(&mut session, key, serial);
+        serial += 1;
+        assert_eq!(status, Status::Ok);
+        assert_eq!(data, vec![key as u8; VALUE_LEN]);
+    }
+}
+
+#[test]
+fn f2_read_cache_preserves_colliding_hot_chain() {
+    let dir = TestDirectory::new("f2-rc-collision");
+    let log = LogConfig {
+        page_bits: 12,
+        memory_pages: 4,
+        mutable_fraction: 0.5,
+    };
+    let cold = ColdStore::<VarKey<true>, VarValue>::open(&dir.0, 1, log, log).unwrap();
+    {
+        let mut session = cold.try_start_session().unwrap();
+        for key in 0..64u64 {
+            let mut req = VarRequest::<true>::new(key, 73, 300);
+            req.data.fill(key as u8);
+            let status = session.upsert(&mut req, key + 1);
+            assert!(matches!(status, Status::Ok | Status::Pending));
+            assert!(session.complete_pending(true));
+        }
+    }
+    let hot = FasterKv::open(StoreConfig {
+        index_buckets: 1,
+        filepath: Some(dir.0.join("hot")),
+        read_cache: Some(ReadCacheConfig {
+            pre_allocate: false,
+            log,
+        }),
+        log,
+        ..StoreConfig::default()
+    })
+    .unwrap();
+    let store = F2Kv::new(hot, cold);
+    let mut session = store.try_start_session().unwrap();
+
+    // Put key 100 in hot (collides with all cold keys in bucket 0 with same tag).
+    let mut hot_req = VarRequest::<true>::new(100, 73, 47);
+    hot_req.data.fill(77);
+    assert_eq!(session.upsert(&mut hot_req, 1), Status::Ok);
+
+    // Read cold key 0 -> caches in hot ReadCache with `previous` pointing to key 100's hot chain.
+    let read_key = |session: &mut F2Session<'_, VarKey<true>, VarValue>, key: u64, serial: u64| {
+        let mut req = VarRequest::<true>::new(key, 73, 0);
+        let status = session.read(&mut req, serial);
+        let pending = status == Status::Pending;
+        if pending {
+            assert!(session.complete_pending(true));
+        } else {
+            ReadContext::on_complete(&mut req, status);
+        }
+        let (done, val) = req.out.borrow_mut().take().unwrap();
+        (pending, done, val)
+    };
+    assert_eq!(
+        read_key(&mut session, 0, 2),
+        (true, Status::Ok, vec![0; 300])
+    );
+    assert_eq!(
+        read_key(&mut session, 0, 3),
+        (false, Status::Ok, vec![0; 300])
+    );
+    // Colliding hot key 100 must remain reachable behind the cached cold entry.
+    assert_eq!(
+        read_key(&mut session, 100, 4),
+        (false, Status::Ok, vec![77; 47])
+    );
+
+    // Updating hot key 100 preserves cold key 0 (which re-reads from cold on miss).
+    hot_req.data.fill(88);
+    assert_eq!(session.upsert(&mut hot_req, 5), Status::Ok);
+    assert_eq!(
+        read_key(&mut session, 100, 6),
+        (false, Status::Ok, vec![88; 47])
+    );
+    assert_eq!(read_key(&mut session, 0, 7).2, vec![0; 300]);
+    assert_eq!(
+        read_key(&mut session, 0, 8),
+        (false, Status::Ok, vec![0; 300])
+    );
+}
+
+#[test]
+fn f2_read_cache_async_hot_disk_miss_caches_cold_read() {
+    let dir = TestDirectory::new("f2-rc-async-hot-miss");
+    let log = LogConfig {
+        page_bits: 12,
+        memory_pages: 4,
+        mutable_fraction: 0.5,
+    };
+    let cold = ColdStore::<VarKey<true>, VarValue>::open(&dir.0, 1, log, log).unwrap();
+    {
+        let mut session = cold.try_start_session().unwrap();
+        for key in 0..64u64 {
+            let mut req = VarRequest::<true>::new(key, 73, 300);
+            req.data.fill(key as u8);
+            let status = session.upsert(&mut req, key + 1);
+            assert!(matches!(status, Status::Ok | Status::Pending));
+            assert!(session.complete_pending(true));
+        }
+    }
+    let hot = FasterKv::open(StoreConfig {
+        index_buckets: 1,
+        filepath: Some(dir.0.join("hot")),
+        read_cache: Some(ReadCacheConfig {
+            pre_allocate: false,
+            log,
+        }),
+        log,
+        ..StoreConfig::default()
+    })
+    .unwrap();
+    let store = F2Kv::new(hot, cold);
+    let mut session = store.try_start_session().unwrap();
+
+    // Spill colliding hot keys onto hot disk so a lookup for cold-only key 0
+    // goes Pending on the hot store before falling back to read_cold_cached.
+    for key in 100..228u64 {
+        let mut req = VarRequest::<true>::new(key, 73, 300);
+        req.data.fill(key as u8);
+        assert_eq!(session.upsert(&mut req, key), Status::Ok);
+    }
+
+    let read_key = |session: &mut F2Session<'_, VarKey<true>, VarValue>, key: u64, serial: u64| {
+        let mut req = VarRequest::<true>::new(key, 73, 0);
+        let status = session.read(&mut req, serial);
+        let pending = status == Status::Pending;
+        if pending {
+            assert!(session.complete_pending(true));
+        } else {
+            ReadContext::on_complete(&mut req, status);
+        }
+        let (done, val) = req.out.borrow_mut().take().unwrap();
+        (pending, done, val)
+    };
+
+    // 1st read goes Pending on hot disk collision chain, misses hot, reads cold,
+    // and backfills hot ReadCache via the async continuation.
+    assert_eq!(
+        read_key(&mut session, 0, 300),
+        (true, Status::Ok, vec![0; 300])
+    );
+    // 2nd read hits hot ReadCache synchronously.
+    assert_eq!(
+        read_key(&mut session, 0, 301),
+        (false, Status::Ok, vec![0; 300])
+    );
+    // Colliding hot key 100 on hot disk remains reachable behind the cached cold entry.
+    assert_eq!(read_key(&mut session, 100, 302).2, vec![100; 300]);
+}
+
+#[test]
+fn f2_read_cache_survives_compact_hot_and_recovers_from_checkpoint() {
+    use raster::core::f2::F2Config;
+
+    let dir = TestDirectory::new("f2-rc-compact-ckpt");
+    let log = LogConfig {
+        page_bits: 12,
+        memory_pages: 4,
+        mutable_fraction: 0.5,
+    };
+    let config = F2Config {
+        hot_index_buckets: 256,
+        cold_index_buckets: 256,
+        hot_log: log,
+        cold_log: log,
+        cold_index_log: log,
+        hot_read_cache: Some(ReadCacheConfig {
+            pre_allocate: false,
+            log,
+        }),
+        ..F2Config::new(&dir.0)
+    };
+    let mut store = F2Kv::<VarKey, VarValue>::open(config.clone()).unwrap();
+    let token = {
+        {
+            let mut session = store.try_start_session().unwrap();
+            for key in 0..128u64 {
+                let mut req = VarRequest::<false>::new(key, 73, 357);
+                req.data.fill(key as u8);
+                assert_eq!(session.upsert(&mut req, key + 1), Status::Ok);
+            }
+        }
+        // Migrate hot prefix to cold.
+        let cut1 = store.hot_compaction_limit();
+        assert!(cut1.page() > 0);
+        assert_eq!(store.compact_hot(cut1, 2).unwrap().begin_address, cut1);
+
+        {
+            let mut session = store.try_start_session().unwrap();
+            // First read of migrated key 0 loads from cold and caches in hot ReadCache.
+            assert_eq!(read(&mut session, 0, 200).2, vec![0; 357]);
+            // Second read hits hot ReadCache synchronously.
+            assert_eq!(
+                read(&mut session, 0, 201),
+                (false, Status::Ok, vec![0; 357])
+            );
+
+            // Push more hot writes and run a second hot compaction.
+            for key in 200..328u64 {
+                let mut req = VarRequest::<false>::new(key, 73, 357);
+                req.data.fill(99);
+                assert_eq!(session.upsert(&mut req, key), Status::Ok);
+            }
+        }
+        let cut2 = store.hot_compaction_limit();
+        assert!(cut2 > cut1);
+        assert_eq!(store.compact_hot(cut2, 2).unwrap().begin_address, cut2);
+
+        {
+            let mut session = store.try_start_session().unwrap();
+            // Cold-cached key 0 survives hot GC and still hits hot ReadCache synchronously.
+            assert_eq!(
+                read(&mut session, 0, 400),
+                (false, Status::Ok, vec![0; 357])
+            );
+        }
+        // Compact cold store while key 0 is cached in hot ReadCache.
+        let cold_cut = store.cold_compaction_limit();
+        assert!(cold_cut.page() > 0);
+        assert_eq!(
+            store.compact_cold(cold_cut, 2).unwrap().begin_address,
+            cold_cut
+        );
+        {
+            let mut session = store.try_start_session().unwrap();
+            // Cached key 0 still hits hot ReadCache synchronously after compact_cold.
+            assert_eq!(
+                read(&mut session, 0, 401),
+                (false, Status::Ok, vec![0; 357])
+            );
+            // Uncached cold key 1 remains readable from the compacted cold store.
+            assert_eq!(read(&mut session, 1, 402).2, vec![1; 357]);
+        }
+        store.checkpoint().unwrap()
+    };
+    drop(store);
+
+    // Recover into a fresh F2Kv and verify all keys (cold-cached entries were resolved to unused).
+    let mut reopened = F2Kv::<VarKey, VarValue>::open(config).unwrap();
+    reopened.recover(token).unwrap();
+    let mut session = reopened.try_start_session().unwrap();
+    assert_eq!(read(&mut session, 0, 500).2, vec![0; 357]);
+    assert_eq!(
+        read(&mut session, 0, 501),
+        (false, Status::Ok, vec![0; 357])
+    );
+    assert_eq!(read(&mut session, 200, 502).2, vec![99; 357]);
+}
+
+#[test]
+fn f2_read_cache_concurrent_reads_writes_and_compaction_remain_monotonic() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const KEYS: u64 = 96;
+    const ROUNDS: u64 = 4;
+    let dir = TestDirectory::new("f2-rc-concurrent");
+    let store = seeded_cold_store(&dir, KEYS, 189, true);
+    let done = AtomicBool::new(false);
+
+    std::thread::scope(|scope| {
+        // Two writers increment per-key counters via RMW (monotonic).
+        let writers: Vec<_> = (0..2u64)
+            .map(|writer| {
+                let store = &store;
+                scope.spawn(move || {
+                    let mut session = store.try_start_session().unwrap();
+                    let mut serial = 1u64;
+                    for round in 0..ROUNDS {
+                        for key in 0..KEYS {
+                            let mut op = VarRequest::<false>::new(key, 73, 0);
+                            op.increment = 1;
+                            op.suffix.push((writer + round) as u8);
+                            let status = session.rmw(&mut op, serial);
+                            serial += 1;
+                            if status == Status::Pending {
+                                assert!(session.complete_pending(true));
+                                assert_eq!(op.out.borrow_mut().take(), Some((Status::Ok, vec![])));
+                            } else {
+                                assert_eq!(status, Status::Ok);
+                            }
+                        }
+                    }
+                })
+            })
+            .collect();
+        // Two readers continuously read all keys and assert monotonic counters.
+        for reader in 0..2u64 {
+            let store = &store;
+            let done = &done;
+            scope.spawn(move || {
+                let mut session = store.try_start_session().unwrap();
+                let mut seen = vec![0u64; KEYS as usize];
+                let mut serial = 1u64;
+                let mut round = 0u64;
+                while !done.load(Ordering::Acquire) {
+                    for i in 0..KEYS {
+                        let key = (i * 7 + reader + round) % KEYS;
+                        let (_, status, bytes) = read(&mut session, key, serial);
+                        serial += 1;
+                        assert_eq!(status, Status::Ok);
+                        let count = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+                        assert!(
+                            count >= seen[key as usize],
+                            "key {key} regressed from {} to {count}",
+                            seen[key as usize]
+                        );
+                        seen[key as usize] = count;
+                    }
+                    round += 1;
+                }
+            });
+        }
+        // Background compact_hot thread exercising hot_cut + GC + cold cache concurrently.
+        {
+            let store = &store;
+            let done = &done;
+            scope.spawn(move || {
+                while !done.load(Ordering::Acquire) {
+                    let cut = store.hot_compaction_limit();
+                    if cut.page() > 0 {
+                        let _ = store.compact_hot(cut, 1);
+                    }
+                    std::thread::yield_now();
+                }
+            });
+        }
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        done.store(true, Ordering::Release);
+    });
+
+    let mut session = store.try_start_session().unwrap();
+    for key in 0..KEYS {
+        let (_, status, bytes) = read(&mut session, key, key + 1);
+        assert_eq!(status, Status::Ok);
+        let initial = u64::from_le_bytes([key as u8; 8]);
+        let expected = initial.wrapping_add(2 * ROUNDS);
+        let actual = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+        assert_eq!(actual, expected, "key {key} final count mismatch");
+    }
+}

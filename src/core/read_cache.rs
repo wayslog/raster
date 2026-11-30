@@ -118,15 +118,18 @@ impl<K: Key, V: Value> FasterKv<K, V> {
         let previous = info.previous();
         // SAFETY: cache records are fully written before being linked.
         let matches = ctx.key_equals(unsafe { record.key() });
-        // A copy of a truncated record must not outlive the truncation.
-        if !matches || info.invalid() || previous < self.hlog.begin.load() {
+        // A copy of a truncated hot record must not outlive the truncation;
+        // cold-originated cache entries (`in_cold_hlog`) remain valid across
+        // hot-log begin shifts and carry `Address::INVALID` when no hot chain exists.
+        if !matches || info.invalid() || (!info.in_cold_hlog() && previous < self.hlog.begin.load())
+        {
             return Err(previous);
         }
         // SAFETY: as above; cache records are never updated in place.
         ctx.get(unsafe { record.value() });
         let cache = self.cache();
         if entry.read_cache_address() < cache.log.read_only.load()
-            && self.insert_cached(slot.entry.address(), &record)
+            && self.insert_cached(slot.entry.address(), &record, info.in_cold_hlog())
         {
             // Copied to the cache tail; this copy is now unreachable.
             record.set_invalid();
@@ -137,7 +140,12 @@ impl<K: Key, V: Value> FasterKv<K, V> {
     /// Caches `source`, the newest record of its key on the log chain behind
     /// `observed`, if the index entry still holds `observed` (FASTER
     /// `TryInsert`). Best effort: gives up rather than wait for space.
-    pub(crate) fn insert_cached(&self, observed: Address, source: &Record<K, V>) -> bool {
+    pub(crate) fn insert_cached(
+        &self,
+        observed: Address,
+        source: &Record<K, V>,
+        in_cold_hlog: bool,
+    ) -> bool {
         let Some(cache) = self.read_cache.as_ref() else {
             return false;
         };
@@ -150,7 +158,10 @@ impl<K: Key, V: Value> FasterKv<K, V> {
             return false;
         }
         // Still linked, so a cache record at `observed` is not evicted yet.
-        let previous = self.skip_read_cache(observed);
+        let mut previous = self.skip_read_cache(observed);
+        if in_cold_hlog && previous != Address::INVALID && previous < self.hlog.begin.load() {
+            previous = Address::INVALID;
+        }
         // SAFETY: the source is complete and immutable.
         let size = unsafe { source.size() } as u64;
         if size > cache.log.page_size() {
@@ -168,8 +179,92 @@ impl<K: Key, V: Value> FasterKv<K, V> {
         // SAFETY: the frame of a freshly allocated address is live.
         let record = unsafe { Record::<K, V>::from_ptr(cache.log.get(address)) };
         // SAFETY: freshly allocated and not yet linked.
-        unsafe { record.initialize_copy(RecordInfo::new(previous, 0, false), source) };
+        unsafe { record.initialize_copy(RecordInfo::new_cached(previous, in_cold_hlog), source) };
         if slot.try_update(address.to_read_cache()) {
+            true
+        } else {
+            record.set_invalid();
+            false
+        }
+    }
+
+    /// Caches a cold-store record (`in_cold_hlog = true`) in the hot read cache
+    /// if the hot index slot still holds `expected` and `hot.hlog.begin` has
+    /// not advanced past `orig_safe_read_only`. Best effort.
+    ///
+    /// # Safety
+    /// - The caller must hold hot-store epoch protection.
+    /// - `value` must be properly aligned for `V`, point to a complete,
+    ///   immutable, initialized `V` for the duration of this call, and carry
+    ///   valid read/write provenance if `V` contains `UnsafeCell` (e.g., from
+    ///   `as_mut_ptr()` on owned aligned storage) so forming `&V` to query
+    ///   `Value::size` is sound under Stacked Borrows.
+    pub(crate) unsafe fn insert_cold_cached<C: KeyContext<K>>(
+        &self,
+        ctx: &C,
+        value: *const V,
+        expected: Address,
+        orig_safe_read_only: Address,
+    ) -> bool {
+        let Some(cache) = self.read_cache.as_ref() else {
+            return false;
+        };
+        let begin = self.hlog.begin.load();
+        if begin > orig_safe_read_only {
+            return false;
+        }
+        let hash = ctx.key_hash();
+        let current = self
+            .index
+            .find(hash)
+            .map_or(Address::INVALID, |slot| slot.entry.address());
+        if current != expected {
+            return false;
+        }
+        // Still linked under epoch protection, so a cache record at `expected`
+        // is not evicted yet.
+        let mut previous = self.skip_read_cache(expected);
+        if previous != Address::INVALID && previous < begin {
+            previous = Address::INVALID;
+        }
+        // SAFETY: `value` points to a complete, initialized `V` per contract.
+        let value_size = unsafe { (*value).size() };
+        let size = Layout::<K, V>::size(ctx.key_size(), value_size) as u64;
+        if size > cache.log.page_size() {
+            return false;
+        }
+        let address = match cache.log.allocate(size) {
+            Allocation::Ok(address) => address,
+            Allocation::PageFull(page) | Allocation::Retry(page) => {
+                cache
+                    .log
+                    .new_page_with(page, |from, to| self.evict_cached(from, to));
+                return false;
+            }
+        };
+        // SAFETY: the frame of a freshly allocated address is live.
+        let record = unsafe { Record::<K, V>::from_ptr(cache.log.get(address)) };
+        // SAFETY: freshly allocated and unpublished; `ctx` writes a complete
+        // key and `value` holds `value_size` initialized bytes in a disjoint buffer.
+        unsafe {
+            let mut value_slot = record.initialize_key(ctx, value_size);
+            std::ptr::copy_nonoverlapping(
+                value.cast::<u8>(),
+                value_slot.as_mut_ptr().cast::<u8>(),
+                value_size as usize,
+            );
+            record.publish(RecordInfo::new_cached(previous, true));
+        }
+        let slot = if expected == Address::INVALID {
+            self.index.find_or_create(hash)
+        } else {
+            let Some(slot) = self.index.find(hash) else {
+                record.set_invalid();
+                return false;
+            };
+            slot
+        };
+        if slot.entry.address() == expected && slot.try_update(address.to_read_cache()) {
             true
         } else {
             record.set_invalid();
@@ -206,7 +301,15 @@ impl<K: Key, V: Value> FasterKv<K, V> {
             // SAFETY: records below the read-only boundary are complete.
             if let Some(mut slot) = self.index.find(unsafe { record.key() }.hash()) {
                 let linked = address.to_read_cache();
-                while slot.entry.address() == linked && !slot.try_update(info.previous()) {
+                while slot.entry.address() == linked {
+                    let unlinked = if info.previous() == Address::INVALID {
+                        slot.try_clear()
+                    } else {
+                        slot.try_update(info.previous())
+                    };
+                    if unlinked {
+                        break;
+                    }
                     slot = slot.reload();
                 }
             }
@@ -275,12 +378,358 @@ mod tests {
         assert_eq!(session.upsert(&mut Put(0), 0), Status::Ok);
         let address = store.index.find(0u64.hash()).unwrap().entry.address();
         let record = store.record(address);
-        assert!(!store.insert_cached(address, &record));
+        assert!(!store.insert_cached(address, &record, false));
         assert_eq!(
             store.index.find(0u64.hash()).unwrap().entry.address(),
             address
         );
         // SAFETY: the session protects the complete, unchanged record.
         assert_eq!(unsafe { record.value() }.0, [7; 1024]);
+    }
+
+    #[derive(Clone)]
+    struct Scalar {
+        key: u64,
+        value: u64,
+    }
+    // SAFETY: owns a complete, fixed-size integer key.
+    unsafe impl KeyContext<u64> for Scalar {
+        fn key(&self) -> &u64 {
+            &self.key
+        }
+    }
+    impl ReadContext<u64, u64> for Scalar {
+        fn get(&mut self, value: &u64) {
+            self.value = *value;
+        }
+    }
+
+    #[test]
+    fn cold_cached_record_supports_copy_to_tail_guard_and_clear_on_evict() {
+        let store = FasterKv::<u64, u64>::with_read_cache(
+            StoreConfig {
+                index_buckets: 256,
+                log: LogConfig {
+                    page_bits: 12,
+                    memory_pages: 4,
+                    mutable_fraction: 0.5,
+                },
+                ..Default::default()
+            },
+            Arc::new(super::super::device::NullDevice),
+            ReadCacheConfig {
+                log: LogConfig {
+                    page_bits: 12,
+                    memory_pages: 4,
+                    mutable_fraction: 0.5,
+                },
+                pre_allocate: true,
+            },
+        );
+        let mut session = store.start_session();
+        let safe_ro = store.hlog.safe_read_only.load();
+        // Reject when begin > orig_safe_read_only.
+        let val = 99u64;
+        // SAFETY: `val` is an initialized local `u64` and `session` protects the epoch.
+        assert!(!unsafe {
+            store.insert_cold_cached(
+                &Scalar { key: 0, value: 0 },
+                &val,
+                Address::INVALID,
+                Address::INVALID,
+            )
+        });
+        assert!(store.index.find(0u64.hash()).is_none());
+
+        // Insert cold-cached key 0 with `previous == Address::INVALID`.
+        // SAFETY: `val` is an initialized local `u64` and `session` protects the epoch.
+        assert!(unsafe {
+            store.insert_cold_cached(
+                &Scalar { key: 0, value: 0 },
+                &val,
+                Address::INVALID,
+                safe_ro,
+            )
+        });
+        let first_rc = store.index.find(0u64.hash()).unwrap().entry.address();
+        assert!(first_rc.in_read_cache());
+        let first_info = store.cache_record(first_rc).info();
+        assert!(first_info.in_cold_hlog());
+        assert_eq!(first_info.previous(), Address::INVALID);
+
+        let mut req = Scalar { key: 0, value: 0 };
+        assert_eq!(session.read(&mut req, 1), Status::Ok);
+        assert_eq!(req.value, 99);
+
+        // Fill cache until key 0 falls into the cache's read-only region, then read to trigger CopyToTail.
+        let mut next_key = 1u64;
+        while first_rc.read_cache_address() >= store.cache().log.read_only.load() {
+            let v = next_key + 1000;
+            // SAFETY: `v` is an initialized local `u64` and `session` protects the epoch.
+            let _ = unsafe {
+                store.insert_cold_cached(
+                    &Scalar {
+                        key: next_key,
+                        value: 0,
+                    },
+                    &v,
+                    Address::INVALID,
+                    safe_ro,
+                )
+            };
+            session.refresh();
+            next_key += 1;
+        }
+        req.value = 0;
+        assert_eq!(session.read(&mut req, 2), Status::Ok);
+        assert_eq!(req.value, 99);
+        let copied_rc = store.index.find(0u64.hash()).unwrap().entry.address();
+        assert!(copied_rc.in_read_cache());
+        assert_ne!(copied_rc, first_rc);
+        let copied_info = store.cache_record(copied_rc).info();
+        assert!(copied_info.in_cold_hlog());
+        assert_eq!(copied_info.previous(), Address::INVALID);
+
+        // Continue filling cache to evict key 1; verify its slot is cleared to unused (not Address::INVALID).
+        let evicted_key = 1u64;
+        let evicted_rc = store
+            .index
+            .find(evicted_key.hash())
+            .unwrap()
+            .entry
+            .address();
+        while evicted_rc.read_cache_address() >= store.cache().log.head.load() {
+            let v = next_key + 1000;
+            // SAFETY: `v` is an initialized local `u64` and `session` protects the epoch.
+            let _ = unsafe {
+                store.insert_cold_cached(
+                    &Scalar {
+                        key: next_key,
+                        value: 0,
+                    },
+                    &v,
+                    Address::INVALID,
+                    safe_ro,
+                )
+            };
+            session.refresh();
+            next_key += 1;
+        }
+        assert!(store.index.find(evicted_key.hash()).is_none());
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct CollidingKey(u64);
+    // SAFETY: fixed-size integer key with stable byte layout and deterministic hash.
+    unsafe impl Key for CollidingKey {
+        fn hash(&self) -> u64 {
+            // Keys 1 and 2 share bucket and tag; key 0 uses a distinct tag.
+            if self.0 == 0 {
+                0x0001_0000_0000_0000
+            } else {
+                0x0002_0000_0000_0001
+            }
+        }
+    }
+    #[derive(Clone)]
+    struct CollidingOp {
+        key: CollidingKey,
+        value: u64,
+    }
+    // SAFETY: owns a complete fixed-size CollidingKey.
+    unsafe impl KeyContext<CollidingKey> for CollidingOp {
+        fn key(&self) -> &CollidingKey {
+            &self.key
+        }
+    }
+    impl ReadContext<CollidingKey, u64> for CollidingOp {
+        fn get(&mut self, value: &u64) {
+            self.value = *value;
+        }
+    }
+    // SAFETY: initializes fixed-size u64 value and declines in-place mutation.
+    unsafe impl UpsertContext<CollidingKey, u64> for CollidingOp {
+        fn put(&mut self, slot: ValueSlot<'_, u64>) {
+            slot.write(self.value);
+        }
+        fn put_atomic(&mut self, _: &u64) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn grow_index_drops_cold_only_and_preserves_colliding_hot_entries() {
+        let log = LogConfig {
+            page_bits: 12,
+            memory_pages: 4,
+            mutable_fraction: 0.5,
+        };
+        let store = FasterKv::<CollidingKey, u64>::with_read_cache(
+            StoreConfig {
+                index_buckets: 2,
+                log,
+                ..Default::default()
+            },
+            Arc::new(super::super::device::NullDevice),
+            ReadCacheConfig {
+                log,
+                pre_allocate: true,
+            },
+        );
+        let mut session = store.start_session();
+        // Upsert hot key 2.
+        let mut hot_op = CollidingOp {
+            key: CollidingKey(2),
+            value: 222,
+        };
+        assert_eq!(session.upsert(&mut hot_op, 1), Status::Ok);
+        let h2 = store
+            .index
+            .find(CollidingKey(2).hash())
+            .unwrap()
+            .entry
+            .address();
+        assert!(!h2.in_read_cache());
+
+        let safe_ro = store.hlog.safe_read_only.load();
+        let mut cold_only_val = 10u64;
+        let mut colliding_cold_val = 111u64;
+        // SAFETY: local initialized u64 values with valid mutable provenance; session protects epoch.
+        assert!(unsafe {
+            store.insert_cold_cached(
+                &CollidingOp {
+                    key: CollidingKey(0),
+                    value: 0,
+                },
+                &mut cold_only_val as *mut u64,
+                Address::INVALID,
+                safe_ro,
+            )
+        });
+        // SAFETY: local initialized u64 value with valid mutable provenance; session protects epoch.
+        assert!(unsafe {
+            store.insert_cold_cached(
+                &CollidingOp {
+                    key: CollidingKey(1),
+                    value: 0,
+                },
+                &mut colliding_cold_val as *mut u64,
+                h2,
+                safe_ro,
+            )
+        });
+        assert!(
+            store
+                .index
+                .find(CollidingKey(0).hash())
+                .unwrap()
+                .entry
+                .address()
+                .in_read_cache()
+        );
+        assert!(
+            store
+                .index
+                .find(CollidingKey(1).hash())
+                .unwrap()
+                .entry
+                .address()
+                .in_read_cache()
+        );
+
+        assert!(store.grow_index(None));
+        assert!(session.complete_pending(true));
+        assert_eq!(store.index.buckets(), 4);
+        // Cold-only cached entry was dropped cleanly on grow.
+        assert!(store.index.find(CollidingKey(0).hash()).is_none());
+        // Colliding hot chain was preserved with read-cache entry unlinked back to h2.
+        let after_grow = store
+            .index
+            .find(CollidingKey(2).hash())
+            .unwrap()
+            .entry
+            .address();
+        assert_eq!(after_grow, h2);
+        let mut read_hot = CollidingOp {
+            key: CollidingKey(2),
+            value: 0,
+        };
+        assert_eq!(session.read(&mut read_hot, 2), Status::Ok);
+        assert_eq!(read_hot.value, 222);
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    struct OddValue([u8; 13]);
+    // SAFETY: fixed 13-byte byte array accepts all bit patterns and has no Drop.
+    unsafe impl Value for OddValue {
+        fn initialize_empty(slot: ValueSlot<'_, Self>) {
+            slot.write(Self([0; 13]));
+        }
+    }
+    #[derive(Clone)]
+    struct OddRead {
+        key: u64,
+        out: OddValue,
+    }
+    // SAFETY: owns a complete fixed-size u64 key.
+    unsafe impl KeyContext<u64> for OddRead {
+        fn key(&self) -> &u64 {
+            &self.key
+        }
+    }
+    impl ReadContext<u64, OddValue> for OddRead {
+        fn get(&mut self, value: &OddValue) {
+            self.out = *value;
+        }
+    }
+
+    #[test]
+    fn insert_cold_cached_handles_non_multiple_of_8_value_size() {
+        let log = LogConfig {
+            page_bits: 12,
+            memory_pages: 4,
+            mutable_fraction: 0.5,
+        };
+        let store = FasterKv::<u64, OddValue>::with_read_cache(
+            StoreConfig {
+                index_buckets: 16,
+                log,
+                ..Default::default()
+            },
+            Arc::new(super::super::device::NullDevice),
+            ReadCacheConfig {
+                log,
+                pre_allocate: true,
+            },
+        );
+        let mut session = store.start_session();
+        let expected = OddValue([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+        // Mirror ColdCacheRead::get_from_log: 2 u64 words with 3 uninitialized tail bytes.
+        let mut words = [std::mem::MaybeUninit::<u64>::uninit(); 2];
+        // SAFETY: `expected` is 13 initialized bytes and `words` has 16 bytes; disjoint.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (&expected as *const OddValue).cast::<u8>(),
+                words.as_mut_ptr().cast::<u8>(),
+                size_of::<OddValue>(),
+            );
+        }
+        let safe_ro = store.hlog.safe_read_only.load();
+        let mut req = OddRead {
+            key: 7,
+            out: OddValue([0; 13]),
+        };
+        // SAFETY: `words` holds an aligned, initialized 13-byte `OddValue` with
+        // mutable provenance; `session` protects the epoch.
+        assert!(unsafe {
+            store.insert_cold_cached(
+                &req,
+                words.as_mut_ptr().cast::<OddValue>(),
+                Address::INVALID,
+                safe_ro,
+            )
+        });
+        assert_eq!(session.read(&mut req, 1), Status::Ok);
+        assert_eq!(req.out, expected);
     }
 }

@@ -328,6 +328,13 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         }
     }
 
+    pub(crate) fn raw_head(&self, hash: u64) -> Address {
+        self.store
+            .index
+            .find(hash)
+            .map_or(Address::INVALID, |slot| slot.entry.address())
+    }
+
     pub(crate) fn rmw_head(&self, hash: u64) -> Address {
         self.store
             .index
