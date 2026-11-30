@@ -38,13 +38,31 @@ impl<K: Key, V: Value> ColdStore<K, V> {
         index_log: LogConfig,
         data_log: LogConfig,
     ) -> io::Result<Self> {
+        Self::open_with_pre_allocate(root, index_buckets, index_log, false, data_log, false)
+    }
+
+    /// Opens separate cold data and index logs with explicit pre-allocation flags.
+    pub fn open_with_pre_allocate(
+        root: &Path,
+        index_buckets: u64,
+        index_log: LogConfig,
+        index_pre_allocate: bool,
+        data_log: LogConfig,
+        data_pre_allocate: bool,
+    ) -> io::Result<Self> {
         Ok(Self {
-            index: ColdIndex::open(&root.join("index"), index_buckets, index_log)?,
+            index: ColdIndex::open_with_pre_allocate(
+                &root.join("index"),
+                index_buckets,
+                index_log,
+                index_pre_allocate,
+            )?,
             data: FasterKv::open(StoreConfig {
                 // The cold index owns all record-chain heads.
                 index_buckets: 1,
                 filepath: Some(root.join("data").join("log")),
                 checkpoint_dir: Some(root.join("data").join("checkpoints")),
+                pre_allocate: data_pre_allocate,
                 log: data_log,
                 ..StoreConfig::default()
             })?,

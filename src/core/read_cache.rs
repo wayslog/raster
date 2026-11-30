@@ -18,7 +18,8 @@ use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, Debug)]
 pub struct ReadCacheConfig {
-    /// Allocation hint; cache frames are currently always allocated eagerly.
+    /// When true, allocate and zero all cache frames upfront; when false,
+    /// allocate pages 0 and 1 initially and remaining frames lazily on demand.
     pub pre_allocate: bool,
     /// Geometry of the cache log. Records in its read-only part are copied
     /// to its tail when read again, so hot records survive eviction.
@@ -47,7 +48,12 @@ pub(crate) struct ReadCache {
 
 impl ReadCache {
     pub fn new(config: ReadCacheConfig, epoch: Arc<LightEpoch>) -> Self {
-        let log = HybridLog::new(config.log, epoch, Arc::new(super::device::NullDevice));
+        let log = HybridLog::with_pre_allocate(
+            config.log,
+            config.pre_allocate,
+            epoch,
+            Arc::new(super::device::NullDevice),
+        );
         let start = log.begin.load();
         Self {
             log,
@@ -731,5 +737,45 @@ mod tests {
         });
         assert_eq!(session.read(&mut req, 1), Status::Ok);
         assert_eq!(req.out, expected);
+    }
+
+    #[test]
+    fn read_cache_respects_pre_allocate_flag() {
+        let log = LogConfig {
+            page_bits: 12,
+            memory_pages: 8,
+            mutable_fraction: 0.5,
+        };
+        let lazy = FasterKv::<u64, u64>::with_read_cache(
+            StoreConfig {
+                index_buckets: 16,
+                pre_allocate: false,
+                log,
+                ..Default::default()
+            },
+            Arc::new(super::super::device::NullDevice),
+            ReadCacheConfig {
+                log,
+                pre_allocate: false,
+            },
+        );
+        assert_eq!(lazy.hlog.allocated_frames(), 2);
+        assert_eq!(lazy.cache().log.allocated_frames(), 2);
+
+        let eager = FasterKv::<u64, u64>::with_read_cache(
+            StoreConfig {
+                index_buckets: 16,
+                pre_allocate: true,
+                log,
+                ..Default::default()
+            },
+            Arc::new(super::super::device::NullDevice),
+            ReadCacheConfig {
+                log,
+                pre_allocate: true,
+            },
+        );
+        assert_eq!(eager.hlog.allocated_frames(), 8);
+        assert_eq!(eager.cache().log.allocated_frames(), 8);
     }
 }

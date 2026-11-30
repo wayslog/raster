@@ -204,6 +204,9 @@ mutable_fraction = 0.5
     assert_eq!(config.cold_log.memory_pages, 8);
     assert_eq!(config.cold_index_log.memory_pages, 4);
     assert_eq!(config.cold_index_log.mutable_fraction, 0.5);
+    assert!(!config.hot_pre_allocate);
+    assert!(!config.cold_pre_allocate);
+    assert!(!config.cold_index_pre_allocate);
     let cold_policy = config.cold_compaction.unwrap();
     assert_eq!(cold_policy.log_size_budget, 512 << 20);
     assert_eq!(cold_policy.threads, 2);
@@ -211,4 +214,22 @@ mutable_fraction = 0.5
     assert!(
         F2Config::from_toml_str(&text.replace("table_size = 1024", "table_size = 17")).is_err()
     );
+
+    let eager_text = format!("{text}\n")
+        .replace(
+            "[f2.hot.hlog]\nin_mem_size_mb = 128",
+            "[f2.hot.hlog]\nin_mem_size_mb = 128\npre_allocate = true",
+        )
+        .replace(
+            "[f2.cold.hlog]\nin_mem_size_mb = 256",
+            "[f2.cold.hlog]\nin_mem_size_mb = 256\npre_allocate = true",
+        )
+        .replace(
+            "mutable_fraction = 0.5",
+            "mutable_fraction = 0.5\npre_allocate = true",
+        );
+    let eager = F2Config::from_toml_str(&eager_text).unwrap();
+    assert!(eager.hot_pre_allocate);
+    assert!(eager.cold_pre_allocate);
+    assert!(eager.cold_index_pre_allocate);
 }

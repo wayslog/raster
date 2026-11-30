@@ -32,7 +32,8 @@ pub struct StoreConfig {
     pub index_buckets: u64,
     /// Device path used by open; new and with_device retain explicit device selection.
     pub filepath: Option<std::path::PathBuf>,
-    /// Allocation hint. Frames are currently allocated eagerly for either value.
+    /// When true, allocate and zero all log frames upfront; when false,
+    /// allocate pages 0 and 1 initially and remaining frames lazily on demand.
     pub pre_allocate: bool,
     pub read_cache: Option<super::read_cache::ReadCacheConfig>,
     /// Background policy to start explicitly with spawn_auto_compaction.
@@ -168,7 +169,12 @@ impl<K: Key, V: Value> FasterKv<K, V> {
     ) -> Self {
         let epoch = Arc::new(LightEpoch::new());
         Self {
-            hlog: HybridLog::new(config.log, epoch.clone(), device),
+            hlog: HybridLog::with_pre_allocate(
+                config.log,
+                config.pre_allocate,
+                epoch.clone(),
+                device,
+            ),
             read_cache: read_cache
                 .map(|config| Box::new(super::read_cache::ReadCache::new(config, epoch.clone()))),
             index: HashIndex::new(config.index_buckets),
