@@ -1062,3 +1062,299 @@ fn f2_read_cache_concurrent_reads_writes_and_compaction_remain_monotonic() {
         assert_eq!(actual, expected, "key {key} final count mismatch");
     }
 }
+
+fn run_multi_worker_routing(workers: usize, hot_read_cache: bool, auto_compaction: bool) {
+    use raster::core::auto_compact::AutoCompactionConfig;
+    use std::sync::{Arc, Barrier};
+    use std::time::Duration;
+
+    let label = format!("f2-mw-{workers}-rc{hot_read_cache}-ac{auto_compaction}");
+    let dir = TestDirectory::new(&label);
+    let log = LogConfig {
+        page_bits: 12,
+        memory_pages: 4,
+        mutable_fraction: 0.5,
+    };
+    let total_seed = 16 + (workers as u64) * 32;
+    let cold = ColdStore::open(&dir.0, 256, log, log).unwrap();
+    {
+        let mut session = cold.try_start_session().unwrap();
+        for key in 0..total_seed {
+            let mut request = VarRequest::<false>::new(key, 73, 400);
+            request.data.fill(key as u8);
+            request.data[..8].copy_from_slice(&0u64.to_le_bytes());
+            let status = session.upsert(&mut request, key + 1);
+            assert!(matches!(status, Status::Ok | Status::Pending));
+            assert!(session.complete_pending(true));
+        }
+    }
+    let hot = FasterKv::open(StoreConfig {
+        index_buckets: 256,
+        filepath: Some(dir.0.join("hot")),
+        read_cache: hot_read_cache.then_some(ReadCacheConfig {
+            pre_allocate: false,
+            log,
+        }),
+        log,
+        ..StoreConfig::default()
+    })
+    .unwrap();
+    let store = Arc::new(F2Kv::new(hot, cold));
+    let compactor = auto_compaction.then(|| {
+        let cfg = AutoCompactionConfig {
+            check_interval: Duration::from_millis(5),
+            threads: 2,
+            ..AutoCompactionConfig::with_budget(16 << 10)
+        };
+        store.spawn_auto_compaction(Some(cfg), Some(cfg))
+    });
+
+    let barrier = Barrier::new(workers);
+    let shared_increments: u64 = 8;
+    std::thread::scope(|scope| {
+        for worker in 0..workers {
+            let store = &store;
+            let barrier = &barrier;
+            scope.spawn(move || {
+                let mut session = store.try_start_session().unwrap();
+                let mut serial = 0u64;
+                let base = 16 + (worker as u64) * 32;
+                barrier.wait();
+
+                // Read cold-only keys.
+                for key in base..base + 8 {
+                    serial += 1;
+                    let (_, status, value) = read(&mut session, key, serial);
+                    let mut expected = vec![key as u8; 400];
+                    expected[..8].copy_from_slice(&0u64.to_le_bytes());
+                    assert_eq!(status, Status::Ok);
+                    assert_eq!(value, expected);
+                }
+
+                // Upsert hot keys.
+                let marker = (worker as u8).wrapping_add(100);
+                for key in base + 8..base + 16 {
+                    serial += 1;
+                    let mut req = VarRequest::<false>::new(key, 73, 64);
+                    req.data.fill(marker);
+                    assert_eq!(session.upsert(&mut req, serial), Status::Ok);
+                }
+
+                // Force-tombstone delete cold keys.
+                for key in base + 16..base + 20 {
+                    serial += 1;
+                    let req = VarRequest::<false>::new(key, 73, 0);
+                    assert_eq!(session.delete(&req, serial), Status::Ok);
+                }
+
+                // Disjoint cross-layer RMW with growth.
+                for key in base + 20..base + 28 {
+                    serial += 1;
+                    let mut req = VarRequest::<false>::new(key, 73, 0);
+                    req.increment = (worker as u64) + 1;
+                    req.suffix.push((worker as u8) + 1);
+                    let status = session.rmw(&mut req, serial);
+                    if status == Status::Pending {
+                        assert!(session.complete_pending(true));
+                        assert_eq!(req.out.borrow_mut().take(), Some((Status::Ok, vec![])));
+                    } else {
+                        assert_eq!(status, Status::Ok);
+                    }
+                }
+
+                // Shared-key concurrent cross-layer RMW.
+                for round in 0..shared_increments {
+                    for key in 0..4u64 {
+                        serial += 1;
+                        let mut req = VarRequest::<false>::new(key, 73, 0);
+                        req.increment = 1;
+                        let status = session.rmw(&mut req, serial);
+                        if status == Status::Pending {
+                            assert!(session.complete_pending(true));
+                            assert_eq!(req.out.borrow_mut().take(), Some((Status::Ok, vec![])));
+                        } else {
+                            assert_eq!(status, Status::Ok);
+                        }
+                    }
+                    if round % 2 == 1 {
+                        session.refresh();
+                    }
+                }
+                assert!(session.complete_pending(true));
+            });
+        }
+    });
+    drop(compactor);
+
+    let mut verify = store.try_start_session().unwrap();
+    let mut serial = 0u64;
+    for key in 0..4u64 {
+        serial += 1;
+        let (_, status, data) = read(&mut verify, key, serial);
+        assert_eq!(status, Status::Ok);
+        assert_eq!(data.len(), 400);
+        assert_eq!(
+            u64::from_le_bytes(data[..8].try_into().unwrap()),
+            (workers as u64) * shared_increments
+        );
+    }
+    for worker in 0..workers {
+        let base = 16 + (worker as u64) * 32;
+        let marker = (worker as u8).wrapping_add(100);
+        for key in base..base + 8 {
+            serial += 1;
+            let (_, status, data) = read(&mut verify, key, serial);
+            let mut expected = vec![key as u8; 400];
+            expected[..8].copy_from_slice(&0u64.to_le_bytes());
+            assert_eq!(status, Status::Ok);
+            assert_eq!(data, expected);
+        }
+        for key in base + 8..base + 16 {
+            serial += 1;
+            let (_, status, data) = read(&mut verify, key, serial);
+            assert_eq!(status, Status::Ok);
+            assert_eq!(data, vec![marker; 64]);
+        }
+        for key in base + 16..base + 20 {
+            serial += 1;
+            let (_, status, data) = read(&mut verify, key, serial);
+            assert_eq!(status, Status::NotFound);
+            assert!(data.is_empty());
+        }
+        for key in base + 20..base + 28 {
+            serial += 1;
+            let (_, status, data) = read(&mut verify, key, serial);
+            assert_eq!(status, Status::Ok);
+            assert_eq!(data.len(), 401);
+            assert_eq!(
+                u64::from_le_bytes(data[..8].try_into().unwrap()),
+                (worker as u64) + 1
+            );
+            assert_eq!(data[400], (worker as u8) + 1);
+        }
+    }
+}
+
+#[test]
+fn multi_worker_routing_matrix() {
+    for workers in [2, 4] {
+        for hot_read_cache in [false, true] {
+            for auto_compaction in [false, true] {
+                run_multi_worker_routing(workers, hot_read_cache, auto_compaction);
+            }
+        }
+    }
+}
+
+#[test]
+fn multi_worker_concurrent_ops_with_explicit_hot_and_cold_compaction() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Barrier};
+
+    let dir = TestDirectory::new("f2-mw-explicit-compaction");
+    let store = Arc::new(seeded_store(&dir, false));
+    let workers = 4usize;
+    let barrier = Barrier::new(workers + 1);
+    let done = AtomicBool::new(false);
+
+    std::thread::scope(|scope| {
+        let maint_store = &store;
+        let maint_barrier = &barrier;
+        let maint_done = &done;
+        let maint = scope.spawn(move || {
+            maint_barrier.wait();
+            while !maint_done.load(Ordering::Acquire) {
+                let hot_cut = maint_store.hot_compaction_limit();
+                if hot_cut.page() > 0 {
+                    assert!(maint_store.compact_hot(hot_cut, 2).unwrap().begin_address >= hot_cut);
+                }
+                let cold_cut = maint_store.cold_compaction_limit();
+                if cold_cut.page() > 0 {
+                    assert!(
+                        maint_store.compact_cold(cold_cut, 2).unwrap().begin_address >= cold_cut
+                    );
+                }
+                std::thread::yield_now();
+            }
+        });
+
+        let handles: Vec<_> = (0..workers)
+            .map(|worker| {
+                let store = &store;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    let mut session = store.try_start_session().unwrap();
+                    let mut serial = 0u64;
+                    let base = (worker as u64) * 32;
+                    barrier.wait();
+                    for round in 0..3u8 {
+                        for offset in 0..16u64 {
+                            let key = base + offset;
+                            serial += 1;
+                            let mut req = VarRequest::<false>::new(key, 73, 400);
+                            req.data.fill(round + (worker as u8) + 10);
+                            assert_eq!(session.upsert(&mut req, serial), Status::Ok);
+                        }
+                        for offset in 16..24u64 {
+                            let key = base + offset;
+                            serial += 1;
+                            let (_, status, data) = read(&mut session, key, serial);
+                            assert_eq!(status, Status::Ok);
+                            assert_eq!(data, vec![key as u8; 400]);
+                        }
+                        for offset in 24..28u64 {
+                            let key = base + offset;
+                            serial += 1;
+                            let mut req = VarRequest::<false>::new(key, 73, 0);
+                            req.increment = 1;
+                            let status = session.rmw(&mut req, serial);
+                            if status == Status::Pending {
+                                assert!(session.complete_pending(true));
+                                assert_eq!(req.out.borrow_mut().take(), Some((Status::Ok, vec![])));
+                            } else {
+                                assert_eq!(status, Status::Ok);
+                            }
+                        }
+                        session.refresh();
+                    }
+                    assert!(session.complete_pending(true));
+                })
+            })
+            .collect();
+
+        for h in handles {
+            h.join().unwrap();
+        }
+        done.store(true, Ordering::Release);
+        maint.join().unwrap();
+    });
+
+    let mut verify = store.try_start_session().unwrap();
+    let mut serial = 0u64;
+    for worker in 0..workers {
+        let base = (worker as u64) * 32;
+        for offset in 0..16u64 {
+            serial += 1;
+            let (_, status, data) = read(&mut verify, base + offset, serial);
+            assert_eq!(status, Status::Ok);
+            assert_eq!(data, vec![2 + (worker as u8) + 10; 400]);
+        }
+        for offset in 16..24u64 {
+            serial += 1;
+            let (_, status, data) = read(&mut verify, base + offset, serial);
+            assert_eq!(status, Status::Ok);
+            assert_eq!(data, vec![(base + offset) as u8; 400]);
+        }
+        for offset in 24..28u64 {
+            let key = base + offset;
+            serial += 1;
+            let (_, status, data) = read(&mut verify, key, serial);
+            assert_eq!(status, Status::Ok);
+            let initial = u64::from_le_bytes([key as u8; 8]);
+            assert_eq!(
+                u64::from_le_bytes(data[..8].try_into().unwrap()),
+                initial.wrapping_add(3)
+            );
+        }
+    }
+}

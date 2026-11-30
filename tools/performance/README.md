@@ -628,3 +628,31 @@ Buffered F2 one-worker workloads on the same x86-64 host (CPU 4, `/dev/shm`, 5/5
 
 Logical migration sizes matched the earlier run (`data_bytes` ratio `1.000`, `index_bytes` ratio `0.850`).
 
+### Multi-worker F2 benchmark
+
+`tools/performance/f2.cc` and `examples/f2_bench.rs` accept an optional fourth `THREADS` argument (default `1`):
+
+```sh
+target/release/examples/f2_bench WORKLOAD DIRECTORY REQUESTS [THREADS]
+```
+
+For `resident`, `index`, `both`, and `rmw`, `REQUESTS` is split evenly across `THREADS` workers with deterministic disjoint key partitioning (`global_i = worker * per_worker + i`, `key = (global_i * 17) & mask`) so both engines produce identical checksums and expected Pending counts regardless of thread scheduling. For `migrate`, `THREADS` is forwarded to `CompactHotLog` / `compact_hot`.
+
+`tools/performance/f2_run.py` preserves single-worker `--cpu N` usage and adds `--threads`, `--cpus` (`taskset`), `--pin` (`libpin_threads.so` via `RASTER_BENCH_PIN_LIBRARY`), and `--workloads`:
+
+```sh
+# Four-worker F2 with libpin_threads.so role pinning (workers 4-7, coordinator 8, aux/IO 9, NUMA 0)
+export RASTER_BENCH_PIN_LIBRARY="$PWD/target/libpin_threads.so"
+python3 tools/performance/f2_run.py target/f2-bench/multi-worker \
+  target/f2-bench/faster-f2 target/release/examples/f2_bench \
+  --threads 4 --pin --log-root /dev/shm
+
+# Four-worker F2 with taskset CPU mask
+python3 tools/performance/f2_run.py target/f2-bench/multi-worker-taskset \
+  target/f2-bench/faster-f2 target/release/examples/f2_bench \
+  --threads 4 --cpus 4,5,6,7 --log-root /dev/shm
+```
+
+Under `--pin`, `f2_run.py` passes `worker_first=24` for Rust (three buffered `FileDevice` pools of 8 threads each: cold index, cold data, and hot store) and `worker_first=1` for C++ (`F2Kv` background worker thread). Worker workloads (`resident`, `index`, `both`, `rmw`) pin `THREADS` worker threads; `migrate` pins `THREADS - 1` compaction helper threads while the coordinator performs the remaining share, and every run verifies its `affinity.json` receipts.
+
+

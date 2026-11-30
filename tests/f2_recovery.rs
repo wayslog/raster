@@ -203,3 +203,171 @@ fn multi_generation_checkpoints_remove_retired_dirs_and_bound_catalog_size() {
         assert_eq!(serial, expected_serial);
     }
 }
+
+fn run_multi_worker_recovery(workers: usize, hot_read_cache: bool, auto_compaction: bool) {
+    use raster::core::ReadCacheConfig;
+    use raster::core::auto_compact::AutoCompactionConfig;
+    use raster::core::guid::Guid;
+    use std::sync::{Arc, Barrier};
+    use std::time::Duration;
+
+    let label = format!("f2-mw-rec-{workers}-rc{hot_read_cache}-ac{auto_compaction}");
+    let dir = TestDirectory::new(&label);
+    let mut cfg = config(&dir);
+    if hot_read_cache {
+        cfg.hot_read_cache = Some(ReadCacheConfig {
+            pre_allocate: false,
+            log: cfg.hot_log,
+        });
+    }
+    if auto_compaction {
+        let policy = AutoCompactionConfig {
+            check_interval: Duration::from_millis(5),
+            threads: 2,
+            ..AutoCompactionConfig::with_budget(16 << 10)
+        };
+        cfg.hot_compaction = Some(policy);
+        cfg.cold_compaction = Some(policy);
+    }
+
+    let mut store = Arc::new(Store::open(cfg.clone()).unwrap());
+    let compactor = auto_compaction.then(|| store.spawn_configured_compaction().unwrap());
+    let barrier = Barrier::new(workers);
+    let worker_sessions: Vec<(Guid, u64)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|worker| {
+                let store = &store;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    let mut session = store.try_start_session().unwrap();
+                    let guid = session.guid();
+                    let base = (worker as u64) * 32;
+                    let mut serial = 0u64;
+                    barrier.wait();
+                    for offset in 0..24u64 {
+                        let key = base + offset;
+                        serial += 1;
+                        let mut req = VarRequest::<false>::new(key, 73, 400);
+                        req.data.fill((key as u8).wrapping_add(1));
+                        req.data[..8].copy_from_slice(&0u64.to_le_bytes());
+                        assert_eq!(session.upsert(&mut req, serial), Status::Ok);
+                    }
+                    for offset in 16..20u64 {
+                        let key = base + offset;
+                        serial += 1;
+                        let mut req = VarRequest::<false>::new(key, 73, 0);
+                        req.increment = (worker as u64) + 3;
+                        let status = session.rmw(&mut req, serial);
+                        if status == Status::Pending {
+                            assert!(session.complete_pending(true));
+                            assert_eq!(req.out.borrow_mut().take(), Some((Status::Ok, vec![])));
+                        } else {
+                            assert_eq!(status, Status::Ok);
+                        }
+                    }
+                    for offset in 20..24u64 {
+                        let key = base + offset;
+                        serial += 1;
+                        let req = VarRequest::<false>::new(key, 73, 0);
+                        assert_eq!(session.delete(&req, serial), Status::Ok);
+                    }
+                    assert!(session.complete_pending(true));
+                    (guid, serial)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    drop(compactor);
+
+    let store_mut = Arc::get_mut(&mut store).expect("exclusive access after workers and compactor");
+    let cutoff = store_mut.hot_compaction_limit();
+    if cutoff.page() > 0 {
+        assert_eq!(
+            store_mut.compact_hot(cutoff, 2).unwrap().begin_address,
+            cutoff
+        );
+    }
+    let token1 = store_mut.checkpoint().unwrap();
+    drop(store);
+
+    let mut reopened = Arc::new(Store::open(cfg.clone()).unwrap());
+    assert!(reopened.try_start_session().is_none());
+    assert_eq!(reopened.latest_checkpoint(), Ok(token1));
+    let recovered = Arc::get_mut(&mut reopened)
+        .unwrap()
+        .recover(token1)
+        .unwrap();
+    assert_eq!(recovered.len(), workers);
+    for (guid, _) in &worker_sessions {
+        assert!(recovered.contains(guid));
+    }
+
+    std::thread::scope(|scope| {
+        for (worker, &(guid, expected_serial)) in worker_sessions.iter().enumerate() {
+            let reopened = &reopened;
+            scope.spawn(move || {
+                let (mut session, serial) = reopened.continue_session(guid).unwrap();
+                assert_eq!(serial, expected_serial);
+                let base = (worker as u64) * 32;
+                let mut cur = serial;
+                for offset in 0..16u64 {
+                    let key = base + offset;
+                    cur += 1;
+                    let mut expected = vec![(key as u8).wrapping_add(1); 400];
+                    expected[..8].copy_from_slice(&0u64.to_le_bytes());
+                    assert_eq!(read(&mut session, key, cur), (Status::Ok, expected));
+                }
+                for offset in 16..20u64 {
+                    let key = base + offset;
+                    cur += 1;
+                    let (status, data) = read(&mut session, key, cur);
+                    assert_eq!(status, Status::Ok);
+                    assert_eq!(
+                        u64::from_le_bytes(data[..8].try_into().unwrap()),
+                        (worker as u64) + 3
+                    );
+                }
+                for offset in 20..24u64 {
+                    cur += 1;
+                    assert_eq!(
+                        read(&mut session, base + offset, cur),
+                        (Status::NotFound, vec![])
+                    );
+                }
+                for offset in 0..4u64 {
+                    cur += 1;
+                    let mut req = VarRequest::<false>::new(base + offset, 73, 32);
+                    req.data.fill(99);
+                    assert_eq!(session.upsert(&mut req, cur), Status::Ok);
+                }
+            });
+        }
+    });
+    let token2 = Arc::get_mut(&mut reopened).unwrap().checkpoint().unwrap();
+    drop(reopened);
+
+    let mut rollback = Store::open(cfg).unwrap();
+    assert_eq!(rollback.latest_checkpoint(), Ok(token2));
+    rollback.recover(token1).unwrap();
+    assert_eq!(rollback.latest_checkpoint(), Ok(token1));
+    for (worker, &(guid, expected_serial)) in worker_sessions.iter().enumerate() {
+        let (mut session, serial) = rollback.continue_session(guid).unwrap();
+        assert_eq!(serial, expected_serial);
+        let base = (worker as u64) * 32;
+        let mut expected = vec![(base as u8).wrapping_add(1); 400];
+        expected[..8].copy_from_slice(&0u64.to_le_bytes());
+        assert_eq!(read(&mut session, base, serial + 1), (Status::Ok, expected));
+    }
+}
+
+#[test]
+fn multi_worker_recovery_matrix() {
+    for workers in [2, 4] {
+        for hot_read_cache in [false, true] {
+            for auto_compaction in [false, true] {
+                run_multi_worker_recovery(workers, hot_read_cache, auto_compaction);
+            }
+        }
+    }
+}

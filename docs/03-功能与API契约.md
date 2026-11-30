@@ -2,7 +2,7 @@
 
 ## 当前 RasterKV API
 
-Rust 入口为 `raster::core::*`。这部分描述当前实现；后面的 C++ API 调查保留历史证据，不代表 Rust 已提供 F2 或全部设备后端。
+Rust 入口为 `raster::core::*`（F2 入口位于 `raster::core::f2::*`、`raster::core::cold_store::*`、`raster::core::cold_index::*`）。这部分描述当前实现；后面的 C++ API 调查保留历史证据，不代表 Rust 已提供全部设备后端（如 Azure Blob 或 io_uring）。
 
 ### 键、值和上下文
 
@@ -55,11 +55,55 @@ DeleteContext 不携带 V 参数，因此用 None 表达固定头默认值。变
 
 `HybridLog::shift_read_only_to` 在发布边界前检查地址：页内偏移必须小于配置页大小，不带读缓存标记，且不超过当前 tail；无效请求会 panic，日志边界不变。页末地址使用下一页偏移 0 的规范形式。
 
+### F2 热冷分层接口
+
+`F2Kv<K, V>` 组合热层 `FasterKv` 与冷层 `ColdStore`（`ColdIndex` + 冷数据日志），当前使用 buffered `FileDevice`：
+
+| 入口 | 行为 |
+| --- | --- |
+| `F2Kv::open(F2Config)` / `F2Kv::new(hot, cold)` | `open` 打开带持久化目录的 F2 实例（若根目录已有 `f2-checkpoints`，须先 `recover` 才允许开启会话）；`new` 组装非持久化实例（调用检查点/恢复接口返回 `InvalidArgument`） |
+| `try_start_session()` / `continue_session(guid)` | 启动新 `F2Session`，或按已恢复 GUID 一次性续接并返回 `(F2Session, serial)` |
+| `F2Session::{read, upsert, rmw, delete, refresh, complete_pending}` | `read` 先热后冷（热墓碑直接返回 `NotFound`；启用 `hot_read_cache` 时冷命中以 `in_cold_hlog` 插入热读缓存）；`upsert` / `delete`（强制墓碑）写热层；`rmw` 热层未命中时读冷层并条件发布回热层 |
+| `hot_compaction_limit()` / `cold_compaction_limit()` | 返回各层可安全迁移/压缩的 `safe_head` 上界 |
+| `compact_hot(until, threads)` / `compact_cold(until, threads)` | 将热层存活前缀迁移到冷层，或压缩冷层与冷索引前缀，并按 `ReclaimTracker` 安全截断未检查点段文件；返回 `Result<CompactionResult, Status>` |
+| `compact_hot_with_checkpoint` / `compact_cold_with_checkpoint` | 独占借用 `&mut self`：压缩后执行联合检查点，检查点结果独立保存在 `result.checkpoint` |
+| `spawn_auto_compaction(hot, cold)` / `spawn_configured_compaction()` | 启动后台热/冷自动压缩线程；丢弃返回的 `AutoCompaction` 句柄会停止并等待线程退出 |
+| `checkpoint(&mut self)` / `latest_checkpoint()` / `recover(&mut self, token)` | 静默边界联合检查点与两代目录恢复（含淘汰/孤儿检查点目录清理与有界 `SessionHistory`，单周期上限 1024）；详见 [ADR 0004](adr/0004-f2-quiescent-checkpoints.md) |
+
 ### TOML 配置
 
-`StoreConfig::from_toml_str` / `from_toml_file` 返回 Result；接受 `[faster.hlog]` 等带 faster 前缀的格式，也接受顶层 `[hlog]`。未知字段、F2、越界尺寸和非法索引/日志几何配置会返回错误。
+`StoreConfig::from_toml_str` / `from_toml_file` 返回 Result；接受 `[faster.hlog]` 等带 faster 前缀的格式，也接受顶层 `[hlog]`。未知字段、越界尺寸和非法索引/日志几何配置会返回错误；单 store 入口明确拒绝 `[f2]` 表，以避免把热冷分层配置静默按单层解析。
 
-`filepath` 必填，空字符串明确选择内存设备；hlog.in_mem_size_mb 和 index.table_size 必填。出现 compaction 表时 hlog_size_budget_mb 必填，启用时预算不能小于内存窗口。未启用读缓存时不检查其几何参数。TOML 和直接构造配置的 pre_allocate 默认值均为 false；实际仍沿用 eager allocation。内存窗口最多覆盖日志地址空间的 2^22 个 32 MiB 页，这只是格式上限，不保证宿主内存足够。
+F2 配置使用 `F2Config::from_toml_str` / `from_toml_file`，接受 `[f2]`、`[f2.hot]` 与 `[f2.cold]`（均启用 `deny_unknown_fields`）：`f2.filepath` 为根目录，`f2.hot.filepath` 与 `f2.cold.filepath` 为其下互不重叠的相对子目录；`f2.hot` 不允许设置 `checkpoint_dir`（热层检查点固定置于热目录下），支持可选 `[f2.hot.read_cache]`；`f2.cold.index` 必填 `table_size` 与 `in_mem_size_mb`，可选 `mutable_fraction` 与 `pre_allocate`；热冷两层均支持可选 `hlog.compaction`。
+
+```toml
+[f2]
+filepath = "f2-store"
+
+[f2.hot]
+filepath = "hot"
+[f2.hot.hlog]
+in_mem_size_mb = 128
+mutable_fraction = 0.6
+[f2.hot.index]
+table_size = 256
+
+[f2.cold]
+filepath = "cold"
+[f2.cold.hlog]
+in_mem_size_mb = 256
+mutable_fraction = 0.0
+[f2.cold.hlog.compaction]
+enabled = true
+hlog_size_budget_mb = 512
+num_threads = 2
+[f2.cold.index]
+table_size = 1024
+in_mem_size_mb = 128
+mutable_fraction = 0.5
+```
+
+单层 `StoreConfig` 中 `filepath` 必填且空字符串明确选择内存设备（`F2Config` 要求 `f2`、`f2.hot`、`f2.cold` 的 `filepath` 均非空）；hlog.in_mem_size_mb 和 index.table_size 必填。出现 compaction 表时 hlog_size_budget_mb 必填，启用时预算不能小于内存窗口。未启用读缓存时不检查其几何参数。TOML 和直接构造配置的 pre_allocate 默认值均为 false；实际仍沿用 eager allocation。内存窗口最多覆盖日志地址空间的 2^22 个 32 MiB 页，这只是格式上限，不保证宿主内存足够。
 
 ```toml
 [faster]

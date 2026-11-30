@@ -23,12 +23,12 @@ def manifest():
             "worker_cpus": list(WORKERS), "coordinator_cpu": COORDINATOR, "io_cpu": IO}
 
 
-def command(binary, args, engine, threads, io_threads=8):
+def command(binary, args, engine, threads, io_threads=8, worker_first=None):
     if not 0 <= threads <= len(WORKERS):
         raise ValueError("unsupported worker count")
     library = pin_library()
     cpus = ",".join(map(str, WORKERS[:threads] + (COORDINATOR, IO)))
-    first = io_threads if engine == "rust" else 0
+    first = (io_threads if engine == "rust" else 0) if worker_first is None else worker_first
     # Preload only after numactl established the full allowed mask.
     return ["numactl", "--physcpubind=" + cpus, "--membind=0", "env",
             "LD_PRELOAD=" + str(library),
