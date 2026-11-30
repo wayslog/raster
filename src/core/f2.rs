@@ -210,7 +210,11 @@ impl<K: Key, V: Value> Drop for F2Kv<K, V> {
 
 impl<K: Key, V: Value> F2Kv<K, V> {
     /// Combines a hot store with a cold data store.
+    ///
+    /// Stops any standalone background compaction worker on `hot` so F2
+    /// coordinates hot-to-cold migration and joint checkpoints exclusively.
     pub fn new(hot: FasterKv<K, V>, cold: ColdStore<K, V>) -> Self {
+        hot.stop_background_compaction();
         let hot_budget = hot.maintenance.budget;
         Self {
             inner: Arc::new(F2KvCore {

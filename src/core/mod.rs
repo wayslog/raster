@@ -39,6 +39,7 @@ pub use cpr::{IndexCallback, LogCallback};
 pub use device::{Device, DeviceOptions, FileDevice, NullDevice};
 pub use f2::{F2CompactionOptions, F2Config, F2IndexDistribution, F2Kv, F2Session};
 pub use gc::{GcCompleteCallback, TruncateCallback};
+pub use grow::GrowCallback;
 pub use guid::Guid;
 pub use hlog::LogConfig;
 pub use index::IndexStats;

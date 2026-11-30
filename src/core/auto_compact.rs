@@ -163,7 +163,9 @@ impl Drop for AutoCompaction {
 impl<K: Key, V: Value> FasterKvCore<K, V> {
     /// Log size in bytes between the begin address and the tail.
     pub(crate) fn log_size(&self) -> u64 {
-        self.hlog.device_offset(self.hlog.tail()) - self.hlog.device_offset(self.hlog.begin.load())
+        self.hlog
+            .device_offset(self.hlog.tail())
+            .saturating_sub(self.hlog.device_offset(self.hlog.begin.load()))
     }
 
     pub(crate) fn auto_compaction_scheduled(&self) -> bool {
@@ -226,10 +228,9 @@ impl<K: Key, V: Value> FasterKv<K, V> {
     /// Must not be called while holding an active un-refreshed `Session` on the
     /// current thread if a store-owned background compaction worker is active.
     pub fn spawn_auto_compaction(self: &Arc<Self>, config: AutoCompactionConfig) -> AutoCompaction {
-        assert!(
-            config.log_size_budget > 0 && !config.check_interval.is_zero() && config.threads >= 1,
-            "auto compaction requires a positive budget, non-zero check_interval, and at least 1 thread"
-        );
+        config
+            .validate()
+            .expect("invalid auto compaction configuration");
         self.stop_background_compaction();
         self.inner
             .auto_compaction_budget

@@ -114,14 +114,11 @@ impl<K: Key, V: Value> F2Kv<K, V> {
         hot: Option<AutoCompactionConfig>,
         cold: Option<AutoCompactionConfig>,
     ) -> AutoCompaction {
-        assert!(
-            hot.iter().chain(cold.iter()).all(|config| {
-                config.log_size_budget > 0
-                    && !config.check_interval.is_zero()
-                    && config.threads >= 1
-            }),
-            "auto compaction requires a positive budget, non-zero check_interval, and at least 1 thread"
-        );
+        for config in hot.iter().chain(cold.iter()) {
+            config
+                .validate()
+                .expect("invalid auto compaction configuration");
+        }
         let interval = hot
             .iter()
             .chain(cold.iter())

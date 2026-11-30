@@ -329,25 +329,43 @@ impl<K: Key, V: Value> F2Kv<K, V> {
     }
 
     /// Migrates the hot prefix and reports the joint checkpoint separately.
+    /// Pauses store-owned background compaction for the entire operation so no
+    /// background migration races with the explicit compaction or checkpoint.
     pub fn compact_hot_with_checkpoint(
         &mut self,
         until: Address,
         threads: usize,
     ) -> Result<crate::core::CompactionResult, Status> {
-        let mut result = self.compact_hot(until, threads)?;
-        result.checkpoint = Some(self.checkpoint());
-        Ok(result)
+        let was_running = self.stop_background_compaction();
+        let result = (|| {
+            let mut result = self.compact_hot(until, threads)?;
+            result.checkpoint = Some(self.core_mut().checkpoint_inner());
+            Ok(result)
+        })();
+        if was_running {
+            self.start_background_compaction();
+        }
+        result
     }
 
     /// Compacts the cold prefix and reports the joint checkpoint separately.
+    /// Pauses store-owned background compaction for the entire operation so no
+    /// background compaction races with the explicit compaction or checkpoint.
     pub fn compact_cold_with_checkpoint(
         &mut self,
         until: Address,
         threads: usize,
     ) -> Result<crate::core::CompactionResult, Status> {
-        let mut result = self.compact_cold(until, threads)?;
-        result.checkpoint = Some(self.checkpoint());
-        Ok(result)
+        let was_running = self.stop_background_compaction();
+        let result = (|| {
+            let mut result = self.compact_cold(until, threads)?;
+            result.checkpoint = Some(self.core_mut().checkpoint_inner());
+            Ok(result)
+        })();
+        if was_running {
+            self.start_background_compaction();
+        }
+        result
     }
 
     /// Returns the currently published checkpoint token.

@@ -6,9 +6,10 @@ use raster::core::{
     ColdIndexOutcome, ColdIndexResult, ColdIndexSession, ColdIndexUpdate, ColdStore,
     ColdStoreSession, CompactionResult, ConfigError, DeleteContext, DeleteOptions, Device,
     DeviceOptions, F2CompactionOptions, F2Config, F2IndexDistribution, F2Kv, F2Session, FasterKv,
-    FileDevice, Guid, IndexStats, KeyContext, LogConfig, NullDevice, Phase, ReadCacheConfig,
-    ReadContext, ReadOptions, RecoveryInfo, RmwContext, RmwOptions, Session, Status, StoreConfig,
-    SystemState, UpsertContext, ValueSlot, faster_hash, faster_hash_u64,
+    FileDevice, GcCompleteCallback, GrowCallback, Guid, IndexCallback, IndexStats, KeyContext,
+    LogCallback, LogConfig, NullDevice, Phase, ReadCacheConfig, ReadContext, ReadOptions,
+    RecoveryInfo, RmwContext, RmwOptions, Session, Status, StoreConfig, SystemState,
+    TruncateCallback, UpsertContext, ValueSlot, faster_hash, faster_hash_u64,
 };
 use std::cell::Cell;
 use std::rc::Rc;
@@ -206,7 +207,11 @@ fn top_level_core_reexports_compile_and_work() {
     let _: Option<F2Kv<u64, u64>> = None;
     let _: Option<F2Session<'_, u64, u64>> = None;
     let _: Option<FileDevice> = None;
+    let _: Option<GcCompleteCallback> = None;
+    let _: Option<GrowCallback> = None;
+    let _: Option<IndexCallback> = None;
     let _: Option<IndexStats> = None;
+    let _: Option<LogCallback> = None;
     let _: Option<NullDevice> = None;
     let _: Option<ReadCacheConfig> = None;
     let _: Option<ReadOptions> = None;
@@ -214,6 +219,7 @@ fn top_level_core_reexports_compile_and_work() {
     let _: Option<RmwOptions> = None;
     let _: Option<RecoveryInfo> = None;
     let _: Option<SystemState> = None;
+    let _: Option<TruncateCallback> = None;
     let store = FasterKv::<u64, AtomicU64>::new(StoreConfig {
         index_buckets: 64,
         log: LogConfig {
@@ -340,6 +346,37 @@ fn cold_store_and_f2_custom_guid_sessions_and_recovery() {
     assert_eq!(read_f2(&mut resumed, 7, 12), (Status::Ok, 777));
 }
 
+/// Probes whether `dir` resides on a filesystem that accepts `O_DIRECT` opens.
+/// On non-Linux targets `FileDevice` accepts `direct: true` and degrades gracefully,
+/// so we return `true` to still exercise the `direct: true` config path.
+fn supports_o_direct(dir: &std::path::Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(target_arch = "aarch64")]
+        const O_DIRECT: i32 = 0o200000;
+        #[cfg(not(target_arch = "aarch64"))]
+        const O_DIRECT: i32 = 0o40000;
+
+        let probe = dir.join(".o_direct_probe");
+        let ok = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .custom_flags(O_DIRECT)
+            .open(&probe)
+            .is_ok();
+        let _ = std::fs::remove_file(&probe);
+        ok
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = dir;
+        true
+    }
+}
+
 #[test]
 fn store_config_and_f2_config_device_options_and_validation() {
     let log = LogConfig {
@@ -395,13 +432,14 @@ fn store_config_and_f2_config_device_options_and_validation() {
         );
     }
 
-    // FasterKv::open with direct=true, segment_bits=12 (4 KiB segments), io_threads=2.
+    // FasterKv::open with direct (when supported by filesystem), segment_bits=12 (4 KiB), io_threads=2.
     let dir = TestDirectory::new("api-direct-seg");
+    let use_direct = supports_o_direct(&dir.0);
     let cfg = StoreConfig {
         index_buckets: 256,
         filepath: Some(dir.0.join("log")),
         checkpoint_dir: Some(dir.0.join("checkpoints")),
-        direct: true,
+        direct: use_direct,
         segment_bits: 12,
         io_threads: 2,
         log,
@@ -430,15 +468,16 @@ fn store_config_and_f2_config_device_options_and_validation() {
     assert_eq!(read_faster(&mut session, 0, 1), (Status::Ok, 0));
     assert_eq!(read_faster(&mut session, 1023, 2), (Status::Ok, 3069));
 
-    // F2Kv::open propagates direct, segment_bits=12, io_threads=2 to hot, cold data & cold index.
+    // F2Kv::open propagates direct (when supported), segment_bits=12, io_threads=2 to hot, cold data & cold index.
     let f2_dir = TestDirectory::new("api-f2-direct-seg");
+    let f2_direct = supports_o_direct(&f2_dir.0);
     let f2_cfg = F2Config {
         hot_index_buckets: 128,
         cold_index_buckets: 128,
         hot_log: log,
         cold_log: log,
         cold_index_log: log,
-        direct: true,
+        direct: f2_direct,
         segment_bits: 12,
         io_threads: 2,
         ..F2Config::new(&f2_dir.0)
@@ -605,11 +644,17 @@ fn f2_auto_started_compaction_lifecycle_checkpoint_recover_and_drop_safety() {
     );
     store.complete_pending_compactions();
 
-    // Arc::get_mut succeeds on Arc<F2Kv> even while store-owned background compaction is active!
-    let token = Arc::get_mut(&mut store)
-        .expect("Weak-backed F2 background thread must not block Arc::get_mut")
-        .checkpoint()
-        .unwrap();
+    // Arc::get_mut succeeds on Arc<F2Kv> even while store-owned background compaction is active,
+    // and compact_hot_with_checkpoint / compact_cold_with_checkpoint pause the background worker
+    // cleanly without racing self.maintenance!
+    let store_mut = Arc::get_mut(&mut store)
+        .expect("Weak-backed F2 background thread must not block Arc::get_mut");
+    let hot_cut = store_mut.hot_compaction_limit();
+    let compact_hot_res = store_mut.compact_hot_with_checkpoint(hot_cut, 2).unwrap();
+    assert!(compact_hot_res.checkpoint.unwrap().is_ok());
+    let cold_cut = store_mut.cold_compaction_limit();
+    let compact_cold_res = store_mut.compact_cold_with_checkpoint(cold_cut, 2).unwrap();
+    let token = compact_cold_res.checkpoint.unwrap().unwrap();
     drop(store);
 
     // Reopen with a 30s check interval: unrecovered store stays idle until recover(),

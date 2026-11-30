@@ -231,12 +231,9 @@ impl<K: Key, V: Value> FasterKv<K, V> {
         read_cache: Option<super::read_cache::ReadCacheConfig>,
     ) -> Self {
         if let Some(policy) = config.auto_compaction {
-            assert!(
-                policy.log_size_budget > 0
-                    && !policy.check_interval.is_zero()
-                    && policy.threads >= 1,
-                "auto compaction requires a positive budget, non-zero check_interval, and at least 1 thread"
-            );
+            policy
+                .validate()
+                .expect("invalid auto compaction configuration");
         }
         let epoch = Arc::new(LightEpoch::new());
         let auto_compaction_config = config.auto_compaction;
