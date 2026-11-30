@@ -223,7 +223,7 @@ impl<K: Key, V: Value, C: ReadContext<K, V>, F: FnMut(&mut C, Status), const ABO
                         .as_mut()
                         .and_then(|disk| disk.record::<K, V>(store.hlog.page_size()).ok())
                 {
-                    let _ = store.insert_cached(self.observed, &record);
+                    let _ = store.insert_cached(self.observed, &record, false);
                 }
                 Status::Ok
             }

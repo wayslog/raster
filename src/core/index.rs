@@ -80,6 +80,14 @@ impl Slot<'_> {
             .compare_exchange(self.entry.0, desired.0, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
     }
+
+    /// Clears the slot to unused if it still holds the observed entry.
+    #[inline(always)]
+    pub fn try_clear(&self) -> bool {
+        self.atomic
+            .compare_exchange(self.entry.0, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
 }
 
 pub struct Table {
@@ -297,10 +305,16 @@ impl Table {
 pub type Resolve<'a> = &'a dyn Fn(Address) -> Address;
 
 /// `entry` with any read-cache address replaced by the log address behind it.
+/// A cold-only cached entry whose previous address is `Address::INVALID` resolves to unused.
 #[inline(always)]
 fn resolved(entry: Entry, resolve: Resolve<'_>) -> Entry {
     if entry.address().in_read_cache() {
-        Entry::new(resolve(entry.address()), entry.tag(), entry.tentative())
+        let address = resolve(entry.address());
+        if address == Address::INVALID {
+            Entry(0)
+        } else {
+            Entry::new(address, entry.tag(), entry.tentative())
+        }
     } else {
         entry
     }
@@ -363,7 +377,7 @@ impl Table {
         let push = |out: &mut Vec<u64>, bucket: &Bucket, has_next: bool, count: &mut u64| {
             let mut words = [0u64; ENTRIES + 1];
             for (word, atomic) in words.iter_mut().zip(&bucket.entries) {
-                *word = resolved(Entry(atomic.load(Ordering::Relaxed)), resolve).0;
+                *word = resolved(Entry(atomic.load(Ordering::Acquire)), resolve).0;
             }
             if has_next {
                 *count += 1;
@@ -517,7 +531,7 @@ impl Table {
                         continue;
                     }
                     let entry = resolved(entry, resolve);
-                    if entry.address() == Address::INVALID {
+                    if entry.unused() || entry.address() == Address::INVALID {
                         continue;
                     }
                     match route(entry.address()) {
@@ -740,6 +754,70 @@ mod tests {
         }
         assert_eq!(seen.len(), 64);
         assert!(seen.values().all(|&n| n == 1));
+    }
+
+    #[test]
+    fn try_clear_removes_slot_and_rejects_stale_snapshot() {
+        let index = HashIndex::new(4);
+        let hash = 7u64 << TAG_SHIFT | 1;
+        let slot = index.find_or_create(hash);
+        let rc = Address::new(1, 64).to_read_cache();
+        assert!(slot.try_update(rc));
+        let stale = slot;
+        let current = index.find(hash).unwrap();
+        assert_eq!(current.entry.address(), rc);
+        assert!(!stale.try_clear());
+        assert!(current.try_clear());
+        assert!(index.find(hash).is_none());
+        let recreated = index.find_or_create(hash);
+        assert_eq!(recreated.entry.address(), Address::INVALID);
+    }
+
+    #[test]
+    fn checkpoint_and_split_drop_cold_only_read_cache_entries() {
+        let dir = std::env::temp_dir().join(format!(
+            "raster-index-cold-rc-{}",
+            super::super::guid::Guid::new()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let index = HashIndex::new(2);
+        let live_hash = 3u64 << TAG_SHIFT;
+        let cold_hash = 5u64 << TAG_SHIFT;
+        let live_addr = Address::new(2, 64);
+        let cold_rc = Address::new(1, 64).to_read_cache();
+        assert!(index.find_or_create(live_hash).try_update(live_addr));
+        assert!(index.find_or_create(cold_hash).try_update(cold_rc));
+
+        let resolve = |address: Address| {
+            if address == cold_rc {
+                Address::INVALID
+            } else {
+                address
+            }
+        };
+        let (ht, ofb) = (dir.join("ht.dat"), dir.join("ofb.dat"));
+        index.write_checkpoint(&ht, &ofb, &resolve).unwrap();
+        let restored = HashIndex::new(2);
+        restored.read_checkpoint(&ht, &ofb).unwrap();
+        assert_eq!(restored.find(live_hash).unwrap().entry.address(), live_addr);
+        assert!(restored.find(cold_hash).is_none());
+
+        let grown = Table::new(4);
+        index.table().split_chunk(
+            &grown,
+            0,
+            &|address| {
+                assert_eq!(address, live_addr);
+                Route::Side {
+                    upper: false,
+                    other: None,
+                }
+            },
+            &resolve,
+        );
+        assert_eq!(grown.find(live_hash).unwrap().entry.address(), live_addr);
+        assert!(grown.find(cold_hash).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
 

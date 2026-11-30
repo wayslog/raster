@@ -15,6 +15,8 @@ impl RecordInfo {
     const INVALID: u64 = 1 << 61;
     const TOMBSTONE: u64 = 1 << 62;
     const FINAL: u64 = 1 << 63;
+    /// Reuses bit 63 on read-cache records (FASTER `ReadCacheRecordInfo::in_cold_hlog`).
+    const IN_COLD_HLOG: u64 = Self::FINAL;
 
     #[inline(always)]
     pub fn new(previous: Address, version: u32, tombstone: bool) -> Self {
@@ -22,6 +24,16 @@ impl RecordInfo {
             previous.control() | ((version as u64 & Self::VERSION_MASK) << Self::VERSION_SHIFT);
         if tombstone {
             word |= Self::TOMBSTONE;
+        }
+        Self(word)
+    }
+    /// Header for a read-cache record; bit 63 marks records loaded from the F2 cold log.
+    #[inline(always)]
+    pub fn new_cached(previous: Address, in_cold_hlog: bool) -> Self {
+        debug_assert!(!previous.in_read_cache());
+        let mut word = previous.control();
+        if in_cold_hlog {
+            word |= Self::IN_COLD_HLOG;
         }
         Self(word)
     }
@@ -49,6 +61,11 @@ impl RecordInfo {
     #[inline(always)]
     pub fn is_final(self) -> bool {
         self.0 & Self::FINAL != 0
+    }
+    /// Whether this read-cache record originated from the F2 cold store.
+    #[inline(always)]
+    pub fn in_cold_hlog(self) -> bool {
+        self.0 & Self::IN_COLD_HLOG != 0
     }
     /// An all-zero header marks unused space at the end of a page.
     #[inline(always)]
@@ -320,7 +337,19 @@ mod tests {
         let info = RecordInfo::new(Address::new(3, 64), 5, true);
         assert_eq!(info.previous(), Address::new(3, 64));
         assert_eq!(info.version(), 5);
-        assert!(info.tombstone() && !info.invalid() && !info.is_final());
+        assert!(info.tombstone() && !info.invalid() && !info.is_final() && !info.in_cold_hlog());
+    }
+
+    #[test]
+    fn cached_header_in_cold_hlog_round_trip() {
+        let cold = RecordInfo::new_cached(Address::INVALID, true);
+        assert_eq!(cold.previous(), Address::INVALID);
+        assert_eq!(cold.version(), 0);
+        assert!(cold.in_cold_hlog() && !cold.invalid() && !cold.tombstone());
+
+        let hot = RecordInfo::new_cached(Address::new(2, 128), false);
+        assert_eq!(hot.previous(), Address::new(2, 128));
+        assert!(!hot.in_cold_hlog() && !hot.invalid() && !hot.tombstone());
     }
 
     #[test]
