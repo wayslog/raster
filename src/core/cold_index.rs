@@ -2,6 +2,7 @@
 
 use super::address::Address;
 use super::cpr::{IndexCallback, LogCallback};
+use super::f2::DiskPin;
 use super::guid::Guid;
 use super::hlog::{FIRST_VALID_OFFSET, LogConfig};
 use super::recovery::RecoveryInfo;
@@ -98,6 +99,34 @@ impl ColdIndex {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn open_with_segment_bits(
+        root: &Path,
+        buckets: u64,
+        log: LogConfig,
+        segment_bits: u32,
+    ) -> io::Result<Self> {
+        if !buckets.is_power_of_two() || buckets > i32::MAX as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cold index bucket count must be a power of two below 2^31",
+            ));
+        }
+        let device =
+            super::device::FileDevice::open_with(root.join("log"), segment_bits, 2, false)?;
+        Ok(Self {
+            store: FasterKv::with_device(
+                StoreConfig {
+                    index_buckets: buckets,
+                    checkpoint_dir: Some(root.join("checkpoints")),
+                    log,
+                    ..StoreConfig::default()
+                },
+                std::sync::Arc::new(device),
+            ),
+        })
+    }
+
     pub(crate) fn checkpoint_dirs(&self) -> &super::checkpoint::CheckpointDirs {
         self.store
             .dirs
@@ -110,7 +139,7 @@ impl ColdIndex {
     }
 
     /// Advances only past blocks no longer referenced by the in-memory index.
-    /// F2 serializes all cold writes with this pass.
+    #[cfg(test)]
     pub(crate) fn reclaim_prefix(&self) {
         let head = self.store.hlog.safe_head.load();
         let begin = self.store.index.table().oldest_entry(head);
@@ -174,6 +203,41 @@ impl<'a> ColdIndexSession<'a> {
         self.session.pending_count()
     }
 
+    pub(crate) fn set_disk_pin(&mut self, pin: DiskPin<'a>) {
+        self.session.set_disk_pin(pin);
+    }
+
+    /// Compacts `[begin, safe_head)` of the cold index log, advances `begin`,
+    /// and reclaims inner hash table entries below the new boundary.
+    ///
+    /// Callers must hold an active (unparked) epoch scope on this session.
+    pub(crate) fn compact_prefix(&mut self, threads: usize) -> Result<Address, Status> {
+        debug_assert!(
+            self.session.is_epoch_protected(),
+            "ColdIndexSession::compact_prefix requires an active epoch scope"
+        );
+        let store = self.session.store();
+        let begin = store.hlog.begin.load();
+        let until = store.hlog.safe_head.load().max(begin);
+        if until == begin {
+            return Ok(begin);
+        }
+        let result = self.session.compact(until, false, threads, false)?;
+        // Bump truncations strictly before advancing `begin` so concurrent
+        // lookups that read an old entry retry instead of returning NotFound.
+        store.truncations.fetch_add(1, Ordering::AcqRel);
+        if store.hlog.begin.monotonic_update(result.until) {
+            for chunk in 0..store.index.chunks() {
+                store
+                    .index
+                    .garbage_collect_chunk(chunk, result.until, &|entry| {
+                        store.skip_read_cache(entry)
+                    });
+            }
+        }
+        Ok(store.hlog.begin.load())
+    }
+
     pub fn complete_pending(&mut self, wait: bool) -> bool {
         self.session.complete_pending(wait)
     }
@@ -184,7 +248,11 @@ impl<'a> ColdIndexSession<'a> {
         F: FnOnce(ColdIndexResult) + Clone + 'static,
     {
         let mut request = Request::new(hash, self.mask, Change::Read, complete);
-        let status = self.session.read(&mut request, serial);
+        let status = self.session.read_configured::<false, true, _, _>(
+            &mut request,
+            serial,
+            ReadContext::on_complete,
+        );
         request.result(status)
     }
 

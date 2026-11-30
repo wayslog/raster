@@ -142,26 +142,32 @@ impl<K: Key, V: Value> F2Kv<K, V> {
             return Err(status);
         }
 
-        // Files stay available for pending reads and previously published
-        // checkpoints. Only the logical source boundary changes here.
+        // Compact the cold index prefix before shifting the source boundary so
+        // an index compaction failure leaves the source boundary intact.
+        session.cold.compact_index_prefix(threads)?;
+
         if hot_source {
             let _cut = self.hot_cut.write().unwrap();
-            if source.hlog.begin.monotonic_update(until) {
+            if until > source.hlog.begin.load() {
+                // Bump truncations strictly before advancing `begin` so concurrent
+                // lookups that observed an old entry retry instead of returning NotFound.
                 source
                     .truncations
                     .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                session.with_hot(|_| {
-                    for chunk in 0..source.index.chunks() {
-                        source.index.garbage_collect_chunk(chunk, until, &|entry| {
-                            source.skip_read_cache(entry)
-                        });
-                    }
-                });
+                if source.hlog.begin.monotonic_update(until) {
+                    session.with_hot(|_| {
+                        for chunk in 0..source.index.chunks() {
+                            source.index.garbage_collect_chunk(chunk, until, &|entry| {
+                                source.skip_read_cache(entry)
+                            });
+                        }
+                    });
+                }
             }
         } else {
             source.hlog.begin.monotonic_update(until);
-            self.cold.reclaim_index_prefix();
         }
+        self.try_truncate_logs();
         Ok(CompactionResult {
             until,
             begin_address: source.hlog.begin.load(),

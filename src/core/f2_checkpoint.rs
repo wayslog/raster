@@ -8,14 +8,16 @@ use crate::core::checkpoint::{
 use crate::core::cold_store::ColdStore;
 use crate::core::hlog::{HybridLog, LogConfig};
 use crate::core::{FasterKv, ReadCacheConfig, StoreConfig};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 const MAGIC: u64 = 0x5241_5354_4552_4632; // "RASTERF2"
 const FORMAT: u64 = 1;
+/// Maximum number of completed sessions retained per checkpoint epoch.
+pub(crate) const MAX_COMPLETED_SESSIONS: usize = 1024;
 
 /// Buffered persistent F2 layout. The cold index stores 32 slots per block.
 #[derive(Clone, Debug)]
@@ -54,15 +56,93 @@ impl F2Config {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Debug)]
+struct RetainedFloor {
+    hot: Address,
+    cold: Address,
+    index: Address,
+}
+
+impl RetainedFloor {
+    fn from_catalog(catalog: &Catalog) -> Self {
+        let current = &catalog.current;
+        let previous = catalog.previous.as_ref().unwrap_or(current);
+        Self {
+            hot: current.hot.begin.min(previous.hot.begin),
+            cold: current.cold.begin.min(previous.cold.begin),
+            index: current.index.begin.min(previous.index.begin),
+        }
+    }
+
+    fn as_array(self) -> [Address; 3] {
+        [self.hot, self.cold, self.index]
+    }
+}
+
 pub(super) struct SessionHistory {
-    pub(super) completed: BTreeMap<Guid, u64>,
+    completed: BTreeMap<Guid, (u64, u64)>,
+    order: VecDeque<(u64, Guid)>,
+    next_seq: u64,
+    max_completed: usize,
     pub(super) resumable: BTreeMap<Guid, u64>,
+}
+
+impl Default for SessionHistory {
+    fn default() -> Self {
+        Self {
+            completed: BTreeMap::new(),
+            order: VecDeque::new(),
+            next_seq: 0,
+            max_completed: MAX_COMPLETED_SESSIONS,
+            resumable: BTreeMap::new(),
+        }
+    }
+}
+
+impl SessionHistory {
+    pub(super) fn record(&mut self, guid: Guid, serial: u64) {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.completed.insert(guid, (serial, seq));
+        self.order.push_back((seq, guid));
+        while self.completed.len() > self.max_completed {
+            let Some((old_seq, old_guid)) = self.order.pop_front() else {
+                break;
+            };
+            if self
+                .completed
+                .get(&old_guid)
+                .is_some_and(|&(_, current_seq)| current_seq == old_seq)
+            {
+                self.completed.remove(&old_guid);
+            }
+        }
+        if self.order.len() > self.max_completed.saturating_mul(2) {
+            self.order.retain(|&(seq, guid)| {
+                self.completed
+                    .get(&guid)
+                    .is_some_and(|&(_, current_seq)| current_seq == seq)
+            });
+        }
+    }
+
+    fn snapshot_completed(&self) -> BTreeMap<Guid, u64> {
+        self.completed
+            .iter()
+            .map(|(&guid, &(serial, _))| (guid, serial))
+            .collect()
+    }
+
+    fn clear_completed(&mut self) {
+        self.completed.clear();
+        self.order.clear();
+    }
 }
 
 pub(super) struct Persistence {
     root: PathBuf,
     pub(super) sessions: Mutex<SessionHistory>,
+    retained_floor: RwLock<Option<RetainedFloor>>,
     recovering: bool,
     hot_compaction: Option<AutoCompactionConfig>,
     cold_compaction: Option<AutoCompactionConfig>,
@@ -89,6 +169,7 @@ impl<K: Key, V: Value> F2Kv<K, V> {
         let persistence = Persistence {
             root,
             sessions: Mutex::default(),
+            retained_floor: RwLock::new(None),
             recovering: false,
             hot_compaction: config.hot_compaction,
             cold_compaction: config.cold_compaction,
@@ -170,12 +251,15 @@ impl<K: Key, V: Value> F2Kv<K, V> {
                 hot,
                 cold,
                 index,
-                sessions: p.sessions.get_mut().unwrap().completed.clone(),
+                sessions: p.sessions.get_mut().unwrap().snapshot_completed(),
             },
             previous: old.map(|catalog| catalog.current),
         };
         catalog.write(&path)?;
-        self.reclaim_checkpoint_prefix(&catalog);
+        p.sessions.get_mut().unwrap().clear_completed();
+        *p.retained_floor.get_mut().unwrap() = Some(RetainedFloor::from_catalog(&catalog));
+        self.reclaim_retired_checkpoints(&catalog);
+        self.try_truncate_logs();
         Ok(token)
     }
 
@@ -222,10 +306,11 @@ impl<K: Key, V: Value> F2Kv<K, V> {
         let generation = if older {
             catalog
                 .previous
+                .clone()
                 .filter(|previous| previous.token == token)
                 .ok_or(Status::NotFound)?
         } else {
-            catalog.current
+            catalog.current.clone()
         };
 
         let hot_dirs = self.hot.dirs.as_ref().expect("persistent hot directories");
@@ -251,34 +336,85 @@ impl<K: Key, V: Value> F2Kv<K, V> {
         self.hot
             .recover(generation.hot.token, generation.hot.token)?;
         self.cold.recover(generation.cold.token)?;
-        if older {
-            Catalog {
+        let active_catalog = if older {
+            let updated = Catalog {
                 current: generation.clone(),
                 previous: None,
-            }
-            .write(&path)?;
-        }
+            };
+            updated.write(&path)?;
+            updated
+        } else {
+            catalog
+        };
+        *p.retained_floor.get_mut().unwrap() = Some(RetainedFloor::from_catalog(&active_catalog));
         let sessions = generation.sessions.keys().copied().collect();
         let history = p.sessions.get_mut().unwrap();
-        history.resumable = generation.sessions.clone();
-        history.completed = generation.sessions;
+        history.resumable = generation.sessions;
+        history.clear_completed();
         self.ready = true;
+        self.reclaim_retired_checkpoints(&active_catalog);
+        self.try_truncate_logs();
         Ok(sessions)
     }
 
-    fn reclaim_checkpoint_prefix(&self, catalog: &Catalog) {
+    pub(super) fn checkpoint_floor(&self) -> [Address; 3] {
+        self.persistent
+            .as_ref()
+            .and_then(|p| *p.retained_floor.read().unwrap())
+            .map_or([Address::MAX; 3], RetainedFloor::as_array)
+    }
+
+    fn reclaim_retired_checkpoints(&self, catalog: &Catalog) {
+        let hot_dirs = self.hot.dirs.as_ref().expect("persistent hot directories");
+        let cold_dirs = self
+            .cold
+            .data_store()
+            .dirs
+            .as_ref()
+            .expect("persistent cold directories");
+        let index_dirs = self.cold.cold_index().checkpoint_dirs();
         let current = &catalog.current;
-        let previous = catalog.previous.as_ref().unwrap_or(current);
-        let index = self.cold.cold_index();
-        for (log, begin) in [
-            (&self.hot.hlog, current.hot.begin.min(previous.hot.begin)),
+        let previous = catalog.previous.as_ref();
+        for (dirs, kept_current, kept_previous) in [
+            (hot_dirs, current.hot.token, previous.map(|g| g.hot.token)),
             (
-                &self.cold.data_store().hlog,
-                current.cold.begin.min(previous.cold.begin),
+                cold_dirs,
+                current.cold.token,
+                previous.map(|g| g.cold.token),
             ),
-            (index.log(), current.index.begin.min(previous.index.begin)),
+            (
+                index_dirs,
+                current.index.token,
+                previous.map(|g| g.index.token),
+            ),
         ] {
-            log.truncate(begin, Box::new(|_| {}));
+            prune_checkpoint_dirs(dirs, kept_current, kept_previous);
+        }
+    }
+}
+
+fn prune_checkpoint_dirs(dirs: &CheckpointDirs, current: Guid, previous: Option<Guid>) {
+    for child in ["index-checkpoints", "cpr-checkpoints"] {
+        let Ok(entries) = fs::read_dir(dirs.root.join(child)) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                continue;
+            }
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            let Some(token) = Guid::parse(name) else {
+                continue;
+            };
+            if name != token.to_string() {
+                continue;
+            }
+            if token != current && previous != Some(token) {
+                let _ = fs::remove_dir_all(entry.path());
+            }
         }
     }
 }
@@ -536,7 +672,9 @@ fn read_error(error: io::Error) -> Status {
 mod tests {
     use super::*;
     use crate::core::device::FileDevice;
-    use crate::core::{KeyContext, UpsertContext, ValueSlot};
+    use crate::core::{KeyContext, ReadContext, RmwContext, UpsertContext, ValueSlot};
+    use std::cell::Cell;
+    use std::rc::Rc;
 
     type Store = F2Kv<u64, u64>;
 
@@ -580,6 +718,20 @@ mod tests {
                 },
                 Arc::new(device),
             );
+            store
+        }
+
+        fn open_with_short_segments(&self) -> Store {
+            let mut store = self.open_with_short_hot_segments();
+            let cold = self.config.root.join("cold");
+            store.cold = ColdStore::open_with_segment_bits(
+                &cold,
+                self.config.cold_index_buckets,
+                self.config.cold_index_log,
+                self.config.cold_log,
+                12,
+            )
+            .unwrap();
             store
         }
     }
@@ -735,5 +887,499 @@ mod tests {
         let mut reopened = Store::open(config).unwrap();
         assert_eq!(reopened.recover(latest), Err(Status::Corruption));
         assert!(reopened.try_start_session().is_none());
+    }
+
+    #[derive(Clone)]
+    struct Get {
+        key: u64,
+        value: u64,
+        done: Rc<Cell<Option<(Status, u64)>>>,
+    }
+
+    impl Get {
+        fn new(key: u64) -> Self {
+            Self {
+                key,
+                value: 0,
+                done: Rc::new(Cell::new(None)),
+            }
+        }
+    }
+
+    // SAFETY: The context owns a complete fixed-size key.
+    unsafe impl KeyContext<u64> for Get {
+        fn key(&self) -> &u64 {
+            &self.key
+        }
+    }
+
+    impl ReadContext<u64, u64> for Get {
+        fn get(&mut self, value: &u64) {
+            self.value = *value;
+        }
+
+        fn on_complete(&mut self, status: Status) {
+            self.done.set(Some((status, self.value)));
+        }
+    }
+
+    fn read_key(session: &mut super::super::F2Session<'_, u64, u64>, key: u64, serial: u64) -> u64 {
+        let mut req = Get::new(key);
+        let status = session.read(&mut req, serial);
+        if status == Status::Pending {
+            assert!(session.complete_pending(true));
+            let (done_status, value) = req.done.take().expect("completed read");
+            assert_eq!(done_status, Status::Ok);
+            value
+        } else {
+            assert_eq!(status, Status::Ok);
+            req.value
+        }
+    }
+
+    #[test]
+    fn uncheckpointed_compaction_deletes_hot_cold_data_and_cold_index_segments() {
+        let fixture = Fixture::new();
+        let store = fixture.open_with_short_segments();
+        {
+            let mut session = store.try_start_session().unwrap();
+            for key in 0..2048u64 {
+                assert_eq!(session.upsert(&mut Put(key), key + 1), Status::Ok);
+            }
+        }
+        let hot_seg0 = fixture.config.root.join("hot/log/log.0");
+        assert!(hot_seg0.is_file());
+        let hot_cut = store.hot_compaction_limit();
+        assert!(hot_cut.page() > 0);
+        assert_eq!(
+            store.compact_hot(hot_cut, 2).unwrap().begin_address,
+            hot_cut
+        );
+        assert!(
+            !hot_seg0.exists(),
+            "uncheckpointed hot log.0 must be deleted"
+        );
+
+        // Push more keys into cold to spill both cold/data and cold/index past segment 0.
+        for round in 1..=3u64 {
+            let base = round * 2048;
+            {
+                let mut session = store.try_start_session().unwrap();
+                for key in base..base + 2048 {
+                    assert_eq!(session.upsert(&mut Put(key), key + 1), Status::Ok);
+                }
+            }
+            let cut = store.hot_compaction_limit();
+            if cut > store.hot.hlog.begin.load() {
+                let _ = store.compact_hot(cut, 2).unwrap();
+            }
+        }
+        let cold_cut = store.cold_compaction_limit();
+        assert!(cold_cut.page() > 0);
+        assert_eq!(
+            store.compact_cold(cold_cut, 2).unwrap().begin_address,
+            cold_cut
+        );
+        assert!(
+            !fixture.config.root.join("cold/data/log/log.0").exists(),
+            "uncheckpointed cold/data log.0 must be deleted"
+        );
+        assert!(
+            !fixture.config.root.join("cold/index/log/log.0").exists(),
+            "uncheckpointed cold/index log.0 must be deleted"
+        );
+
+        let mut session = store.try_start_session().unwrap();
+        for key in [0u64, 1, 500, 2048, 4096, 6143] {
+            assert_eq!(read_key(&mut session, key, key + 1), key);
+        }
+    }
+
+    #[test]
+    fn deferred_truncation_preserves_segments_for_pending_reads_and_reclaims_on_drain_and_drop() {
+        let fixture = Fixture::new();
+        let store = fixture.open_with_short_segments();
+        {
+            let mut session = store.try_start_session().unwrap();
+            for key in 0..2048u64 {
+                assert_eq!(session.upsert(&mut Put(key), key + 1), Status::Ok);
+            }
+        }
+        let hot_seg0 = fixture.config.root.join("hot/log/log.0");
+        assert!(hot_seg0.is_file());
+
+        // Part A: Pending read on hot/log/log.0 defers truncation until complete_pending drains.
+        let mut reader = store.try_start_session().unwrap();
+        let mut pending1 = Get::new(0);
+        assert_eq!(reader.read(&mut pending1, 1), Status::Pending);
+        let hot_cut = store.hot_compaction_limit();
+        assert!(hot_cut.page() > 0);
+        assert_eq!(
+            store.compact_hot(hot_cut, 2).unwrap().begin_address,
+            hot_cut
+        );
+        assert!(
+            hot_seg0.is_file(),
+            "hot log.0 must stay alive while pending read holds pin"
+        );
+
+        // Part B: Pipelined second read on the same session while still pinned.
+        let mut pending2 = Get::new(1);
+        let status2 = reader.read(&mut pending2, 2);
+        assert!(reader.complete_pending(true));
+        assert_eq!(pending1.done.take(), Some((Status::Ok, 0)));
+        if status2 == Status::Pending {
+            assert_eq!(pending2.done.take(), Some((Status::Ok, 1)));
+        } else {
+            assert_eq!(status2, Status::Ok);
+            assert_eq!(pending2.value, 1);
+        }
+        assert!(
+            !hot_seg0.exists(),
+            "hot log.0 must be deleted immediately after pinning session drains"
+        );
+        drop(reader);
+
+        // Part C: Drop-triggered deferred truncation on cold/data/log/log.0.
+        for round in 1..=2u64 {
+            let base = round * 2048;
+            {
+                let mut session = store.try_start_session().unwrap();
+                for key in base..base + 2048 {
+                    assert_eq!(session.upsert(&mut Put(key), key + 1), Status::Ok);
+                }
+            }
+            let cut = store.hot_compaction_limit();
+            if cut > store.hot.hlog.begin.load() {
+                let _ = store.compact_hot(cut, 2).unwrap();
+            }
+        }
+        let cold_seg0 = fixture.config.root.join("cold/data/log/log.0");
+        assert!(cold_seg0.is_file());
+        {
+            let mut drop_reader = store.try_start_session().unwrap();
+            let mut pending = Get::new(0);
+            assert_eq!(drop_reader.read(&mut pending, 1), Status::Pending);
+            let cold_cut = store.cold_compaction_limit();
+            assert!(cold_cut.page() > 0);
+            assert_eq!(
+                store.compact_cold(cold_cut, 2).unwrap().begin_address,
+                cold_cut
+            );
+            assert!(
+                cold_seg0.is_file(),
+                "cold/data log.0 must stay alive until pinning session drops"
+            );
+        }
+        assert!(
+            !cold_seg0.exists(),
+            "cold/data log.0 must be deleted when pinning session drops"
+        );
+    }
+
+    #[test]
+    fn retired_and_abandoned_checkpoint_directories_are_removed() {
+        let fixture = Fixture::new();
+        let mut store = fixture.open();
+
+        let first = store.checkpoint().unwrap();
+        let cat1 = Catalog::read(&store.persistent.as_ref().unwrap().catalog())
+            .unwrap()
+            .unwrap();
+        let g1 = cat1.current;
+
+        let second = store.checkpoint().unwrap();
+        let cat2 = Catalog::read(&store.persistent.as_ref().unwrap().catalog())
+            .unwrap()
+            .unwrap();
+        let g2 = cat2.current;
+
+        // Plant orphan directories simulating a prior crashed checkpoint.
+        let orphan = Guid::new();
+        let component_dirs = [
+            fixture.config.root.join("hot/checkpoints"),
+            fixture.config.root.join("cold/data/checkpoints"),
+            fixture.config.root.join("cold/index/checkpoints"),
+        ];
+        for root in &component_dirs {
+            for kind in ["index-checkpoints", "cpr-checkpoints"] {
+                fs::create_dir_all(root.join(kind).join(orphan.to_string())).unwrap();
+            }
+        }
+
+        // G1 and G2 must both exist after G2.
+        for (root, token) in
+            component_dirs
+                .iter()
+                .zip([g1.hot.token, g1.cold.token, g1.index.token])
+        {
+            for kind in ["index-checkpoints", "cpr-checkpoints"] {
+                assert!(root.join(kind).join(token.to_string()).is_dir());
+            }
+        }
+
+        let third = store.checkpoint().unwrap();
+        let cat3 = Catalog::read(&store.persistent.as_ref().unwrap().catalog())
+            .unwrap()
+            .unwrap();
+        let g3 = cat3.current;
+
+        // After G3, G1 and orphan dirs must be removed; G2 and G3 must remain.
+        for (root, (t1, t2, t3)) in component_dirs.iter().zip([
+            (g1.hot.token, g2.hot.token, g3.hot.token),
+            (g1.cold.token, g2.cold.token, g3.cold.token),
+            (g1.index.token, g2.index.token, g3.index.token),
+        ]) {
+            for kind in ["index-checkpoints", "cpr-checkpoints"] {
+                assert!(!root.join(kind).join(t1.to_string()).exists());
+                assert!(!root.join(kind).join(orphan.to_string()).exists());
+                assert!(root.join(kind).join(t2.to_string()).is_dir());
+                assert!(root.join(kind).join(t3.to_string()).is_dir());
+            }
+        }
+        drop(store);
+
+        // Recovering current generation G3 (older == false) must preserve both G2
+        // and G3 while cleaning any newly planted orphan directories.
+        let orphan_after_g3 = Guid::new();
+        for root in &component_dirs {
+            for kind in ["index-checkpoints", "cpr-checkpoints"] {
+                fs::create_dir_all(root.join(kind).join(orphan_after_g3.to_string())).unwrap();
+            }
+        }
+        {
+            let mut reopened_current = fixture.open();
+            reopened_current.recover(third).unwrap();
+            for (root, (t2, t3)) in component_dirs.iter().zip([
+                (g2.hot.token, g3.hot.token),
+                (g2.cold.token, g3.cold.token),
+                (g2.index.token, g3.index.token),
+            ]) {
+                for kind in ["index-checkpoints", "cpr-checkpoints"] {
+                    assert!(
+                        !root.join(kind).join(orphan_after_g3.to_string()).exists(),
+                        "orphan dir must be removed on recover(current)"
+                    );
+                    assert!(root.join(kind).join(t2.to_string()).is_dir());
+                    assert!(root.join(kind).join(t3.to_string()).is_dir());
+                }
+            }
+        }
+
+        // Recovering older generation G2 must remove abandoned G3 directories.
+        let mut reopened = fixture.open();
+        assert_eq!(reopened.recover(first), Err(Status::NotFound));
+        reopened.recover(second).unwrap();
+        for (root, (t2, t3)) in component_dirs.iter().zip([
+            (g2.hot.token, g3.hot.token),
+            (g2.cold.token, g3.cold.token),
+            (g2.index.token, g3.index.token),
+        ]) {
+            for kind in ["index-checkpoints", "cpr-checkpoints"] {
+                assert!(root.join(kind).join(t2.to_string()).is_dir());
+                assert!(
+                    !root.join(kind).join(t3.to_string()).exists(),
+                    "abandoned current checkpoint dir must be removed on recover(older)"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pin_slot_exhaustion_returns_none_and_recovers_after_drop() {
+        let fixture = Fixture::new();
+        let store = fixture.open();
+        let mut sessions = Vec::with_capacity(crate::core::epoch::MAX_SLOTS);
+        for _ in 0..crate::core::epoch::MAX_SLOTS {
+            sessions.push(
+                store
+                    .try_start_session()
+                    .expect("session within MAX_SLOTS capacity"),
+            );
+        }
+        assert!(
+            store.try_start_session().is_none(),
+            "129th session must return None without panicking"
+        );
+        sessions.pop();
+        assert!(
+            store.try_start_session().is_some(),
+            "releasing one session must free a PinSlot"
+        );
+    }
+
+    #[test]
+    fn session_history_bounds_intra_epoch_completed_sessions_by_recency() {
+        let mut history = SessionHistory::default();
+        let total = MAX_COMPLETED_SESSIONS + 50;
+        let guids: Vec<Guid> = (0..total).map(|_| Guid::new()).collect();
+        for (i, &guid) in guids.iter().enumerate() {
+            history.record(guid, i as u64 + 1);
+        }
+        let snapshot = history.snapshot_completed();
+        assert_eq!(snapshot.len(), MAX_COMPLETED_SESSIONS);
+        for &evicted in &guids[..50] {
+            assert!(!snapshot.contains_key(&evicted));
+        }
+        for (offset, &kept) in guids[50..].iter().enumerate() {
+            assert_eq!(snapshot.get(&kept), Some(&((50 + offset) as u64 + 1)));
+        }
+
+        let seq_before_clear = history.next_seq;
+        history.clear_completed();
+        assert!(history.completed.is_empty());
+        assert!(history.order.is_empty());
+        assert_eq!(history.next_seq, seq_before_clear);
+    }
+
+    #[derive(Clone)]
+    struct AddRmw {
+        key: u64,
+        delta: u64,
+        done: Rc<Cell<Option<Status>>>,
+    }
+
+    impl AddRmw {
+        fn new(key: u64, delta: u64) -> Self {
+            Self {
+                key,
+                delta,
+                done: Rc::new(Cell::new(None)),
+            }
+        }
+    }
+
+    // SAFETY: The context owns a complete fixed-size key.
+    unsafe impl KeyContext<u64> for AddRmw {
+        fn key(&self) -> &u64 {
+            &self.key
+        }
+    }
+
+    // SAFETY: Both initialization paths write the complete fixed-size value;
+    // in-place updates are declined so disk reads follow the copy path.
+    unsafe impl RmwContext<u64, u64> for AddRmw {
+        fn rmw_initial(&mut self, slot: ValueSlot<'_, u64>) {
+            slot.write(self.delta);
+        }
+
+        fn rmw_copy(&mut self, old: &u64, slot: ValueSlot<'_, u64>) {
+            slot.write(old + self.delta);
+        }
+
+        fn rmw_atomic(&mut self, _: &u64) -> bool {
+            false
+        }
+
+        fn on_complete(&mut self, status: Status) {
+            self.done.set(Some(status));
+        }
+    }
+
+    #[test]
+    fn deferred_truncation_under_pending_rmw_and_read_cache() {
+        // Part A: Deferred truncation under PendingRmw on evicted hot/log/log.0.
+        let fixture = Fixture::new();
+        let store = fixture.open_with_short_segments();
+        {
+            let mut session = store.try_start_session().unwrap();
+            for key in 0..2048u64 {
+                assert_eq!(session.upsert(&mut Put(key), key + 1), Status::Ok);
+            }
+        }
+        let hot_seg0 = fixture.config.root.join("hot/log/log.0");
+        assert!(hot_seg0.is_file());
+        {
+            let mut session = store.try_start_session().unwrap();
+            let mut rmw = AddRmw::new(0, 100);
+            assert_eq!(session.rmw(&mut rmw, 1), Status::Pending);
+            let hot_cut = store.hot_compaction_limit();
+            assert!(hot_cut.page() > 0);
+            assert_eq!(
+                store.compact_hot(hot_cut, 2).unwrap().begin_address,
+                hot_cut
+            );
+            assert!(
+                hot_seg0.is_file(),
+                "hot log.0 must stay alive while PendingRmw holds pin"
+            );
+            assert!(session.complete_pending(true));
+            assert_eq!(rmw.done.take(), Some(Status::Ok));
+            assert!(
+                !hot_seg0.exists(),
+                "hot log.0 must be deleted once PendingRmw drains"
+            );
+            assert_eq!(read_key(&mut session, 0, 2), 100);
+        }
+        drop(store);
+
+        // Part B: Short-segment #8 + #9 interaction (hot_read_cache + pending cold read + compact_cold).
+        let mut rc_fixture = Fixture::new();
+        rc_fixture.config.hot_read_cache = Some(ReadCacheConfig {
+            pre_allocate: false,
+            log: rc_fixture.config.hot_log,
+        });
+        let mut rc_store = rc_fixture.open();
+        let hot_dir = rc_fixture.config.root.join("hot");
+        let hot_dev = FileDevice::open_with(hot_dir.join("log"), 12, 2, false).unwrap();
+        rc_store.hot = FasterKv::with_device(
+            StoreConfig {
+                checkpoint_dir: Some(hot_dir.join("checkpoints")),
+                index_buckets: rc_fixture.config.hot_index_buckets,
+                log: rc_fixture.config.hot_log,
+                read_cache: rc_fixture.config.hot_read_cache,
+                ..StoreConfig::default()
+            },
+            Arc::new(hot_dev),
+        );
+        rc_store.cold = ColdStore::open_with_segment_bits(
+            &rc_fixture.config.root.join("cold"),
+            rc_fixture.config.cold_index_buckets,
+            rc_fixture.config.cold_index_log,
+            rc_fixture.config.cold_log,
+            12,
+        )
+        .unwrap();
+
+        for round in 0..3u64 {
+            let base = round * 2048;
+            {
+                let mut session = rc_store.try_start_session().unwrap();
+                for key in base..base + 2048 {
+                    assert_eq!(session.upsert(&mut Put(key), key + 1), Status::Ok);
+                }
+            }
+            let cut = rc_store.hot_compaction_limit();
+            if cut > rc_store.hot.hlog.begin.load() {
+                let _ = rc_store.compact_hot(cut, 2).unwrap();
+            }
+        }
+        let cold_seg0 = rc_fixture.config.root.join("cold/data/log/log.0");
+        assert!(cold_seg0.is_file());
+        {
+            let mut session = rc_store.try_start_session().unwrap();
+            let mut pending = Get::new(0);
+            assert_eq!(session.read(&mut pending, 1), Status::Pending);
+            let cold_cut = rc_store.cold_compaction_limit();
+            assert!(cold_cut.page() > 0);
+            assert_eq!(
+                rc_store.compact_cold(cold_cut, 2).unwrap().begin_address,
+                cold_cut
+            );
+            assert!(
+                cold_seg0.is_file(),
+                "cold/data log.0 must stay alive while cached cold read is pending"
+            );
+            assert!(session.complete_pending(true));
+            assert_eq!(pending.done.take(), Some((Status::Ok, 0)));
+            assert!(
+                !cold_seg0.exists(),
+                "cold/data log.0 must be deleted once cached cold read drains"
+            );
+            // The completed cold read populated hot_read_cache, so the next read hits synchronously.
+            let mut cached = Get::new(0);
+            assert_eq!(session.read(&mut cached, 2), Status::Ok);
+            assert_eq!(cached.value, 0);
+        }
     }
 }

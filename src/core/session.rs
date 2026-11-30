@@ -8,6 +8,7 @@
 use super::address::Address;
 use super::checkpoint::SessionRecord;
 use super::epoch::SlotId;
+use super::f2::DiskPin;
 use super::guid::Guid;
 use super::kv::{DeleteContext, Key, ReadContext, RmwContext, UpsertContext, Value};
 use super::options::{DeleteOptions, ReadOptions, RmwOptions};
@@ -19,6 +20,8 @@ use super::state::{Action, Phase, SystemState};
 use super::store::{FasterKv, OpMode, Outcome, Status};
 use std::collections::HashMap;
 use std::io;
+use std::ops::ControlFlow;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 type Response = (u64, io::Result<Vec<u8>>);
@@ -53,6 +56,8 @@ pub struct Session<'a, K: Key, V: Value> {
     gc_barrier: u64,
     /// Generation of the state-machine run this session is following.
     generation: u16,
+    /// Optional slow-path pin protecting log segments during pending disk reads.
+    disk_pin: Option<DiskPin<'a>>,
 }
 
 impl<'a, K: Key, V: Value> Session<'a, K, V> {
@@ -87,7 +92,21 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
             retry: Vec::new(),
             gc_barrier: 0,
             generation: state.generation,
+            disk_pin: None,
         })
+    }
+
+    pub(crate) fn set_disk_pin(&mut self, pin: DiskPin<'a>) {
+        self.disk_pin = Some(pin);
+    }
+
+    pub(crate) fn is_epoch_protected(&self) -> bool {
+        self.store.epoch.is_protected(self.slot())
+    }
+
+    #[inline]
+    fn pin_for_disk(&self, address: Address) -> bool {
+        super::pending::pin_for_disk(self.disk_pin, &self.store.hlog, address)
     }
 
     #[inline(always)]
@@ -136,7 +155,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
     where
         C: ReadContext<K, V> + Clone + 'static,
     {
-        self.read_configured::<false, C, _>(ctx, serial, C::on_complete)
+        self.read_configured::<false, false, C, _>(ctx, serial, C::on_complete)
     }
 
     pub fn read_with_options<C>(&mut self, ctx: &mut C, serial: u64, options: ReadOptions) -> Status
@@ -144,14 +163,14 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         C: ReadContext<K, V> + Clone + 'static,
     {
         if options.abort_if_tombstone {
-            self.read_configured::<true, C, _>(ctx, serial, C::on_complete)
+            self.read_configured::<true, false, C, _>(ctx, serial, C::on_complete)
         } else {
-            self.read_configured::<false, C, _>(ctx, serial, C::on_complete)
+            self.read_configured::<false, false, C, _>(ctx, serial, C::on_complete)
         }
     }
 
     #[inline]
-    pub(crate) fn read_configured<const ABORT: bool, C, F>(
+    pub(crate) fn read_configured<const ABORT: bool, const CHECK_TRUNCATIONS: bool, C, F>(
         &mut self,
         ctx: &mut C,
         serial: u64,
@@ -168,35 +187,88 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         // If this operation shifts to v+1, the previous serial is restored
         // while the session switches versions.
         let previous = std::mem::replace(&mut self.serial, serial);
+        let mut complete = complete;
         loop {
+            let truncations = if CHECK_TRUNCATIONS {
+                self.store.truncations.load(Ordering::Acquire)
+            } else {
+                0
+            };
             match self.store.internal_read::<ABORT, C>(ctx, self.mode()) {
+                Outcome::Done(Status::NotFound)
+                    if CHECK_TRUNCATIONS
+                        && self.store.truncations.load(Ordering::Acquire) != truncations =>
+                {
+                    continue;
+                }
                 Outcome::Done(status) => return status,
                 Outcome::Shift => self.shift(previous, serial),
                 outcome => {
-                    let observed = match outcome {
-                        Outcome::Disk { observed, .. } => observed,
-                        _ => Address::default(),
-                    };
-                    return self.suspend(
+                    match self.suspend_read::<ABORT, CHECK_TRUNCATIONS, C, F>(
                         outcome,
-                        PendingRead::<C, F, ABORT> {
-                            ctx: ctx.clone(),
-                            complete,
-                            observed,
-                            cold_begin: None,
-                            truncations: self
-                                .store
-                                .truncations
-                                .load(std::sync::atomic::Ordering::Acquire),
-                        },
-                    );
+                        ctx,
+                        complete,
+                        truncations,
+                    ) {
+                        ControlFlow::Break(status) => return status,
+                        ControlFlow::Continue(returned) => complete = returned,
+                    }
                 }
             }
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn suspend_read<const ABORT: bool, const CHECK_TRUNCATIONS: bool, C, F>(
+        &mut self,
+        outcome: Outcome,
+        ctx: &C,
+        complete: F,
+        truncations: u64,
+    ) -> ControlFlow<Status, F>
+    where
+        C: ReadContext<K, V> + Clone + 'static,
+        F: FnMut(&mut C, Status) + 'static,
+    {
+        let observed = match outcome {
+            Outcome::Disk {
+                address, observed, ..
+            } => {
+                if !self.pin_for_disk(address) {
+                    return ControlFlow::Continue(complete);
+                }
+                observed
+            }
+            _ => Address::default(),
+        };
+        let truncations = if CHECK_TRUNCATIONS {
+            truncations
+        } else {
+            self.store.truncations.load(Ordering::Acquire)
+        };
+        ControlFlow::Break(self.suspend(
+            outcome,
+            PendingRead::<C, F, ABORT> {
+                ctx: ctx.clone(),
+                complete,
+                observed,
+                cold_begin: None,
+                truncations,
+            },
+        ))
+    }
+
     /// Reads a chain whose head was resolved by the cold index.
-    pub(crate) fn read_cold<C>(&mut self, ctx: &mut C, entry: Address, begin: Address) -> Status
+    /// Returns `ControlFlow::Continue(())` if `cold_data` compaction advanced
+    /// `begin` before the slow-path pin took effect and the caller must retry
+    /// from the cold index.
+    pub(crate) fn read_cold<C>(
+        &mut self,
+        ctx: &mut C,
+        entry: Address,
+        begin: Address,
+    ) -> ControlFlow<Status>
     where
         C: ReadContext<K, V> + Clone + 'static,
     {
@@ -209,20 +281,29 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
             Some(begin),
         );
         match outcome {
-            Outcome::Done(status) => status,
-            Outcome::Disk { .. } => self.suspend(
-                outcome,
-                PendingRead::<C, _, false> {
-                    ctx: ctx.clone(),
-                    complete: C::on_complete,
-                    observed: entry,
-                    cold_begin: Some(begin),
-                    truncations: self
-                        .store
-                        .truncations
-                        .load(std::sync::atomic::Ordering::Acquire),
-                },
-            ),
+            Outcome::Done(status) => ControlFlow::Break(status),
+            Outcome::Disk { address, .. } => {
+                if let Some(pin) = self.disk_pin {
+                    let (b_data, freshly_pinned) = super::f2::pin_log(pin, &self.store.hlog);
+                    if (freshly_pinned
+                        && (self.store.hlog.begin.load() != b_data || b_data != begin))
+                        || entry < b_data
+                        || address < b_data
+                    {
+                        return ControlFlow::Continue(());
+                    }
+                }
+                ControlFlow::Break(self.suspend(
+                    outcome,
+                    PendingRead::<C, _, false> {
+                        ctx: ctx.clone(),
+                        complete: C::on_complete,
+                        observed: entry,
+                        cold_begin: Some(begin),
+                        truncations: self.store.truncations.load(Ordering::Acquire),
+                    },
+                ))
+            }
             _ => unreachable!("cold data checkpoints require drained sessions"),
         }
     }
@@ -305,6 +386,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         // If this operation shifts to v+1, the previous serial is restored
         // while the session switches versions.
         let previous = std::mem::replace(&mut self.serial, serial);
+        let mut complete = complete;
         loop {
             match self
                 .store
@@ -312,20 +394,43 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
             {
                 Outcome::Done(status) => return status,
                 Outcome::Shift => self.shift(previous, serial),
-                outcome => {
-                    let observed = match outcome {
-                        Outcome::Disk { observed, .. } => observed,
-                        _ => Address::default(),
-                    };
-                    let op = PendingRmw::<C, F, CREATE, ABORT> {
-                        ctx: ctx.clone(),
-                        complete,
-                        observed,
-                    };
-                    return self.suspend(outcome, op);
-                }
+                outcome => match self.suspend_rmw::<CREATE, ABORT, C, F>(outcome, ctx, complete) {
+                    ControlFlow::Break(status) => return status,
+                    ControlFlow::Continue(returned) => complete = returned,
+                },
             }
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn suspend_rmw<const CREATE: bool, const ABORT: bool, C, F>(
+        &mut self,
+        outcome: Outcome,
+        ctx: &C,
+        complete: F,
+    ) -> ControlFlow<Status, F>
+    where
+        C: RmwContext<K, V> + Clone + 'static,
+        F: FnMut(&mut C, Status) + 'static,
+    {
+        let observed = match outcome {
+            Outcome::Disk {
+                address, observed, ..
+            } => {
+                if !self.pin_for_disk(address) {
+                    return ControlFlow::Continue(complete);
+                }
+                observed
+            }
+            _ => Address::default(),
+        };
+        let op = PendingRmw::<C, F, CREATE, ABORT> {
+            ctx: ctx.clone(),
+            complete,
+            observed,
+        };
+        ControlFlow::Break(self.suspend(outcome, op))
     }
 
     pub(crate) fn raw_head(&self, hash: u64) -> Address {
@@ -726,8 +831,9 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                         .map(|bytes| DiskRecord::new(bytes, self.pending[&id].address));
                     let mode = self.entry_mode(&self.pending[&id]);
                     let slot = self.slot.as_ref().expect("live session");
+                    let disk_pin = self.disk_pin;
                     let entry = self.pending.get_mut(&id).expect("pending entry");
-                    let step = entry.op.resume(self.store, slot, mode, disk);
+                    let step = entry.op.resume(self.store, slot, mode, disk, disk_pin);
                     self.advance(id, step);
                 }
             }
@@ -738,8 +844,9 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
             for id in std::mem::take(&mut self.retry) {
                 let mode = self.entry_mode(&self.pending[&id]);
                 let slot = self.slot.as_ref().expect("live session");
+                let disk_pin = self.disk_pin;
                 let entry = self.pending.get_mut(&id).expect("pending entry");
-                let step = entry.op.retry(self.store, slot, mode);
+                let step = entry.op.retry(self.store, slot, mode, disk_pin);
                 self.advance(id, step);
             }
             if self.pending.is_empty() && self.phase == Phase::Rest {
