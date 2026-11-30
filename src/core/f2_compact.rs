@@ -147,23 +147,30 @@ impl<K: Key, V: Value> F2Kv<K, V> {
         session.cold.compact_index_prefix(threads)?;
 
         if hot_source {
-            let _cut = self.hot_cut.write().unwrap();
-            if until > source.hlog.begin.load() {
-                // Bump truncations strictly before advancing `begin` so concurrent
-                // lookups that observed an old entry retry instead of returning NotFound.
-                source
-                    .truncations
-                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                if source.hlog.begin.monotonic_update(until) {
-                    session.with_hot(|_| {
-                        for chunk in 0..source.index.chunks() {
-                            source.index.garbage_collect_chunk(chunk, until, &|entry| {
-                                source.skip_read_cache(entry)
-                            });
-                        }
-                    });
+            let mut retired = crate::core::index::RetiredBuckets::default();
+            {
+                let _cut = self.hot_cut.write().unwrap();
+                if until > source.hlog.begin.load() {
+                    // Bump truncations strictly before advancing `begin` so concurrent
+                    // lookups that observed an old entry retry instead of returning NotFound.
+                    source
+                        .truncations
+                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    if source.hlog.begin.monotonic_update(until) {
+                        session.with_hot(|_| {
+                            for chunk in 0..source.index.chunks() {
+                                source.index.garbage_collect_chunk(
+                                    chunk,
+                                    until,
+                                    &|entry| source.skip_read_cache(entry),
+                                    &mut retired,
+                                );
+                            }
+                        });
+                    }
                 }
             }
+            source.index.retire_buckets(&source.epoch, retired);
         } else {
             source.hlog.begin.monotonic_update(until);
         }

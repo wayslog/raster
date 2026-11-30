@@ -2,19 +2,40 @@
 //!
 //! Each 64-byte bucket holds seven 8-byte entries and an overflow pointer.
 //! Entry: `address:48 | tag:14 | reserved:1 | tentative:1`. Lookups only load;
-//! publication is one CAS. Entries are not removed in this phase, so slot
-//! references stay valid for the table's lifetime.
+//! publication is one CAS. Emptied overflow buckets are sealed, marked,
+//! unlinked during garbage collection, and freed after epoch reclamation.
 use super::address::Address;
+use super::epoch::LightEpoch;
 use std::fs::File;
 use std::io::{self, Write};
+use std::marker::PhantomData;
 use std::path::Path;
-use std::ptr;
+use std::ptr::{self, NonNull};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
 const ENTRIES: usize = 7;
 const TAG_SHIFT: u32 = 48;
 const TAG_MASK: u64 = (1 << 14) - 1;
 const TENTATIVE: u64 = 1 << 63;
+/// Sentinel written into every empty slot of an overflow bucket being retired
+/// so concurrent `find_or_create` cannot claim it via `CAS(0 -> tentative)`.
+/// Uses reserved bit 62 alongside `TENTATIVE` so `unused()` is false,
+/// `tentative()` is true, and it never equals any valid `Entry`.
+const RETIRED_SLOT: u64 = TENTATIVE | (1 << 62);
+/// Low-bit mark on 64-byte-aligned `Bucket::overflow` pointers indicating that
+/// the owning overflow bucket is logically deleted (no further appends).
+const MARKED: usize = 1;
+
+#[inline(always)]
+fn is_marked(ptr: *mut Bucket) -> bool {
+    ptr.addr() & MARKED != 0
+}
+
+#[inline(always)]
+fn strip_mark(ptr: *mut Bucket) -> *mut Bucket {
+    ptr.map_addr(|addr| addr & !MARKED)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Entry(u64);
@@ -49,18 +70,84 @@ struct Bucket {
     overflow: AtomicPtr<Bucket>,
 }
 
-/// A located index slot and the entry value observed in it.
-#[derive(Clone, Copy)]
-pub struct Slot<'a> {
-    atomic: &'a AtomicU64,
-    pub entry: Entry,
+/// Overflow buckets unlinked during GC that must be freed only after every
+/// session has moved past the epoch in which they were unlinked.
+#[must_use = "retired overflow buckets must be freed via epoch reclamation"]
+#[derive(Default)]
+pub(crate) struct RetiredBuckets(Vec<*mut Bucket>);
+
+// SAFETY: each pointer came from `Box::into_raw` and is uniquely owned here
+// after physical unlink from the table.
+unsafe impl Send for RetiredBuckets {}
+
+impl RetiredBuckets {
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[inline]
+    fn push(&mut self, bucket: *mut Bucket) {
+        self.0.push(bucket);
+    }
 }
 
-impl Slot<'_> {
+impl Drop for RetiredBuckets {
+    fn drop(&mut self) {
+        for ptr in self.0.drain(..) {
+            // SAFETY: each pointer came from `Box::into_raw` and is uniquely
+            // owned by this `RetiredBuckets`.
+            drop(unsafe { Box::from_raw(ptr) });
+        }
+    }
+}
+
+/// Point-in-time structural and reclamation counters for a hash index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IndexStats {
+    /// Number of primary hash buckets.
+    pub primary_buckets: u64,
+    /// Number of overflow buckets currently linked into the table.
+    pub overflow_buckets: u64,
+    /// Number of unlinked overflow buckets awaiting epoch reclamation.
+    pub pending_reclaim_overflow_buckets: u64,
+    /// Cumulative number of overflow buckets freed by epoch reclamation.
+    pub reclaimed_overflow_buckets: u64,
+}
+
+/// A located index slot and the entry value observed in it.
+///
+/// The underlying bucket remains valid while the caller retains the epoch
+/// protection active when the slot was obtained.
+#[derive(Clone, Copy)]
+pub struct Slot<'a> {
+    atomic: NonNull<AtomicU64>,
+    pub entry: Entry,
+    _table: PhantomData<&'a Table>,
+}
+
+impl<'a> Slot<'a> {
+    #[inline(always)]
+    fn new(atomic: &'a AtomicU64, entry: Entry) -> Self {
+        Self {
+            atomic: NonNull::from(atomic),
+            entry,
+            _table: PhantomData,
+        }
+    }
+
+    #[inline(always)]
+    fn atomic(&self) -> &'a AtomicU64 {
+        // SAFETY: callers only access a `Slot` while holding the epoch
+        // protection under which it was located; retired overflow buckets are
+        // freed only after every protected session advances past that epoch.
+        unsafe { self.atomic.as_ref() }
+    }
+
     /// Unconditionally points the entry at `address` (recovery replay only).
     pub fn store(&self, address: Address) {
         let entry = Entry::new(address, self.entry.tag(), false);
-        self.atomic.store(entry.0, Ordering::Release);
+        self.atomic().store(entry.0, Ordering::Release);
     }
 
     /// The slot with its current entry.
@@ -68,7 +155,8 @@ impl Slot<'_> {
     pub fn reload(&self) -> Self {
         Self {
             atomic: self.atomic,
-            entry: Entry(self.atomic.load(Ordering::Acquire)),
+            entry: Entry(self.atomic().load(Ordering::Acquire)),
+            _table: PhantomData,
         }
     }
 
@@ -76,7 +164,7 @@ impl Slot<'_> {
     #[inline(always)]
     pub fn try_update(&self, address: Address) -> bool {
         let desired = Entry::new(address, self.entry.tag(), false);
-        self.atomic
+        self.atomic()
             .compare_exchange(self.entry.0, desired.0, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
     }
@@ -84,7 +172,7 @@ impl Slot<'_> {
     /// Clears the slot to unused if it still holds the observed entry.
     #[inline(always)]
     pub fn try_clear(&self) -> bool {
-        self.atomic
+        self.atomic()
             .compare_exchange(self.entry.0, 0, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
     }
@@ -93,6 +181,7 @@ impl Slot<'_> {
 pub struct Table {
     buckets: Box<[Bucket]>,
     mask: u64,
+    overflow_buckets: AtomicU64,
 }
 
 impl Table {
@@ -126,7 +215,14 @@ impl Table {
         Self {
             buckets: (0..len).map(|_| Bucket::default()).collect(),
             mask: len - 1,
+            overflow_buckets: AtomicU64::new(0),
         }
+    }
+
+    /// Number of overflow buckets currently linked into this table.
+    #[inline]
+    pub fn overflow_bucket_count(&self) -> u64 {
+        self.overflow_buckets.load(Ordering::Acquire)
     }
 
     #[inline(always)]
@@ -136,10 +232,19 @@ impl Table {
     }
 
     #[inline(always)]
+    fn decode_next<'a>(raw: *mut Bucket) -> Option<&'a Bucket> {
+        if raw.is_null() {
+            return None;
+        }
+        // SAFETY: non-null overflow pointers either point to a live heap
+        // `Bucket` protected by the caller's epoch (possibly with bit 0
+        // marked) or are `null | MARKED` (which unmasks to null).
+        unsafe { strip_mark(raw).as_ref() }
+    }
+
+    #[inline(always)]
     fn next(bucket: &Bucket) -> Option<&Bucket> {
-        let next = bucket.overflow.load(Ordering::Acquire);
-        // SAFETY: overflow buckets are never freed while the table is alive.
-        unsafe { next.as_ref() }
+        Self::decode_next(bucket.overflow.load(Ordering::Acquire))
     }
 
     /// Finds the non-tentative entry for `hash`'s tag.
@@ -150,7 +255,7 @@ impl Table {
             for atomic in &bucket.entries {
                 let entry = Entry(atomic.load(Ordering::Acquire));
                 if !entry.unused() && entry.tag() == tag && !entry.tentative() {
-                    return Some(Slot { atomic, entry });
+                    return Some(Slot::new(atomic, entry));
                 }
             }
             bucket = Self::next(bucket)?;
@@ -162,7 +267,7 @@ impl Table {
     #[inline(always)]
     pub fn find_or_create(&self, hash: u64) -> Slot<'_> {
         let (head, tag) = self.locate(hash);
-        loop {
+        'outer: loop {
             let mut free: Option<&AtomicU64> = None;
             let mut bucket = head;
             loop {
@@ -171,21 +276,30 @@ impl Table {
                     if entry.unused() {
                         free.get_or_insert(atomic);
                     } else if entry.tag() == tag && !entry.tentative() {
-                        return Slot { atomic, entry };
+                        return Slot::new(atomic, entry);
                     }
                 }
-                match Self::next(bucket) {
-                    Some(next) => bucket = next,
-                    None if free.is_none() => {
-                        bucket = Self::append_bucket(bucket);
-                    }
-                    None => break,
+                let raw = bucket.overflow.load(Ordering::Acquire);
+                if let Some(next) = Self::decode_next(raw) {
+                    bucket = next;
+                } else if free.is_some() {
+                    break;
+                } else if is_marked(raw) {
+                    Self::help_unlink(head);
+                    continue 'outer;
+                } else if let Some(next) = self.append_bucket(bucket) {
+                    bucket = next;
+                } else {
+                    Self::help_unlink(head);
+                    continue 'outer;
                 }
             }
             let free = free.expect("a free slot was found or appended");
             let tentative = Entry::new(Address::INVALID, tag, true);
+            // SeqCst pairs with `has_conflict` loads (Dekker protocol) so two
+            // concurrent creators for the same tag cannot both miss each other.
             if free
-                .compare_exchange(0, tentative.0, Ordering::AcqRel, Ordering::Acquire)
+                .compare_exchange(0, tentative.0, Ordering::SeqCst, Ordering::Acquire)
                 .is_err()
             {
                 continue;
@@ -196,50 +310,105 @@ impl Table {
             }
             let entry = Entry::new(Address::INVALID, tag, false);
             free.store(entry.0, Ordering::Release);
-            return Slot {
-                atomic: free,
-                entry,
-            };
+            return Slot::new(free, entry);
         }
     }
 
     fn has_conflict(&self, mut bucket: &Bucket, tag: u64, own: &AtomicU64) -> bool {
         loop {
             for atomic in &bucket.entries {
-                let entry = Entry(atomic.load(Ordering::Acquire));
-                if !ptr::eq(atomic, own) && !entry.unused() && entry.tag() == tag {
+                let entry = Entry(atomic.load(Ordering::SeqCst));
+                if !ptr::eq(atomic, own)
+                    && !entry.unused()
+                    && entry.tag() == tag
+                    && entry.0 != RETIRED_SLOT
+                {
                     return true;
                 }
             }
-            match Self::next(bucket) {
+            match Self::decode_next(bucket.overflow.load(Ordering::SeqCst)) {
                 Some(next) => bucket = next,
                 None => return false,
             }
         }
     }
 
-    fn append_bucket(bucket: &Bucket) -> &Bucket {
+    /// Appends a new overflow bucket onto `bucket`, returning `None` if
+    /// `bucket` was concurrently marked for GC unlinking.
+    fn append_bucket(&self, bucket: &Bucket) -> Option<&Bucket> {
         let fresh = Box::into_raw(Box::default());
+        // Increment before publishing so a concurrent GC unlink can never
+        // observe and subtract this bucket before our increment is visible.
+        self.overflow_buckets.fetch_add(1, Ordering::AcqRel);
         match bucket.overflow.compare_exchange(
             ptr::null_mut(),
             fresh,
-            Ordering::AcqRel,
+            Ordering::SeqCst,
             Ordering::Acquire,
         ) {
             // SAFETY: just published; owned by the table from now on.
-            Ok(_) => unsafe { &*fresh },
+            Ok(_) => Some(unsafe { &*fresh }),
             Err(winner) => {
+                self.overflow_buckets.fetch_sub(1, Ordering::AcqRel);
                 // SAFETY: `fresh` was never published.
                 drop(unsafe { Box::from_raw(fresh) });
-                // SAFETY: published overflow buckets live as long as the table.
-                unsafe { &*winner }
+                if is_marked(winner) {
+                    None
+                } else {
+                    // SAFETY: published overflow bucket stays allocated under
+                    // the caller's epoch protection.
+                    Some(unsafe { &*winner })
+                }
             }
+        }
+    }
+
+    /// Harris-style physical snipping of any marked overflow buckets reachable
+    /// from primary bucket `head`. Never retires buckets; retirement remains
+    /// uniquely owned by the GC thread that sealed each bucket's slot 0.
+    #[cold]
+    fn help_unlink(head: &Bucket) {
+        'restart: loop {
+            let mut prev = head;
+            let mut curr_raw = prev.overflow.load(Ordering::Acquire);
+            while !curr_raw.is_null() {
+                if is_marked(curr_raw) {
+                    continue 'restart;
+                }
+                // SAFETY: `curr_raw` is non-null, unmarked, and protected by
+                // the caller's epoch.
+                let next_raw = unsafe { (*curr_raw).overflow.load(Ordering::Acquire) };
+                if is_marked(next_raw) {
+                    let next = strip_mark(next_raw);
+                    match prev.overflow.compare_exchange(
+                        curr_raw,
+                        next,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => curr_raw = next,
+                        Err(_) => continue 'restart,
+                    }
+                } else {
+                    // SAFETY: `curr_raw` is non-null, unmarked, and protected
+                    // by the caller's epoch.
+                    prev = unsafe { &*curr_raw };
+                    curr_raw = next_raw;
+                }
+            }
+            return;
         }
     }
 }
 
 /// Buckets per garbage-collection or growth chunk (FASTER `kHashTableChunkSize`).
 pub const CHUNK_BUCKETS: u64 = 16_384;
+
+enum RetireOutcome {
+    Kept(*mut Bucket),
+    UnlinkedFast(*mut Bucket),
+    UnlinkedAfterRestart,
+}
 
 impl Table {
     /// Number of chunks a whole-table pass is split into.
@@ -266,36 +435,140 @@ impl Table {
         limit
     }
 
-    /// Clears entries of chunk `chunk` that point below `begin`
-    /// (FASTER `GarbageCollect`). An entry a writer replaced meanwhile is
-    /// left alone; entries being created or still tentative are skipped.
-    /// `resolve` maps a read-cache address to the log address behind it.
-    pub fn garbage_collect_chunk(&self, chunk: u64, begin: Address, resolve: Resolve<'_>) {
-        let start = (chunk * CHUNK_BUCKETS) as usize;
-        let end = (start + CHUNK_BUCKETS as usize).min(self.buckets.len());
-        for bucket in &self.buckets[start..end] {
-            let mut current = Some(bucket);
-            while let Some(bucket) = current {
-                for atomic in &bucket.entries {
-                    let entry = Entry(atomic.load(Ordering::Acquire));
-                    let mut address = entry.address();
-                    if address.in_read_cache() {
-                        address = resolve(address);
-                    }
-                    if !entry.unused()
-                        && !entry.tentative()
-                        && address != Address::INVALID
-                        && address < begin
-                    {
-                        let _ = atomic.compare_exchange(
-                            entry.0,
-                            0,
-                            Ordering::AcqRel,
-                            Ordering::Relaxed,
-                        );
+    /// Clears expired entries in `bucket`; returns `true` if all slots are
+    /// currently unused (`0`) after the pass.
+    fn gc_bucket_entries(bucket: &Bucket, begin: Address, resolve: Resolve<'_>) -> bool {
+        let mut all_empty = true;
+        for atomic in &bucket.entries {
+            let raw = atomic.load(Ordering::Acquire);
+            if raw == 0 {
+                continue;
+            }
+            let entry = Entry(raw);
+            if !entry.tentative() {
+                let mut address = entry.address();
+                if address.in_read_cache() {
+                    address = resolve(address);
+                }
+                if address != Address::INVALID && address < begin {
+                    match atomic.compare_exchange(raw, 0, Ordering::AcqRel, Ordering::Acquire) {
+                        Ok(_) | Err(0) => continue,
+                        Err(_) => {}
                     }
                 }
-                current = Self::next(bucket);
+            }
+            all_empty = false;
+        }
+        all_empty
+    }
+
+    fn try_retire_overflow_bucket(
+        &self,
+        primary: &Bucket,
+        prev: &Bucket,
+        curr_ptr: *mut Bucket,
+        retired: &mut RetiredBuckets,
+    ) -> RetireOutcome {
+        let next_ptr = {
+            // SAFETY: `curr_ptr` is non-null, unmarked, and protected by the
+            // caller's epoch; this borrow ends before `curr_ptr` is retired.
+            let curr = unsafe { &*curr_ptr };
+            let mut sealed = 0usize;
+            for (i, atomic) in curr.entries.iter().enumerate() {
+                if atomic
+                    .compare_exchange(0, RETIRED_SLOT, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    sealed = i + 1;
+                } else {
+                    for atomic in &curr.entries[..sealed] {
+                        atomic.store(0, Ordering::Release);
+                    }
+                    return RetireOutcome::Kept(strip_mark(curr.overflow.load(Ordering::Acquire)));
+                }
+            }
+            // All 7 slots are sealed; logically delete by marking `curr.overflow`.
+            loop {
+                let raw = curr.overflow.load(Ordering::Acquire);
+                debug_assert!(!is_marked(raw), "slot-0 seal grants exclusive GC ownership");
+                let marked = raw.map_addr(|addr| addr | MARKED);
+                if curr
+                    .overflow
+                    .compare_exchange_weak(raw, marked, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    break raw;
+                }
+            }
+        };
+        let unlinked_fast = prev
+            .overflow
+            .compare_exchange(curr_ptr, next_ptr, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok();
+        if !unlinked_fast {
+            Self::help_unlink(primary);
+        }
+        self.overflow_buckets.fetch_sub(1, Ordering::AcqRel);
+        retired.push(curr_ptr);
+        if unlinked_fast {
+            RetireOutcome::UnlinkedFast(next_ptr)
+        } else {
+            RetireOutcome::UnlinkedAfterRestart
+        }
+    }
+
+    /// Clears entries of chunk `chunk` that point below `begin` (FASTER
+    /// `GarbageCollect`) and unlinks emptied overflow buckets into `retired`
+    /// for epoch-safe reclamation. An entry a writer replaced meanwhile is
+    /// left alone; entries being created or still tentative are skipped.
+    /// `resolve` maps a read-cache address to the log address behind it.
+    pub(crate) fn garbage_collect_chunk(
+        &self,
+        chunk: u64,
+        begin: Address,
+        resolve: Resolve<'_>,
+        retired: &mut RetiredBuckets,
+    ) {
+        let start = (chunk * CHUNK_BUCKETS) as usize;
+        let end = (start + CHUNK_BUCKETS as usize).min(self.buckets.len());
+        for primary in &self.buckets[start..end] {
+            let _ = Self::gc_bucket_entries(primary, begin, resolve);
+            let mut prev = primary;
+            let mut curr_ptr = strip_mark(prev.overflow.load(Ordering::Acquire));
+            while !curr_ptr.is_null() {
+                let (all_empty, next_if_kept) = {
+                    // SAFETY: `curr_ptr` was loaded directly from
+                    // `AtomicPtr<Bucket>` (preserving original `Box::into_raw`
+                    // provenance) and stays allocated under epoch protection.
+                    let curr = unsafe { &*curr_ptr };
+                    let all_empty = Self::gc_bucket_entries(curr, begin, resolve);
+                    let next_if_kept = if all_empty {
+                        ptr::null_mut()
+                    } else {
+                        strip_mark(curr.overflow.load(Ordering::Acquire))
+                    };
+                    (all_empty, next_if_kept)
+                };
+                if !all_empty {
+                    // SAFETY: `curr_ptr` remains linked and epoch-protected.
+                    prev = unsafe { &*curr_ptr };
+                    curr_ptr = next_if_kept;
+                    continue;
+                }
+                match self.try_retire_overflow_bucket(primary, prev, curr_ptr, retired) {
+                    RetireOutcome::Kept(next_ptr) => {
+                        // SAFETY: retirement aborted; `curr_ptr` stays linked.
+                        prev = unsafe { &*curr_ptr };
+                        curr_ptr = next_ptr;
+                    }
+                    RetireOutcome::UnlinkedFast(next_ptr) => {
+                        curr_ptr = next_ptr;
+                    }
+                    RetireOutcome::UnlinkedAfterRestart => {
+                        prev = primary;
+                        curr_ptr = strip_mark(primary.overflow.load(Ordering::Acquire));
+                    }
+                }
             }
         }
     }
@@ -460,7 +733,9 @@ impl Table {
                     while has_next {
                         ofb.read_exact(&mut overflow)
                             .map_err(|_| invalid("missing overflow bucket"))?;
-                        current = Self::append_bucket(current);
+                        current = self
+                            .append_bucket(current)
+                            .expect("checkpoint recovery runs without concurrent GC");
                         has_next = load(current, &overflow);
                     }
                 }
@@ -488,11 +763,13 @@ fn words_as_bytes(words: &[u64]) -> std::borrow::Cow<'_, [u8]> {
 impl Drop for Table {
     fn drop(&mut self) {
         for bucket in self.buckets.iter() {
-            let mut next = bucket.overflow.load(Ordering::Acquire);
+            let mut next = strip_mark(bucket.overflow.load(Ordering::Acquire));
             while !next.is_null() {
-                // SAFETY: each overflow bucket was leaked from a Box exactly once.
+                // SAFETY: each linked overflow bucket was leaked from a Box
+                // exactly once and is still owned by this table; retired
+                // buckets were unlinked before being queued for epoch drop.
                 let owned = unsafe { Box::from_raw(next) };
-                next = owned.overflow.load(Ordering::Acquire);
+                next = strip_mark(owned.overflow.load(Ordering::Acquire));
             }
         }
     }
@@ -537,8 +814,8 @@ impl Table {
                     }
                     match route(entry.address()) {
                         Route::Both => {
-                            Self::add_entry(lower, entry);
-                            Self::add_entry(upper, entry);
+                            new.add_entry(lower, entry);
+                            new.add_entry(upper, entry);
                         }
                         Route::Side {
                             upper: is_upper,
@@ -549,9 +826,9 @@ impl Table {
                             } else {
                                 (lower, upper)
                             };
-                            Self::add_entry(own, entry);
+                            new.add_entry(own, entry);
                             if let Some(address) = other {
-                                Self::add_entry(opposite, Entry::new(address, entry.tag(), false));
+                                new.add_entry(opposite, Entry::new(address, entry.tag(), false));
                             }
                         }
                     }
@@ -563,7 +840,7 @@ impl Table {
 
     /// Stores `entry` in the first free slot of `bucket`'s chain. Each new
     /// bucket has a single writer during a split.
-    fn add_entry(mut bucket: &Bucket, entry: Entry) {
+    fn add_entry<'a>(&'a self, mut bucket: &'a Bucket, entry: Entry) {
         loop {
             for atomic in &bucket.entries {
                 if atomic.load(Ordering::Relaxed) == 0 {
@@ -573,7 +850,9 @@ impl Table {
             }
             bucket = match Self::next(bucket) {
                 Some(next) => next,
-                None => Self::append_bucket(bucket),
+                None => self
+                    .append_bucket(bucket)
+                    .expect("table growth runs without concurrent GC"),
             };
         }
     }
@@ -633,12 +912,16 @@ impl HashIndex {
 /// under epoch protection stays valid until the session next refreshes.
 pub struct HashIndex {
     table: std::sync::atomic::AtomicPtr<Table>,
+    pending_reclaim_overflow_buckets: Arc<AtomicU64>,
+    reclaimed_overflow_buckets: Arc<AtomicU64>,
 }
 
 impl HashIndex {
     pub fn new(buckets: u64) -> Self {
         Self {
             table: std::sync::atomic::AtomicPtr::new(Box::into_raw(Box::new(Table::new(buckets)))),
+            pending_reclaim_overflow_buckets: Arc::new(AtomicU64::new(0)),
+            reclaimed_overflow_buckets: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -667,8 +950,51 @@ impl HashIndex {
         self.table().chunks()
     }
 
-    pub fn garbage_collect_chunk(&self, chunk: u64, begin: Address, resolve: Resolve<'_>) {
-        self.table().garbage_collect_chunk(chunk, begin, resolve)
+    /// Number of overflow buckets currently linked into the active table.
+    pub fn overflow_bucket_count(&self) -> u64 {
+        self.table().overflow_bucket_count()
+    }
+
+    /// Point-in-time structural and reclamation counters for this index.
+    pub fn stats(&self) -> IndexStats {
+        let table = self.table();
+        IndexStats {
+            primary_buckets: table.buckets(),
+            overflow_buckets: table.overflow_bucket_count(),
+            pending_reclaim_overflow_buckets: self
+                .pending_reclaim_overflow_buckets
+                .load(Ordering::Acquire),
+            reclaimed_overflow_buckets: self.reclaimed_overflow_buckets.load(Ordering::Acquire),
+        }
+    }
+
+    pub(crate) fn garbage_collect_chunk(
+        &self,
+        chunk: u64,
+        begin: Address,
+        resolve: Resolve<'_>,
+        retired: &mut RetiredBuckets,
+    ) {
+        self.table()
+            .garbage_collect_chunk(chunk, begin, resolve, retired)
+    }
+
+    /// Schedules a batch of unlinked overflow buckets for epoch-safe freeing.
+    /// Does nothing if `retired` is empty.
+    pub(crate) fn retire_buckets(&self, epoch: &LightEpoch, retired: RetiredBuckets) {
+        let count = retired.len() as u64;
+        if count == 0 {
+            return;
+        }
+        self.pending_reclaim_overflow_buckets
+            .fetch_add(count, Ordering::AcqRel);
+        let pending = self.pending_reclaim_overflow_buckets.clone();
+        let reclaimed = self.reclaimed_overflow_buckets.clone();
+        epoch.bump_with_action(move || {
+            drop(retired);
+            pending.fetch_sub(count, Ordering::AcqRel);
+            reclaimed.fetch_add(count, Ordering::AcqRel);
+        });
     }
 
     pub fn write_checkpoint(&self, ht: &Path, ofb: &Path, resolve: Resolve<'_>) -> io::Result<u64> {
@@ -819,6 +1145,268 @@ mod tests {
         assert_eq!(grown.find(live_hash).unwrap().entry.address(), live_addr);
         assert!(grown.find(cold_hash).is_none());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn count_linked_overflow_buckets(table: &Table) -> u64 {
+        let mut count = 0u64;
+        for primary in &table.buckets {
+            let mut next = Table::next(primary);
+            while let Some(bucket) = next {
+                count += 1;
+                next = Table::next(bucket);
+            }
+        }
+        count
+    }
+
+    #[test]
+    fn gc_reclaims_all_empty_overflow_buckets_via_epoch() {
+        let index = HashIndex::new(1);
+        let epoch = LightEpoch::new();
+        let reader = epoch.reserve().unwrap();
+        epoch.protect(&reader);
+
+        // 28 distinct tags in 1 primary bucket => primary + 3 overflow buckets.
+        for tag in 0..28u64 {
+            let hash = tag << TAG_SHIFT;
+            assert!(
+                index
+                    .find_or_create(hash)
+                    .try_update(Address::new(1, 64 + tag * 8))
+            );
+        }
+        assert_eq!(index.overflow_bucket_count(), 3);
+        assert_eq!(count_linked_overflow_buckets(index.table()), 3);
+
+        let mut retired = RetiredBuckets::default();
+        index.garbage_collect_chunk(0, Address::new(2, 0), &|a| a, &mut retired);
+        assert_eq!(retired.len(), 3);
+        assert_eq!(index.overflow_bucket_count(), 0);
+        assert_eq!(count_linked_overflow_buckets(index.table()), 0);
+
+        index.retire_buckets(&epoch, retired);
+        let stats = index.stats();
+        assert_eq!(stats.primary_buckets, 1);
+        assert_eq!(stats.overflow_buckets, 0);
+        assert_eq!(stats.pending_reclaim_overflow_buckets, 3);
+        assert_eq!(stats.reclaimed_overflow_buckets, 0);
+
+        // Advancing the reader past the retirement epoch frees the buckets.
+        epoch.protect_and_drain(&reader);
+        let stats = index.stats();
+        assert_eq!(stats.pending_reclaim_overflow_buckets, 0);
+        assert_eq!(stats.reclaimed_overflow_buckets, 3);
+        epoch.release(reader);
+    }
+
+    #[test]
+    fn gc_unlinks_empty_middle_and_tail_buckets_preserving_live_entries() {
+        let index = HashIndex::new(1);
+        let begin = Address::new(5, 0);
+        // 35 distinct tags across primary + 4 overflow buckets (B1..B4).
+        // Keep primary (0..7), B2 (14..21), and B4 (28..35) live; expire B1 (7..14) and B3 (21..28).
+        for tag in 0..35u64 {
+            let live = tag < 7 || (14..21).contains(&tag) || tag >= 28;
+            let addr = if live {
+                Address::new(5, 64 + tag * 8)
+            } else {
+                Address::new(1, 64 + tag * 8)
+            };
+            assert!(index.find_or_create(tag << TAG_SHIFT).try_update(addr));
+        }
+        assert_eq!(index.overflow_bucket_count(), 4);
+        assert_eq!(count_linked_overflow_buckets(index.table()), 4);
+
+        let mut retired = RetiredBuckets::default();
+        index.garbage_collect_chunk(0, begin, &|a| a, &mut retired);
+        assert_eq!(retired.len(), 2);
+        assert_eq!(index.overflow_bucket_count(), 2);
+        assert_eq!(count_linked_overflow_buckets(index.table()), 2);
+        drop(retired);
+
+        for tag in 0..35u64 {
+            let live = tag < 7 || (14..21).contains(&tag) || tag >= 28;
+            let found = index.find(tag << TAG_SHIFT).map(|s| s.entry.address());
+            if live {
+                assert_eq!(found, Some(Address::new(5, 64 + tag * 8)));
+            } else {
+                assert_eq!(found, None);
+            }
+        }
+    }
+
+    #[test]
+    fn concurrent_find_create_append_and_gc_reclamation_with_tag_zero() {
+        use std::sync::atomic::AtomicBool;
+
+        let index = Arc::new(HashIndex::new(2));
+        let epoch = Arc::new(LightEpoch::new());
+        let done = Arc::new(AtomicBool::new(false));
+        let live_begin = Address::new(10, 0);
+
+        // Seed live keys (including tag == 0 in bucket 0) that must never be lost.
+        for bucket in 0..2u64 {
+            for tag in [0u64, 1, 2] {
+                let hash = (tag << TAG_SHIFT) | bucket;
+                assert!(
+                    index
+                        .find_or_create(hash)
+                        .try_update(Address::new(10, 64 + (tag * 2 + bucket) * 8))
+                );
+            }
+        }
+
+        let gc_thread = {
+            let index = index.clone();
+            let epoch = epoch.clone();
+            let done = done.clone();
+            std::thread::spawn(move || {
+                let slot = epoch.reserve().unwrap();
+                while !done.load(Ordering::Acquire) {
+                    epoch.protect_and_drain(&slot);
+                    let mut retired = RetiredBuckets::default();
+                    index.garbage_collect_chunk(0, live_begin, &|a| a, &mut retired);
+                    index.retire_buckets(&epoch, retired);
+                    std::thread::yield_now();
+                }
+                epoch.release(slot);
+            })
+        };
+
+        let churners: Vec<_> = (0..2u64)
+            .map(|tid| {
+                let index = index.clone();
+                let epoch = epoch.clone();
+                std::thread::spawn(move || {
+                    let slot = epoch.reserve().unwrap();
+                    for round in 0..12u64 {
+                        epoch.protect_and_drain(&slot);
+                        // Mix expired tags (cleared by GC) and tag == 0 lookups/updates.
+                        for i in 0..16u64 {
+                            let tag = 10 + tid * 32 + i + (round % 2) * 16;
+                            let hash = (tag << TAG_SHIFT) | (i & 1);
+                            let s = index.find_or_create(hash);
+                            let _ = s.try_update(Address::new(1, 64 + i * 8));
+                        }
+                        // Exercise tag == 0 (shares tag bits with RETIRED_SLOT).
+                        let zero_hash = tid & 1;
+                        let found = index.find(zero_hash).expect("live tag 0 present");
+                        assert_eq!(found.entry.address(), Address::new(10, 64 + (tid & 1) * 8));
+                        // Also exercise create + try_clear under concurrent GC.
+                        let scratch = index.find_or_create((200 + tid) << TAG_SHIFT);
+                        let _ = scratch.try_clear();
+                    }
+                    epoch.release(slot);
+                })
+            })
+            .collect();
+
+        for t in churners {
+            t.join().unwrap();
+        }
+        done.store(true, Ordering::Release);
+        gc_thread.join().unwrap();
+
+        // Final GC pass clears all remaining expired entries and reclaims emptied buckets.
+        let slot = epoch.reserve().unwrap();
+        epoch.protect_and_drain(&slot);
+        let mut retired = RetiredBuckets::default();
+        index.garbage_collect_chunk(0, live_begin, &|a| a, &mut retired);
+        index.retire_buckets(&epoch, retired);
+        epoch.protect_and_drain(&slot);
+        epoch.release(slot);
+        epoch.drain_all();
+
+        let stats = index.stats();
+        assert_eq!(
+            stats.overflow_buckets,
+            count_linked_overflow_buckets(index.table())
+        );
+        assert_eq!(stats.overflow_buckets, 0);
+        assert_eq!(stats.pending_reclaim_overflow_buckets, 0);
+        assert!(stats.reclaimed_overflow_buckets > 0);
+        // Every seeded live key (including tag == 0) is still intact.
+        for bucket in 0..2u64 {
+            for tag in [0u64, 1, 2] {
+                let hash = (tag << TAG_SHIFT) | bucket;
+                assert_eq!(
+                    index.find(hash).map(|s| s.entry.address()),
+                    Some(Address::new(10, 64 + (tag * 2 + bucket) * 8))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn concurrent_gc_threads_on_same_chunk_retire_each_bucket_once() {
+        use std::sync::Barrier;
+
+        let index = Arc::new(HashIndex::new(1));
+        let epoch = Arc::new(LightEpoch::new());
+        for tag in 0..35u64 {
+            assert!(
+                index
+                    .find_or_create(tag << TAG_SHIFT)
+                    .try_update(Address::new(1, 64 + tag * 8))
+            );
+        }
+        assert_eq!(index.overflow_bucket_count(), 4);
+
+        let barrier = Arc::new(Barrier::new(2));
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let index = index.clone();
+                let epoch = epoch.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    let slot = epoch.reserve().unwrap();
+                    epoch.protect_and_drain(&slot);
+                    barrier.wait();
+                    let mut retired = RetiredBuckets::default();
+                    index.garbage_collect_chunk(0, Address::new(2, 0), &|a| a, &mut retired);
+                    let count = retired.len();
+                    index.retire_buckets(&epoch, retired);
+                    epoch.release(slot);
+                    count
+                })
+            })
+            .collect();
+        let total_retired: usize = handles.into_iter().map(|h| h.join().unwrap()).sum();
+        epoch.drain_all();
+
+        assert_eq!(total_retired, 4);
+        assert_eq!(index.overflow_bucket_count(), 0);
+        assert_eq!(count_linked_overflow_buckets(index.table()), 0);
+        let stats = index.stats();
+        assert_eq!(stats.pending_reclaim_overflow_buckets, 0);
+        assert_eq!(stats.reclaimed_overflow_buckets, 4);
+    }
+
+    #[test]
+    fn split_chunk_tracks_overflow_bucket_count() {
+        let index = HashIndex::new(1);
+        for tag in 0..20u64 {
+            assert!(
+                index
+                    .find_or_create(tag << TAG_SHIFT)
+                    .try_update(Address::new(2, 64 + tag * 8))
+            );
+        }
+        assert_eq!(index.overflow_bucket_count(), 2);
+
+        let grown = Table::new(2);
+        index.table().split_chunk(
+            &grown,
+            0,
+            &|address| Route::Side {
+                upper: (address.offset() / 8) % 2 == 1,
+                other: None,
+            },
+            &|a| a,
+        );
+        // 10 entries in lower (1 overflow) + 10 entries in upper (1 overflow) = 2 overflow buckets.
+        assert_eq!(grown.overflow_bucket_count(), 2);
+        assert_eq!(count_linked_overflow_buckets(&grown), 2);
     }
 }
 

@@ -183,6 +183,11 @@ impl<K: Key, V: Value> F2Kv<K, V> {
         }
     }
 
+    /// Point-in-time structural and reclamation counters for the hot hash index.
+    pub fn hot_index_stats(&self) -> Result<super::IndexStats, Status> {
+        self.hot.index_stats()
+    }
+
     pub fn try_start_session(&self) -> Option<F2Session<'_, K, V>> {
         self.start_session(Guid::new(), 0, true)
     }
