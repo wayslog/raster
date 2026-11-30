@@ -33,5 +33,9 @@ pub use kv::{
 };
 pub use options::{DeleteOptions, ReadOptions, RmwOptions};
 pub use read_cache::ReadCacheConfig;
+pub use scan::{
+    ConcurrentLogPage, ConcurrentLogPageIterator, ConcurrentLogWorker, LogBuffering,
+    LogRecordIterator, LogScanner, ScanPage, ScannedRecord,
+};
 pub use session::Session;
 pub use store::{FasterKv, Status, StoreConfig};
