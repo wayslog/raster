@@ -37,3 +37,13 @@ RasterKV is a Rust implementation of FASTER that follows the FASTER C++ contract
 **Compaction result:** Completed copy and truncation progress plus a separate optional checkpoint outcome. A failed checkpoint does not undo a completed compaction.
 
 **Shift begin address:** Making the oldest part of the log invalid and reclaimable.
+
+**Read cache:** An optional in-memory log-structured cache of records read from disk, addressed via bit 47 (`readcache` tag) in hash index entries. Reads check cached records before issuing disk I/O; updates invalidate or supersede cached entries, and eviction reclaims the oldest cached pages. In F2, `hot.read_cache` also caches cold-store read hits using the `in_cold_hlog` record flag so cached cold records survive hot-log truncation while still being superseded by hot writes or tombstones.
+
+**F2 (`F2Kv`):** A two-tier hot/cold store pairing a hot `FasterKv` (in-memory hash index, hot hybrid log, optional read cache) with a `ColdStore`. Reads check hot before cold (hot tombstones block cold fallback; cold hits populate `hot.read_cache` with `in_cold_hlog` when enabled), upserts and forced-tombstone deletes write to hot, cross-layer RMW promotes cold values into hot, and hot/cold compaction migrates live records, compacts the `ColdIndex` prefix, and truncates uncheckpointed segments safely via slow-path session pinning (`ReclaimTracker`).
+
+**Cold store (`ColdStore`):** The cold tier of F2, combining a `ColdIndex` with a cold data hybrid log (`FasterKv` whose internal hash table is bypassed in favor of `ColdIndex`). Its sessions park epoch slots between index and data operations so neither log pins the other's reclamation.
+
+**Cold index (`ColdIndex`):** A disk-backed hash index that stores fixed-size 32-slot chunks (each slot empty, reserved, or a published cold-log address) inside a nested `FasterKv`. Cold lookups may incur index-chunk disk I/O before reading the cold data log.
+
+**Joint checkpoint (F2):** A quiescent, all-or-nothing checkpoint of the hot store, cold data store, cold index, and completed user-session serials (combining full index + log CPR checkpoints on all three stores with `cold-index-token` pairing), published atomically through a two-generation catalog (`f2-checkpoints`). Requires `&mut self` (no active user sessions or background compaction). Post-commit cleanup removes retired, abandoned, and orphan checkpoint directories, and `SessionHistory` is cleared on `checkpoint()`/`recover()` with a 1,024-entry intra-epoch cap.

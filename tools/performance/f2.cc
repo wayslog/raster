@@ -9,6 +9,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 #include "core/f2.h"
 #include "device/file_system_disk.h"
@@ -80,7 +81,7 @@ std::unique_ptr<F2Kv<Key, Payload<N>, Disk>> open_store(const std::string& root)
 }
 
 template <size_t N>
-void run(const std::string& root, uint64_t records, uint64_t requests, bool rmw) {
+void run(const std::string& root, uint64_t records, uint64_t requests, bool rmw, uint64_t threads) {
   auto owner = open_store<N>(root);
   auto& store = *owner;
   auto callback = [](IAsyncContext* raw, Status status) {
@@ -100,40 +101,77 @@ void run(const std::string& root, uint64_t records, uint64_t requests, bool rmw)
   }
   store.StopSession();
 
-  store.StartSession();
-  uint64_t pending = 0, checksum = 0;
-  std::vector<uint64_t> samples;
-  auto started = Clock::now();
-  for (uint64_t i = 0; i < requests; ++i) {
-    uint64_t key = (i * 17) & (rmw ? 8191 : 4095);
-    Completion done;
-    Request<N> request{key, done};
-    bool sampled = (i & 15) == ((i >> 4) & 15);
-    Clock::time_point clock;
-    if (sampled) clock = Clock::now();
-    auto status = rmw ? store.Rmw(request, callback, i + 1) : store.Read(request, callback, i + 1);
-    uint64_t result = request.result;
-    if (status == Status::Pending) {
-      ++pending;
-      store.CompletePending(true);
-      status = done.status;
-      result = done.result;
-    }
-    if (sampled) samples.push_back(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - clock).count());
-    require(status == Status::Ok && result == key + 1 + rmw);
-    checksum += result;
-    if ((i & 255) == 255) store.Refresh();
+  struct alignas(64) WorkerResult {
+    uint64_t elapsed = 0;
+    uint64_t pending = 0;
+    uint64_t checksum = 0;
+    std::vector<uint64_t> samples;
+  };
+  std::vector<WorkerResult> results(threads);
+  std::vector<std::thread> workers;
+  workers.reserve(threads);
+  std::atomic<uint64_t> enrolled{0};
+  const uint64_t per_worker = requests / threads;
+
+  for (uint64_t w = 0; w < threads; ++w) {
+    workers.emplace_back([&, w]() {
+      store.StartSession();
+      auto& out = results[w];
+      out.samples.reserve(per_worker / 16 + 1);
+      enrolled.fetch_add(1, std::memory_order_acq_rel);
+      while (enrolled.load(std::memory_order_acquire) != threads) {
+        std::this_thread::yield();
+      }
+      auto started = Clock::now();
+      for (uint64_t i = 0; i < per_worker; ++i) {
+        uint64_t global_i = w * per_worker + i;
+        uint64_t key = (global_i * 17) & (rmw ? 8191 : 4095);
+        Completion done;
+        Request<N> request{key, done};
+        bool sampled = (i & 15) == ((i >> 4) & 15);
+        Clock::time_point clock;
+        if (sampled) clock = Clock::now();
+        auto status = rmw ? store.Rmw(request, callback, i + 1) : store.Read(request, callback, i + 1);
+        uint64_t result = request.result;
+        if (status == Status::Pending) {
+          ++out.pending;
+          store.CompletePending(true);
+          status = done.status;
+          result = done.result;
+        }
+        if (sampled) {
+          out.samples.push_back(
+              std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - clock).count());
+        }
+        require(status == Status::Ok && result == key + 1 + rmw);
+        out.checksum += result;
+        if ((i & 255) == 255) store.Refresh();
+      }
+      out.elapsed =
+          std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - started).count();
+      store.StopSession();
+    });
   }
-  auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - started).count();
-  store.StopSession();
+  for (auto& worker : workers) worker.join();
+
+  uint64_t elapsed = 0, pending = 0, checksum = 0;
+  std::vector<uint64_t> samples;
+  for (const auto& out : results) {
+    elapsed = std::max(elapsed, out.elapsed);
+    pending += out.pending;
+    checksum += out.checksum;
+    samples.insert(samples.end(), out.samples.begin(), out.samples.end());
+  }
   std::sort(samples.begin(), samples.end());
-  std::cout << "{\"elapsed_ns\":" << elapsed << ",\"requests\":" << requests << ",\"p99_ns\":" << samples[samples.size() * 99 / 100]
+  uint64_t p99 = samples.empty() ? 0 : samples[samples.size() * 99 / 100];
+  std::cout << "{\"elapsed_ns\":" << elapsed << ",\"requests\":" << requests
+            << ",\"threads\":" << threads << ",\"p99_ns\":" << p99
             << ",\"pending\":" << pending << ",\"checksum\":" << checksum << "}" << std::endl;
 }
 
 std::atomic<Status> checkpoint_status{Status::Pending};
 
-void migrate(const std::string& root) {
+void migrate(const std::string& root, uint64_t threads) {
   constexpr size_t N = 511;
   auto owner = open_store<N>(root);
   auto& store = *owner;
@@ -152,11 +190,12 @@ void migrate(const std::string& root) {
   auto data_start = store.cold_store.hlog.GetTailAddress();
   auto index_start = store.cold_store.hash_index_.store_->hlog.GetTailAddress();
   auto started = Clock::now();
-  require(store.CompactHotLog(cutoff.control(), true, 1));
+  require(store.CompactHotLog(cutoff.control(), true, static_cast<int>(threads)));
   auto migration_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - started).count();
   auto data_bytes = store.cold_store.hlog.GetTailAddress().control() - data_start.control();
   auto index_bytes = store.cold_store.hash_index_.store_->hlog.GetTailAddress().control() - index_start.control();
   Guid token;
+  checkpoint_status.store(Status::Pending);
   auto checkpoint_started = Clock::now();
   require(store.Checkpoint([](Status status, uint64_t) { checkpoint_status.store(status); }, token, false));
   while (checkpoint_status.load() == Status::Pending) {
@@ -192,18 +231,21 @@ void migrate(const std::string& root) {
   recovered->StopSession();
   std::cout << "{\"migration_ns\":" << migration_ns << ",\"checkpoint_ns\":" << checkpoint_ns
             << ",\"recover_ns\":" << recover_ns << ",\"data_bytes\":" << data_bytes
-            << ",\"index_bytes\":" << index_bytes << ",\"checksum\":" << checksum << "}" << std::endl;
+            << ",\"index_bytes\":" << index_bytes << ",\"threads\":" << threads
+            << ",\"checksum\":" << checksum << "}" << std::endl;
 }
 
 int main(int argc, char* argv[]) {
-  require(argc == 4);
+  require(argc == 4 || argc == 5);
   std::string workload = argv[1], root = argv[2];
   uint64_t requests = std::stoull(argv[3]);
-  require(requests > 0 && (workload != "rmw" || requests <= 8192));
-  if (workload == "migrate") migrate(root);
-  else if (workload == "resident") run<0>(root, 8192, requests, false);
-  else if (workload == "index") run<0>(root, 1200000, requests, false);
-  else if (workload == "both") run<63>(root, 1200000, requests, false);
-  else if (workload == "rmw") run<63>(root, 1200000, requests, true);
+  uint64_t threads = argc == 5 ? std::stoull(argv[4]) : 1;
+  require(requests > 0 && threads > 0 && (workload != "rmw" || requests <= 8192));
+  require(workload == "migrate" || requests % threads == 0);
+  if (workload == "migrate") migrate(root, threads);
+  else if (workload == "resident") run<0>(root, 8192, requests, false, threads);
+  else if (workload == "index") run<0>(root, 1200000, requests, false, threads);
+  else if (workload == "both") run<63>(root, 1200000, requests, false, threads);
+  else if (workload == "rmw") run<63>(root, 1200000, requests, true, threads);
   else throw std::runtime_error("unknown workload");
 }

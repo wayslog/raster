@@ -157,9 +157,15 @@ GrowIndex、ShiftBeginAddress、Compact（含 ConditionalInsert/lookup 版本）
 
 - 2026-10-30：按用户决策以 `cae705f` 合入。`cae705f` 驻留 13/18 项满足对基线 0.98，5 项 Read 约 0.94，根因为基准机 Skylake 的分支对齐敏感性；检查点全程吞吐的同二进制对照分辨不出 2% 差异。对 C++ 门槛与功能门槛全部通过；偏差与证据见 docs/07 首节。
 
+### F2 热冷分层存储（已完成，PR #6 / #21 / #22）
+
+- 已实现 `ColdIndex`（嵌套 `FasterKv`，32 槽索引块与前缀压缩）、`ColdStore`、`F2Kv` / `F2Session`（热冷路由、热墓碑遮蔽、跨层 RMW、冷读命中缓存至 `hot.read_cache` `in_cold_hlog`）、热到冷迁移与冷层压缩、基于 `ReclaimTracker` 的未检查点段安全截断、后台自动压缩、`F2Config` TOML 配置，以及基于 `&mut self` 静默边界与两代原子目录 `f2-checkpoints` 的联合检查点、淘汰目录回收、有界会话历史（单周期上限 1024）与恢复（见 [ADR 0004](adr/0004-f2-quiescent-checkpoints.md)）。
+- 2026-11-27 Linux x86-64（`8626f63`，buffered `/dev/shm`，单工作线程绑核 CPU 4）五项 F2 基准全部通过（详见 [tools/performance/README.md](../tools/performance/README.md)）：resident/index/both/rmw 吞吐为 C++ 的 `1.348–1.905x`，P99 为 `0.564–0.634x`；热到冷迁移 `0.834x`、联合检查点 `0.262x`、联合恢复 `0.324x`。
+- 多工作线程 F2 基准驱动（`tools/performance/f2.cc`、`examples/f2_bench.rs`、`tools/performance/f2_run.py`）与多工作线程集成测试（`tests/f2.rs`、`tests/f2_recovery.rs`）已补齐，待在 Linux 基准机完成多工作线程双端实测。
+
 ## 6. 后续事项
 
-- F2 冷热两级存储暂缓，包括冷索引、冷热压缩与恢复及对应测试；本轮操作选项作为其前置能力。
+- F2 核心分层存储、静默联合检查点与恢复已交付；后续按需评估在线并发 F2 检查点、O_DIRECT/`io_uring` F2 设备支持，以及 Linux 基准机多工作线程 F2 实测验收。
 - io_uring／libaio O_DIRECT 后端与真实高速磁盘对比，等待具备高速磁盘的机器。当前 tmpfs、buffered I/O 结果仅衡量引擎开销。
 - Azure Blob／本地分层存储按既定范围不实现。
 - snapshot 日志检查点不列为当前缺口：固定 C++ 版本的 fold_over_snapshot 为编译期 true，snapshot 路径不可达。

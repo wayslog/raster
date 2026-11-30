@@ -11,7 +11,7 @@ use raster::core::{
 use std::cell::Cell;
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 const BUCKETS: u64 = 1 << 18;
@@ -108,15 +108,23 @@ unsafe impl<const N: usize> RmwContext<BenchKey, Payload<N>> for Request {
     }
 }
 
-fn run<const N: usize>(root: &Path, records: u64, requests: u64, rmw: bool) {
+#[repr(align(64))]
+struct WorkerResult {
+    elapsed_ns: u128,
+    pending: u64,
+    checksum: u64,
+    samples: Vec<u128>,
+}
+
+fn run<const N: usize>(root: &Path, records: u64, requests: u64, rmw: bool, threads: usize) {
     let cold =
         ColdStore::<BenchKey, Payload<N>>::open(&root.join("cold"), BUCKETS, LOG, LOG).unwrap();
-    let mut request = Request {
-        key: BenchKey(0),
-        output: 0,
-        done: Rc::default(),
-    };
     {
+        let mut request = Request {
+            key: BenchKey(0),
+            output: 0,
+            done: Rc::default(),
+        };
         let mut session = cold.try_start_session().unwrap();
         for key in 0..records {
             request.key = BenchKey(key);
@@ -137,52 +145,96 @@ fn run<const N: usize>(root: &Path, records: u64, requests: u64, rmw: bool) {
     })
     .unwrap();
     let f2 = F2Kv::new(hot, cold);
-    let mut session = f2.try_start_session().unwrap();
+    let enrolled = AtomicUsize::new(0);
+    let per_worker = requests / threads as u64;
+    let results: Vec<WorkerResult> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..threads)
+            .map(|worker| {
+                let f2 = &f2;
+                let enrolled = &enrolled;
+                scope.spawn(move || {
+                    let mut session = f2.try_start_session().unwrap();
+                    let mut request = Request {
+                        key: BenchKey(0),
+                        output: 0,
+                        done: Rc::default(),
+                    };
+                    let mut samples = Vec::with_capacity((per_worker / 16 + 1) as usize);
+                    let mut pending = 0;
+                    let mut checksum = 0;
+                    enrolled.fetch_add(1, Ordering::AcqRel);
+                    while enrolled.load(Ordering::Acquire) != threads {
+                        std::thread::yield_now();
+                    }
+                    let started = Instant::now();
+                    for i in 0..per_worker {
+                        let global_i = worker as u64 * per_worker + i;
+                        let key = if rmw {
+                            (global_i * 17) & 8191
+                        } else {
+                            (global_i * 17) & 4095
+                        };
+                        request.key = BenchKey(key);
+                        request.output = 0;
+                        let sampled = (i & 15) == ((i >> 4) & 15);
+                        let clock = sampled.then(Instant::now);
+                        let status = if rmw {
+                            session.rmw(&mut request, i + 1)
+                        } else {
+                            session.read(&mut request, i + 1)
+                        };
+                        let (status, result) = if status == Status::Pending {
+                            pending += 1;
+                            assert!(session.complete_pending(true));
+                            request.done.take().unwrap()
+                        } else {
+                            (status, request.output)
+                        };
+                        if let Some(clock) = clock {
+                            samples.push(clock.elapsed().as_nanos());
+                        }
+                        assert_eq!(status, Status::Ok);
+                        assert_eq!(result, key + 1 + u64::from(rmw));
+                        checksum += result;
+                        if i & 255 == 255 {
+                            session.refresh();
+                        }
+                    }
+                    let elapsed_ns = started.elapsed().as_nanos();
+                    WorkerResult {
+                        elapsed_ns,
+                        pending,
+                        checksum,
+                        samples,
+                    }
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    let mut elapsed = 0u128;
+    let mut pending = 0u64;
+    let mut checksum = 0u64;
     let mut samples = Vec::new();
-    let mut pending = 0;
-    let mut checksum = 0;
-    let started = Instant::now();
-    for i in 0..requests {
-        let key = if rmw {
-            (i * 17) & 8191
-        } else {
-            (i * 17) & 4095
-        };
-        request.key = BenchKey(key);
-        request.output = 0;
-        let sampled = (i & 15) == ((i >> 4) & 15);
-        let clock = sampled.then(Instant::now);
-        let status = if rmw {
-            session.rmw(&mut request, i + 1)
-        } else {
-            session.read(&mut request, i + 1)
-        };
-        let (status, result) = if status == Status::Pending {
-            pending += 1;
-            assert!(session.complete_pending(true));
-            request.done.take().unwrap()
-        } else {
-            (status, request.output)
-        };
-        if let Some(clock) = clock {
-            samples.push(clock.elapsed().as_nanos());
-        }
-        assert_eq!(status, Status::Ok);
-        assert_eq!(result, key + 1 + u64::from(rmw));
-        checksum += result;
-        if i & 255 == 255 {
-            session.refresh();
-        }
+    for out in results {
+        elapsed = elapsed.max(out.elapsed_ns);
+        pending += out.pending;
+        checksum += out.checksum;
+        samples.extend(out.samples);
     }
-    let elapsed = started.elapsed().as_nanos();
     samples.sort_unstable();
-    println!(
-        "{{\"elapsed_ns\":{elapsed},\"requests\":{requests},\"p99_ns\":{},\"pending\":{pending},\"checksum\":{checksum}}}",
+    let p99 = if samples.is_empty() {
+        0
+    } else {
         samples[samples.len() * 99 / 100]
+    };
+    println!(
+        "{{\"elapsed_ns\":{elapsed},\"requests\":{requests},\"threads\":{threads},\"p99_ns\":{p99},\"pending\":{pending},\"checksum\":{checksum}}}"
     );
 }
 
-fn migrate(root: &Path) {
+fn migrate(root: &Path, threads: usize) {
     type Store = F2Kv<BenchKey, Payload<511>>;
     let config = F2Config {
         hot_index_buckets: BUCKETS,
@@ -208,7 +260,7 @@ fn migrate(root: &Path) {
     let cutoff = Address::new(2, 0);
     assert!(store.hot_compaction_limit() >= cutoff);
     let started = Instant::now();
-    let result = store.compact_hot(cutoff, 1).unwrap();
+    let result = store.compact_hot(cutoff, threads).unwrap();
     let migration_ns = started.elapsed().as_nanos();
     assert_eq!(result.begin_address, cutoff);
     let checkpoint_started = Instant::now();
@@ -242,23 +294,32 @@ fn migrate(root: &Path) {
         checksum += result;
     }
     println!(
-        "{{\"migration_ns\":{migration_ns},\"checkpoint_ns\":{checkpoint_ns},\"recover_ns\":{recover_ns},\"data_bytes\":{},\"index_bytes\":{},\"checksum\":{checksum}}}",
+        "{{\"migration_ns\":{migration_ns},\"checkpoint_ns\":{checkpoint_ns},\"recover_ns\":{recover_ns},\"data_bytes\":{},\"index_bytes\":{},\"threads\":{threads},\"checksum\":{checksum}}}",
         tails[0], tails[1]
     );
 }
 
 fn main() {
     let args: Vec<_> = std::env::args().collect();
-    assert_eq!(args.len(), 4, "usage: f2_bench WORKLOAD DIRECTORY REQUESTS");
+    assert!(
+        args.len() == 4 || args.len() == 5,
+        "usage: f2_bench WORKLOAD DIRECTORY REQUESTS [THREADS]"
+    );
     let root = Path::new(&args[2]);
-    let requests = args[3].parse().unwrap();
-    assert!(requests > 0 && (args[1] != "rmw" || requests <= 8192));
+    let requests: u64 = args[3].parse().unwrap();
+    let threads: usize = if args.len() == 5 {
+        args[4].parse().unwrap()
+    } else {
+        1
+    };
+    assert!(requests > 0 && threads > 0 && (args[1] != "rmw" || requests <= 8192));
+    assert!(args[1] == "migrate" || requests.is_multiple_of(threads as u64));
     match args[1].as_str() {
-        "migrate" => migrate(root),
-        "resident" => run::<0>(root, 8192, requests, false),
-        "index" => run::<0>(root, 1_200_000, requests, false),
-        "both" => run::<63>(root, 1_200_000, requests, false),
-        "rmw" => run::<63>(root, 1_200_000, requests, true),
+        "migrate" => migrate(root, threads),
+        "resident" => run::<0>(root, 8192, requests, false, threads),
+        "index" => run::<0>(root, 1_200_000, requests, false, threads),
+        "both" => run::<63>(root, 1_200_000, requests, false, threads),
+        "rmw" => run::<63>(root, 1_200_000, requests, true, threads),
         _ => panic!("unknown workload"),
     }
 }
