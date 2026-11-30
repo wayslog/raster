@@ -74,6 +74,7 @@ fn small_store(index_buckets: u64) -> Store {
             memory_pages: 64,
             mutable_fraction: 0.5,
         },
+        ..StoreConfig::default()
     })
 }
 
@@ -278,6 +279,7 @@ fn rmw_in_fuzzy_region_retries_after_every_session_refreshes() {
             memory_pages: 8,
             mutable_fraction: 0.5,
         },
+        ..StoreConfig::default()
     });
     // A protected session that never refreshes pins safe_read_only.
     let mut idle = store.start_session();
@@ -313,6 +315,7 @@ fn variable_store<const C: bool>() -> FasterKv<VarKey<C>, VarValue> {
             memory_pages: 256,
             mutable_fraction: 0.9,
         },
+        ..StoreConfig::default()
     })
 }
 

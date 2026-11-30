@@ -10,7 +10,9 @@ use super::epoch::SlotId;
 use super::kv::{Key, KeyContext, Value};
 use super::pending::{DiskError, DiskRecord, PendingOp, Step};
 use super::record::{Layout, RecordInfo};
-use super::store::{FasterKv, OpMode, Outcome, Status};
+#[cfg(test)]
+use super::store::FasterKv;
+use super::store::{FasterKvCore, OpMode, Outcome, Status};
 
 #[cfg(test)]
 mod tests;
@@ -51,7 +53,7 @@ unsafe impl<K: Key, V> KeyContext<K> for CopyRequest<'_, K, V> {
     }
 }
 
-impl<K: Key, V: Value> FasterKv<K, V> {
+impl<K: Key, V: Value> FasterKvCore<K, V> {
     /// Copies `request` to the tail if its source is still the newest record
     /// of its key (FASTER `InternalConditionalInsert`). `Done(Ok)` means
     /// copied, `Done(Aborted)` means a newer version exists or the source is
@@ -158,7 +160,7 @@ impl<K: Key, V: Value> PendingOp<K, V> for PendingCopy<K, V> {
 
     fn resume(
         &mut self,
-        store: &FasterKv<K, V>,
+        store: &FasterKvCore<K, V>,
         slot: &SlotId,
         mode: OpMode,
         disk: Option<DiskRecord>,
@@ -205,7 +207,7 @@ impl<K: Key, V: Value> PendingOp<K, V> for PendingCopy<K, V> {
 
     fn retry(
         &mut self,
-        store: &FasterKv<K, V>,
+        store: &FasterKvCore<K, V>,
         slot: &SlotId,
         mode: OpMode,
         _: Option<super::f2::DiskPin<'_>>,

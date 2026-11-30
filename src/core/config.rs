@@ -1,5 +1,6 @@
 //! TOML configuration using the FASTER store field names.
 use super::auto_compact::AutoCompactionConfig;
+use super::device::{MAX_IO_THREADS, MAX_SEGMENT_BITS, MIN_SEGMENT_BITS};
 use super::f2::F2Config;
 use super::hlog::LogConfig;
 use super::read_cache::ReadCacheConfig;
@@ -38,8 +39,24 @@ struct F2File {
 #[serde(deny_unknown_fields)]
 struct F2Tables {
     filepath: PathBuf,
-    hot: ConfigFile,
+    #[serde(default)]
+    direct: bool,
+    #[serde(default = "default_segment_bits")]
+    segment_bits: u32,
+    #[serde(default = "default_io_threads")]
+    io_threads: usize,
+    hot: HotTable,
     cold: ColdTable,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HotTable {
+    filepath: String,
+    checkpoint_dir: Option<PathBuf>,
+    hlog: Hlog,
+    index: Index,
+    read_cache: Option<Cache>,
 }
 
 #[derive(Deserialize)]
@@ -66,6 +83,12 @@ struct ColdIndexTable {
 struct ConfigFile {
     filepath: String,
     checkpoint_dir: Option<PathBuf>,
+    #[serde(default)]
+    direct: bool,
+    #[serde(default = "default_segment_bits")]
+    segment_bits: u32,
+    #[serde(default = "default_io_threads")]
+    io_threads: usize,
     hlog: Hlog,
     index: Index,
     read_cache: Option<Cache>,
@@ -129,6 +152,21 @@ impl Default for Compaction {
 }
 fn mutable_fraction() -> f64 {
     0.9
+}
+fn default_segment_bits() -> u32 {
+    30
+}
+fn default_io_threads() -> usize {
+    8
+}
+fn validate_device(segment_bits: u32, io_threads: usize) -> Result<(), ConfigError> {
+    if !(MIN_SEGMENT_BITS..=MAX_SEGMENT_BITS).contains(&segment_bits) {
+        return Err(invalid("segment_bits must be between 9 and 62"));
+    }
+    if !(1..=MAX_IO_THREADS).contains(&io_threads) {
+        return Err(invalid("io_threads must be between 1 and 256"));
+    }
+    Ok(())
 }
 fn megabytes(value: u64) -> Result<u64, ConfigError> {
     value
@@ -238,6 +276,7 @@ impl StoreConfig {
     }
 
     fn from_parsed(parsed: ConfigFile) -> Result<Self, ConfigError> {
+        validate_device(parsed.segment_bits, parsed.io_threads)?;
         let buckets = index_buckets(parsed.index.table_size)?;
         let log = log_config(parsed.hlog.in_mem_size_mb, parsed.hlog.mutable_fraction)?;
         let read_cache = match parsed.read_cache {
@@ -257,6 +296,9 @@ impl StoreConfig {
             log_size_budget: auto_compaction.map_or(0, |config| config.log_size_budget),
             filepath: (!parsed.filepath.is_empty()).then(|| PathBuf::from(parsed.filepath)),
             pre_allocate: parsed.hlog.pre_allocate,
+            direct: parsed.direct,
+            segment_bits: parsed.segment_bits,
+            io_threads: parsed.io_threads,
             checkpoint_dir: parsed.checkpoint_dir,
             read_cache,
             auto_compaction,
@@ -269,26 +311,38 @@ impl StoreConfig {
 
 impl F2Config {
     /// Parses the FASTER [f2.hot] and [f2.cold] tables. Layer paths are
-    /// relative to f2.filepath, and log memory sizes are in MiB.
+    /// relative to f2.filepath, and log memory sizes are in MiB. An empty
+    /// `f2.hot.filepath = ""` configures a memory-only (`NullDevice`) hot tier.
     pub fn from_toml_str(text: &str) -> Result<Self, ConfigError> {
         let file: F2File = toml::from_str(text).map_err(ConfigError::Toml)?;
         let F2Tables {
             filepath,
+            direct,
+            segment_bits,
+            io_threads,
             hot,
             cold,
         } = file.f2;
         if filepath.as_os_str().is_empty() {
             return Err(invalid("f2.filepath must identify the storage root"));
         }
+        validate_device(segment_bits, io_threads)?;
         if hot.checkpoint_dir.is_some() {
             return Err(invalid(
                 "F2 places hot checkpoints beneath the hot directory",
             ));
         }
-        let hot = StoreConfig::from_parsed(hot)?;
-        let hot_dir = hot
-            .filepath
-            .ok_or_else(|| invalid("f2.hot.filepath is required"))?;
+        let hot = StoreConfig::from_parsed(ConfigFile {
+            filepath: hot.filepath,
+            checkpoint_dir: None,
+            direct,
+            segment_bits,
+            io_threads,
+            hlog: hot.hlog,
+            index: hot.index,
+            read_cache: hot.read_cache,
+        })?;
+        let hot_dir = hot.filepath.unwrap_or_default();
         if cold.filepath.as_os_str().is_empty() {
             return Err(invalid("f2.cold.filepath is required"));
         }
@@ -305,6 +359,9 @@ impl F2Config {
             hot_pre_allocate: hot.pre_allocate,
             cold_pre_allocate: cold.hlog.pre_allocate,
             cold_index_pre_allocate: cold.index.pre_allocate,
+            direct,
+            segment_bits,
+            io_threads,
             hot_read_cache: hot.read_cache,
             hot_compaction: hot.auto_compaction,
             cold_compaction: compaction_config(cold_log, cold.hlog.compaction)?,

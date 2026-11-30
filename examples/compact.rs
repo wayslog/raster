@@ -66,6 +66,7 @@ fn main() {
                 memory_pages: 8,
                 mutable_fraction: 0.5,
             },
+            ..StoreConfig::default()
         },
         device,
     );

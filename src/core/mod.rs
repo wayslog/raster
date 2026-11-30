@@ -27,16 +27,32 @@ pub mod session;
 pub mod state;
 pub mod store;
 
+pub use address::Address;
+pub use auto_compact::{AutoCompaction, AutoCompactionConfig};
+pub use cold_index::{
+    ColdIndex, ColdIndexEntry, ColdIndexOutcome, ColdIndexResult, ColdIndexSession, ColdIndexUpdate,
+};
+pub use cold_store::{ColdStore, ColdStoreSession};
 pub use compact::CompactionResult;
+pub use config::ConfigError;
+pub use cpr::{IndexCallback, LogCallback};
+pub use device::{Device, DeviceOptions, FileDevice, NullDevice};
+pub use f2::{F2CompactionOptions, F2Config, F2IndexDistribution, F2Kv, F2Session};
+pub use gc::{GcCompleteCallback, TruncateCallback};
+pub use guid::Guid;
+pub use hlog::LogConfig;
 pub use index::IndexStats;
 pub use kv::{
     DeleteContext, Key, KeyContext, ReadContext, RmwContext, UpsertContext, Value, ValueSlot,
+    faster_hash, faster_hash_u64,
 };
 pub use options::{DeleteOptions, ReadOptions, RmwOptions};
 pub use read_cache::ReadCacheConfig;
+pub use recovery::RecoveryInfo;
 pub use scan::{
     ConcurrentLogPage, ConcurrentLogPageIterator, ConcurrentLogWorker, LogBuffering,
     LogRecordIterator, LogScanner, ScanPage, ScannedRecord,
 };
 pub use session::Session;
+pub use state::{Action, Phase, SystemState};
 pub use store::{FasterKv, Status, StoreConfig};

@@ -103,6 +103,7 @@ fn main() {
             memory_pages: 8,
             mutable_fraction: 0.9,
         },
+        ..StoreConfig::default()
     });
     {
         let mut session = store.start_session();

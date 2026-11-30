@@ -35,8 +35,15 @@ pub struct StoreConfig {
     /// When true, allocate and zero all log frames upfront; when false,
     /// allocate pages 0 and 1 initially and remaining frames lazily on demand.
     pub pre_allocate: bool,
+    /// Enable unbuffered direct I/O (`O_DIRECT` on Linux) when opening `FileDevice`.
+    pub direct: bool,
+    /// log2 of segment file size in bytes when opening `FileDevice` (range `9..=62`).
+    pub segment_bits: u32,
+    /// Number of I/O worker threads for `FileDevice` (range `1..=256`).
+    pub io_threads: usize,
     pub read_cache: Option<super::read_cache::ReadCacheConfig>,
-    /// Background policy to start explicitly with spawn_auto_compaction.
+    /// Optional background compaction policy. When `Some`, background compaction
+    /// starts automatically on `open` / `with_device` and stops cleanly on `Drop`.
     pub auto_compaction: Option<super::auto_compact::AutoCompactionConfig>,
     /// Zero disables write-side assistance; otherwise writers help active compaction at this budget.
     pub log_size_budget: u64,
@@ -52,6 +59,9 @@ impl Default for StoreConfig {
             index_buckets: 1 << 20,
             filepath: None,
             pre_allocate: false,
+            direct: false,
+            segment_bits: 30,
+            io_threads: 8,
             read_cache: None,
             auto_compaction: None,
             log_size_budget: 0,
@@ -61,7 +71,11 @@ impl Default for StoreConfig {
     }
 }
 
-pub struct FasterKv<K: Key, V: Value> {
+/// Shared core state of a `FasterKv` store, held in an `Arc` so store-owned
+/// background compaction can reference it via `Weak` without `Arc` cycles or
+/// pinning the outer handle.
+#[doc(hidden)]
+pub struct FasterKvCore<K: Key, V: Value> {
     // Declared before `epoch` so the log drops while pending actions are inert.
     pub hlog: HybridLog,
     /// Boxed so that a store without a read cache keeps its hot fields packed.
@@ -82,7 +96,37 @@ pub struct FasterKv<K: Key, V: Value> {
     /// Persisted serial numbers of recovered sessions, by session GUID.
     pub(crate) continue_tokens: std::sync::Mutex<std::collections::HashMap<super::guid::Guid, u64>>,
     pub(crate) maintenance: Box<super::maintenance::Maintenance>,
+    /// Active session GUIDs; touched only on session start and drop (never hot path).
+    pub(crate) active_guids: std::sync::Mutex<std::collections::HashSet<super::guid::Guid>>,
+    /// True while an automatic background compaction cycle is in progress.
+    pub(crate) compaction_scheduled: std::sync::atomic::AtomicBool,
+    /// Highest configured auto-compaction budget (for `hlog_max_size_reached` without
+    /// altering `maintenance.budget` or `Session::plain`).
+    pub(crate) auto_compaction_budget: std::sync::atomic::AtomicU64,
     _types: PhantomData<Types<K, V>>,
+}
+
+pub struct FasterKv<K: Key, V: Value> {
+    pub(crate) inner: Arc<FasterKvCore<K, V>>,
+    background: std::sync::Mutex<Option<super::auto_compact::AutoCompaction>>,
+    pub(crate) auto_compaction_config: Option<super::auto_compact::AutoCompactionConfig>,
+}
+
+impl<K: Key, V: Value> std::ops::Deref for FasterKv<K, V> {
+    type Target = FasterKvCore<K, V>;
+
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl<K: Key, V: Value> Drop for FasterKv<K, V> {
+    fn drop(&mut self) {
+        // Stop and join any store-owned background compaction thread before
+        // `self.inner` drops so the worker never outlives the store or device.
+        self.stop_background_compaction();
+    }
 }
 
 /// Keeps the store `Send + Sync` regardless of `K` and `V` auto traits.
@@ -121,44 +165,43 @@ pub(crate) enum Outcome {
 impl<K: Key, V: Value> FasterKv<K, V> {
     /// Active user sessions; internal scanner helpers are excluded.
     pub fn num_active_sessions(&self) -> usize {
-        self.epoch.num_active_sessions()
+        self.inner.num_active_sessions()
     }
 
     /// Histogram: chain-head entries per primary bucket, including overflow.
     /// This is a concurrent snapshot of entries, not a count of live keys.
     /// Returns OutOfMemory when no helper epoch slot is available.
     pub fn index_distribution(&self) -> Result<std::collections::BTreeMap<usize, usize>, Status> {
-        let slot = self.epoch.reserve_helper().ok_or(Status::OutOfMemory)?;
-        self.epoch.protect_and_drain(&slot);
-        let distribution = self.index.table().distribution();
-        self.epoch.release(slot);
-        Ok(distribution)
+        self.inner.index_distribution()
     }
 
     /// Number of overflow buckets currently linked into the hash index.
     /// Returns OutOfMemory when no helper epoch slot is available.
     pub fn index_overflow_buckets(&self) -> Result<u64, Status> {
-        let slot = self.epoch.reserve_helper().ok_or(Status::OutOfMemory)?;
-        self.epoch.protect_and_drain(&slot);
-        let count = self.index.overflow_bucket_count();
-        self.epoch.release(slot);
-        Ok(count)
+        self.inner.index_overflow_buckets()
     }
 
     /// Point-in-time structural and reclamation counters for the hash index.
     /// Returns OutOfMemory when no helper epoch slot is available.
     pub fn index_stats(&self) -> Result<IndexStats, Status> {
-        let slot = self.epoch.reserve_helper().ok_or(Status::OutOfMemory)?;
-        self.epoch.protect_and_drain(&slot);
-        let stats = self.index.stats();
-        self.epoch.release(slot);
-        Ok(stats)
+        self.inner.index_stats()
     }
-    /// Opens buffered local storage for a configured filepath, or a memory-only
-    /// store for an empty path. Background compaction is started explicitly.
+
+    /// Opens local storage for a configured filepath, or a memory-only store
+    /// for an empty path. When `config.auto_compaction` is `Some`, starts
+    /// background compaction automatically and stops it cleanly on `Drop`.
     pub fn open(config: StoreConfig) -> std::io::Result<Self> {
+        super::device::validate_device_params(config.segment_bits, config.io_threads)?;
+        if let Some(compaction) = config.auto_compaction {
+            compaction.validate()?;
+        }
         let device: Arc<dyn super::device::Device> = match config.filepath.as_ref() {
-            Some(path) => Arc::new(super::device::FileDevice::open_with(path, 30, 8, false)?),
+            Some(path) => Arc::new(super::device::FileDevice::open_with(
+                path,
+                config.segment_bits,
+                config.io_threads,
+                config.direct,
+            )?),
             None => Arc::new(super::device::NullDevice),
         };
         Ok(Self::with_device(config, device))
@@ -187,8 +230,18 @@ impl<K: Key, V: Value> FasterKv<K, V> {
         device: Arc<dyn super::device::Device>,
         read_cache: Option<super::read_cache::ReadCacheConfig>,
     ) -> Self {
+        if let Some(policy) = config.auto_compaction {
+            assert!(
+                policy.log_size_budget > 0
+                    && !policy.check_interval.is_zero()
+                    && policy.threads >= 1,
+                "auto compaction requires a positive budget, non-zero check_interval, and at least 1 thread"
+            );
+        }
         let epoch = Arc::new(LightEpoch::new());
-        Self {
+        let auto_compaction_config = config.auto_compaction;
+        let auto_budget = auto_compaction_config.map_or(0, |c| c.log_size_budget);
+        let inner = Arc::new(FasterKvCore {
             hlog: HybridLog::with_pre_allocate(
                 config.log,
                 config.pre_allocate,
@@ -210,18 +263,134 @@ impl<K: Key, V: Value> FasterKv<K, V> {
             dirs: config.checkpoint_dir.map(|root| CheckpointDirs { root }),
             continue_tokens: Default::default(),
             maintenance: Box::new(super::maintenance::Maintenance::new(config.log_size_budget)),
+            active_guids: Default::default(),
+            compaction_scheduled: Default::default(),
+            auto_compaction_budget: std::sync::atomic::AtomicU64::new(auto_budget),
             _types: PhantomData,
+        });
+        let store = Self {
+            inner,
+            background: std::sync::Mutex::new(None),
+            auto_compaction_config,
+        };
+        if auto_compaction_config.is_some() {
+            store.start_background_compaction();
         }
+        store
     }
 
-    /// Starts a session; panics if all epoch slots are in use.
+    pub(crate) fn start_background_compaction(&self) {
+        let Some(policy) = self.auto_compaction_config else {
+            return;
+        };
+        let mut guard = self.background.lock().unwrap();
+        if guard.is_some() {
+            return;
+        }
+        let weak = Arc::downgrade(&self.inner);
+        *guard = Some(super::auto_compact::AutoCompaction::spawn(
+            policy.check_interval,
+            move || {
+                if let Some(core) = weak.upgrade() {
+                    core.auto_compact_once(&policy);
+                }
+            },
+        ));
+    }
+
+    /// Stops and joins any store-owned background compaction worker, releasing
+    /// the `background` mutex before blocking on `join()`.
+    pub(crate) fn stop_background_compaction(&self) -> bool {
+        let worker = self.background.lock().unwrap().take();
+        let was_running = worker.is_some();
+        drop(worker);
+        was_running
+    }
+
+    pub(crate) fn core_mut(&mut self) -> &mut FasterKvCore<K, V> {
+        self.stop_background_compaction();
+        Arc::get_mut(&mut self.inner)
+            .expect("exclusive FasterKvCore after stopping background compaction")
+    }
+
+    pub(crate) fn recovery_ready(&mut self) -> bool {
+        self.core_mut().hlog.recovery_ready()
+    }
+
+    /// Starts a session; panics if not in REST or all epoch slots are in use.
     pub fn start_session(&self) -> Session<'_, K, V> {
-        Session::new(self, super::guid::Guid::new(), 0)
+        self.inner.start_session()
+    }
+
+    /// Starts a session with a caller-supplied GUID; panics if not in REST,
+    /// all epoch slots are in use, or `guid` is already active.
+    pub fn start_session_with_guid(&self, guid: super::guid::Guid) -> Session<'_, K, V> {
+        self.inner.start_session_with_guid(guid)
     }
 
     /// Starts a session unless an action is running or all epoch slots are used.
     pub fn try_start_session(&self) -> Option<Session<'_, K, V>> {
+        self.inner.try_start_session()
+    }
+
+    /// Starts a session with a caller-supplied GUID, returning `None` if an
+    /// action is running, all epoch slots are used, or `guid` is already active.
+    pub fn try_start_session_with_guid(
+        &self,
+        guid: super::guid::Guid,
+    ) -> Option<Session<'_, K, V>> {
+        self.inner.try_start_session_with_guid(guid)
+    }
+}
+
+impl<K: Key, V: Value> FasterKvCore<K, V> {
+    pub(crate) fn num_active_sessions(&self) -> usize {
+        self.epoch.num_active_sessions()
+    }
+
+    pub(crate) fn index_distribution(
+        &self,
+    ) -> Result<std::collections::BTreeMap<usize, usize>, Status> {
+        let slot = self.epoch.reserve_helper().ok_or(Status::OutOfMemory)?;
+        self.epoch.protect_and_drain(&slot);
+        let distribution = self.index.table().distribution();
+        self.epoch.release(slot);
+        Ok(distribution)
+    }
+
+    pub(crate) fn index_overflow_buckets(&self) -> Result<u64, Status> {
+        let slot = self.epoch.reserve_helper().ok_or(Status::OutOfMemory)?;
+        self.epoch.protect_and_drain(&slot);
+        let count = self.index.overflow_bucket_count();
+        self.epoch.release(slot);
+        Ok(count)
+    }
+
+    pub(crate) fn index_stats(&self) -> Result<IndexStats, Status> {
+        let slot = self.epoch.reserve_helper().ok_or(Status::OutOfMemory)?;
+        self.epoch.protect_and_drain(&slot);
+        let stats = self.index.stats();
+        self.epoch.release(slot);
+        Ok(stats)
+    }
+
+    pub(crate) fn start_session(&self) -> Session<'_, K, V> {
+        Session::new(self, super::guid::Guid::new(), 0)
+    }
+
+    pub(crate) fn start_session_with_guid(&self, guid: super::guid::Guid) -> Session<'_, K, V> {
+        Session::new(self, guid, 0)
+    }
+
+    pub(crate) fn try_start_session(&self) -> Option<Session<'_, K, V>> {
         Session::try_new(self, super::guid::Guid::new(), 0)
+    }
+
+    pub(crate) fn try_start_session_with_guid(
+        &self,
+        guid: super::guid::Guid,
+    ) -> Option<Session<'_, K, V>> {
+        Session::try_new(self, guid, 0)
     }
 
     #[inline(always)]
@@ -776,6 +945,37 @@ impl<K: Key, V: Value> FasterKv<K, V> {
         } else {
             Status::Aborted
         }
+    }
+
+    /// Appends an RMW record directly to the log without touching the in-memory
+    /// hash index; used by `ColdStore` where `ColdIndex` owns chain heads.
+    pub(crate) fn append_rmw_record<C: RmwContext<K, V>>(
+        &self,
+        slot_id: &SlotId,
+        ctx: &mut C,
+        previous: Address,
+        version: u32,
+        source: Option<&V>,
+    ) -> Address {
+        let value_size =
+            source.map_or_else(|| ctx.initial_value_size(), |old| ctx.copy_value_size(old));
+        let (new_address, _) = self.block_allocate_tracked(
+            slot_id,
+            Layout::<K, V>::size(ctx.key_size(), value_size) as u64,
+        );
+        let record = self.record(new_address);
+        let info = RecordInfo::new(previous, version, false);
+        // SAFETY: freshly allocated and not yet published; `source` stays owned
+        // by the caller for the duration of this call.
+        unsafe {
+            let value = record.initialize_key(ctx, value_size);
+            match source {
+                Some(old) => ctx.rmw_copy(old, value),
+                None => ctx.rmw_initial(value),
+            }
+            record.publish(info);
+        }
+        new_address
     }
 
     /// Appends from an owned source that cannot be evicted by allocation.

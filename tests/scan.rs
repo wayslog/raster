@@ -155,6 +155,7 @@ fn scan_returns_every_immutable_record_in_address_order() {
                 memory_pages: 8,
                 mutable_fraction: 0.5,
             },
+            ..StoreConfig::default()
         },
         device,
     );

@@ -6,7 +6,7 @@ use super::f2::DiskPin;
 use super::hlog::HybridLog;
 use super::kv::{DeleteContext, Key, KeyContext, ReadContext, RmwContext, UpsertContext, Value};
 use super::record::{Layout, Record};
-use super::store::{FasterKv, OpMode, Outcome, Status};
+use super::store::{FasterKvCore, OpMode, Outcome, Status};
 use std::sync::atomic::Ordering;
 
 /// Pins `disk_pin` on the slow/disk path before issuing `read_async`.
@@ -133,7 +133,7 @@ pub(crate) trait PendingOp<K: Key, V: Value> {
     /// Continues with the record read at the requested address, or `None` on I/O failure.
     fn resume(
         &mut self,
-        store: &FasterKv<K, V>,
+        store: &FasterKvCore<K, V>,
         slot: &SlotId,
         mode: OpMode,
         record: Option<DiskRecord>,
@@ -142,7 +142,7 @@ pub(crate) trait PendingOp<K: Key, V: Value> {
     /// Re-runs an operation queued with `Step::RetryLater`.
     fn retry(
         &mut self,
-        store: &FasterKv<K, V>,
+        store: &FasterKvCore<K, V>,
         slot: &SlotId,
         mode: OpMode,
         disk_pin: Option<DiskPin<'_>>,
@@ -160,7 +160,7 @@ enum Lookup<V> {
 }
 
 fn lookup<K: Key, V: Value, C: KeyContext<K>>(
-    store: &FasterKv<K, V>,
+    store: &FasterKvCore<K, V>,
     ctx: &C,
     disk: &mut Option<DiskRecord>,
     begin: Address,
@@ -214,7 +214,7 @@ impl<K: Key, V: Value, C: ReadContext<K, V>, F: FnMut(&mut C, Status), const ABO
 
     fn resume(
         &mut self,
-        store: &FasterKv<K, V>,
+        store: &FasterKvCore<K, V>,
         _: &SlotId,
         mode: OpMode,
         mut disk: Option<DiskRecord>,
@@ -277,7 +277,7 @@ impl<K: Key, V: Value, C: ReadContext<K, V>, F: FnMut(&mut C, Status), const ABO
 
     fn retry(
         &mut self,
-        store: &FasterKv<K, V>,
+        store: &FasterKvCore<K, V>,
         _: &SlotId,
         mode: OpMode,
         disk_pin: Option<DiskPin<'_>>,
@@ -334,7 +334,7 @@ impl<
 
     fn resume(
         &mut self,
-        store: &FasterKv<K, V>,
+        store: &FasterKvCore<K, V>,
         slot: &SlotId,
         mode: OpMode,
         mut disk: Option<DiskRecord>,
@@ -386,7 +386,7 @@ impl<
 
     fn retry(
         &mut self,
-        store: &FasterKv<K, V>,
+        store: &FasterKvCore<K, V>,
         slot: &SlotId,
         mode: OpMode,
         disk_pin: Option<DiskPin<'_>>,
@@ -428,7 +428,7 @@ impl<K: Key, V: Value, C: UpsertContext<K, V>> PendingOp<K, V> for PendingUpsert
 
     fn resume(
         &mut self,
-        _: &FasterKv<K, V>,
+        _: &FasterKvCore<K, V>,
         _: &SlotId,
         _: OpMode,
         _: Option<DiskRecord>,
@@ -439,7 +439,7 @@ impl<K: Key, V: Value, C: UpsertContext<K, V>> PendingOp<K, V> for PendingUpsert
 
     fn retry(
         &mut self,
-        store: &FasterKv<K, V>,
+        store: &FasterKvCore<K, V>,
         slot: &SlotId,
         mode: OpMode,
         _: Option<DiskPin<'_>>,
@@ -462,7 +462,7 @@ impl<K: Key, V: Value, C: DeleteContext<K>, const FORCE: bool> PendingOp<K, V>
 
     fn resume(
         &mut self,
-        _: &FasterKv<K, V>,
+        _: &FasterKvCore<K, V>,
         _: &SlotId,
         _: OpMode,
         _: Option<DiskRecord>,
@@ -473,7 +473,7 @@ impl<K: Key, V: Value, C: DeleteContext<K>, const FORCE: bool> PendingOp<K, V>
 
     fn retry(
         &mut self,
-        store: &FasterKv<K, V>,
+        store: &FasterKvCore<K, V>,
         slot: &SlotId,
         mode: OpMode,
         _: Option<DiskPin<'_>>,

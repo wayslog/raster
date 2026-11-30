@@ -69,6 +69,7 @@ fn store(dir: &std::path::Path, buckets: u64) -> FasterKv<u64, AtomicU64> {
                 memory_pages: 16,
                 mutable_fraction: 0.5,
             },
+            ..StoreConfig::default()
         },
         device,
     )

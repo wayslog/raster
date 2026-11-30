@@ -9,7 +9,7 @@ use super::index::{Growth, Route};
 use super::kv::{Key, Value};
 use super::record::Record;
 use super::state::{Action, Phase};
-use super::store::FasterKv;
+use super::store::{FasterKv, FasterKvCore};
 use std::sync::atomic::Ordering;
 
 /// Receives the new number of buckets.
@@ -38,6 +38,12 @@ impl<K: Key, V: Value> FasterKv<K, V> {
     /// Doubles the hash index. Returns false if another state-machine action
     /// is running. Sessions must keep refreshing for growth to finish.
     pub fn grow_index(&self, callback: Option<GrowCallback>) -> bool {
+        self.inner.grow_index(callback)
+    }
+}
+
+impl<K: Key, V: Value> FasterKvCore<K, V> {
+    pub(crate) fn grow_index(&self, callback: Option<GrowCallback>) -> bool {
         let rest = self.state.load();
         if rest.phase != Phase::Rest || rest.action != Action::None {
             return false;

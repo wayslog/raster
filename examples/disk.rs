@@ -136,6 +136,7 @@ fn main() {
             memory_pages: 8,
             mutable_fraction: 0.5,
         },
+        ..StoreConfig::default()
     };
     let store = if read_cache_mb > 0 {
         let log = LogConfig {

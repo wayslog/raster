@@ -233,3 +233,84 @@ mutable_fraction = 0.5
     assert!(eager.cold_pre_allocate);
     assert!(eager.cold_index_pre_allocate);
 }
+
+#[test]
+fn parses_device_options_and_validates_bounds() {
+    use raster::core::F2Config;
+
+    let default_store = StoreConfig::from_toml_str(CONFIG).unwrap();
+    assert!(!default_store.direct);
+    assert_eq!(default_store.segment_bits, 30);
+    assert_eq!(default_store.io_threads, 8);
+
+    let custom_store = StoreConfig::from_toml_str(&CONFIG.replace(
+        "filepath = \"store-data\"\n",
+        "filepath = \"store-data\"\ndirect = true\nsegment_bits = 20\nio_threads = 4\n",
+    ))
+    .unwrap();
+    assert!(custom_store.direct);
+    assert_eq!(custom_store.segment_bits, 20);
+    assert_eq!(custom_store.io_threads, 4);
+
+    for bad in [
+        "segment_bits = 8",
+        "segment_bits = 63",
+        "io_threads = 0",
+        "io_threads = 257",
+    ] {
+        assert!(
+            StoreConfig::from_toml_str(&CONFIG.replace(
+                "filepath = \"store-data\"\n",
+                &format!("filepath = \"store-data\"\n{bad}\n"),
+            ))
+            .is_err(),
+            "accepted invalid {bad}"
+        );
+    }
+
+    let f2_toml = r#"
+[f2]
+filepath = "f2_store"
+direct = true
+segment_bits = 18
+io_threads = 3
+
+[f2.hot]
+filepath = ""
+[f2.hot.hlog]
+in_mem_size_mb = 128
+[f2.hot.index]
+table_size = 256
+
+[f2.cold]
+filepath = "cold"
+[f2.cold.hlog]
+in_mem_size_mb = 256
+mutable_fraction = 0
+[f2.cold.index]
+table_size = 1024
+in_mem_size_mb = 128
+"#;
+    let f2 = F2Config::from_toml_str(f2_toml).unwrap();
+    assert!(f2.direct);
+    assert_eq!(f2.segment_bits, 18);
+    assert_eq!(f2.io_threads, 3);
+    assert!(f2.hot_dir.as_os_str().is_empty());
+    assert_eq!(f2.cold_dir, std::path::Path::new("cold"));
+
+    // Cold filepath must still be non-empty, hot.filepath key must exist,
+    // and device bounds / unknown fields must be rejected.
+    assert!(
+        F2Config::from_toml_str(&f2_toml.replace("filepath = \"cold\"", "filepath = \"\""))
+            .is_err()
+    );
+    assert!(F2Config::from_toml_str(&f2_toml.replace("filepath = \"\"\n", "")).is_err());
+    assert!(
+        F2Config::from_toml_str(&f2_toml.replace("segment_bits = 18", "segment_bits = 8")).is_err()
+    );
+    assert!(F2Config::from_toml_str(&f2_toml.replace("io_threads = 3", "io_threads = 0")).is_err());
+    assert!(
+        F2Config::from_toml_str(&f2_toml.replace("io_threads = 3", "io_threads = 3\nbogus = 1"))
+            .is_err()
+    );
+}

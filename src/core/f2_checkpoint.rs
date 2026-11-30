@@ -1,17 +1,19 @@
 //! Quiescent checkpoints of the hot log, cold data log, and cold index.
 
-use super::{Address, F2Kv, Guid, Key, Status, Value};
+use super::{Address, F2Kv, F2KvCore, Guid, Key, Status, Value};
 use crate::core::auto_compact::AutoCompactionConfig;
 use crate::core::checkpoint::{
     CheckpointDirs, Decoder, Encoder, IndexMetadata, LogMetadata, write_durable,
 };
 use crate::core::cold_store::ColdStore;
+use crate::core::device::{DeviceOptions, validate_device_params};
 use crate::core::hlog::{HybridLog, LogConfig};
 use crate::core::{FasterKv, ReadCacheConfig, StoreConfig};
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, RwLock};
 
 const MAGIC: u64 = 0x5241_5354_4552_4632; // "RASTERF2"
@@ -19,11 +21,11 @@ const FORMAT: u64 = 1;
 /// Maximum number of completed sessions retained per checkpoint epoch.
 pub(crate) const MAX_COMPLETED_SESSIONS: usize = 1024;
 
-/// Buffered persistent F2 layout. The cold index stores 32 slots per block.
+/// Persistent or memory-hot F2 layout. The cold index stores 32 slots per block.
 #[derive(Clone, Debug)]
 pub struct F2Config {
     pub root: PathBuf,
-    /// Directory relative to the F2 root.
+    /// Directory relative to the F2 root, or empty (`""`) for a memory-only (`NullDevice`) hot tier.
     pub hot_dir: PathBuf,
     /// Directory relative to the F2 root, with separate data and index children.
     pub cold_dir: PathBuf,
@@ -39,6 +41,12 @@ pub struct F2Config {
     pub cold_pre_allocate: bool,
     /// When true, pre-allocate all cold index log frames upfront.
     pub cold_index_pre_allocate: bool,
+    /// Enable unbuffered direct I/O (`O_DIRECT` on Linux) on F2 `FileDevice`s.
+    pub direct: bool,
+    /// log2 of segment file size in bytes for F2 `FileDevice`s (range `9..=62`).
+    pub segment_bits: u32,
+    /// Number of I/O worker threads per F2 `FileDevice` (range `1..=256`).
+    pub io_threads: usize,
     pub hot_read_cache: Option<ReadCacheConfig>,
     pub hot_compaction: Option<AutoCompactionConfig>,
     pub cold_compaction: Option<AutoCompactionConfig>,
@@ -58,9 +66,32 @@ impl F2Config {
             hot_pre_allocate: false,
             cold_pre_allocate: false,
             cold_index_pre_allocate: false,
+            direct: false,
+            segment_bits: 30,
+            io_threads: 8,
             hot_read_cache: None,
             hot_compaction: None,
             cold_compaction: None,
+        }
+    }
+
+    /// Matches C++ FASTER's `f2.h` and `DEFAULT_F2_COMPACTION_CONFIG` defaults:
+    /// hot log mutable fraction `0.6`, cold log mutable fraction `0.0`,
+    /// hot compaction enabled (1 GiB budget / 80% trigger / 20% compact / 256 MiB max / 250ms / 4 threads),
+    /// cold compaction enabled (8 GiB budget / 90% trigger / 10% compact / 1 GiB max / 250ms / 4 threads).
+    pub fn with_cpp_defaults(root: impl Into<PathBuf>) -> Self {
+        Self {
+            hot_log: LogConfig {
+                mutable_fraction: 0.6,
+                ..LogConfig::default()
+            },
+            cold_log: LogConfig {
+                mutable_fraction: 0.0,
+                ..LogConfig::default()
+            },
+            hot_compaction: Some(AutoCompactionConfig::default_f2_hot()),
+            cold_compaction: Some(AutoCompactionConfig::default_f2_cold()),
+            ..Self::new(root)
         }
     }
 }
@@ -153,8 +184,6 @@ pub(super) struct Persistence {
     pub(super) sessions: Mutex<SessionHistory>,
     retained_floor: RwLock<Option<RetainedFloor>>,
     recovering: bool,
-    hot_compaction: Option<AutoCompactionConfig>,
-    cold_compaction: Option<AutoCompactionConfig>,
 }
 
 impl Persistence {
@@ -164,8 +193,15 @@ impl Persistence {
 }
 
 impl<K: Key, V: Value> F2Kv<K, V> {
-    /// Opens buffered storage. An existing published generation must be
-    /// recovered before this instance accepts sessions.
+    /// Opens F2 storage. When `config.hot_dir` is empty, the hot tier runs
+    /// memory-only (`NullDevice`, `ready = true` unconditionally, joint
+    /// checkpoint/recovery disabled). Otherwise an existing published generation
+    /// must be recovered before this instance accepts sessions.
+    ///
+    /// When `hot_compaction` or `cold_compaction` is configured, background
+    /// compaction starts automatically once the store is ready (immediately on
+    /// fresh/memory-hot stores, or after `recover()` succeeds) and stops cleanly
+    /// on `Drop`.
     pub fn open(config: F2Config) -> io::Result<Self> {
         if !config.hot_index_buckets.is_power_of_two() || config.hot_index_buckets > i32::MAX as u64
         {
@@ -174,53 +210,174 @@ impl<K: Key, V: Value> F2Kv<K, V> {
                 "invalid hot index bucket count",
             ));
         }
-        let (root, hot, cold) = open_directories(&config)?;
-        let persistence = Persistence {
-            root,
-            sessions: Mutex::default(),
-            retained_floor: RwLock::new(None),
-            recovering: false,
-            hot_compaction: config.hot_compaction,
-            cold_compaction: config.cold_compaction,
+        validate_device_params(config.segment_bits, config.io_threads)?;
+        if let Some(compaction) = config.hot_compaction {
+            compaction.validate()?;
+        }
+        if let Some(compaction) = config.cold_compaction {
+            compaction.validate()?;
+        }
+        let (root, hot_path, cold) = open_directories(&config)?;
+        let hot_memory_only = hot_path.is_none();
+        let (persistence, ready, hot) = match hot_path {
+            Some(hot_dir) => {
+                let persistence = Persistence {
+                    root,
+                    sessions: Mutex::default(),
+                    retained_floor: RwLock::new(None),
+                    recovering: false,
+                };
+                let ready = !persistence.catalog().try_exists()?;
+                let hot = FasterKv::open(StoreConfig {
+                    filepath: Some(hot_dir.join("log")),
+                    checkpoint_dir: Some(hot_dir.join("checkpoints")),
+                    index_buckets: config.hot_index_buckets,
+                    pre_allocate: config.hot_pre_allocate,
+                    direct: config.direct,
+                    segment_bits: config.segment_bits,
+                    io_threads: config.io_threads,
+                    log: config.hot_log,
+                    read_cache: config.hot_read_cache,
+                    ..StoreConfig::default()
+                })?;
+                (Some(persistence), ready, hot)
+            }
+            None => {
+                let hot = FasterKv::open(StoreConfig {
+                    filepath: None,
+                    checkpoint_dir: None,
+                    index_buckets: config.hot_index_buckets,
+                    pre_allocate: config.hot_pre_allocate,
+                    direct: config.direct,
+                    segment_bits: config.segment_bits,
+                    io_threads: config.io_threads,
+                    log: config.hot_log,
+                    read_cache: config.hot_read_cache,
+                    ..StoreConfig::default()
+                })?;
+                // Memory-only hot tier cannot recover a fold-over hot log, so it
+                // starts ready unconditionally even if `root` contains a prior catalog.
+                (None, true, hot)
+            }
         };
-        let ready = !persistence.catalog().try_exists()?;
-        let hot = FasterKv::open(StoreConfig {
-            filepath: Some(hot.join("log")),
-            checkpoint_dir: Some(hot.join("checkpoints")),
-            index_buckets: config.hot_index_buckets,
-            pre_allocate: config.hot_pre_allocate,
-            log: config.hot_log,
-            read_cache: config.hot_read_cache,
-            ..StoreConfig::default()
-        })?;
-        let cold = ColdStore::open_with_pre_allocate(
+        let cold = ColdStore::open_with_options(
             &cold,
             config.cold_index_buckets,
             config.cold_index_log,
-            config.cold_index_pre_allocate,
+            DeviceOptions {
+                pre_allocate: config.cold_index_pre_allocate,
+                direct: config.direct,
+                segment_bits: config.segment_bits,
+                io_threads: config.io_threads,
+            },
             config.cold_log,
-            config.cold_pre_allocate,
+            DeviceOptions {
+                pre_allocate: config.cold_pre_allocate,
+                direct: config.direct,
+                segment_bits: config.segment_bits,
+                io_threads: config.io_threads,
+            },
         )?;
         let mut store = Self::new(hot, cold);
-        store.ready = ready;
-        store.persistent = Some(persistence);
+        {
+            let core = store.core_mut();
+            core.ready = ready;
+            core.persistent = persistence;
+            core.hot_compaction = config.hot_compaction;
+            core.cold_compaction = config.cold_compaction;
+            core.hot_memory_only = hot_memory_only;
+            if let Some(c) = config.hot_compaction {
+                core.hot_budget.store(c.log_size_budget, Ordering::Relaxed);
+            }
+            if let Some(c) = config.cold_compaction {
+                core.cold_budget.store(c.log_size_budget, Ordering::Relaxed);
+            }
+        }
+        if ready && (config.hot_compaction.is_some() || config.cold_compaction.is_some()) {
+            store.start_background_compaction();
+        }
         Ok(store)
     }
 
-    /// Starts the configured background compaction policy.
+    /// Starts a caller-owned background compaction handle using the configured
+    /// F2 compaction policies. Stops any store-owned background worker first so
+    /// there are never duplicate compaction threads.
+    ///
+    /// Must not be called while holding an active un-refreshed session on the
+    /// current thread if a store-owned background compaction worker is active.
     pub fn spawn_configured_compaction(
         self: &Arc<Self>,
     ) -> Option<crate::core::auto_compact::AutoCompaction> {
-        let p = self.persistent.as_ref()?;
-        if p.hot_compaction.is_none() && p.cold_compaction.is_none() {
+        let hot = self.inner.hot_compaction;
+        let cold = self.inner.cold_compaction;
+        if hot.is_none() && cold.is_none() {
             return None;
         }
-        Some(self.spawn_auto_compaction(p.hot_compaction, p.cold_compaction))
+        self.stop_background_compaction();
+        Some(self.spawn_auto_compaction(hot, cold))
     }
 
     /// Persists all three logs at a drained boundary. The exclusive borrow
-    /// excludes active user sessions and migration workers.
+    /// excludes active user sessions and pauses store-owned background compaction.
     pub fn checkpoint(&mut self) -> Result<Guid, Status> {
+        let was_running = self.stop_background_compaction();
+        let result = self.core_mut().checkpoint_inner();
+        if was_running {
+            self.start_background_compaction();
+        }
+        result
+    }
+
+    /// Migrates the hot prefix and reports the joint checkpoint separately.
+    pub fn compact_hot_with_checkpoint(
+        &mut self,
+        until: Address,
+        threads: usize,
+    ) -> Result<crate::core::CompactionResult, Status> {
+        let mut result = self.compact_hot(until, threads)?;
+        result.checkpoint = Some(self.checkpoint());
+        Ok(result)
+    }
+
+    /// Compacts the cold prefix and reports the joint checkpoint separately.
+    pub fn compact_cold_with_checkpoint(
+        &mut self,
+        until: Address,
+        threads: usize,
+    ) -> Result<crate::core::CompactionResult, Status> {
+        let mut result = self.compact_cold(until, threads)?;
+        result.checkpoint = Some(self.checkpoint());
+        Ok(result)
+    }
+
+    /// Returns the currently published checkpoint token.
+    pub fn latest_checkpoint(&self) -> Result<Guid, Status> {
+        let p = self
+            .inner
+            .persistent
+            .as_ref()
+            .ok_or(Status::InvalidArgument)?;
+        Catalog::read(&p.catalog())?
+            .map(|catalog| catalog.current.token)
+            .ok_or(Status::NotFound)
+    }
+
+    /// Restores the selected retained generation into a fresh instance.
+    /// Resuming an older generation makes it current before allowing writes.
+    pub fn recover(&mut self, token: Guid) -> Result<Vec<Guid>, Status> {
+        let was_running = self.stop_background_compaction();
+        let result = self.core_mut().recover_inner(token);
+        if (result.is_ok() || (was_running && self.inner.ready))
+            && (self.inner.hot_compaction.is_some() || self.inner.cold_compaction.is_some())
+        {
+            self.start_background_compaction();
+        }
+        result
+    }
+}
+
+impl<K: Key, V: Value> F2KvCore<K, V> {
+    fn checkpoint_inner(&mut self) -> Result<Guid, Status> {
         if !self.ready {
             return Err(Status::Aborted);
         }
@@ -275,41 +432,9 @@ impl<K: Key, V: Value> F2Kv<K, V> {
         Ok(token)
     }
 
-    /// Migrates the hot prefix and reports the joint checkpoint separately.
-    pub fn compact_hot_with_checkpoint(
-        &mut self,
-        until: Address,
-        threads: usize,
-    ) -> Result<crate::core::CompactionResult, Status> {
-        let mut result = self.compact_hot(until, threads)?;
-        result.checkpoint = Some(self.checkpoint());
-        Ok(result)
-    }
-
-    /// Compacts the cold prefix and reports the joint checkpoint separately.
-    pub fn compact_cold_with_checkpoint(
-        &mut self,
-        until: Address,
-        threads: usize,
-    ) -> Result<crate::core::CompactionResult, Status> {
-        let mut result = self.compact_cold(until, threads)?;
-        result.checkpoint = Some(self.checkpoint());
-        Ok(result)
-    }
-
-    /// Returns the currently published checkpoint token.
-    pub fn latest_checkpoint(&self) -> Result<Guid, Status> {
-        let p = self.persistent.as_ref().ok_or(Status::InvalidArgument)?;
-        Catalog::read(&p.catalog())?
-            .map(|catalog| catalog.current.token)
-            .ok_or(Status::NotFound)
-    }
-
-    /// Restores the selected retained generation into a fresh instance.
-    /// Resuming an older generation makes it current before allowing writes.
-    pub fn recover(&mut self, token: Guid) -> Result<Vec<Guid>, Status> {
+    fn recover_inner(&mut self, token: Guid) -> Result<Vec<Guid>, Status> {
         let p = self.persistent.as_mut().ok_or(Status::InvalidArgument)?;
-        if p.recovering || self.ready || !self.hot.hlog.recovery_ready() {
+        if p.recovering || self.ready || !self.hot.recovery_ready() {
             return Err(Status::Aborted);
         }
         let path = p.catalog();
@@ -431,18 +556,17 @@ fn prune_checkpoint_dirs(dirs: &CheckpointDirs, current: Guid, previous: Option<
     }
 }
 
-fn open_directories(config: &F2Config) -> io::Result<(PathBuf, PathBuf, PathBuf)> {
+fn open_directories(config: &F2Config) -> io::Result<(PathBuf, Option<PathBuf>, PathBuf)> {
     fn directory(path: &Path) -> io::Result<PathBuf> {
         fs::create_dir_all(path)?;
         path.canonicalize()
     }
-
-    let root = directory(&config.root)?;
-    for requested in [&config.hot_dir, &config.cold_dir] {
+    fn validate_relative(requested: &Path) -> io::Result<()> {
         let reserved = ["f2-checkpoints", "f2-checkpoints.tmp"];
-        if requested
-            .components()
-            .any(|component| !matches!(component, std::path::Component::Normal(_)))
+        if requested.as_os_str().is_empty()
+            || requested
+                .components()
+                .any(|component| !matches!(component, std::path::Component::Normal(_)))
             || reserved.iter().any(|name| requested.starts_with(name))
         {
             return Err(io::Error::new(
@@ -450,21 +574,37 @@ fn open_directories(config: &F2Config) -> io::Result<(PathBuf, PathBuf, PathBuf)
                 "F2 storage paths must be relative and outside the catalog",
             ));
         }
+        Ok(())
     }
-    let hot = directory(&root.join(&config.hot_dir))?;
+
+    let root = directory(&config.root)?;
+    validate_relative(&config.cold_dir)?;
     let cold = directory(&root.join(&config.cold_dir))?;
     let data = directory(&cold.join("data"))?;
     let index = directory(&cold.join("index"))?;
-    let independent = [
-        (&hot, &cold),
-        (&hot, &data),
-        (&hot, &index),
-        (&data, &index),
-    ]
-    .iter()
-    .all(|(a, b)| !a.starts_with(b) && !b.starts_with(a));
+
+    let hot = if config.hot_dir.as_os_str().is_empty() {
+        None
+    } else {
+        validate_relative(&config.hot_dir)?;
+        Some(directory(&root.join(&config.hot_dir))?)
+    };
+
+    let mut pairs = vec![(&data, &index)];
+    if let Some(hot_dir) = hot.as_ref() {
+        pairs.push((hot_dir, &cold));
+        pairs.push((hot_dir, &data));
+        pairs.push((hot_dir, &index));
+    }
+    let independent = pairs
+        .iter()
+        .all(|(a, b)| !a.starts_with(b) && !b.starts_with(a));
+    let mut children = vec![&cold, &data, &index];
+    if let Some(hot_dir) = hot.as_ref() {
+        children.push(hot_dir);
+    }
     if !independent
-        || [&hot, &cold, &data, &index]
+        || children
             .iter()
             .any(|path| path.as_path() == root || !path.starts_with(&root))
     {
@@ -721,7 +861,7 @@ mod tests {
             let mut store = self.open();
             let hot = self.config.root.join("hot");
             let device = FileDevice::open_with(hot.join("log"), 12, 2, false).unwrap();
-            store.hot = FasterKv::with_device(
+            store.core_mut().hot = FasterKv::with_device(
                 StoreConfig {
                     checkpoint_dir: Some(hot.join("checkpoints")),
                     index_buckets: self.config.hot_index_buckets,
@@ -736,7 +876,7 @@ mod tests {
         fn open_with_short_segments(&self) -> Store {
             let mut store = self.open_with_short_hot_segments();
             let cold = self.config.root.join("cold");
-            store.cold = ColdStore::open_with_segment_bits(
+            store.core_mut().cold = ColdStore::open_with_segment_bits(
                 &cold,
                 self.config.cold_index_buckets,
                 self.config.cold_index_log,
@@ -1334,7 +1474,7 @@ mod tests {
         let mut rc_store = rc_fixture.open();
         let hot_dir = rc_fixture.config.root.join("hot");
         let hot_dev = FileDevice::open_with(hot_dir.join("log"), 12, 2, false).unwrap();
-        rc_store.hot = FasterKv::with_device(
+        rc_store.core_mut().hot = FasterKv::with_device(
             StoreConfig {
                 checkpoint_dir: Some(hot_dir.join("checkpoints")),
                 index_buckets: rc_fixture.config.hot_index_buckets,
@@ -1344,7 +1484,7 @@ mod tests {
             },
             Arc::new(hot_dev),
         );
-        rc_store.cold = ColdStore::open_with_segment_bits(
+        rc_store.core_mut().cold = ColdStore::open_with_segment_bits(
             &rc_fixture.config.root.join("cold"),
             rc_fixture.config.cold_index_buckets,
             rc_fixture.config.cold_index_log,

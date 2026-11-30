@@ -17,7 +17,7 @@ use super::pending::{
 };
 use super::record::Layout;
 use super::state::{Action, Phase, SystemState};
-use super::store::{FasterKv, OpMode, Outcome, Status};
+use super::store::{FasterKvCore, OpMode, Outcome, Status};
 use std::collections::HashMap;
 use std::io;
 use std::ops::ControlFlow;
@@ -36,7 +36,7 @@ struct Entry<K, V> {
 }
 
 pub struct Session<'a, K: Key, V: Value> {
-    store: &'a FasterKv<K, V>,
+    store: &'a FasterKvCore<K, V>,
     slot: Option<SlotId>,
     guid: Guid,
     serial: u64,
@@ -61,19 +61,24 @@ pub struct Session<'a, K: Key, V: Value> {
 }
 
 impl<'a, K: Key, V: Value> Session<'a, K, V> {
-    pub(crate) fn new(store: &'a FasterKv<K, V>, guid: Guid, serial: u64) -> Self {
-        Self::try_new(store, guid, serial).expect("sessions start only in REST")
+    pub(crate) fn new(store: &'a FasterKvCore<K, V>, guid: Guid, serial: u64) -> Self {
+        Self::try_new(store, guid, serial)
+            .expect("sessions start only in REST with a unique GUID and available epoch slot")
     }
 
-    /// Starts a session if the store is in REST. The slot is protected before
-    /// the state is checked, so an action that starts afterwards waits for
-    /// this session like any other.
-    pub(crate) fn try_new(store: &'a FasterKv<K, V>, guid: Guid, serial: u64) -> Option<Self> {
+    /// Starts a session if the store is in REST and `guid` is not already active.
+    /// The slot is protected before the state is checked, so an action that starts
+    /// afterwards waits for this session like any other.
+    pub(crate) fn try_new(store: &'a FasterKvCore<K, V>, guid: Guid, serial: u64) -> Option<Self> {
         let slot = store.epoch.reserve()?;
         store.epoch.protect_and_drain(&slot);
         let state = store.state.load();
         // Recovery stays in REST while it loads frames and rebuilds the index.
         if state.phase != Phase::Rest || state.action == Action::Recover {
+            store.epoch.release(slot);
+            return None;
+        }
+        if !store.active_guids.lock().unwrap().insert(guid) {
             store.epoch.release(slot);
             return None;
         }
@@ -318,6 +323,16 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
             .append_upsert_record(self.slot(), ctx, previous, self.version, tombstone)
     }
 
+    pub(crate) fn append_cold_rmw_record<C: RmwContext<K, V>>(
+        &self,
+        ctx: &mut C,
+        previous: Address,
+        source: Option<&V>,
+    ) -> Address {
+        self.store
+            .append_rmw_record(self.slot(), ctx, previous, self.version, source)
+    }
+
     pub(crate) fn invalidate_cold_append(&self, address: Address) {
         // A read-only record may already be the source of a device write.
         // An unlinked copy there is ignored by chain-based compaction.
@@ -506,7 +521,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         }
     }
 
-    pub(crate) fn store(&self) -> &'a FasterKv<K, V> {
+    pub(crate) fn store(&self) -> &'a FasterKvCore<K, V> {
         self.store
     }
 
@@ -723,7 +738,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
             let phase_id = current.phase as u8;
             let slot = self.slot.as_ref().expect("live session");
             let finished = store.epoch.has_thread_finished_phase(slot, phase_id);
-            let finish = |store: &FasterKv<K, V>| {
+            let finish = |store: &FasterKvCore<K, V>| {
                 if store.epoch.finish_thread_phase(slot, phase_id) {
                     store.global_move_to_next_state(current);
                 }
@@ -799,7 +814,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
     }
 
     /// Takes the old-side lock for every request issued before PREPARE.
-    fn mark_all_pending(store: &FasterKv<K, V>, pending: &mut HashMap<u64, Entry<K, V>>) {
+    fn mark_all_pending(store: &FasterKvCore<K, V>, pending: &mut HashMap<u64, Entry<K, V>>) {
         let locks = store.locks().expect("checkpoint locks exist in PREPARE");
         for entry in pending.values_mut().filter(|e| !e.marked) {
             assert!(
@@ -858,14 +873,32 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
             std::thread::yield_now();
         }
     }
+    /// Drives pending operations and epoch/phase refreshes while an automatic
+    /// background compaction is running.
+    pub fn complete_pending_compactions(&mut self) {
+        while self.store.auto_compaction_scheduled() {
+            self.complete_pending(false);
+            std::thread::yield_now();
+        }
+    }
 }
 
 impl<K: Key, V: Value> Drop for Session<'_, K, V> {
     fn drop(&mut self) {
-        // Like StopSession: finish outstanding work and any checkpoint first.
-        self.complete_pending(true);
-        if let Some(slot) = self.slot.take() {
-            self.store.epoch.release(slot);
+        struct ReleaseGuard<'s, 'a, K: Key, V: Value>(&'s mut Session<'a, K, V>);
+        impl<K: Key, V: Value> Drop for ReleaseGuard<'_, '_, K, V> {
+            fn drop(&mut self) {
+                if let Some(slot) = self.0.slot.take() {
+                    self.0.store.epoch.release(slot);
+                }
+                if let Ok(mut guids) = self.0.store.active_guids.lock() {
+                    guids.remove(&self.0.guid);
+                }
+            }
         }
+        let guard = ReleaseGuard(self);
+        // Like StopSession: finish outstanding work and any checkpoint first.
+        // The guard ensures epoch slot and GUID cleanup even if a callback panics.
+        guard.0.complete_pending(true);
     }
 }

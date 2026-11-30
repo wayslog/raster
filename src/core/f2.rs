@@ -1,6 +1,7 @@
 //! Session routing across the hot store and cold data log.
 
 use super::address::{Address, AtomicAddress};
+use super::auto_compact::{AutoCompaction, AutoCompactionConfig};
 use super::cold_store::{ColdStore, ColdStoreSession};
 use super::epoch::MAX_SLOTS;
 use super::guid::Guid;
@@ -10,11 +11,12 @@ use super::{
     Status, UpsertContext, Value,
 };
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::mem::MaybeUninit;
 use std::ops::ControlFlow;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering, fence};
-use std::sync::{Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
+use std::sync::{Arc, Mutex, RwLock};
 
 #[path = "f2_checkpoint.rs"]
 mod checkpoint;
@@ -22,6 +24,14 @@ mod checkpoint;
 mod compaction;
 
 pub use checkpoint::F2Config;
+pub use compaction::F2CompactionOptions;
+
+/// Index chain-head bucket histograms for both layers of an `F2Kv` store.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct F2IndexDistribution {
+    pub hot: BTreeMap<usize, usize>,
+    pub cold: BTreeMap<usize, usize>,
+}
 
 /// Per-log slow-path pin handle pairing a log's pin address with its slot's
 /// single-thread `pinned` summary flag.
@@ -159,40 +169,279 @@ impl ReclaimTracker {
     }
 }
 
-pub struct F2Kv<K: Key, V: Value> {
-    hot: FasterKv<K, V>,
-    cold: ColdStore<K, V>,
-    maintenance: Mutex<()>,
-    hot_cut: RwLock<()>,
+/// Shared core state of an `F2Kv` store, held in an `Arc` so store-owned
+/// background compaction can hold a `Weak` reference without `Arc` cycles.
+#[doc(hidden)]
+pub struct F2KvCore<K: Key, V: Value> {
+    pub(super) hot: FasterKv<K, V>,
+    pub(super) cold: ColdStore<K, V>,
+    pub(super) maintenance: Mutex<()>,
+    pub(super) hot_cut: RwLock<()>,
     reclaim: ReclaimTracker,
     persistent: Option<checkpoint::Persistence>,
+    hot_compaction: Option<AutoCompactionConfig>,
+    cold_compaction: Option<AutoCompactionConfig>,
+    hot_memory_only: bool,
     ready: bool,
+    compaction_scheduled: AtomicBool,
+    hot_budget: AtomicU64,
+    cold_budget: AtomicU64,
+}
+
+pub struct F2Kv<K: Key, V: Value> {
+    pub(super) inner: Arc<F2KvCore<K, V>>,
+    pub(super) background: Mutex<Option<AutoCompaction>>,
+}
+
+impl<K: Key, V: Value> std::ops::Deref for F2Kv<K, V> {
+    type Target = F2KvCore<K, V>;
+
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl<K: Key, V: Value> Drop for F2Kv<K, V> {
+    fn drop(&mut self) {
+        self.stop_background_compaction();
+    }
 }
 
 impl<K: Key, V: Value> F2Kv<K, V> {
     /// Combines a hot store with a cold data store.
     pub fn new(hot: FasterKv<K, V>, cold: ColdStore<K, V>) -> Self {
+        let hot_budget = hot.maintenance.budget;
         Self {
-            hot,
-            cold,
-            maintenance: Mutex::new(()),
-            hot_cut: RwLock::new(()),
-            reclaim: ReclaimTracker::new(),
-            persistent: None,
-            ready: true,
+            inner: Arc::new(F2KvCore {
+                hot,
+                cold,
+                maintenance: Mutex::new(()),
+                hot_cut: RwLock::new(()),
+                reclaim: ReclaimTracker::new(),
+                persistent: None,
+                hot_compaction: None,
+                cold_compaction: None,
+                hot_memory_only: false,
+                ready: true,
+                compaction_scheduled: AtomicBool::new(false),
+                hot_budget: AtomicU64::new(hot_budget),
+                cold_budget: AtomicU64::new(0),
+            }),
+            background: Mutex::new(None),
         }
+    }
+
+    pub(super) fn start_background_compaction(&self) {
+        let hot = self.inner.hot_compaction;
+        let cold = self.inner.cold_compaction;
+        if hot.is_none() && cold.is_none() {
+            return;
+        }
+        let mut guard = self.background.lock().unwrap();
+        if guard.is_some() {
+            return;
+        }
+        let interval = hot
+            .iter()
+            .chain(cold.iter())
+            .map(|config| config.check_interval)
+            .min()
+            .expect("at least one compaction policy");
+        let weak = Arc::downgrade(&self.inner);
+        let now = std::time::Instant::now();
+        let mut hot_due = now;
+        let mut cold_due = now;
+        *guard = Some(AutoCompaction::spawn(interval, move || {
+            let Some(core) = weak.upgrade() else {
+                return;
+            };
+            let now = std::time::Instant::now();
+            if let Some(config) = hot
+                && now >= hot_due
+            {
+                core.auto_compact_layer(&config, true);
+                hot_due = now + config.check_interval;
+            }
+            if let Some(config) = cold
+                && now >= cold_due
+            {
+                core.auto_compact_layer(&config, false);
+                cold_due = now + config.check_interval;
+            }
+        }));
+    }
+
+    /// Stops and joins any store-owned background compaction worker, dropping
+    /// the mutex guard before blocking on `join()`.
+    pub(super) fn stop_background_compaction(&self) -> bool {
+        let worker = self.background.lock().unwrap().take();
+        let was_running = worker.is_some();
+        drop(worker);
+        was_running
+    }
+
+    pub(crate) fn core_mut(&mut self) -> &mut F2KvCore<K, V> {
+        self.stop_background_compaction();
+        Arc::get_mut(&mut self.inner)
+            .expect("exclusive F2KvCore after stopping background compaction")
+    }
+
+    /// Combined hot and cold data log size in bytes (matching C++ `F2Kv::Size`).
+    pub fn log_size(&self) -> u64 {
+        self.inner.log_size()
+    }
+
+    /// Hot log size in bytes between begin and tail.
+    pub fn hot_log_size(&self) -> u64 {
+        self.inner.hot_log_size()
+    }
+
+    /// Cold data log size in bytes between begin and tail.
+    pub fn cold_log_size(&self) -> u64 {
+        self.inner.cold_log_size()
+    }
+
+    /// Active sessions across the hot and cold stores (matching C++ `F2Kv::NumActiveSessions`).
+    pub fn num_active_sessions(&self) -> usize {
+        self.inner.num_active_sessions()
+    }
+
+    /// Bucket chain-head histograms for both hot and cold indexes (matching C++ `DumpDistribution`).
+    pub fn index_distribution(&self) -> Result<F2IndexDistribution, Status> {
+        self.inner.index_distribution()
     }
 
     /// Point-in-time structural and reclamation counters for the hot hash index.
     pub fn hot_index_stats(&self) -> Result<super::IndexStats, Status> {
-        self.hot.index_stats()
+        self.inner.hot.index_stats()
+    }
+
+    /// True if either the hot or cold layer has a configured size budget (`> 0`)
+    /// and its current log size has reached or exceeded it.
+    pub fn hlog_max_size_reached(&self) -> bool {
+        self.inner.hlog_max_size_reached()
+    }
+
+    /// True while an automatic background F2 compaction cycle is in progress.
+    pub fn auto_compaction_scheduled(&self) -> bool {
+        self.inner.auto_compaction_scheduled()
+    }
+
+    /// Waits until any in-progress automatic background F2 compaction finishes.
+    ///
+    /// Callers holding an active `F2Session` with pending disk reads should use
+    /// `F2Session::complete_pending_compactions()` to drain pending I/O while waiting.
+    pub fn complete_pending_compactions(&self) {
+        self.inner.complete_pending_compactions()
+    }
+
+    /// Read-only accessor for the underlying hot `FasterKv` store.
+    ///
+    /// Mutating the hot store directly bypasses F2 invariants (forced-tombstone
+    /// deletes, cross-tier RMW promotion, hot-read-cache cold caching, and
+    /// joint-checkpoint session tracking). Prefer [`F2Session`] for normal
+    /// operations and use this accessor for inspection, scanning, or diagnostics.
+    pub fn hot_store(&self) -> &FasterKv<K, V> {
+        &self.inner.hot
+    }
+
+    /// Read-only accessor for the underlying [`ColdStore`].
+    ///
+    /// Mutating the cold store directly bypasses F2 routing, hot tombstone
+    /// shadowing, hot read-cache invalidation, and joint-checkpoint coordination.
+    /// Prefer [`F2Session`] for normal operations and use this accessor for
+    /// inspection or diagnostics.
+    pub fn cold_store(&self) -> &ColdStore<K, V> {
+        &self.inner.cold
+    }
+
+    /// Starts an F2 user session; panics if unrecovered, not in REST, or slots exhausted.
+    pub fn start_session(&self) -> F2Session<'_, K, V> {
+        self.try_start_session()
+            .expect("F2 sessions start only when ready in REST with available slots")
+    }
+
+    /// Starts an F2 user session with a caller-supplied GUID; panics if unrecovered,
+    /// not in REST, slots exhausted, or `guid` is already active.
+    pub fn start_session_with_guid(&self, guid: Guid) -> F2Session<'_, K, V> {
+        self.try_start_session_with_guid(guid).expect(
+            "F2 sessions start only when ready in REST with a unique GUID and available slots",
+        )
     }
 
     pub fn try_start_session(&self) -> Option<F2Session<'_, K, V>> {
-        self.start_session(Guid::new(), 0, true)
+        self.inner.start_session_inner(Guid::new(), 0, true)
     }
 
-    fn start_session(&self, guid: Guid, serial: u64, user: bool) -> Option<F2Session<'_, K, V>> {
+    /// Starts an F2 user session with a caller-supplied GUID, returning `None` if
+    /// unrecovered, not in REST, slots exhausted, or `guid` is already active.
+    pub fn try_start_session_with_guid(&self, guid: Guid) -> Option<F2Session<'_, K, V>> {
+        self.inner.start_session_inner(guid, 0, true)
+    }
+
+    /// Resumes a user session from the recovered checkpoint prefix.
+    pub fn continue_session(&self, guid: Guid) -> Option<(F2Session<'_, K, V>, u64)> {
+        self.inner.continue_session(guid)
+    }
+}
+
+impl<K: Key, V: Value> F2KvCore<K, V> {
+    pub(super) fn log_size(&self) -> u64 {
+        self.hot_log_size() + self.cold_log_size()
+    }
+
+    pub(super) fn hot_log_size(&self) -> u64 {
+        self.hot.log_size()
+    }
+
+    pub(super) fn cold_log_size(&self) -> u64 {
+        self.cold.log_size()
+    }
+
+    pub(super) fn num_active_sessions(&self) -> usize {
+        self.hot
+            .num_active_sessions()
+            .max(self.cold.num_active_sessions())
+    }
+
+    pub(super) fn index_distribution(&self) -> Result<F2IndexDistribution, Status> {
+        Ok(F2IndexDistribution {
+            hot: self.hot.index_distribution()?,
+            cold: self.cold.index_distribution()?,
+        })
+    }
+
+    pub(super) fn hlog_max_size_reached(&self) -> bool {
+        let hot_budget = self
+            .hot_budget
+            .load(Ordering::Relaxed)
+            .max(self.hot_compaction.map_or(0, |c| c.log_size_budget));
+        let cold_budget = self
+            .cold_budget
+            .load(Ordering::Relaxed)
+            .max(self.cold_compaction.map_or(0, |c| c.log_size_budget));
+        (hot_budget > 0 && self.hot_log_size() >= hot_budget)
+            || (cold_budget > 0 && self.cold_log_size() >= cold_budget)
+            || self.hot.hlog_max_size_reached()
+    }
+
+    pub(super) fn auto_compaction_scheduled(&self) -> bool {
+        self.compaction_scheduled.load(Ordering::Acquire)
+    }
+
+    pub(super) fn complete_pending_compactions(&self) {
+        while self.auto_compaction_scheduled() {
+            std::thread::yield_now();
+        }
+    }
+
+    pub(super) fn start_session_inner(
+        &self,
+        guid: Guid,
+        serial: u64,
+        user: bool,
+    ) -> Option<F2Session<'_, K, V>> {
         if !self.ready {
             return None;
         }
@@ -201,7 +450,7 @@ impl<K: Key, V: Value> F2Kv<K, V> {
         } else {
             None
         };
-        let Some(mut hot) = Session::try_new(&self.hot, guid, serial) else {
+        let Some(mut hot) = Session::try_new(&self.hot.inner, guid, serial) else {
             if let Some(idx) = pin_slot {
                 self.reclaim.release(idx);
             }
@@ -250,13 +499,14 @@ impl<K: Key, V: Value> F2Kv<K, V> {
         ];
         let mut all_caught_up = true;
         for (i, log) in logs.into_iter().enumerate() {
-            let desired = log.begin.load().min(floor[i]);
+            let desired_before_flush = log.begin.load().min(floor[i]);
+            let desired = desired_before_flush.min(log.flushed_until.load());
             let safe_target = desired.min(min_pins[i]);
             if safe_target > last_truncated[i] {
                 log.truncate(safe_target, Box::new(|_| {}));
                 last_truncated[i] = safe_target;
             }
-            if safe_target < desired {
+            if safe_target < desired_before_flush {
                 all_caught_up = false;
             }
         }
@@ -267,11 +517,10 @@ impl<K: Key, V: Value> F2Kv<K, V> {
         }
     }
 
-    /// Resumes a user session from the recovered checkpoint prefix.
-    pub fn continue_session(&self, guid: Guid) -> Option<(F2Session<'_, K, V>, u64)> {
+    pub(super) fn continue_session(&self, guid: Guid) -> Option<(F2Session<'_, K, V>, u64)> {
         let mut history = self.persistent.as_ref()?.sessions.lock().unwrap();
         let serial = *history.resumable.get(&guid)?;
-        let session = self.start_session(guid, serial, true)?;
+        let session = self.start_session_inner(guid, serial, true)?;
         history.resumable.remove(&guid);
         Some((session, serial))
     }
@@ -280,7 +529,7 @@ impl<K: Key, V: Value> F2Kv<K, V> {
 type Continuation<K, V> = Box<dyn FnOnce(&mut F2Session<'_, K, V>)>;
 
 pub struct F2Session<'a, K: Key, V: Value> {
-    store: &'a F2Kv<K, V>,
+    store: &'a F2KvCore<K, V>,
     hot: Session<'a, K, V>,
     cold: ColdStoreSession<'a, K, V>,
     hot_cut: &'a RwLock<()>,
@@ -771,19 +1020,36 @@ impl<K: Key, V: Value> F2Session<'_, K, V> {
         }
         done
     }
+
+    /// Drives pending operations while an automatic background F2 compaction is running.
+    pub fn complete_pending_compactions(&mut self) {
+        while self.store.auto_compaction_scheduled() {
+            self.complete_pending(false);
+            std::thread::yield_now();
+        }
+    }
 }
 
 impl<K: Key, V: Value> Drop for F2Session<'_, K, V> {
     fn drop(&mut self) {
-        self.complete_pending(true);
-        self.unpin_if_idle();
-        if let Some(idx) = self.pin_slot.take()
-            && self.store.reclaim.release(idx)
-        {
-            self.store.try_truncate_logs();
+        struct PinReleaseGuard<'s, 'a, K: Key, V: Value>(&'s mut F2Session<'a, K, V>);
+        impl<K: Key, V: Value> Drop for PinReleaseGuard<'_, '_, K, V> {
+            fn drop(&mut self) {
+                if let Some(idx) = self.0.pin_slot.take()
+                    && self.0.store.reclaim.release(idx)
+                {
+                    self.0.store.try_truncate_logs();
+                }
+            }
         }
-        if let Some(history) = self.history {
-            history.lock().unwrap().record(self.guid(), self.serial());
+        let guard = PinReleaseGuard(self);
+        guard.0.complete_pending(true);
+        guard.0.unpin_if_idle();
+        if let Some(history) = guard.0.history {
+            history
+                .lock()
+                .unwrap()
+                .record(guard.0.guid(), guard.0.serial());
         }
     }
 }

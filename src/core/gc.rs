@@ -8,7 +8,7 @@
 use super::address::Address;
 use super::kv::{Key, Value};
 use super::state::{Action, Phase};
-use super::store::FasterKv;
+use super::store::{FasterKv, FasterKvCore};
 use std::sync::atomic::Ordering;
 
 pub type TruncateCallback = Box<dyn FnOnce(u64) + Send>;
@@ -30,6 +30,17 @@ impl<K: Key, V: Value> FasterKv<K, V> {
     /// page geometry or eight-byte alignment is invalid.
     /// Sessions must keep refreshing for the truncation to finish.
     pub fn shift_begin_address(
+        &self,
+        address: Address,
+        truncated: Option<TruncateCallback>,
+        complete: Option<GcCompleteCallback>,
+    ) -> bool {
+        self.inner.shift_begin_address(address, truncated, complete)
+    }
+}
+
+impl<K: Key, V: Value> FasterKvCore<K, V> {
+    pub(crate) fn shift_begin_address(
         &self,
         address: Address,
         truncated: Option<TruncateCallback>,

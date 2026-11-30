@@ -318,6 +318,7 @@ pub fn config(dir: &TestDirectory, resident: bool) -> StoreConfig {
             mutable_fraction: 0.5,
         },
         checkpoint_dir: Some(dir.0.join("checkpoints")),
+        ..StoreConfig::default()
     }
 }
 pub fn store(dir: &TestDirectory, resident: bool, cache: bool) -> VarStore {

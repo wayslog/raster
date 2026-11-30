@@ -102,6 +102,7 @@ fn store(name: &str) -> (Store, std::path::PathBuf) {
             memory_pages: 8,
             mutable_fraction: 0.5,
         },
+        ..StoreConfig::default()
     };
     (Store::with_device(config, device), dir)
 }

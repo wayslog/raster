@@ -91,6 +91,7 @@ fn store(dir: &std::path::Path, buckets: u64) -> Store {
                 memory_pages: 16,
                 mutable_fraction: 0.5,
             },
+            ..StoreConfig::default()
         },
         device,
         ReadCacheConfig {

@@ -11,7 +11,7 @@ use super::address::Address;
 use super::epoch::{LightEpoch, SlotId};
 use super::kv::{Key, Value};
 use super::record::{Layout, Record, RecordInfo};
-use super::store::{FasterKv, Status};
+use super::store::{FasterKv, FasterKvCore, Status};
 use std::cell::{Cell, UnsafeCell};
 use std::io;
 use std::marker::PhantomData;
@@ -20,7 +20,7 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::Duration;
 
 pub struct LogScanner<'a, K: Key, V: Value> {
-    store: &'a FasterKv<K, V>,
+    store: &'a FasterKvCore<K, V>,
     slot: Option<SlotId>,
     next: Address,
     until: Address,
@@ -279,9 +279,8 @@ fn page_slice(start: Address, until: Address, page_size: u64) -> (Address, usize
     (end, (end_offset - start.offset()) as usize)
 }
 
-impl<K: Key, V: Value> FasterKv<K, V> {
-    /// Scans records in `[begin, until)`, clamped to the valid, immutable log.
-    pub fn scan(&self, begin: Address, until: Address) -> LogScanner<'_, K, V> {
+impl<K: Key, V: Value> FasterKvCore<K, V> {
+    pub(crate) fn scan(&self, begin: Address, until: Address) -> LogScanner<'_, K, V> {
         let slot = self.epoch.reserve_helper();
         let begin = begin.max(self.hlog.begin.load());
         let until = until.min(self.hlog.safe_read_only.load());
@@ -291,6 +290,13 @@ impl<K: Key, V: Value> FasterKv<K, V> {
             next: begin,
             until,
         }
+    }
+}
+
+impl<K: Key, V: Value> FasterKv<K, V> {
+    /// Scans records in `[begin, until)`, clamped to the valid, immutable log.
+    pub fn scan(&self, begin: Address, until: Address) -> LogScanner<'_, K, V> {
+        self.inner.scan(begin, until)
     }
 
     /// Streams immutable records in `[begin, until)` with the chosen buffering
@@ -338,7 +344,7 @@ impl<K: Key, V: Value> FasterKv<K, V> {
 impl<K: Key, V: Value> LogScanner<'_, K, V> {
     /// Internal scans borrow their active session's protection for each page.
     pub(crate) fn for_session(
-        store: &FasterKv<K, V>,
+        store: &FasterKvCore<K, V>,
         begin: Address,
         until: Address,
     ) -> LogScanner<'_, K, V> {
@@ -374,7 +380,7 @@ impl<K: Key, V: Value> LogScanner<'_, K, V> {
 
     pub(crate) fn next_page_with_slot(
         &mut self,
-        store: &FasterKv<K, V>,
+        store: &FasterKvCore<K, V>,
         slot: &SlotId,
     ) -> Result<Option<ScanPage<K, V>>, Status> {
         assert!(
@@ -1378,10 +1384,10 @@ mod tests {
         bytes[64..72].copy_from_slice(&(1u64 << 48).to_ne_bytes());
         bytes[72..80].copy_from_slice(&7u64.to_ne_bytes());
         bytes[80..88].copy_from_slice(&42u64.to_ne_bytes());
-        store.hlog.load_page(0, &bytes);
+        store.core_mut().hlog.load_page(0, &bytes);
         let begin = Address::new(0, 64);
         let end = Address::new(0, 88);
-        store.hlog.recovery_reset(begin, begin, end);
+        store.core_mut().hlog.recovery_reset(begin, begin, end);
         (store, begin, end)
     }
 
@@ -1496,7 +1502,7 @@ mod tests {
         let begin = Address::new(0, 64);
         let head = Address::new(4, 0);
         let end = Address::new(4, 0);
-        store.hlog.recovery_reset(begin, head, end);
+        store.core_mut().hlog.recovery_reset(begin, head, end);
 
         // 1. LogRecordIterator(DoublePage) dropped with pending reads in flight.
         {
@@ -1563,10 +1569,10 @@ mod tests {
         bytes[72..80].copy_from_slice(&11u64.to_ne_bytes());
         bytes[80..88].copy_from_slice(&22u64.to_ne_bytes());
         bytes[90] = 0xAA;
-        store.hlog.load_page(0, &bytes);
+        store.core_mut().hlog.load_page(0, &bytes);
         let begin = Address::new(0, 64);
         let end = Address::new(0, 92);
-        store.hlog.recovery_reset(begin, begin, end);
+        store.core_mut().hlog.recovery_reset(begin, begin, end);
 
         let mut iter = store.scan_records(begin, end, LogBuffering::SinglePage);
         let rec = iter.next_record().unwrap().unwrap();
@@ -1649,7 +1655,7 @@ mod tests {
         let begin = Address::new(0, 64);
         let end = Address::new(4, 0);
         // Mark pages 0..4 as evicted to disk (head == end).
-        store.hlog.recovery_reset(begin, end, end);
+        store.core_mut().hlog.recovery_reset(begin, end, end);
 
         // Exercise DoublePage prefetch & frame reuse across 4 pages.
         let mut rec_iter = store.scan_records(begin, end, LogBuffering::DoublePage);
