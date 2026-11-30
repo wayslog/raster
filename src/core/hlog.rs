@@ -1,15 +1,17 @@
 //! In-memory hybrid log (FASTER `persistent_memory_malloc.h`).
 //!
-//! Pages live in a power-of-two ring of frames allocated up front, so
-//! `get(address)` is one shift, mask and add. The tail is a packed
-//! `page:23 | offset:41` word advanced by bounded reservations. Boundary shifts run as
-//! epoch actions so that no protected session can still use a closed frame.
+//! Pages live in a power-of-two ring of frames allocated eagerly or lazily on
+//! demand, so `get(address)` is one shift, mask, relaxed load, and add. The
+//! tail is a packed `page:23 | offset:41` word advanced by bounded reservations.
+//! Boundary shifts run as epoch actions so that no protected session can still
+//! use a closed frame.
 use super::address::{Address, AtomicAddress};
 use super::device::{AlignedBuffer, Device, SECTOR};
 use super::epoch::LightEpoch;
 use std::alloc::{Layout, alloc_zeroed, dealloc};
+use std::ptr::NonNull;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
 const TAIL_OFFSET_BITS: u32 = 41;
 /// Offsets below this are never valid record addresses.
@@ -64,7 +66,8 @@ struct Padded<T>(T);
 /// }
 /// ```
 pub struct HybridLog {
-    frames: Box<[*mut u8]>,
+    /// Inline pointer to `frame_mask + 1` atomic frame slots owned by `storage`.
+    frames: NonNull<AtomicPtr<u8>>,
     frame_mask: u64,
     page_size: u64,
     mutable_pages: u64,
@@ -83,11 +86,16 @@ pub struct HybridLog {
 /// This type is exposed only to preserve access to the log boundaries through
 /// `HybridLog`. Deferred actions update safe boundaries and flush completion
 /// after the handle may have moved or been dropped. Hot fields stay in the
-/// handle; its frame pointers borrow pages owned here. This storage owns neither
-/// the epoch nor the device, avoiding cycles through their queued work.
+/// handle; its inline frame table pointer aliases the atomic frame table owned
+/// here. This storage owns neither the epoch nor the device, avoiding cycles
+/// through their queued work.
 #[doc(hidden)]
 pub struct HybridLogStorage {
-    frames: Box<[*mut u8]>,
+    /// Owned heap slice of `frame_mask + 1` atomic frame pointers created via
+    /// `Box::into_raw` and freed in `Drop`. Stored as a raw pointer rather than
+    /// `Box` so `Arc::get_mut` during recovery never retags the table aliased by
+    /// `HybridLog::frames`.
+    frames: NonNull<AtomicPtr<u8>>,
     frame_mask: u64,
     page_size: u64,
     pub safe_head: AtomicAddress,
@@ -102,6 +110,9 @@ pub struct HybridLogStorage {
     flush_order: std::sync::Mutex<()>,
     /// Serializes clearing frames and publishing safe_head.
     head_order: std::sync::Mutex<()>,
+    /// Leaf mutex serializing lazy frame allocation so concurrent callers
+    /// never double-allocate a frame.
+    alloc_order: std::sync::Mutex<()>,
     pending_flushes: AtomicU64,
     /// Set when a flush write fails; the failed range never becomes flushed.
     flush_failed: std::sync::atomic::AtomicBool,
@@ -133,26 +144,58 @@ impl std::ops::Deref for HybridLog {
 }
 
 impl HybridLog {
+    /// Creates a hybrid log with lazy frame allocation (`pre_allocate = false`).
     pub fn new(config: LogConfig, epoch: Arc<LightEpoch>, device: Arc<dyn Device>) -> Self {
+        Self::with_pre_allocate(config, false, epoch, device)
+    }
+
+    /// Creates a hybrid log, allocating all frames upfront when `pre_allocate`
+    /// is true or allocating pages 0 and 1 initially and remaining frames
+    /// lazily as pages open or recover.
+    pub fn with_pre_allocate(
+        config: LogConfig,
+        pre_allocate: bool,
+        epoch: Arc<LightEpoch>,
+        device: Arc<dyn Device>,
+    ) -> Self {
         assert!((12..=Address::OFFSET_BITS).contains(&config.page_bits));
         let frames_len = config.memory_pages.max(4).next_power_of_two();
         let page_size = 1u64 << config.page_bits;
-        let layout = Self::frame_layout(page_size);
-        let frames: Box<[*mut u8]> = (0..frames_len)
-            .map(|_| {
-                // SAFETY: non-zero size, valid alignment.
-                let frame = unsafe { alloc_zeroed(layout) };
-                assert!(!frame.is_null(), "log page allocation failed");
-                frame
-            })
+        let frames_box: Box<[AtomicPtr<u8>]> = (0..frames_len as usize)
+            .map(|_| AtomicPtr::new(std::ptr::null_mut()))
             .collect();
+        let frames = NonNull::new(Box::into_raw(frames_box).cast::<AtomicPtr<u8>>())
+            .expect("non-empty frame table");
         // Opening page T+1 needs the head at T+2-frames, and the head never
         // passes the read-only boundary at T-mutable_pages, so at least two
         // frames must stay immutable.
         let mutable_pages =
             ((frames_len as f64 * config.mutable_fraction) as u64).clamp(1, frames_len - 2);
         let start = Address::new(0, FIRST_VALID_OFFSET);
+        let storage = Arc::new(HybridLogStorage {
+            frames,
+            frame_mask: frames_len - 1,
+            page_size,
+            safe_head: AtomicAddress::new(start),
+            safe_read_only: AtomicAddress::new(start),
+            flushed_until: AtomicAddress::new(start),
+            page_bits: config.page_bits,
+            completed_flushes: Default::default(),
+            flush_order: Default::default(),
+            head_order: Default::default(),
+            alloc_order: Default::default(),
+            pending_flushes: AtomicU64::new(0),
+            flush_failed: Default::default(),
+            recovery_written: false,
+        });
+        // Allocate frames after constructing `storage` so an OOM panic drops
+        // `storage` and frees every previously allocated frame.
+        let initial_frames = if pre_allocate { frames_len } else { 2 };
+        for page in 0..initial_frames {
+            storage.ensure_frame(page);
+        }
         Self {
+            frames,
             frame_mask: frames_len - 1,
             page_size,
             mutable_pages,
@@ -161,22 +204,7 @@ impl HybridLog {
             head: AtomicAddress::new(start),
             read_only: AtomicAddress::new(start),
             page_bits: config.page_bits,
-            storage: Arc::new(HybridLogStorage {
-                frames: frames.clone(),
-                frame_mask: frames_len - 1,
-                page_size,
-                safe_head: AtomicAddress::new(start),
-                safe_read_only: AtomicAddress::new(start),
-                flushed_until: AtomicAddress::new(start),
-                page_bits: config.page_bits,
-                completed_flushes: Default::default(),
-                flush_order: Default::default(),
-                head_order: Default::default(),
-                pending_flushes: AtomicU64::new(0),
-                flush_failed: Default::default(),
-                recovery_written: false,
-            }),
-            frames,
+            storage,
             epoch,
             device,
         }
@@ -198,7 +226,16 @@ impl HybridLog {
     /// the frame then stays valid until the next refresh.
     #[inline(always)]
     pub fn get(&self, address: Address) -> *mut u8 {
-        let frame = self.frames[(address.page() & self.frame_mask) as usize];
+        let idx = (address.page() & self.frame_mask) as usize;
+        // SAFETY: `self.frames` points to `self.frame_mask + 1` initialized
+        // `AtomicPtr<u8>` slots owned by `self.storage`, so `idx` is in bounds.
+        // Every live address in `[head, tail)` was published after an Acquire/
+        // Release synchronization chain from `ensure_frame` (via `tail`, index
+        // entries, or read-only boundaries), so `Relaxed` observes the non-null
+        // frame pointer and its initial zeroing by write-read coherence.
+        // Non-dereferencing callers (such as `prefetch_for_write`) remain
+        // race-free even when observing a slot being lazily initialized.
+        let frame = unsafe { (&*self.frames.as_ptr().add(idx)).load(Ordering::Relaxed) };
         frame.wrapping_add(address.offset() as usize)
     }
 
@@ -210,19 +247,19 @@ impl HybridLog {
     #[inline(always)]
     pub fn prefetch_for_write(&self, address: Address) {
         let ptr = self.get(address);
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", not(miri)))]
         // SAFETY: PREFETCHW only hints the cache and never faults; it decodes
         // as a NOP on CPUs without PRFCHW.
         unsafe {
             std::arch::asm!("prefetchw [{0}]", in(reg) ptr, options(readonly, nostack, preserves_flags));
         }
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_arch = "aarch64", not(miri)))]
         // SAFETY: PRFM only hints the cache and never faults.
         unsafe {
             std::arch::asm!("prfm pstl1keep, [{0}]", in(reg) ptr, options(readonly, nostack, preserves_flags));
         }
         std::sync::atomic::compiler_fence(Ordering::SeqCst);
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        #[cfg(any(miri, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
         let _ = ptr;
     }
 
@@ -338,19 +375,23 @@ impl HybridLog {
     /// head moves from `from` to `to`, so the read cache can unlink records
     /// in the closing pages first. Idempotent for a page already opened.
     pub fn new_page_with(&self, old_page: u64, before_evict: impl Fn(Address, Address)) -> bool {
-        let new_page = old_page + 1;
-        assert!(
-            new_page <= Address::MAX_PAGE,
-            "hybrid log address space exhausted"
-        );
-        if new_page >= self.safe_head.load().page() + self.frames.len() as u64 {
+        let new_page = old_page
+            .checked_add(1)
+            .filter(|&page| page <= Address::MAX_PAGE)
+            .expect("hybrid log address space exhausted");
+        if new_page >= self.safe_head.load().page() + self.frames() {
             self.shift_boundaries(old_page, &before_evict);
             return false;
         }
+        let mut current = self.tail.0.load(Ordering::Acquire);
+        if current >> TAIL_OFFSET_BITS != old_page {
+            return true;
+        }
+        // Guarantee `old_page + 1` is backed before publishing `tail = new_page`.
+        self.storage.ensure_frame(new_page);
         // A concurrent reservation or page opener may win the CAS; retry
         // until this page is opened or the tail has already moved past it.
         let next = new_page << TAIL_OFFSET_BITS;
-        let mut current = self.tail.0.load(Ordering::Acquire);
         while current >> TAIL_OFFSET_BITS == old_page {
             match self.tail.0.compare_exchange_weak(
                 current,
@@ -360,6 +401,9 @@ impl HybridLog {
             ) {
                 Ok(_) => {
                     self.shift_boundaries(new_page, &before_evict);
+                    if new_page < Address::MAX_PAGE {
+                        self.storage.ensure_frame(new_page + 1);
+                    }
                     break;
                 }
                 Err(observed) => current = observed,
@@ -373,7 +417,7 @@ impl HybridLog {
             tail_page.saturating_sub(self.mutable_pages),
             0,
         ));
-        let frames = self.frames.len() as u64;
+        let frames = self.frames();
         let desired = Address::new((tail_page + 2).saturating_sub(frames), 0);
         let head = desired.min(self.flushed_until.load());
         let current = self.head.load();
@@ -388,11 +432,13 @@ impl HybridLog {
                 let _order = log.head_order.lock().unwrap();
                 let previous = log.safe_head.load();
                 for page in previous.page()..head.page() {
-                    let frame = log.frames[(page & log.frame_mask) as usize];
-                    // SAFETY: every session has moved past the epoch in which
-                    // `head` passed this page, so no reader holds the frame,
-                    // and safe_head has not yet allowed its reuse.
-                    unsafe { frame.write_bytes(0, log.page_size as usize) };
+                    let frame = log.frame_slot(page).load(Ordering::Acquire);
+                    if !frame.is_null() {
+                        // SAFETY: every session has moved past the epoch in which
+                        // `head` passed this page, so no reader holds the frame,
+                        // and safe_head has not yet allowed its reuse.
+                        unsafe { frame.write_bytes(0, log.page_size as usize) };
+                    }
                 }
                 log.safe_head.monotonic_update(head);
             });
@@ -402,8 +448,22 @@ impl HybridLog {
 
 impl HybridLog {
     /// Number of in-memory page frames.
+    #[inline(always)]
     pub fn frames(&self) -> u64 {
-        self.frames.len() as u64
+        self.frame_mask + 1
+    }
+
+    /// Number of page frames currently backed by allocated memory.
+    pub fn allocated_frames(&self) -> u64 {
+        (0..self.frames())
+            .filter(|&page| {
+                !self
+                    .storage
+                    .frame_slot(page)
+                    .load(Ordering::Acquire)
+                    .is_null()
+            })
+            .count() as u64
     }
 
     /// Whether a fresh log can be restored without readers, queued actions or
@@ -446,7 +506,7 @@ impl HybridLog {
         assert!(page <= Address::MAX_PAGE);
         let storage =
             Arc::get_mut(&mut self.storage).expect("recovery requires exclusive log storage");
-        let frame = storage.frames[(page & storage.frame_mask) as usize];
+        let frame = storage.ensure_frame(page);
         storage.recovery_written = true;
         // SAFETY: the store excludes sessions/scanners via &mut self, and the
         // unique Arc excludes deferred actions and I/O that could use frames.
@@ -463,8 +523,18 @@ impl HybridLog {
                 .into_iter()
                 .all(|address| self.valid_address(address))
         );
+        let frames = self.frames();
         let storage =
             Arc::get_mut(&mut self.storage).expect("recovery requires exclusive log storage");
+        if head < tail && tail.page() - head.page() < frames {
+            for page in head.page()..tail.page() {
+                storage.ensure_frame(page);
+            }
+        }
+        storage.ensure_frame(tail.page());
+        if tail.page() < Address::MAX_PAGE {
+            storage.ensure_frame(tail.page() + 1);
+        }
         storage.recovery_written = true;
         self.begin.store(begin);
         self.head.store(head);
@@ -543,6 +613,43 @@ impl HybridLog {
 
 impl HybridLogStorage {
     #[inline(always)]
+    fn frame_slot(&self, page: u64) -> &AtomicPtr<u8> {
+        let idx = (page & self.frame_mask) as usize;
+        // SAFETY: `self.frames` points to `self.frame_mask + 1` initialized
+        // `AtomicPtr<u8>` slots owned by `self`.
+        unsafe { &*self.frames.as_ptr().add(idx) }
+    }
+
+    /// Returns the frame pointer for `page`, allocating and zeroing it on
+    /// demand if the slot is still null.
+    #[inline]
+    fn ensure_frame(&self, page: u64) -> *mut u8 {
+        let slot = self.frame_slot(page);
+        let frame = slot.load(Ordering::Acquire);
+        if !frame.is_null() {
+            return frame;
+        }
+        self.allocate_frame_slow(slot)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn allocate_frame_slow(&self, slot: &AtomicPtr<u8>) -> *mut u8 {
+        let _guard = self.alloc_order.lock().unwrap();
+        let existing = slot.load(Ordering::Acquire);
+        if !existing.is_null() {
+            return existing;
+        }
+        let layout = HybridLog::frame_layout(self.page_size);
+        // SAFETY: `page_size` is a power of two >= 4096, so layout is non-zero
+        // and validly aligned.
+        let frame = unsafe { alloc_zeroed(layout) };
+        assert!(!frame.is_null(), "log page allocation failed");
+        slot.store(frame, Ordering::Release);
+        frame
+    }
+
+    #[inline(always)]
     fn device_offset(&self, address: Address) -> u64 {
         (address.page() << self.page_bits) | address.offset()
     }
@@ -562,7 +669,8 @@ impl HybridLogStorage {
             };
             let aligned_start = start.offset() & !(SECTOR - 1);
             let aligned_end = end_offset & !(SECTOR - 1);
-            let frame = self.frames[(start.page() & self.frame_mask) as usize];
+            let frame = self.frame_slot(start.page()).load(Ordering::Acquire);
+            assert!(!frame.is_null(), "flushing unallocated hybrid log frame");
             let page_base = self.device_offset(Address::new(start.page(), 0));
             if aligned_end > aligned_start {
                 let range_end = if aligned_end == end_offset {
@@ -674,11 +782,26 @@ impl Drop for HybridLog {
 
 impl Drop for HybridLogStorage {
     fn drop(&mut self) {
+        let frames_len = (self.frame_mask + 1) as usize;
         let layout = HybridLog::frame_layout(self.page_size);
-        for &frame in self.frames.iter() {
-            // SAFETY: allocated in `new` with the same layout; all deferred
-            // actions and I/O callbacks have released their storage owners.
-            unsafe { dealloc(frame, layout) };
+        // SAFETY: `self.frames` was created via `Box::into_raw` from a
+        // `Box<[AtomicPtr<u8>]>` of length `frames_len`. All handles, deferred
+        // actions, and I/O callbacks have dropped their `Arc`, so this drop has
+        // exclusive ownership of the frame table and every allocated frame.
+        let mut frames = unsafe {
+            Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+                self.frames.as_ptr(),
+                frames_len,
+            ))
+        };
+        for slot in frames.iter_mut() {
+            let frame = *slot.get_mut();
+            if !frame.is_null() {
+                // SAFETY: allocated with `alloc_zeroed(layout)` in
+                // `allocate_frame_slow`; each slot is written at most once and
+                // no other owner remains.
+                unsafe { dealloc(frame, layout) };
+            }
         }
     }
 }
@@ -1080,6 +1203,81 @@ mod tests {
         );
         assert_eq!(pages.len(), WRITERS);
         assert!(pages.iter().all(|page| *page >= 4));
+    }
+
+    #[test]
+    fn lazy_recovery_reset_and_load_page_allocate_only_needed_frames() {
+        let epoch = Arc::new(LightEpoch::new());
+        let config = LogConfig {
+            page_bits: 12,
+            memory_pages: 16,
+            mutable_fraction: 0.5,
+        };
+        // Case 1: load_page on page 5, tail at exact page boundary (6, 0).
+        let mut log = HybridLog::with_pre_allocate(
+            config,
+            false,
+            epoch.clone(),
+            Arc::new(crate::core::device::NullDevice),
+        );
+        assert_eq!(log.allocated_frames(), 2);
+        log.load_page(5, &[0xAB; 128]);
+        assert_eq!(log.allocated_frames(), 3); // frames {0, 1, 5}
+        log.recovery_reset(Address::new(5, 0), Address::new(5, 0), Address::new(6, 0));
+        // frames {0, 1, 5, 6, 7}
+        assert_eq!(log.allocated_frames(), 5);
+        // SAFETY: page 5 was loaded above; bytes [0..128) match and [128..4096) are zeroed.
+        unsafe {
+            assert_eq!(*log.get(Address::new(5, 0)), 0xAB);
+            assert_eq!(*log.get(Address::new(5, 127)), 0xAB);
+            assert_eq!(*log.get(Address::new(5, 128)), 0);
+        }
+        // Allocation at exact boundary page 6 succeeds immediately without null deref.
+        let addr = match log.allocate(64) {
+            Allocation::Ok(addr) => addr,
+            _ => panic!("expected allocation on page 6"),
+        };
+        assert_eq!(addr, Address::new(6, 0));
+        // SAFETY: freshly allocated range on page 6.
+        unsafe {
+            assert_eq!(*log.get(addr), 0);
+            *log.get(addr) = 0x55;
+            assert_eq!(*log.get(addr), 0x55);
+        }
+
+        // Case 2: empty-window recovery on arbitrary page 5 (begin == head == tail).
+        let mut empty = HybridLog::with_pre_allocate(
+            config,
+            false,
+            epoch.clone(),
+            Arc::new(crate::core::device::NullDevice),
+        );
+        let target = Address::new(5, 64);
+        empty.recovery_reset(target, target, target);
+        // {0, 1} U {5, 6} = 4 frames.
+        assert_eq!(empty.allocated_frames(), 4);
+        let addr = match empty.allocate(64) {
+            Allocation::Ok(addr) => addr,
+            _ => panic!("expected allocation on page 5"),
+        };
+        assert_eq!(addr, target);
+        // SAFETY: freshly allocated zeroed range on page 5.
+        unsafe { assert_eq!(*empty.get(addr), 0) };
+
+        // Case 3: synthetic recovery_reset with head < tail across unallocated intermediate pages.
+        let mut gap = HybridLog::with_pre_allocate(
+            config,
+            false,
+            epoch,
+            Arc::new(crate::core::device::NullDevice),
+        );
+        gap.recovery_reset(Address::new(4, 0), Address::new(4, 0), Address::new(6, 64));
+        // {0, 1} U {4, 5, 6, 7} = 6 frames.
+        assert_eq!(gap.allocated_frames(), 6);
+        for page in 4..=7 {
+            // SAFETY: all pages in [4, 7] were allocated and zeroed above.
+            unsafe { assert_eq!(*gap.get(Address::new(page, 0)), 0) };
+        }
     }
 }
 

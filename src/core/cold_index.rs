@@ -82,6 +82,16 @@ pub struct ColdIndex {
 impl ColdIndex {
     /// Opens the index's own log and checkpoint directories beneath `root`.
     pub fn open(root: &Path, buckets: u64, log: LogConfig) -> io::Result<Self> {
+        Self::open_with_pre_allocate(root, buckets, log, false)
+    }
+
+    /// Opens the index with explicit frame pre-allocation control.
+    pub fn open_with_pre_allocate(
+        root: &Path,
+        buckets: u64,
+        log: LogConfig,
+        pre_allocate: bool,
+    ) -> io::Result<Self> {
         if !buckets.is_power_of_two() || buckets > i32::MAX as u64 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -93,6 +103,7 @@ impl ColdIndex {
                 index_buckets: buckets,
                 filepath: Some(root.join("log")),
                 checkpoint_dir: Some(root.join("checkpoints")),
+                pre_allocate,
                 log,
                 ..StoreConfig::default()
             })?,

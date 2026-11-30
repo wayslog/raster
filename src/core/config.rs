@@ -57,8 +57,8 @@ struct ColdIndexTable {
     in_mem_size_mb: u64,
     #[serde(default = "mutable_fraction")]
     mutable_fraction: f64,
-    #[serde(default, rename = "pre_allocate")]
-    _pre_allocate: bool,
+    #[serde(default)]
+    pre_allocate: bool,
 }
 
 #[derive(Deserialize)]
@@ -217,8 +217,8 @@ fn compaction_config(
 impl StoreConfig {
     /// Parses either [faster.hlog]/[faster.index] or top-level [hlog]/[index].
     /// F2 and unknown fields are rejected. Memory sizes use MiB and 32 MiB pages.
-    /// pre_allocate is retained as a hint; this implementation allocates all
-    /// frames at construction for either value (no lazy frame allocator).
+    /// When `pre_allocate` is false (the default), frames beyond pages 0 and 1
+    /// are allocated lazily on demand.
     pub fn from_toml_str(text: &str) -> Result<Self, ConfigError> {
         let mut value: toml::Value = toml::from_str(text).map_err(ConfigError::Toml)?;
         if value.get("f2").is_some() {
@@ -302,6 +302,9 @@ impl F2Config {
             hot_log: hot.log,
             cold_log,
             cold_index_log: log_config(cold.index.in_mem_size_mb, cold.index.mutable_fraction)?,
+            hot_pre_allocate: hot.pre_allocate,
+            cold_pre_allocate: cold.hlog.pre_allocate,
+            cold_index_pre_allocate: cold.index.pre_allocate,
             hot_read_cache: hot.read_cache,
             hot_compaction: hot.auto_compaction,
             cold_compaction: compaction_config(cold_log, cold.hlog.compaction)?,

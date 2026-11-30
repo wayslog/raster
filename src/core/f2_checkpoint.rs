@@ -33,6 +33,12 @@ pub struct F2Config {
     pub cold_log: LogConfig,
     /// Page geometry of the cold index's own log and its in-memory window.
     pub cold_index_log: LogConfig,
+    /// When true, pre-allocate all hot log frames upfront.
+    pub hot_pre_allocate: bool,
+    /// When true, pre-allocate all cold data log frames upfront.
+    pub cold_pre_allocate: bool,
+    /// When true, pre-allocate all cold index log frames upfront.
+    pub cold_index_pre_allocate: bool,
     pub hot_read_cache: Option<ReadCacheConfig>,
     pub hot_compaction: Option<AutoCompactionConfig>,
     pub cold_compaction: Option<AutoCompactionConfig>,
@@ -49,6 +55,9 @@ impl F2Config {
             hot_log: LogConfig::default(),
             cold_log: LogConfig::default(),
             cold_index_log: LogConfig::default(),
+            hot_pre_allocate: false,
+            cold_pre_allocate: false,
+            cold_index_pre_allocate: false,
             hot_read_cache: None,
             hot_compaction: None,
             cold_compaction: None,
@@ -179,15 +188,18 @@ impl<K: Key, V: Value> F2Kv<K, V> {
             filepath: Some(hot.join("log")),
             checkpoint_dir: Some(hot.join("checkpoints")),
             index_buckets: config.hot_index_buckets,
+            pre_allocate: config.hot_pre_allocate,
             log: config.hot_log,
             read_cache: config.hot_read_cache,
             ..StoreConfig::default()
         })?;
-        let cold = ColdStore::open(
+        let cold = ColdStore::open_with_pre_allocate(
             &cold,
             config.cold_index_buckets,
             config.cold_index_log,
+            config.cold_index_pre_allocate,
             config.cold_log,
+            config.cold_pre_allocate,
         )?;
         let mut store = Self::new(hot, cold);
         store.ready = ready;
@@ -1381,5 +1393,73 @@ mod tests {
             assert_eq!(session.read(&mut cached, 2), Status::Ok);
             assert_eq!(cached.value, 0);
         }
+    }
+
+    #[test]
+    fn f2_open_wires_pre_allocate_to_all_logs() {
+        let log = LogConfig {
+            page_bits: 12,
+            memory_pages: 8,
+            mutable_fraction: 0.5,
+        };
+        let lazy_root = std::env::temp_dir().join(format!("raster-f2-lazy-{}", Guid::new()));
+        let lazy = F2Kv::<u64, u64>::open(F2Config {
+            hot_index_buckets: 16,
+            cold_index_buckets: 16,
+            hot_log: log,
+            cold_log: log,
+            cold_index_log: log,
+            hot_pre_allocate: false,
+            cold_pre_allocate: false,
+            cold_index_pre_allocate: false,
+            hot_read_cache: Some(ReadCacheConfig {
+                pre_allocate: false,
+                log,
+            }),
+            ..F2Config::new(&lazy_root)
+        })
+        .unwrap();
+        assert_eq!(lazy.hot.hlog.allocated_frames(), 2);
+        assert_eq!(
+            lazy.hot.read_cache.as_ref().unwrap().log.allocated_frames(),
+            2
+        );
+        assert_eq!(lazy.cold.data_store().hlog.allocated_frames(), 2);
+        assert_eq!(lazy.cold.cold_index().log().allocated_frames(), 2);
+        drop(lazy);
+        let _ = fs::remove_dir_all(&lazy_root);
+
+        let eager_root = std::env::temp_dir().join(format!("raster-f2-eager-{}", Guid::new()));
+        let eager = F2Kv::<u64, u64>::open(F2Config {
+            hot_index_buckets: 16,
+            cold_index_buckets: 16,
+            hot_log: log,
+            cold_log: log,
+            cold_index_log: log,
+            hot_pre_allocate: true,
+            cold_pre_allocate: true,
+            cold_index_pre_allocate: true,
+            hot_read_cache: Some(ReadCacheConfig {
+                pre_allocate: true,
+                log,
+            }),
+            ..F2Config::new(&eager_root)
+        })
+        .unwrap();
+        assert_eq!(eager.hot.hlog.allocated_frames(), 8);
+        assert_eq!(
+            eager
+                .hot
+                .read_cache
+                .as_ref()
+                .unwrap()
+                .log
+                .allocated_frames(),
+            8
+        );
+        assert_eq!(eager.cold.data_store().hlog.allocated_frames(), 8);
+        assert_eq!(eager.cold.cold_index().log().allocated_frames(), 8);
+        drop(eager);
+        let _ = fs::remove_dir_all(&eager_root);
     }
 }
