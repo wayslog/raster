@@ -1,8 +1,10 @@
 //! Session routing across the hot store and cold data log.
 
-use super::address::Address;
+use super::address::{Address, AtomicAddress};
 use super::cold_store::{ColdStore, ColdStoreSession};
+use super::epoch::MAX_SLOTS;
 use super::guid::Guid;
+use super::hlog::{FIRST_VALID_OFFSET, HybridLog};
 use super::{
     DeleteContext, DeleteOptions, FasterKv, Key, KeyContext, ReadContext, RmwContext, Session,
     Status, UpsertContext, Value,
@@ -11,6 +13,7 @@ use std::cell::RefCell;
 use std::mem::MaybeUninit;
 use std::ops::ControlFlow;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering, fence};
 use std::sync::{Mutex, RwLock};
 
 #[path = "f2_checkpoint.rs"]
@@ -20,11 +23,148 @@ mod compaction;
 
 pub use checkpoint::F2Config;
 
+/// Per-log slow-path pin handle pairing a log's pin address with its slot's
+/// single-thread `pinned` summary flag.
+#[derive(Clone, Copy)]
+pub(crate) struct DiskPin<'a> {
+    address: &'a AtomicAddress,
+    pinned: &'a AtomicBool,
+}
+
+/// Pins `pin` to `log.begin` if not already pinned. Returns `(pinned_begin, freshly_pinned)`.
+#[cold]
+#[inline(never)]
+pub(crate) fn pin_log(pin: DiskPin<'_>, log: &HybridLog) -> (Address, bool) {
+    let existing = pin.address.load();
+    if existing != Address::MAX {
+        return (existing, false);
+    }
+    let begin = log.begin.load();
+    pin.address.store(begin);
+    pin.pinned.store(true, Ordering::Relaxed);
+    fence(Ordering::SeqCst);
+    (begin, true)
+}
+
+#[repr(align(128))]
+struct PinSlot {
+    in_use: AtomicBool,
+    /// Single-thread summary flag owned by the session holding this slot;
+    /// avoids `RefCell` borrows and pin scans on the resident fast path.
+    pinned: AtomicBool,
+    hot: AtomicAddress,
+    cold_data: AtomicAddress,
+    cold_index: AtomicAddress,
+}
+
+impl PinSlot {
+    fn new() -> Self {
+        Self {
+            in_use: AtomicBool::new(false),
+            pinned: AtomicBool::new(false),
+            hot: AtomicAddress::new(Address::MAX),
+            cold_data: AtomicAddress::new(Address::MAX),
+            cold_index: AtomicAddress::new(Address::MAX),
+        }
+    }
+
+    fn hot_pin(&self) -> DiskPin<'_> {
+        DiskPin {
+            address: &self.hot,
+            pinned: &self.pinned,
+        }
+    }
+
+    fn cold_data_pin(&self) -> DiskPin<'_> {
+        DiskPin {
+            address: &self.cold_data,
+            pinned: &self.pinned,
+        }
+    }
+
+    fn cold_index_pin(&self) -> DiskPin<'_> {
+        DiskPin {
+            address: &self.cold_index,
+            pinned: &self.pinned,
+        }
+    }
+}
+
+pub(super) struct ReclaimTracker {
+    slots: Box<[PinSlot]>,
+    deferred_truncate: AtomicBool,
+    truncate_state: Mutex<[Address; 3]>,
+}
+
+impl ReclaimTracker {
+    fn new() -> Self {
+        let start = Address::new(0, FIRST_VALID_OFFSET);
+        Self {
+            slots: (0..MAX_SLOTS).map(|_| PinSlot::new()).collect(),
+            deferred_truncate: AtomicBool::new(false),
+            truncate_state: Mutex::new([start; 3]),
+        }
+    }
+
+    fn reserve(&self) -> Option<usize> {
+        self.slots.iter().position(|slot| {
+            slot.in_use
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        })
+    }
+
+    fn slot(&self, index: usize) -> &PinSlot {
+        &self.slots[index]
+    }
+
+    #[inline(always)]
+    fn is_pinned(&self, index: usize) -> bool {
+        self.slots[index].pinned.load(Ordering::Relaxed)
+    }
+
+    /// Clears any active pins on `index`. Returns `true` if a deferred
+    /// truncation is pending and the caller should invoke `try_truncate_logs`.
+    #[cold]
+    #[inline(never)]
+    fn clear_pins(&self, index: usize) -> bool {
+        let slot = &self.slots[index];
+        slot.hot.store(Address::MAX);
+        slot.cold_data.store(Address::MAX);
+        slot.cold_index.store(Address::MAX);
+        slot.pinned.store(false, Ordering::Relaxed);
+        fence(Ordering::SeqCst);
+        self.deferred_truncate.load(Ordering::Acquire)
+    }
+
+    fn release(&self, index: usize) -> bool {
+        let slot = &self.slots[index];
+        slot.hot.store(Address::MAX);
+        slot.cold_data.store(Address::MAX);
+        slot.cold_index.store(Address::MAX);
+        slot.pinned.store(false, Ordering::Relaxed);
+        slot.in_use.store(false, Ordering::Release);
+        fence(Ordering::SeqCst);
+        self.deferred_truncate.load(Ordering::Acquire)
+    }
+
+    fn min_pins(&self) -> [Address; 3] {
+        let mut mins = [Address::MAX; 3];
+        for slot in self.slots.iter() {
+            mins[0] = mins[0].min(slot.hot.load());
+            mins[1] = mins[1].min(slot.cold_data.load());
+            mins[2] = mins[2].min(slot.cold_index.load());
+        }
+        mins
+    }
+}
+
 pub struct F2Kv<K: Key, V: Value> {
     hot: FasterKv<K, V>,
     cold: ColdStore<K, V>,
     maintenance: Mutex<()>,
     hot_cut: RwLock<()>,
+    reclaim: ReclaimTracker,
     persistent: Option<checkpoint::Persistence>,
     ready: bool,
 }
@@ -37,6 +177,7 @@ impl<K: Key, V: Value> F2Kv<K, V> {
             cold,
             maintenance: Mutex::new(()),
             hot_cut: RwLock::new(()),
+            reclaim: ReclaimTracker::new(),
             persistent: None,
             ready: true,
         }
@@ -50,13 +191,36 @@ impl<K: Key, V: Value> F2Kv<K, V> {
         if !self.ready {
             return None;
         }
-        let hot = Session::try_new(&self.hot, guid, serial)?;
+        let pin_slot = if user {
+            Some(self.reclaim.reserve()?)
+        } else {
+            None
+        };
+        let Some(mut hot) = Session::try_new(&self.hot, guid, serial) else {
+            if let Some(idx) = pin_slot {
+                self.reclaim.release(idx);
+            }
+            return None;
+        };
         hot.park_epoch();
-        let cold = self.cold.try_start_session_with_guid(guid)?;
+        let Some(mut cold) = self.cold.try_start_session_with_guid(guid) else {
+            if let Some(idx) = pin_slot {
+                self.reclaim.release(idx);
+            }
+            return None;
+        };
+        if let Some(idx) = pin_slot {
+            let slot = self.reclaim.slot(idx);
+            hot.set_disk_pin(slot.hot_pin());
+            cold.set_disk_pins(slot.cold_data_pin(), slot.cold_index_pin());
+        }
         Some(F2Session {
+            store: self,
             hot,
             cold,
             hot_cut: &self.hot_cut,
+            pin_slot,
+            in_complete_pending: false,
             history: self
                 .persistent
                 .as_ref()
@@ -64,6 +228,38 @@ impl<K: Key, V: Value> F2Kv<K, V> {
                 .map(|p| &p.sessions),
             ready: Rc::default(),
         })
+    }
+
+    pub(super) fn try_truncate_logs(&self) {
+        let mut last_truncated = self.reclaim.truncate_state.lock().unwrap();
+        self.reclaim
+            .deferred_truncate
+            .store(true, Ordering::Release);
+        fence(Ordering::SeqCst);
+        let min_pins = self.reclaim.min_pins();
+        let floor = self.checkpoint_floor();
+        let logs = [
+            &self.hot.hlog,
+            &self.cold.data_store().hlog,
+            self.cold.cold_index().log(),
+        ];
+        let mut all_caught_up = true;
+        for (i, log) in logs.into_iter().enumerate() {
+            let desired = log.begin.load().min(floor[i]);
+            let safe_target = desired.min(min_pins[i]);
+            if safe_target > last_truncated[i] {
+                log.truncate(safe_target, Box::new(|_| {}));
+                last_truncated[i] = safe_target;
+            }
+            if safe_target < desired {
+                all_caught_up = false;
+            }
+        }
+        if all_caught_up {
+            self.reclaim
+                .deferred_truncate
+                .store(false, Ordering::Release);
+        }
     }
 
     /// Resumes a user session from the recovered checkpoint prefix.
@@ -79,9 +275,12 @@ impl<K: Key, V: Value> F2Kv<K, V> {
 type Continuation<K, V> = Box<dyn FnOnce(&mut F2Session<'_, K, V>)>;
 
 pub struct F2Session<'a, K: Key, V: Value> {
+    store: &'a F2Kv<K, V>,
     hot: Session<'a, K, V>,
     cold: ColdStoreSession<'a, K, V>,
     hot_cut: &'a RwLock<()>,
+    pin_slot: Option<usize>,
+    in_complete_pending: bool,
     history: Option<&'a Mutex<checkpoint::SessionHistory>>,
     ready: Rc<RefCell<Vec<Continuation<K, V>>>>,
 }
@@ -268,36 +467,41 @@ impl<K: Key, V: Value> F2Session<'_, K, V> {
                     expected,
                 }
             });
-            let status = hot.read_configured::<true, _, _>(ctx, serial, move |ctx, status| {
-                if status != Status::NotFound {
-                    ctx.on_complete(if status == Status::Aborted {
-                        Status::NotFound
-                    } else {
-                        status
-                    });
-                    return;
-                }
-                let mut pending = ctx.clone();
-                ready.borrow_mut().push(Box::new(move |session| {
-                    let status = match snapshot {
-                        Some(snapshot) => session.read_cold_cached(&mut pending, serial, snapshot),
-                        None => session.cold.read(&mut pending, serial),
-                    };
-                    if status != Status::Pending {
-                        pending.on_complete(status);
+            let status =
+                hot.read_configured::<true, false, _, _>(ctx, serial, move |ctx, status| {
+                    if status != Status::NotFound {
+                        ctx.on_complete(if status == Status::Aborted {
+                            Status::NotFound
+                        } else {
+                            status
+                        });
+                        return;
                     }
-                }));
-            });
+                    let mut pending = ctx.clone();
+                    ready.borrow_mut().push(Box::new(move |session| {
+                        let status = match snapshot {
+                            Some(snapshot) => {
+                                session.read_cold_cached(&mut pending, serial, snapshot)
+                            }
+                            None => session.cold.read(&mut pending, serial),
+                        };
+                        if status != Status::Pending {
+                            pending.on_complete(status);
+                        }
+                    }));
+                });
             (snapshot, status)
         });
-        match status {
+        let result = match status {
             Status::NotFound => match snapshot {
                 Some(snapshot) => self.read_cold_cached(ctx, serial, snapshot),
                 None => self.cold.read(ctx, serial),
             },
             Status::Aborted => Status::NotFound,
             status => status,
-        }
+        };
+        self.unpin_if_idle();
+        result
     }
 
     fn read_cold_cached<C>(&mut self, ctx: &mut C, serial: u64, snapshot: HotReadSnapshot) -> Status
@@ -402,6 +606,7 @@ impl<K: Key, V: Value> F2Session<'_, K, V> {
                 (expected, status)
             });
             if let ControlFlow::Break(status) = self.finish_hot_rmw(ctx, serial, expected, status) {
+                self.unpin_if_idle();
                 return status;
             }
         }
@@ -506,8 +711,30 @@ impl<K: Key, V: Value> F2Session<'_, K, V> {
         self.cold.refresh();
     }
 
+    fn has_pending(&self) -> bool {
+        self.hot.pending_count() != 0 || self.cold.has_pending() || !self.ready.borrow().is_empty()
+    }
+
+    #[inline(always)]
+    fn unpin_if_idle(&mut self) {
+        if let Some(idx) = self.pin_slot
+            && self.store.reclaim.is_pinned(idx)
+        {
+            self.unpin_if_idle_slow(idx);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unpin_if_idle_slow(&mut self, idx: usize) {
+        if !self.in_complete_pending && !self.has_pending() && self.store.reclaim.clear_pins(idx) {
+            self.store.try_truncate_logs();
+        }
+    }
+
     pub fn complete_pending(&mut self, wait: bool) -> bool {
-        loop {
+        self.in_complete_pending = true;
+        let done = loop {
             let hot_done = self.with_hot(|hot| hot.complete_pending(false));
             let ready = std::mem::take(&mut *self.ready.borrow_mut());
             for resume in ready {
@@ -526,25 +753,32 @@ impl<K: Key, V: Value> F2Session<'_, K, V> {
                 && cold_done
                 && self.ready.borrow().is_empty()
             {
-                return true;
+                break true;
             }
             if !wait {
-                return false;
+                break false;
             }
             std::thread::yield_now();
+        };
+        self.in_complete_pending = false;
+        if done {
+            self.unpin_if_idle();
         }
+        done
     }
 }
 
 impl<K: Key, V: Value> Drop for F2Session<'_, K, V> {
     fn drop(&mut self) {
         self.complete_pending(true);
+        self.unpin_if_idle();
+        if let Some(idx) = self.pin_slot.take()
+            && self.store.reclaim.release(idx)
+        {
+            self.store.try_truncate_logs();
+        }
         if let Some(history) = self.history {
-            history
-                .lock()
-                .unwrap()
-                .completed
-                .insert(self.guid(), self.serial());
+            history.lock().unwrap().record(self.guid(), self.serial());
         }
     }
 }

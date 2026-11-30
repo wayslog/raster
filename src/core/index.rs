@@ -248,6 +248,7 @@ impl Table {
     }
 
     /// Finds the earliest published entry below `limit`.
+    #[cfg(test)]
     pub(crate) fn oldest_entry(&self, mut limit: Address) -> Address {
         for bucket in &self.buckets {
             let mut current = Some(bucket);

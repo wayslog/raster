@@ -130,3 +130,76 @@ fn migration_and_failed_checkpoint_report_separate_results() {
     let mut session = reopened.try_start_session().unwrap();
     assert_eq!(read(&mut session, key, 1), (Status::Ok, vec![17; 24]));
 }
+
+#[test]
+fn multi_generation_checkpoints_remove_retired_dirs_and_bound_catalog_size() {
+    let dir = TestDirectory::new("f2-reclaim-catalog");
+    let config = config(&dir);
+    let mut store = Store::open(config.clone()).unwrap();
+
+    let count_dirs = |relative: &str| -> usize {
+        std::fs::read_dir(dir.0.join(relative))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_type().is_ok_and(|t| t.is_dir()))
+            .count()
+    };
+
+    // Publish 5 generations with distinct sessions per generation; catalog size
+    // and checkpoint directory count must remain bounded to at most 2 generations.
+    let mut catalog_sizes = Vec::new();
+    for generation in 0..5u64 {
+        for s in 0..4u64 {
+            let mut session = store.try_start_session().unwrap();
+            let mut req = VarRequest::<false>::new(generation * 10 + s, 73, 32);
+            req.data.fill((generation + s) as u8);
+            assert_eq!(session.upsert(&mut req, s + 1), Status::Ok);
+        }
+        let _ = store.checkpoint().unwrap();
+        catalog_sizes.push(
+            std::fs::metadata(dir.0.join("f2-checkpoints"))
+                .unwrap()
+                .len(),
+        );
+    }
+    assert_eq!(
+        catalog_sizes[4], catalog_sizes[1],
+        "catalog must not accumulate sessions across generations"
+    );
+    for relative in [
+        "hot/checkpoints/index-checkpoints",
+        "hot/checkpoints/cpr-checkpoints",
+        "cold/data/checkpoints/index-checkpoints",
+        "cold/data/checkpoints/cpr-checkpoints",
+        "cold/index/checkpoints/index-checkpoints",
+        "cold/index/checkpoints/cpr-checkpoints",
+    ] {
+        assert_eq!(
+            count_dirs(relative),
+            2,
+            "{relative} must retain only current and previous generations"
+        );
+    }
+
+    // Intra-generation burst of 1200 ephemeral sessions must be capped at 1024.
+    let mut recent = Vec::new();
+    for i in 0..1200u64 {
+        let mut session = store.try_start_session().unwrap();
+        let mut req = VarRequest::<false>::new(1000 + (i % 16), 73, 16);
+        req.data.fill(i as u8);
+        assert_eq!(session.upsert(&mut req, i + 1), Status::Ok);
+        if i >= 1190 {
+            recent.push((session.guid(), i + 1));
+        }
+    }
+    let burst_token = store.checkpoint().unwrap();
+    drop(store);
+
+    let mut reopened = Store::open(config).unwrap();
+    let recovered = reopened.recover(burst_token).unwrap();
+    assert_eq!(recovered.len(), 1024);
+    for (guid, expected_serial) in recent {
+        let (_session, serial) = reopened.continue_session(guid).unwrap();
+        assert_eq!(serial, expected_serial);
+    }
+}

@@ -161,6 +161,7 @@ impl<K: Key, V: Value> PendingOp<K, V> for PendingCopy<K, V> {
         slot: &SlotId,
         mode: OpMode,
         disk: Option<DiskRecord>,
+        disk_pin: Option<super::f2::DiskPin<'_>>,
     ) -> Step {
         let Some(mut disk) = disk else {
             self.batch.failure.set(Some(Status::IoError));
@@ -198,10 +199,16 @@ impl<K: Key, V: Value> PendingOp<K, V> for PendingCopy<K, V> {
         // Everything older than `observed` is clean; only newer records need
         // checking from here on.
         self.search_min = self.observed;
-        self.retry(store, slot, mode)
+        self.retry(store, slot, mode, disk_pin)
     }
 
-    fn retry(&mut self, store: &FasterKv<K, V>, slot: &SlotId, mode: OpMode) -> Step {
+    fn retry(
+        &mut self,
+        store: &FasterKv<K, V>,
+        slot: &SlotId,
+        mode: OpMode,
+        _: Option<super::f2::DiskPin<'_>>,
+    ) -> Step {
         match store.conditional_insert(slot, &self.request(), mode) {
             Outcome::Done(_) => Step::Done,
             Outcome::Disk {

@@ -9,6 +9,7 @@ use super::checkpoint::write_durable;
 use super::cold_index::{
     ColdIndex, ColdIndexEntry, ColdIndexOutcome, ColdIndexResult, ColdIndexSession, ColdIndexUpdate,
 };
+use super::f2::DiskPin;
 use super::guid::Guid;
 use super::hlog::LogConfig;
 use super::recovery::RecoveryInfo;
@@ -51,6 +52,40 @@ impl<K: Key, V: Value> ColdStore<K, V> {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn open_with_segment_bits(
+        root: &Path,
+        index_buckets: u64,
+        index_log: LogConfig,
+        data_log: LogConfig,
+        segment_bits: u32,
+    ) -> io::Result<Self> {
+        let data_device = super::device::FileDevice::open_with(
+            root.join("data").join("log"),
+            segment_bits,
+            2,
+            false,
+        )?;
+        Ok(Self {
+            index: ColdIndex::open_with_segment_bits(
+                &root.join("index"),
+                index_buckets,
+                index_log,
+                segment_bits,
+            )?,
+            data: FasterKv::with_device(
+                StoreConfig {
+                    index_buckets: 1,
+                    checkpoint_dir: Some(root.join("data").join("checkpoints")),
+                    log: data_log,
+                    ..StoreConfig::default()
+                },
+                Arc::new(data_device),
+            ),
+            ready: true,
+        })
+    }
+
     pub(crate) fn data_store(&self) -> &FasterKv<K, V> {
         &self.data
     }
@@ -72,10 +107,6 @@ impl<K: Key, V: Value> ColdStore<K, V> {
         )))
     }
 
-    pub(crate) fn reclaim_index_prefix(&self) {
-        self.index.reclaim_prefix();
-    }
-
     pub fn try_start_session(&self) -> Option<ColdStoreSession<'_, K, V>> {
         self.try_start_session_with_guid(Guid::new())
     }
@@ -95,6 +126,7 @@ impl<K: Key, V: Value> ColdStore<K, V> {
             index,
             data,
             ready: Rc::default(),
+            cold_data_pin: None,
         })
     }
 
@@ -279,11 +311,28 @@ pub struct ColdStoreSession<'a, K: Key, V: Value> {
     index: ColdIndexSession<'a>,
     data: Session<'a, K, V>,
     ready: Rc<RefCell<Vec<Continuation<K, V>>>>,
+    cold_data_pin: Option<DiskPin<'a>>,
 }
 
-impl<K: Key, V: Value> ColdStoreSession<'_, K, V> {
+impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
     pub fn guid(&self) -> Guid {
         self.data.guid()
+    }
+
+    pub(crate) fn set_disk_pins(&mut self, data_pin: DiskPin<'a>, index_pin: DiskPin<'a>) {
+        self.data.set_disk_pin(data_pin);
+        self.index.set_disk_pin(index_pin);
+        self.cold_data_pin = Some(data_pin);
+    }
+
+    pub(crate) fn has_pending(&self) -> bool {
+        self.index.pending_count() != 0
+            || self.data.pending_count() != 0
+            || !self.ready.borrow().is_empty()
+    }
+
+    pub(crate) fn compact_index_prefix(&mut self, threads: usize) -> Result<Address, Status> {
+        self.with_index(|index| index.compact_prefix(threads))
     }
 
     /// Looks up the chain head, then reads the matching data record.
@@ -291,23 +340,53 @@ impl<K: Key, V: Value> ColdStoreSession<'_, K, V> {
     where
         C: ReadContext<K, V> + Clone + 'static,
     {
-        // A compaction can move begin while the cold index lookup is pending.
-        // The retained source log keeps this lookup's chain readable.
-        let begin = self.data.store().hlog.begin.load();
-        let ready = self.ready.clone();
-        let mut pending = ctx.clone();
-        let result = self.with_index(|index| {
-            index.lookup(ctx.key_hash(), serial, move |result| {
-                ready.borrow_mut().push(Box::new(move |session| {
-                    let status =
-                        Self::read_index_result(&mut session.data, &mut pending, result, begin);
-                    if status != Status::Pending {
-                        pending.on_complete(status);
+        loop {
+            // Snapshot `begin` before `index.lookup` so that even if compaction
+            // advances `begin` before `read_cold`, `read_from_entry` enters the
+            // slow path instead of returning a premature `NotFound`.
+            let begin_before = self.data.store().hlog.begin.load();
+            let needs_retry = Rc::new(Cell::new(false));
+            let retry_flag = needs_retry.clone();
+            let ready = self.ready.clone();
+            let mut pending = ctx.clone();
+            let result = self.with_index(|index| {
+                index.lookup(ctx.key_hash(), serial, move |result| {
+                    ready.borrow_mut().push(Box::new(move |session| {
+                        let status = if retry_flag.get() {
+                            session.read(&mut pending, serial)
+                        } else {
+                            match Self::read_index_result(
+                                &mut session.data,
+                                &mut pending,
+                                result,
+                                begin_before,
+                            ) {
+                                ControlFlow::Break(status) => status,
+                                ControlFlow::Continue(()) => session.read(&mut pending, serial),
+                            }
+                        };
+                        if status != Status::Pending {
+                            pending.on_complete(status);
+                        }
+                    }));
+                })
+            });
+            if result == Err(Status::Pending) {
+                if let Some(pin) = self.cold_data_pin {
+                    let (b_data, freshly_pinned) = super::f2::pin_log(pin, &self.data.store().hlog);
+                    if freshly_pinned
+                        && (self.data.store().hlog.begin.load() != b_data || b_data != begin_before)
+                    {
+                        needs_retry.set(true);
                     }
-                }));
-            })
-        });
-        Self::read_index_result(&mut self.data, ctx, result, begin)
+                }
+                return Status::Pending;
+            }
+            match Self::read_index_result(&mut self.data, ctx, result, begin_before) {
+                ControlFlow::Break(status) => return status,
+                ControlFlow::Continue(()) => continue,
+            }
+        }
     }
 
     fn read_index_result<C>(
@@ -315,7 +394,7 @@ impl<K: Key, V: Value> ColdStoreSession<'_, K, V> {
         ctx: &mut C,
         result: ColdIndexResult,
         begin: Address,
-    ) -> Status
+    ) -> ControlFlow<Status>
     where
         C: ReadContext<K, V> + Clone + 'static,
     {
@@ -325,10 +404,10 @@ impl<K: Key, V: Value> ColdStoreSession<'_, K, V> {
                 data.read_cold(ctx, entry, begin)
             }
             Ok(ColdIndexOutcome::Entry(ColdIndexEntry::Empty | ColdIndexEntry::Reserved)) => {
-                Status::NotFound
+                ControlFlow::Break(Status::NotFound)
             }
             Ok(ColdIndexOutcome::Conflict(_)) => unreachable!("lookup does not update the index"),
-            Err(status) => status,
+            Err(status) => ControlFlow::Break(status),
         }
     }
 
@@ -486,7 +565,12 @@ impl<K: Key, V: Value> ColdStoreSession<'_, K, V> {
         };
         self.with_data(|data| {
             let begin = data.store().hlog.begin.load();
-            data.read_cold(&mut probe, address, begin)
+            match data.read_cold(&mut probe, address, begin) {
+                ControlFlow::Break(status) => status,
+                ControlFlow::Continue(()) => {
+                    unreachable!("check_delete_target is not used with F2 disk pins")
+                }
+            }
         })
     }
 

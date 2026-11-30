@@ -350,3 +350,112 @@ fn reclaim_prefix_stops_at_the_earliest_live_chunk() {
         Ok(ColdIndexOutcome::Entry(entry(72)))
     );
 }
+
+#[test]
+fn compact_prefix_relocates_untouched_chunks_and_reclaims_inner_table() {
+    let dir = TempDir::new();
+    let index = ColdIndex::open_with_segment_bits(&dir.0, 256, LOG, 12).unwrap();
+    let mut session = index.try_start_session().unwrap();
+    assert_eq!(
+        session.update(0, ColdIndexUpdate::Set(Address::new(0, 64)), 1, immediate),
+        Ok(ColdIndexOutcome::Entry(entry(64)))
+    );
+    fill(&mut session);
+    let original = index.store.hlog.begin.load();
+    assert!(index.store.hlog.safe_head.load().page() > 0);
+
+    let new_begin = session.compact_prefix(2).unwrap();
+    assert!(new_begin > original);
+    assert_eq!(index.store.hlog.begin.load(), new_begin);
+    assert!(index.store.index.table().oldest_entry(Address::MAX) >= new_begin);
+
+    let completed = Rc::new(Cell::new(None));
+    let lookup = session.lookup(0, 200, {
+        let completed = completed.clone();
+        move |result| record_completion(&completed, result)
+    });
+    let lookup = if lookup == Err(Status::Pending) {
+        assert!(session.complete_pending(true));
+        completed.take().expect("lookup completed")
+    } else {
+        lookup
+    };
+    assert_eq!(lookup, Ok(ColdIndexOutcome::Entry(entry(64))));
+}
+
+#[test]
+fn concurrent_lookup_during_compact_prefix_never_returns_phantom_not_found() {
+    use std::sync::atomic::AtomicBool;
+
+    let dir = TempDir::new();
+    let index = Arc::new(ColdIndex::open(&dir.0, 256, LOG).unwrap());
+    {
+        let mut session = index.try_start_session().unwrap();
+        for key in 0..=128u64 {
+            assert_eq!(
+                session.update(
+                    key,
+                    ColdIndexUpdate::Set(Address::new(0, 64)),
+                    key + 1,
+                    immediate
+                ),
+                Ok(ColdIndexOutcome::Entry(entry(64)))
+            );
+        }
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let reader_index = index.clone();
+    let reader_stop = stop.clone();
+    let reader = std::thread::spawn(move || {
+        let mut session = reader_index.try_start_session().unwrap();
+        let mut serial = 1u64;
+        while !reader_stop.load(Ordering::Acquire) {
+            for key in 0..=128u64 {
+                serial += 1;
+                let completed = Rc::new(Cell::new(None));
+                let result = session.lookup(key, serial, {
+                    let completed = completed.clone();
+                    move |result| completed.set(Some(result))
+                });
+                let result = if result == Err(Status::Pending) {
+                    assert!(session.complete_pending(true));
+                    completed.take().expect("lookup completed")
+                } else {
+                    result
+                };
+                assert!(
+                    matches!(
+                        result,
+                        Ok(ColdIndexOutcome::Entry(ColdIndexEntry::Published(_)))
+                    ),
+                    "phantom miss for key {key}: {result:?}"
+                );
+            }
+        }
+    });
+
+    let mut compactor = index.try_start_session().unwrap();
+    let mut serial = 200u64;
+    for round in 0..4u64 {
+        for key in 1..=128u64 {
+            serial += 1;
+            let addr = Address::new(0, 64 + ((round + 1) * 8));
+            let completed = Rc::new(Cell::new(None));
+            let result = compactor.update(key, ColdIndexUpdate::Set(addr), serial, {
+                let completed = completed.clone();
+                move |result| completed.set(Some(result))
+            });
+            let result = if result == Err(Status::Pending) {
+                assert!(compactor.complete_pending(true));
+                completed.take().expect("update completed")
+            } else {
+                result
+            };
+            assert!(result.is_ok());
+        }
+        let _ = compactor.compact_prefix(2).unwrap();
+    }
+    stop.store(true, Ordering::Release);
+    reader.join().unwrap();
+}
