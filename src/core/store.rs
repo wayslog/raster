@@ -954,19 +954,35 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         &self,
         slot_id: &SlotId,
         ctx: &mut C,
-        version: u32,
+        mode: OpMode,
         expected: Address,
         source: Option<&V>,
-    ) -> Status {
-        let slot = self.index.find_or_create(ctx.key_hash());
+    ) -> Outcome {
+        let hash = ctx.key_hash();
+        let slot = self.index.find_or_create(hash);
         if self.skip_read_cache(slot.entry.address()) != expected {
-            return Status::Aborted;
+            return Outcome::Done(Status::Aborted);
+        }
+        let (gate, _guard) = if mode.phase == Phase::Rest {
+            (Gate::Normal, LockGuard::none())
+        } else {
+            let head = self.hlog.head.load();
+            self.cpr_gate(mode, hash, self.latest_version(expected, head))
+        };
+        match gate {
+            Gate::Normal | Gate::ForceRcu => {}
+            Gate::Shift => return Outcome::Shift,
+            Gate::RetryLater => {
+                return Outcome::RetryLater {
+                    marked: mode.holds_old,
+                };
+            }
         }
         self.skip_and_invalidate(slot.entry.address(), ctx);
-        if self.publish_rmw(slot_id, ctx, slot, expected, version, source) {
-            Status::Ok
+        if self.publish_rmw(slot_id, ctx, slot, expected, mode.version, source) {
+            Outcome::Done(Status::Ok)
         } else {
-            Status::Aborted
+            Outcome::Done(Status::Aborted)
         }
     }
 

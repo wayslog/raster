@@ -13,7 +13,8 @@ use super::guid::Guid;
 use super::kv::{DeleteContext, Key, ReadContext, RmwContext, UpsertContext, Value};
 use super::options::{DeleteOptions, ReadOptions, RmwOptions};
 use super::pending::{
-    DiskRecord, PendingDelete, PendingOp, PendingRead, PendingRmw, PendingUpsert, Step,
+    DiskRecord, PendingDelete, PendingExternal, PendingOp, PendingRead, PendingRmw,
+    PendingRoutedHotRmw, PendingUpsert, Step,
 };
 use super::record::Layout;
 use super::state::{Action, Phase, SystemState};
@@ -80,9 +81,12 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
     pub(crate) fn try_new(store: &'a FasterKvCore<K, V>, guid: Guid, serial: u64) -> Option<Self> {
         let slot = store.epoch.reserve()?;
         store.epoch.protect_and_drain(&slot);
+        // Pair with `AtomicSystemState::store/compare_exchange` (`SeqCst`) so any
+        // action that starts after this slot is reserved sees `slot.session == true`.
+        std::sync::atomic::fence(Ordering::SeqCst);
         let state = store.state.load();
-        // Recovery stays in REST while it loads frames and rebuilds the index.
-        if state.phase != Phase::Rest || state.action == Action::Recover {
+        // Reject while any state-machine action is starting, running, or tearing down.
+        if state.phase != Phase::Rest || state.action != Action::None {
             store.epoch.release(slot);
             return None;
         }
@@ -148,13 +152,22 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         self.serial = serial;
     }
 
+    pub(crate) fn phase(&self) -> Phase {
+        self.phase
+    }
+
+    pub(crate) fn in_checkpoint(&self) -> bool {
+        let global = self.store.state.load();
+        self.phase != Phase::Rest || global.phase != Phase::Rest || global.action != Action::None
+    }
+
     /// Number of operations still waiting in `complete_pending`.
     pub fn pending_count(&self) -> usize {
         self.pending.len()
     }
 
     #[inline(always)]
-    fn mode(&self) -> OpMode {
+    pub(crate) fn mode(&self) -> OpMode {
         OpMode {
             phase: self.phase,
             plain: self.plain,
@@ -246,9 +259,17 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
     {
         let observed = match outcome {
             Outcome::Disk {
-                address, observed, ..
+                address,
+                observed,
+                marked,
             } => {
                 if !self.pin_for_disk(address) {
+                    super::pending::unlock_discarded_old_lock(
+                        self.store,
+                        ctx.key_hash(),
+                        marked,
+                        self.mode(),
+                    );
                     return ControlFlow::Continue(complete);
                 }
                 observed
@@ -285,39 +306,67 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
     where
         C: ReadContext<K, V> + Clone + 'static,
     {
-        let outcome = self.store.read_from_entry::<false, false, C>(
-            ctx,
-            self.mode(),
-            ctx.key_hash(),
-            entry,
-            entry,
-            Some(begin),
-        );
-        match outcome {
-            Outcome::Done(status) => ControlFlow::Break(status),
-            Outcome::Disk { address, .. } => {
-                if let Some(pin) = self.disk_pin {
-                    let (b_data, freshly_pinned) = super::f2::pin_log(pin, &self.store.hlog);
-                    if (freshly_pinned
-                        && (self.store.hlog.begin.load() != b_data || b_data != begin))
-                        || entry < b_data
-                        || address < b_data
-                    {
-                        return ControlFlow::Continue(());
-                    }
+        if self.phase != Phase::Rest {
+            self.heavy_enter();
+        }
+        loop {
+            let outcome = self.store.read_from_entry::<true, false, C>(
+                ctx,
+                self.mode(),
+                ctx.key_hash(),
+                entry,
+                entry,
+                Some(begin),
+            );
+            match outcome {
+                Outcome::Done(status) => return ControlFlow::Break(status),
+                Outcome::Shift => {
+                    let serial = self.serial;
+                    self.shift(serial, serial);
                 }
-                ControlFlow::Break(self.suspend(
-                    outcome,
-                    PendingRead::<C, _, false> {
-                        ctx: ctx.clone(),
-                        complete: C::on_complete,
-                        observed: entry,
-                        cold_begin: Some(begin),
-                        truncations: self.store.truncations.load(Ordering::Acquire),
-                    },
-                ))
+                Outcome::Disk {
+                    address, marked, ..
+                } => {
+                    if let Some(pin) = self.disk_pin {
+                        let (b_data, freshly_pinned) = super::f2::pin_log(pin, &self.store.hlog);
+                        if (freshly_pinned
+                            && (self.store.hlog.begin.load() != b_data || b_data != begin))
+                            || entry < b_data
+                            || address < b_data
+                        {
+                            super::pending::unlock_discarded_old_lock(
+                                self.store,
+                                ctx.key_hash(),
+                                marked,
+                                self.mode(),
+                            );
+                            return ControlFlow::Continue(());
+                        }
+                    }
+                    return ControlFlow::Break(self.suspend(
+                        outcome,
+                        PendingRead::<C, _, false> {
+                            ctx: ctx.clone(),
+                            complete: C::on_complete,
+                            observed: entry,
+                            cold_begin: Some(begin),
+                            truncations: self.store.truncations.load(Ordering::Acquire),
+                        },
+                    ));
+                }
+                Outcome::RetryLater { .. } => {
+                    return ControlFlow::Break(self.suspend(
+                        outcome,
+                        PendingRead::<C, _, false> {
+                            ctx: ctx.clone(),
+                            complete: C::on_complete,
+                            observed: entry,
+                            cold_begin: Some(begin),
+                            truncations: self.store.truncations.load(Ordering::Acquire),
+                        },
+                    ));
+                }
             }
-            _ => unreachable!("cold data checkpoints require drained sessions"),
         }
     }
 
@@ -439,9 +488,17 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
     {
         let observed = match outcome {
             Outcome::Disk {
-                address, observed, ..
+                address,
+                observed,
+                marked,
             } => {
                 if !self.pin_for_disk(address) {
+                    super::pending::unlock_discarded_old_lock(
+                        self.store,
+                        ctx.key_hash(),
+                        marked,
+                        self.mode(),
+                    );
                     return ControlFlow::Continue(complete);
                 }
                 observed
@@ -475,13 +532,263 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
     pub(crate) fn insert_rmw_if_head<C: RmwContext<K, V>>(
         &self,
         ctx: &mut C,
+        mode: OpMode,
         expected: Address,
         source: Option<&V>,
-    ) -> Status {
-        // Routed sessions drain before starting a hot checkpoint.
-        debug_assert_eq!(self.phase, Phase::Rest);
+    ) -> Outcome {
         self.store
-            .insert_rmw_if_head(self.slot(), ctx, self.version, expected, source)
+            .insert_rmw_if_head(self.slot(), ctx, mode, expected, source)
+    }
+
+    /// Hot-tier RMW probe for F2 routed RMWs (`CREATE = false, ABORT = true`).
+    /// Returns `(begin, head, status)` where `(begin, head)` is the fresh hot
+    /// snapshot observed right before the attempt. If the hot lookup goes
+    /// pending and later resolves to `NotFound`/`Aborted`, the entry stays
+    /// parked in `self.pending` (keeping its version and any old-side lock)
+    /// while `on_fallback` receives `(entry_id, begin, head, ctx, status)`.
+    pub(crate) fn rmw_routed<C, F>(
+        &mut self,
+        ctx: &mut C,
+        serial: u64,
+        on_fallback: F,
+    ) -> (Address, Address, Status)
+    where
+        C: RmwContext<K, V> + Clone + 'static,
+        F: FnMut(u64, Address, Address, &mut C, Status) + 'static,
+    {
+        if !self.plain {
+            self.heavy_enter();
+            self.assist_compaction();
+        }
+        let previous = std::mem::replace(&mut self.serial, serial);
+        let hash = ctx.key_hash();
+        loop {
+            let begin = self.store.hlog.begin.load();
+            let head = self.rmw_head(hash);
+            match self
+                .store
+                .internal_rmw::<false, true, C>(self.slot(), ctx, self.mode())
+            {
+                Outcome::Done(status) => return (begin, head, status),
+                Outcome::Shift => self.shift(previous, serial),
+                outcome => {
+                    let observed = match outcome {
+                        Outcome::Disk {
+                            address,
+                            observed,
+                            marked,
+                        } => {
+                            if !self.pin_for_disk(address) {
+                                super::pending::unlock_discarded_old_lock(
+                                    self.store,
+                                    hash,
+                                    marked,
+                                    self.mode(),
+                                );
+                                continue;
+                            }
+                            observed
+                        }
+                        _ => Address::default(),
+                    };
+                    let id = self.next_id;
+                    self.next_id += 1;
+                    let step = match outcome {
+                        Outcome::Disk {
+                            address, marked, ..
+                        } => Step::Read {
+                            address,
+                            len: Layout::<K, V>::min_io_size(),
+                            marked,
+                        },
+                        Outcome::RetryLater { marked } => Step::RetryLater { marked },
+                        Outcome::Done(_) | Outcome::Shift => unreachable!("not pending"),
+                    };
+                    let op = PendingRoutedHotRmw {
+                        id,
+                        ctx: ctx.clone(),
+                        on_fallback,
+                        observed,
+                        begin,
+                        head,
+                    };
+                    let entry = Entry {
+                        op: Box::new(op),
+                        version: self.version,
+                        marked: false,
+                        address: Address::INVALID,
+                    };
+                    self.pending.insert(id, entry);
+                    self.advance(id, step);
+                    return (begin, head, Status::Pending);
+                }
+            }
+        }
+    }
+
+    /// Re-runs a hot-tier RMW probe on an already-parked entry `id`, preserving
+    /// its `version` and `marked` old-side lock across retries.
+    pub(crate) fn retry_hot_rmw_on_entry<C, F>(
+        &mut self,
+        id: u64,
+        ctx: &mut C,
+        on_fallback: F,
+    ) -> (Address, Address, Outcome)
+    where
+        C: RmwContext<K, V> + Clone + 'static,
+        F: FnMut(u64, Address, Address, &mut C, Status) + 'static,
+    {
+        let hash = ctx.key_hash();
+        let mode = self.entry_mode(&self.pending[&id]);
+        loop {
+            let begin = self.store.hlog.begin.load();
+            let head = self.rmw_head(hash);
+            let outcome = self
+                .store
+                .internal_rmw::<false, true, C>(self.slot(), ctx, mode);
+            match outcome {
+                Outcome::Done(_) | Outcome::Shift => return (begin, head, outcome),
+                Outcome::Disk {
+                    address,
+                    observed,
+                    marked,
+                } => {
+                    if !self.pin_for_disk(address) {
+                        super::pending::unlock_discarded_old_lock(self.store, hash, marked, mode);
+                        continue;
+                    }
+                    let op = PendingRoutedHotRmw {
+                        id,
+                        ctx: ctx.clone(),
+                        on_fallback,
+                        observed,
+                        begin,
+                        head,
+                    };
+                    self.pending.get_mut(&id).expect("pending entry").op = Box::new(op);
+                    self.advance(
+                        id,
+                        Step::Read {
+                            address,
+                            len: Layout::<K, V>::min_io_size(),
+                            marked,
+                        },
+                    );
+                    return (begin, head, Outcome::Done(Status::Pending));
+                }
+                Outcome::RetryLater { marked } => {
+                    let op = PendingRoutedHotRmw {
+                        id,
+                        ctx: ctx.clone(),
+                        on_fallback,
+                        observed: Address::default(),
+                        begin,
+                        head,
+                    };
+                    self.pending.get_mut(&id).expect("pending entry").op = Box::new(op);
+                    self.advance(id, Step::RetryLater { marked });
+                    return (begin, head, Outcome::Done(Status::Pending));
+                }
+            }
+        }
+    }
+
+    /// Acquires the old-side checkpoint lock for a routed RMW about to consult
+    /// cold storage during `Phase::Prepare`. Returns `Ok(true)` if locked,
+    /// `Ok(false)` outside `Prepare`, or `Err(())` if a `v+1` writer won and
+    /// the caller must shift.
+    pub(crate) fn try_lock_old_for_routed(&self, hash: u64) -> Result<bool, ()> {
+        if self.phase != Phase::Prepare {
+            return Ok(false);
+        }
+        let locks = self
+            .store
+            .locks()
+            .expect("checkpoint locks exist in PREPARE");
+        if !locks.try_lock_old(hash) {
+            return Err(());
+        }
+        let locked_latest = self.store.index.find(hash).map_or(0, |slot| {
+            let entry = self.store.skip_read_cache(slot.entry.address());
+            self.store
+                .latest_version(entry, self.store.hlog.head.load())
+        });
+        if super::state::record_newer(locked_latest, self.version) {
+            locks.unlock_old(hash);
+            return Err(());
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn unlock_old_for_routed(&self, hash: u64) {
+        let locks = self
+            .store
+            .locks()
+            .expect("marked requests outlive the checkpoint");
+        locks.unlock_old(hash);
+    }
+
+    /// Inserts a parked external placeholder in `self.pending` (keeping `version`
+    /// and any held `old_lock` alive across `Prepare` / `WaitPending`).
+    pub(crate) fn park_external(&mut self, hash: u64, marked: bool) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        let entry = Entry {
+            op: Box::new(PendingExternal {
+                hash,
+                on_retry: None,
+            }),
+            version: self.version,
+            marked,
+            address: Address::INVALID,
+        };
+        self.pending.insert(id, entry);
+        id
+    }
+
+    pub(crate) fn set_external_parked(&mut self, id: u64, hash: u64) {
+        let entry = self.pending.get_mut(&id).expect("pending entry");
+        entry.op = Box::new(PendingExternal {
+            hash,
+            on_retry: None,
+        });
+    }
+
+    pub(crate) fn set_external_retry(
+        &mut self,
+        id: u64,
+        hash: u64,
+        marked: bool,
+        on_retry: Box<dyn FnMut()>,
+    ) {
+        let entry = self.pending.get_mut(&id).expect("pending entry");
+        entry.op = Box::new(PendingExternal {
+            hash,
+            on_retry: Some(on_retry),
+        });
+        entry.marked |= marked;
+        self.retry.push(id);
+    }
+
+    pub(crate) fn finish_pending_entry(&mut self, id: u64) {
+        self.advance(id, Step::Done);
+    }
+
+    pub(crate) fn entry_mode_by_id(&self, id: u64) -> OpMode {
+        self.entry_mode(&self.pending[&id])
+    }
+
+    pub(crate) fn reset_pending_version(&mut self, id: u64) {
+        let entry = self.pending.get_mut(&id).expect("pending entry");
+        if entry.marked {
+            let locks = self
+                .store
+                .locks()
+                .expect("marked requests outlive the checkpoint");
+            locks.unlock_old(entry.op.hash());
+            entry.marked = false;
+        }
+        entry.version = self.version;
     }
 
     #[inline]
@@ -579,7 +886,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
     /// Waits out index growth, during which no session may use the index
     /// (FASTER `HeavyEnter`); refreshing also helps split the table.
     #[cold]
-    fn heavy_enter(&mut self) {
+    pub(crate) fn heavy_enter(&mut self) {
         while self.growing() {
             self.refresh();
             if self.growing() {
@@ -589,13 +896,13 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
     }
 
     #[inline(always)]
-    fn growing(&self) -> bool {
+    pub(crate) fn growing(&self) -> bool {
         matches!(self.phase, Phase::GrowPrepare | Phase::GrowInProgress)
     }
 
     /// A CPR shift means the global state already reached v+1: catch up.
     #[cold]
-    fn shift(&mut self, previous: u64, serial: u64) {
+    pub(crate) fn shift(&mut self, previous: u64, serial: u64) {
         self.serial = previous;
         let version = self.version;
         while self.version == version {
@@ -605,6 +912,19 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
             }
         }
         self.serial = serial;
+    }
+
+    /// Refreshes until this session advances to the next version without
+    /// altering `self.serial` (used for asynchronous pending shift recovery).
+    #[cold]
+    pub(crate) fn refresh_until_next_version(&mut self) {
+        let version = self.version;
+        while self.version == version {
+            self.refresh();
+            if self.version == version {
+                std::thread::yield_now();
+            }
+        }
     }
 
     #[cold]
@@ -721,6 +1041,9 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                 self.pending.get_mut(&id).expect("pending entry").marked |= marked;
                 self.retry.push(id);
             }
+            Step::Park { marked } => {
+                self.pending.get_mut(&id).expect("pending entry").marked |= marked;
+            }
         }
     }
 
@@ -764,9 +1087,11 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         let store = self.store;
         let final_state = store.state.load();
         if final_state.phase == Phase::Rest {
-            self.phase = Phase::Rest;
-            self.version = final_state.version;
-            self.generation = final_state.generation;
+            if final_state.action == Action::None {
+                self.phase = Phase::Rest;
+                self.version = final_state.version;
+                self.generation = final_state.generation;
+            }
             return;
         }
         if self.phase != Phase::Rest && self.generation != final_state.generation {
@@ -852,10 +1177,34 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                     finish(store);
                 }
                 Phase::PersistenceCallback if !finished => {
-                    store.persistence_callback(self.checkpoint_serial);
+                    store.persistence_callback(self.guid, self.checkpoint_serial);
                     finish(store);
                 }
                 _ => {}
+            }
+            if finished && current == final_state {
+                // Recheck barrier completion in case a concurrently aborting
+                // `Session::try_new` released its slot after our initial finish.
+                let barrier_gated = match current.phase {
+                    Phase::IndexCheckpoint => {
+                        current.action == Action::CheckpointIndex
+                            && store.index_checkpoint_complete()
+                    }
+                    Phase::PrepIndexCheckpoint
+                    | Phase::Prepare
+                    | Phase::InProgress
+                    | Phase::WaitPending
+                    | Phase::WaitFlush
+                    | Phase::GcIoPending
+                    | Phase::GcInProgress
+                    | Phase::GrowPrepare
+                    | Phase::GrowInProgress
+                    | Phase::PersistenceCallback => true,
+                    Phase::Rest => false,
+                };
+                if barrier_gated && store.epoch.all_sessions_finished(phase_id) {
+                    store.global_move_to_next_state(current);
+                }
             }
             self.phase = current.phase;
             self.version = current.version;
@@ -878,47 +1227,169 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         }
     }
 
+    /// Runs one pending entry while removing it from `self.pending` up front so
+    /// a panic inside a user completion callback never leaves a stranded entry
+    /// or leaked old-side checkpoint lock behind for `Session::drop`.
+    fn run_pending_entry<F>(&mut self, id: u64, f: F)
+    where
+        F: FnOnce(
+            &mut Entry<K, V>,
+            &FasterKvCore<K, V>,
+            &SlotId,
+            OpMode,
+            Option<DiskPin<'_>>,
+        ) -> Step,
+    {
+        let Some(mut entry) = self.pending.remove(&id) else {
+            return;
+        };
+        struct UnwindLockGuard<'a, K: Key, V: Value> {
+            store: &'a FasterKvCore<K, V>,
+            hash: u64,
+            marked: bool,
+        }
+        impl<K: Key, V: Value> Drop for UnwindLockGuard<'_, K, V> {
+            fn drop(&mut self) {
+                if self.marked
+                    && let Some(locks) = self.store.locks()
+                {
+                    locks.unlock_old(self.hash);
+                }
+            }
+        }
+        let mode = self.entry_mode(&entry);
+        let slot = self.slot.as_ref().expect("live session");
+        let disk_pin = self.disk_pin;
+        let mut unwind = UnwindLockGuard {
+            store: self.store,
+            hash: entry.op.hash(),
+            marked: entry.marked,
+        };
+        let step = f(&mut entry, self.store, slot, mode, disk_pin);
+        unwind.marked = false;
+        match step {
+            Step::Done => {
+                if entry.marked {
+                    let locks = self
+                        .store
+                        .locks()
+                        .expect("marked requests outlive the checkpoint");
+                    locks.unlock_old(entry.op.hash());
+                }
+            }
+            Step::Read {
+                address,
+                len,
+                marked,
+            } => {
+                entry.marked |= marked;
+                entry.address = address;
+                self.pending.insert(id, entry);
+                self.issue(id, address, len);
+            }
+            Step::RetryLater { marked } => {
+                entry.marked |= marked;
+                self.pending.insert(id, entry);
+                self.retry.push(id);
+            }
+            Step::Park { marked } => {
+                entry.marked |= marked;
+                self.pending.insert(id, entry);
+            }
+        }
+    }
+
+    /// Drains ready asynchronous disk responses without refreshing the state
+    /// machine or running queued retries. Used by `F2Session::complete_pending`
+    /// so parked routed RMWs hand off to cold reads before `WaitPending` checks
+    /// `self.pending`.
+    pub(crate) fn drain_responses(&mut self) {
+        if self.growing() {
+            self.heavy_enter();
+        }
+        struct RemainingResponses<'a> {
+            responses: &'a Mutex<Vec<Response>>,
+            remaining: std::vec::IntoIter<Response>,
+        }
+        impl Drop for RemainingResponses<'_> {
+            fn drop(&mut self) {
+                if self.remaining.len() > 0
+                    && let Ok(mut queue) = self.responses.lock()
+                {
+                    queue.extend(&mut self.remaining);
+                }
+            }
+        }
+        loop {
+            self.store.hlog.try_complete_device();
+            let batch = std::mem::take(&mut *self.responses.lock().unwrap());
+            if batch.is_empty() {
+                break;
+            }
+            let responses = self.responses.clone();
+            let mut cursor = RemainingResponses {
+                responses: &responses,
+                remaining: batch.into_iter(),
+            };
+            // Staged record reads can complete synchronously. Drain their
+            // ready continuations before returning to the caller's work.
+            for (id, result) in cursor.remaining.by_ref() {
+                self.run_pending_entry(id, |entry, store, slot, mode, disk_pin| {
+                    let disk = result
+                        .ok()
+                        .map(|bytes| DiskRecord::new(bytes, entry.address));
+                    entry.op.resume(store, slot, mode, disk, disk_pin)
+                });
+            }
+        }
+    }
+
+    /// Refreshes the epoch/state machine and runs any queued `RetryLater` entries.
+    /// Returns true if no pending entries remain and the store is cleanly at REST.
+    pub(crate) fn refresh_and_retry(&mut self) -> bool {
+        self.refresh();
+        if self.growing() {
+            return false;
+        }
+        let mut remaining = std::mem::take(&mut self.retry).into_iter();
+        while let Some(id) = remaining.next() {
+            struct RestoreRetry<'a, 's, K: Key, V: Value> {
+                session: &'s mut Session<'a, K, V>,
+                remaining: &'s mut std::vec::IntoIter<u64>,
+                armed: bool,
+            }
+            impl<K: Key, V: Value> Drop for RestoreRetry<'_, '_, K, V> {
+                fn drop(&mut self) {
+                    if self.armed {
+                        self.session.retry.extend(&mut *self.remaining);
+                    }
+                }
+            }
+            let mut guard = RestoreRetry {
+                session: self,
+                remaining: &mut remaining,
+                armed: true,
+            };
+            guard
+                .session
+                .run_pending_entry(id, |entry, store, slot, mode, disk_pin| {
+                    entry.op.retry(store, slot, mode, disk_pin)
+                });
+            guard.armed = false;
+        }
+        let global = self.store.state.load();
+        self.pending.is_empty()
+            && self.phase == Phase::Rest
+            && global.phase == Phase::Rest
+            && global.action == Action::None
+    }
+
     /// Completes pending operations on this thread. With `wait`, blocks until
     /// none remain and the session is back in REST. Returns true in that case.
     pub fn complete_pending(&mut self, wait: bool) -> bool {
         loop {
-            if self.growing() {
-                // Completions may touch the index; wait for growth to end.
-                self.heavy_enter();
-            }
-            loop {
-                self.store.hlog.try_complete_device();
-                let batch = std::mem::take(&mut *self.responses.lock().unwrap());
-                if batch.is_empty() {
-                    break;
-                }
-                // Staged record reads can complete synchronously. Drain their
-                // ready continuations before returning to the caller's work.
-                for (id, result) in batch {
-                    let disk = result
-                        .ok()
-                        .map(|bytes| DiskRecord::new(bytes, self.pending[&id].address));
-                    let mode = self.entry_mode(&self.pending[&id]);
-                    let slot = self.slot.as_ref().expect("live session");
-                    let disk_pin = self.disk_pin;
-                    let entry = self.pending.get_mut(&id).expect("pending entry");
-                    let step = entry.op.resume(self.store, slot, mode, disk, disk_pin);
-                    self.advance(id, step);
-                }
-            }
-            self.refresh();
-            if self.growing() {
-                continue;
-            }
-            for id in std::mem::take(&mut self.retry) {
-                let mode = self.entry_mode(&self.pending[&id]);
-                let slot = self.slot.as_ref().expect("live session");
-                let disk_pin = self.disk_pin;
-                let entry = self.pending.get_mut(&id).expect("pending entry");
-                let step = entry.op.retry(self.store, slot, mode, disk_pin);
-                self.advance(id, step);
-            }
-            if self.pending.is_empty() && self.phase == Phase::Rest {
+            self.drain_responses();
+            if self.refresh_and_retry() {
                 return true;
             }
             if !wait {

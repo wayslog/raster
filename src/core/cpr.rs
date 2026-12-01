@@ -16,6 +16,10 @@ use std::sync::atomic::Ordering;
 pub type IndexCallback = Box<dyn FnOnce(Status) + Send>;
 /// Called once per participating session with its persisted serial number.
 pub type LogCallback = Arc<dyn Fn(Status, u64) + Send + Sync>;
+/// Called once per participating session with its GUID, status, and persisted serial number.
+pub(crate) type SessionLogCallback = Arc<dyn Fn(Guid, Status, u64) + Send + Sync>;
+/// Called once after the store state machine finishes returning to `Phase::Rest`.
+pub(crate) type OnRestCallback = Box<dyn FnOnce(Status) + Send>;
 
 /// State of the checkpoint in progress. Touched only at phase changes.
 #[derive(Default)]
@@ -25,6 +29,8 @@ pub(crate) struct CprRun {
     pub log_meta: LogMetadata,
     pub index_callback: Option<IndexCallback>,
     pub log_callback: Option<LogCallback>,
+    pub session_log_callback: Option<SessionLogCallback>,
+    pub on_rest: Option<OnRestCallback>,
     /// Outcome of the fuzzy index write (overflow bucket count).
     pub index_result: Option<io::Result<u64>>,
     /// Set if writing any artifact failed; callbacks then report `IoError`.
@@ -82,15 +88,25 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         index: Option<IndexCallback>,
         log: Option<LogCallback>,
     ) -> Option<Guid> {
-        self.start_checkpoint(Action::CheckpointFull, index, log)
+        self.start_checkpoint(Action::CheckpointFull, index, log, None, None)
+    }
+
+    pub(crate) fn checkpoint_with_hooks(
+        &self,
+        index: Option<IndexCallback>,
+        log: Option<LogCallback>,
+        session_log: Option<SessionLogCallback>,
+        on_rest: Option<OnRestCallback>,
+    ) -> Option<Guid> {
+        self.start_checkpoint(Action::CheckpointFull, index, log, session_log, on_rest)
     }
 
     pub(crate) fn checkpoint_index(&self, index: Option<IndexCallback>) -> Option<Guid> {
-        self.start_checkpoint(Action::CheckpointIndex, index, None)
+        self.start_checkpoint(Action::CheckpointIndex, index, None, None, None)
     }
 
     pub(crate) fn checkpoint_hybrid_log(&self, log: Option<LogCallback>) -> Option<Guid> {
-        self.start_checkpoint(Action::CheckpointHybridLog, None, log)
+        self.start_checkpoint(Action::CheckpointHybridLog, None, log, None, None)
     }
 
     pub(crate) fn system_state(&self) -> SystemState {
@@ -102,6 +118,8 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         action: Action,
         index_callback: Option<IndexCallback>,
         log_callback: Option<LogCallback>,
+        session_log_callback: Option<SessionLogCallback>,
+        on_rest: Option<OnRestCallback>,
     ) -> Option<Guid> {
         let dirs = self.dirs.as_ref()?;
         let rest = self.state.load();
@@ -135,6 +153,8 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 },
                 index_callback,
                 log_callback,
+                session_log_callback,
+                on_rest,
                 started: Some(std::time::Instant::now()),
                 ..Default::default()
             };
@@ -151,6 +171,91 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     /// thread already did. The winner performs the transition's global work.
     pub(crate) fn global_move_to_next_state(&self, current: SystemState) -> bool {
         let next = current.next();
+        if next.phase == Phase::Rest {
+            // Keep `action != Action::None` during teardown so no new checkpoint,
+            // GC, Grow, or session creation can race with metadata/lock cleanup.
+            let rest_teardown = SystemState {
+                action: current.action,
+                phase: Phase::Rest,
+                version: next.version,
+                generation: next.generation,
+            };
+            if !self.state.compare_exchange(current, rest_teardown) {
+                return false;
+            }
+            if trace_enabled() {
+                let elapsed = self
+                    .cpr
+                    .lock()
+                    .unwrap()
+                    .started
+                    .map(|t| t.elapsed())
+                    .unwrap_or_default();
+                eprintln!("cpr {:?} -> {:?} at {elapsed:?}", current.phase, next.phase);
+            }
+            match current.action {
+                Action::Gc => {
+                    let callback = self.take_gc_complete_callback();
+                    self.state.store(next);
+                    if let Some(callback) = callback {
+                        callback();
+                    }
+                }
+                Action::GrowIndex => {
+                    let (buckets, callback) = self.grow_retire_and_take_callback();
+                    self.state.store(next);
+                    if let Some(callback) = callback {
+                        callback(buckets);
+                    }
+                }
+                Action::CheckpointIndex => {
+                    let (status, index_callback, on_rest) = {
+                        let mut run = self.cpr.lock().unwrap();
+                        let (status, index_callback) =
+                            self.finish_index_checkpoint_locked(&mut run);
+                        run.log_callback = None;
+                        run.session_log_callback = None;
+                        let on_rest = run.on_rest.take();
+                        (status, index_callback, on_rest)
+                    };
+                    self.state.store(next);
+                    if let Some(callback) = index_callback {
+                        callback(status);
+                    }
+                    if let Some(on_rest) = on_rest {
+                        on_rest(status);
+                    }
+                }
+                _ => {
+                    let (status, on_rest) = {
+                        let mut run = self.cpr.lock().unwrap();
+                        let locks = self
+                            .checkpoint_locks
+                            .swap(std::ptr::null_mut(), Ordering::AcqRel);
+                        if !locks.is_null() {
+                            let locks = LocksPtr(locks);
+                            // SAFETY: no session can still use the table once every
+                            // session has moved past this epoch.
+                            self.epoch.bump_with_action(move || unsafe { locks.free() });
+                        }
+                        run.log_callback = None;
+                        run.session_log_callback = None;
+                        let status = if run.failed {
+                            Status::IoError
+                        } else {
+                            Status::Ok
+                        };
+                        let on_rest = run.on_rest.take();
+                        (status, on_rest)
+                    };
+                    self.state.store(next);
+                    if let Some(on_rest) = on_rest {
+                        on_rest(status);
+                    }
+                }
+            }
+            return true;
+        }
         if !self.state.compare_exchange(current, next) {
             return false;
         }
@@ -175,7 +280,11 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         }
         match next.phase {
             Phase::Prepare if current.action == Action::CheckpointFull => {
-                self.finish_index_checkpoint(&mut run);
+                let (status, index_callback) = self.finish_index_checkpoint_locked(&mut run);
+                drop(run);
+                if let Some(callback) = index_callback {
+                    callback(status);
+                }
             }
             Phase::GcInProgress => {
                 drop(run);
@@ -195,37 +304,12 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 let dir = self.dirs.as_ref().expect("checkpoint dir").log(run.token);
                 run.failed |= run.log_meta.write(&dir).is_err();
             }
-            Phase::Rest => {
-                match current.action {
-                    Action::CheckpointIndex => self.finish_index_checkpoint(&mut run),
-                    Action::Gc => {
-                        drop(run);
-                        self.gc_complete();
-                        return true;
-                    }
-                    Action::GrowIndex => {
-                        drop(run);
-                        self.grow_complete();
-                        return true;
-                    }
-                    _ => {
-                        let locks = self
-                            .checkpoint_locks
-                            .swap(std::ptr::null_mut(), Ordering::AcqRel);
-                        let locks = LocksPtr(locks);
-                        // SAFETY: no session can still use the table once every
-                        // session has moved past this epoch.
-                        self.epoch.bump_with_action(move || unsafe { locks.free() });
-                    }
-                }
-                run.log_callback = None;
-            }
             _ => {}
         }
         true
     }
 
-    fn finish_index_checkpoint(&self, run: &mut CprRun) {
+    fn finish_index_checkpoint_locked(&self, run: &mut CprRun) -> (Status, Option<IndexCallback>) {
         match run.index_result.take() {
             Some(Ok(ofb_count)) => run.index_meta.ofb_count = ofb_count,
             _ => run.failed = true,
@@ -237,9 +321,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         } else {
             Status::Ok
         };
-        if let Some(callback) = run.index_callback.take() {
-            callback(status);
-        }
+        (status, run.index_callback.take())
     }
 
     pub(crate) fn index_checkpoint_complete(&self) -> bool {
@@ -271,18 +353,25 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         run.failed |= record.write(&dir).is_err();
     }
 
-    pub(crate) fn persistence_callback(&self, serial: u64) {
-        let (callback, status) = {
+    pub(crate) fn persistence_callback(&self, guid: Guid, serial: u64) {
+        let (callback, session_callback, status) = {
             let run = self.cpr.lock().unwrap();
             let status = if run.failed {
                 Status::IoError
             } else {
                 Status::Ok
             };
-            (run.log_callback.clone(), status)
+            (
+                run.log_callback.clone(),
+                run.session_log_callback.clone(),
+                status,
+            )
         };
         if let Some(callback) = callback {
             callback(status, serial);
+        }
+        if let Some(callback) = session_callback {
+            callback(guid, status, serial);
         }
     }
 

@@ -6,24 +6,27 @@ use super::cold_store::{ColdStore, ColdStoreSession};
 use super::epoch::MAX_SLOTS;
 use super::guid::Guid;
 use super::hlog::{FIRST_VALID_OFFSET, HybridLog};
+use super::state::Phase;
+use super::store::{OpMode, Outcome};
 use super::{
     DeleteContext, DeleteOptions, FasterKv, Key, KeyContext, ReadContext, RmwContext, Session,
     Status, UpsertContext, Value,
 };
-use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, HashSet};
 use std::mem::MaybeUninit;
 use std::ops::ControlFlow;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 use std::sync::{Arc, Mutex, RwLock};
+use std::thread::JoinHandle;
 
 #[path = "f2_checkpoint.rs"]
 mod checkpoint;
 #[path = "f2_compact.rs"]
 mod compaction;
 
-pub use checkpoint::F2Config;
+pub use checkpoint::{DEFAULT_LAZY_COMPACTION_WAIT, F2CheckpointPhase, F2Config};
 pub use compaction::F2CompactionOptions;
 
 /// Index chain-head bucket histograms for both layers of an `F2Kv` store.
@@ -170,7 +173,8 @@ impl ReclaimTracker {
 }
 
 /// Shared core state of an `F2Kv` store, held in an `Arc` so store-owned
-/// background compaction can hold a `Weak` reference without `Arc` cycles.
+/// background compaction and concurrent checkpoint workers can reference it
+/// without `Arc` cycles.
 #[doc(hidden)]
 pub struct F2KvCore<K: Key, V: Value> {
     pub(super) hot: FasterKv<K, V>,
@@ -179,6 +183,9 @@ pub struct F2KvCore<K: Key, V: Value> {
     pub(super) hot_cut: RwLock<()>,
     reclaim: ReclaimTracker,
     persistent: Option<checkpoint::Persistence>,
+    checkpoint: checkpoint::F2CheckpointState,
+    session_gate: RwLock<()>,
+    active_user_guids: Mutex<HashSet<Guid>>,
     hot_compaction: Option<AutoCompactionConfig>,
     cold_compaction: Option<AutoCompactionConfig>,
     hot_memory_only: bool,
@@ -191,6 +198,7 @@ pub struct F2KvCore<K: Key, V: Value> {
 pub struct F2Kv<K: Key, V: Value> {
     pub(super) inner: Arc<F2KvCore<K, V>>,
     pub(super) background: Mutex<Option<AutoCompaction>>,
+    pub(super) checkpoint_worker: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl<K: Key, V: Value> std::ops::Deref for F2Kv<K, V> {
@@ -205,6 +213,10 @@ impl<K: Key, V: Value> std::ops::Deref for F2Kv<K, V> {
 impl<K: Key, V: Value> Drop for F2Kv<K, V> {
     fn drop(&mut self) {
         self.stop_background_compaction();
+        self.inner.checkpoint.abort_lazy_for_drop();
+        if let Some(handle) = self.checkpoint_worker.lock().unwrap().take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -224,6 +236,9 @@ impl<K: Key, V: Value> F2Kv<K, V> {
                 hot_cut: RwLock::new(()),
                 reclaim: ReclaimTracker::new(),
                 persistent: None,
+                checkpoint: checkpoint::F2CheckpointState::default(),
+                session_gate: RwLock::new(()),
+                active_user_guids: Mutex::default(),
                 hot_compaction: None,
                 cold_compaction: None,
                 hot_memory_only: false,
@@ -233,6 +248,7 @@ impl<K: Key, V: Value> F2Kv<K, V> {
                 cold_budget: AtomicU64::new(0),
             }),
             background: Mutex::new(None),
+            checkpoint_worker: Mutex::new(None),
         }
     }
 
@@ -287,8 +303,15 @@ impl<K: Key, V: Value> F2Kv<K, V> {
 
     pub(crate) fn core_mut(&mut self) -> &mut F2KvCore<K, V> {
         self.stop_background_compaction();
+        // Let any acknowledged concurrent checkpoint finish cleanly without
+        // waiting out the remaining lazy compaction window.
+        self.inner.checkpoint.wake_lazy_for_core_mut();
+        if let Some(handle) = self.checkpoint_worker.lock().unwrap().take() {
+            let _ = handle.join();
+        }
+        self.inner.checkpoint.clear_core_mut_wake();
         Arc::get_mut(&mut self.inner)
-            .expect("exclusive F2KvCore after stopping background compaction")
+            .expect("exclusive F2KvCore after stopping background compaction and checkpoint worker")
     }
 
     /// Combined hot and cold data log size in bytes (matching C++ `F2Kv::Size`).
@@ -455,9 +478,26 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
         serial: u64,
         user: bool,
     ) -> Option<F2Session<'_, K, V>> {
-        if !self.ready {
-            return None;
+        if user {
+            let _gate = self.session_gate.read().unwrap();
+            if !self.ready || self.checkpoint.phase() != F2CheckpointPhase::Rest {
+                return None;
+            }
+            self.start_session_unlocked(guid, serial, true)
+        } else {
+            if !self.ready {
+                return None;
+            }
+            self.start_session_unlocked(guid, serial, false)
         }
+    }
+
+    fn start_session_unlocked(
+        &self,
+        guid: Guid,
+        serial: u64,
+        user: bool,
+    ) -> Option<F2Session<'_, K, V>> {
         let pin_slot = if user {
             Some(self.reclaim.reserve()?)
         } else {
@@ -481,10 +521,15 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             hot.set_disk_pin(slot.hot_pin());
             cold.set_disk_pins(slot.cold_data_pin(), slot.cold_index_pin());
         }
+        if user {
+            self.active_user_guids.lock().unwrap().insert(guid);
+        }
         Some(F2Session {
             store: self,
-            hot,
-            cold,
+            guid,
+            user,
+            hot: Some(hot),
+            cold: Some(cold),
             hot_cut: &self.hot_cut,
             pin_slot,
             in_complete_pending: false,
@@ -531,9 +576,13 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
     }
 
     pub(super) fn continue_session(&self, guid: Guid) -> Option<(F2Session<'_, K, V>, u64)> {
+        let _gate = self.session_gate.read().unwrap();
+        if !self.ready || self.checkpoint.phase() != F2CheckpointPhase::Rest {
+            return None;
+        }
         let mut history = self.persistent.as_ref()?.sessions.lock().unwrap();
         let serial = *history.resumable.get(&guid)?;
-        let session = self.start_session_inner(guid, serial, true)?;
+        let session = self.start_session_unlocked(guid, serial, true)?;
         history.resumable.remove(&guid);
         Some((session, serial))
     }
@@ -543,8 +592,10 @@ type Continuation<K, V> = Box<dyn FnOnce(&mut F2Session<'_, K, V>)>;
 
 pub struct F2Session<'a, K: Key, V: Value> {
     store: &'a F2KvCore<K, V>,
-    hot: Session<'a, K, V>,
-    cold: ColdStoreSession<'a, K, V>,
+    guid: Guid,
+    user: bool,
+    hot: Option<Session<'a, K, V>>,
+    cold: Option<ColdStoreSession<'a, K, V>>,
     hot_cut: &'a RwLock<()>,
     pin_slot: Option<usize>,
     in_complete_pending: bool,
@@ -706,13 +757,67 @@ impl<K: Key, V: Value, C: KeyContext<K>, F: FnMut(&mut C, Vec<MaybeUninit<u64>>,
     }
 }
 
-impl<K: Key, V: Value> F2Session<'_, K, V> {
+/// Releases a held old-side hot checkpoint lock unless ownership is transferred
+/// into a `Session::pending` entry.
+struct OldLockGuard<'a, K: Key, V: Value> {
+    store: &'a super::store::FasterKvCore<K, V>,
+    hash: u64,
+    armed: bool,
+}
+
+impl<'a, K: Key, V: Value> OldLockGuard<'a, K, V> {
+    fn new(store: &'a super::store::FasterKvCore<K, V>, hash: u64, armed: bool) -> Self {
+        Self { store, hash, armed }
+    }
+
+    fn is_armed(&self) -> bool {
+        self.armed
+    }
+
+    fn disarm(&mut self) -> bool {
+        std::mem::replace(&mut self.armed, false)
+    }
+}
+
+impl<K: Key, V: Value> Drop for OldLockGuard<'_, K, V> {
+    fn drop(&mut self) {
+        if self.armed {
+            let locks = self
+                .store
+                .locks()
+                .expect("marked requests outlive the checkpoint");
+            locks.unlock_old(self.hash);
+        }
+    }
+}
+
+impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
+    #[inline(always)]
+    pub(super) fn hot(&self) -> &Session<'a, K, V> {
+        self.hot.as_ref().expect("live F2 session")
+    }
+
+    #[inline(always)]
+    fn hot_mut(&mut self) -> &mut Session<'a, K, V> {
+        self.hot.as_mut().expect("live F2 session")
+    }
+
+    #[inline(always)]
+    pub(super) fn cold(&self) -> &ColdStoreSession<'a, K, V> {
+        self.cold.as_ref().expect("live F2 session")
+    }
+
+    #[inline(always)]
+    pub(super) fn cold_mut(&mut self) -> &mut ColdStoreSession<'a, K, V> {
+        self.cold.as_mut().expect("live F2 session")
+    }
+
     pub fn guid(&self) -> Guid {
-        self.hot.guid()
+        self.guid
     }
 
     pub fn serial(&self) -> u64 {
-        self.hot.serial()
+        self.hot().serial()
     }
 
     /// A hot tombstone completes the read without consulting the cold store.
@@ -720,7 +825,7 @@ impl<K: Key, V: Value> F2Session<'_, K, V> {
     where
         C: ReadContext<K, V> + Clone + 'static,
     {
-        let cache_cold = self.hot.store().read_cache.is_some();
+        let cache_cold = self.hot().store().read_cache.is_some();
         let ready = self.ready.clone();
         let (snapshot, status) = self.with_hot(|hot| {
             let snapshot = cache_cold.then(|| {
@@ -750,7 +855,7 @@ impl<K: Key, V: Value> F2Session<'_, K, V> {
                             Some(snapshot) => {
                                 session.read_cold_cached(&mut pending, serial, snapshot)
                             }
-                            None => session.cold.read(&mut pending, serial),
+                            None => session.cold_mut().read(&mut pending, serial),
                         };
                         if status != Status::Pending {
                             pending.on_complete(status);
@@ -762,7 +867,7 @@ impl<K: Key, V: Value> F2Session<'_, K, V> {
         let result = match status {
             Status::NotFound => match snapshot {
                 Some(snapshot) => self.read_cold_cached(ctx, serial, snapshot),
-                None => self.cold.read(ctx, serial),
+                None => self.cold_mut().read(ctx, serial),
             },
             Status::Aborted => Status::NotFound,
             status => status,
@@ -788,7 +893,7 @@ impl<K: Key, V: Value> F2Session<'_, K, V> {
                 }));
             },
         };
-        let status = self.cold.read(&mut read, serial);
+        let status = self.cold_mut().read(&mut read, serial);
         if status != Status::Pending {
             let updated = read.ctx.take().expect("synchronous cold cache read");
             if status == Status::Ok {
@@ -805,6 +910,9 @@ impl<K: Key, V: Value> F2Session<'_, K, V> {
         words: &mut [MaybeUninit<u64>],
         snapshot: HotReadSnapshot,
     ) {
+        if self.hot().growing() {
+            return;
+        }
         let _cut = self.hot_cut.read().unwrap();
         self.with_hot(|hot| {
             // SAFETY: A successful cold read copied a complete `V` into
@@ -845,141 +953,418 @@ impl<K: Key, V: Value> F2Session<'_, K, V> {
     }
 
     /// Updates the hot value, or reads the cold value and conditionally
-    /// publishes an updated copy in the hot log.
+    /// publishes an updated copy in the hot log while maintaining CPR version
+    /// and lock invariants across concurrent F2 checkpoints.
     pub fn rmw<C>(&mut self, ctx: &mut C, serial: u64) -> Status
     where
         C: RmwContext<K, V> + Clone + 'static,
     {
+        let prev_serial = self.hot().serial();
         loop {
             let ready = self.ready.clone();
-            let (expected, status) = self.with_hot(|hot| {
-                let expected = HotSnapshot {
-                    begin: hot.store().hlog.begin.load(),
-                    head: hot.rmw_head(ctx.key_hash()),
-                };
-                let status =
-                    hot.rmw_configured::<false, true, _, _>(ctx, serial, move |ctx, status| {
-                        if !matches!(status, Status::NotFound | Status::Aborted) {
-                            ctx.on_complete(status);
-                            return;
-                        }
-                        let mut pending = ctx.clone();
-                        ready.borrow_mut().push(Box::new(move |session| {
-                            let result =
-                                session.finish_hot_rmw(&mut pending, serial, expected, status);
-                            session.complete_routed_rmw(&mut pending, serial, result);
-                        }));
-                    });
-                (expected, status)
+            let (begin, head, status) = self.with_hot(|hot| {
+                hot.rmw_routed(ctx, serial, move |entry_id, begin, head, ctx, status| {
+                    let mut pending = ctx.clone();
+                    let expected = HotSnapshot { begin, head };
+                    ready.borrow_mut().push(Box::new(move |session| {
+                        session.continue_routed_rmw_after_hot(
+                            entry_id,
+                            &mut pending,
+                            serial,
+                            expected,
+                            status,
+                        );
+                    }));
+                })
             });
-            if let ControlFlow::Break(status) = self.finish_hot_rmw(ctx, serial, expected, status) {
-                self.unpin_if_idle();
-                return status;
+            let expected = HotSnapshot { begin, head };
+            match self.finish_hot_rmw_sync(ctx, serial, prev_serial, expected, status) {
+                ControlFlow::Break(status) => {
+                    self.unpin_if_idle();
+                    return status;
+                }
+                ControlFlow::Continue(()) => {
+                    self.hot_mut().set_serial(prev_serial);
+                }
             }
         }
     }
 
-    fn finish_hot_rmw<C>(
+    fn finish_hot_rmw_sync<C>(
         &mut self,
         ctx: &mut C,
         serial: u64,
+        prev_serial: u64,
         expected: HotSnapshot,
         status: Status,
     ) -> ControlFlow<Status>
     where
         C: RmwContext<K, V> + Clone + 'static,
     {
+        let hash = ctx.key_hash();
         match status {
-            Status::Aborted => return self.publish_rmw(ctx, expected, None),
+            Status::Aborted => {
+                let mut old_lock = OldLockGuard::new(&self.store.hot.inner, hash, false);
+                return self.try_publish_rmw_sync(
+                    ctx,
+                    serial,
+                    prev_serial,
+                    expected,
+                    None,
+                    &mut old_lock,
+                );
+            }
             Status::NotFound => {}
             status => return ControlFlow::Break(status),
         }
+
+        let locked = if self.hot().phase() == Phase::Prepare {
+            match self.with_hot(|hot| hot.try_lock_old_for_routed(hash)) {
+                Ok(locked) => locked,
+                Err(()) => {
+                    self.with_hot(|hot| hot.shift(prev_serial, serial));
+                    return ControlFlow::Continue(());
+                }
+            }
+        } else {
+            false
+        };
+        let mut old_lock = OldLockGuard::new(&self.store.hot.inner, hash, locked);
+
         let ready = self.ready.clone();
+        let entry_id_cell = Rc::new(Cell::new(None::<u64>));
+        let entry_id_cb = entry_id_cell.clone();
         let mut read = ColdValueRead {
             ctx: ctx.clone(),
             words: Vec::new(),
-            complete: move |ctx: &mut C, mut words: Vec<MaybeUninit<u64>>, status| {
+            complete: move |ctx: &mut C, words: Vec<MaybeUninit<u64>>, status| {
                 let mut pending = ctx.clone();
+                let entry_id_cb = entry_id_cb.clone();
                 ready.borrow_mut().push(Box::new(move |session| {
-                    let result =
-                        session.finish_cold_rmw(&mut pending, expected, status, &mut words);
-                    session.complete_routed_rmw(&mut pending, serial, result);
+                    let entry_id = entry_id_cb.get().expect("parked routed RMW entry id");
+                    session.continue_routed_rmw_after_cold(
+                        entry_id,
+                        &mut pending,
+                        serial,
+                        expected,
+                        status,
+                        words,
+                    );
                 }));
             },
         };
-        let status = self.cold.read(&mut read, serial);
-        self.finish_cold_rmw(ctx, expected, status, &mut read.words)
-    }
-
-    fn finish_cold_rmw<C: RmwContext<K, V>>(
-        &mut self,
-        ctx: &mut C,
-        expected: HotSnapshot,
-        status: Status,
-        words: &mut [MaybeUninit<u64>],
-    ) -> ControlFlow<Status> {
-        match status {
-            Status::Ok => {
-                // SAFETY: A successful cold read copied a complete V into
-                // 8-byte-aligned mutable storage (`as_mut_ptr()` preserves
-                // provenance for `V` with `UnsafeCell`) that lives through the append.
-                let value = unsafe { &*words.as_mut_ptr().cast::<V>() };
-                self.publish_rmw(ctx, expected, Some(value))
+        let cold_status = self.cold_mut().read(&mut read, serial);
+        match cold_status {
+            Status::Pending => {
+                let marked = old_lock.disarm();
+                let id = self.with_hot(|hot| hot.park_external(hash, marked));
+                entry_id_cell.set(Some(id));
+                ControlFlow::Break(Status::Pending)
             }
-            Status::NotFound => self.publish_rmw(ctx, expected, None),
-            status => ControlFlow::Break(status),
+            Status::Ok => self.try_publish_rmw_sync(
+                ctx,
+                serial,
+                prev_serial,
+                expected,
+                Some(read.words),
+                &mut old_lock,
+            ),
+            Status::NotFound => {
+                self.try_publish_rmw_sync(ctx, serial, prev_serial, expected, None, &mut old_lock)
+            }
+            other => ControlFlow::Break(other),
         }
     }
 
-    fn publish_rmw<C: RmwContext<K, V>>(
+    fn try_publish_rmw_sync<C>(
         &mut self,
         ctx: &mut C,
+        serial: u64,
+        prev_serial: u64,
         expected: HotSnapshot,
-        source: Option<&V>,
-    ) -> ControlFlow<Status> {
-        let _cut = self.hot_cut.read().unwrap();
-        let status = self.with_hot(|hot| {
-            if hot.store().hlog.begin.load() != expected.begin {
-                return Status::Aborted;
-            }
-            hot.insert_rmw_if_head(ctx, expected.head, source)
-        });
-        match status {
-            Status::Aborted => ControlFlow::Continue(()),
-            status => ControlFlow::Break(status),
-        }
-    }
-
-    fn complete_routed_rmw<C>(&mut self, ctx: &mut C, serial: u64, result: ControlFlow<Status>)
+        mut words: Option<Vec<MaybeUninit<u64>>>,
+        old_lock: &mut OldLockGuard<'_, K, V>,
+    ) -> ControlFlow<Status>
     where
         C: RmwContext<K, V> + Clone + 'static,
     {
-        let status = match result {
-            ControlFlow::Break(status) => status,
-            ControlFlow::Continue(()) => {
-                let latest_serial = self.hot.serial();
-                let status = self.rmw(ctx, serial);
-                self.hot.set_serial(latest_serial);
-                status
-            }
+        if !old_lock.is_armed() && self.hot().growing() {
+            self.with_hot(|hot| hot.heavy_enter());
+        }
+        let mode = OpMode {
+            holds_old: old_lock.is_armed(),
+            ..self.hot().mode()
         };
-        if status != Status::Pending {
-            ctx.on_complete(status);
+        let outcome = {
+            let _cut = self.hot_cut.read().unwrap();
+            self.with_hot(|hot| {
+                if hot.store().hlog.begin.load() != expected.begin {
+                    return Outcome::Done(Status::Aborted);
+                }
+                let source = words.as_mut().map(|w| {
+                    // SAFETY: A successful cold read copied a complete `V` into
+                    // 8-byte-aligned mutable storage (`as_mut_ptr()` preserves
+                    // provenance for `V` with `UnsafeCell`) that lives through the append.
+                    unsafe { &*w.as_mut_ptr().cast::<V>() }
+                });
+                hot.insert_rmw_if_head(ctx, mode, expected.head, source)
+            })
+        };
+        // `_cut` is released before any shift, suspension, or retry.
+        match outcome {
+            Outcome::Done(Status::Aborted) => ControlFlow::Continue(()),
+            Outcome::Done(status) => ControlFlow::Break(status),
+            Outcome::Shift => {
+                // Release any old-side lock before shifting versions.
+                if old_lock.disarm() {
+                    self.with_hot(|hot| hot.unlock_old_for_routed(ctx.key_hash()));
+                }
+                self.with_hot(|hot| hot.shift(prev_serial, serial));
+                ControlFlow::Continue(())
+            }
+            Outcome::RetryLater { marked } => {
+                let hash = ctx.key_hash();
+                let marked = old_lock.disarm() || marked;
+                let id = self.with_hot(|hot| hot.park_external(hash, marked));
+                self.schedule_publish_retry(id, ctx.clone(), serial, expected, words, marked);
+                ControlFlow::Break(Status::Pending)
+            }
+            Outcome::Disk { .. } => unreachable!("insert_rmw_if_head never reads disk"),
         }
     }
 
-    fn with_hot<T>(&mut self, operation: impl FnOnce(&mut Session<'_, K, V>) -> T) -> T {
-        let _guard = self.hot.epoch_scope();
-        operation(&mut self.hot)
+    fn continue_routed_rmw_after_hot<C>(
+        &mut self,
+        entry_id: u64,
+        ctx: &mut C,
+        serial: u64,
+        expected: HotSnapshot,
+        status: Status,
+    ) where
+        C: RmwContext<K, V> + Clone + 'static,
+    {
+        match status {
+            Status::Aborted => {
+                self.try_publish_rmw_async(entry_id, ctx, serial, expected, None);
+            }
+            Status::NotFound => {
+                let hash = ctx.key_hash();
+                self.with_hot(|hot| hot.set_external_parked(entry_id, hash));
+                let ready = self.ready.clone();
+                let mut read = ColdValueRead {
+                    ctx: ctx.clone(),
+                    words: Vec::new(),
+                    complete: move |ctx: &mut C, words: Vec<MaybeUninit<u64>>, status| {
+                        let mut pending = ctx.clone();
+                        ready.borrow_mut().push(Box::new(move |session| {
+                            session.continue_routed_rmw_after_cold(
+                                entry_id,
+                                &mut pending,
+                                serial,
+                                expected,
+                                status,
+                                words,
+                            );
+                        }));
+                    },
+                };
+                let cold_status = self.cold_mut().read(&mut read, serial);
+                if cold_status != Status::Pending {
+                    self.continue_routed_rmw_after_cold(
+                        entry_id,
+                        ctx,
+                        serial,
+                        expected,
+                        cold_status,
+                        read.words,
+                    );
+                }
+            }
+            other => {
+                self.with_hot(|hot| hot.finish_pending_entry(entry_id));
+                ctx.on_complete(other);
+            }
+        }
+    }
+
+    fn continue_routed_rmw_after_cold<C>(
+        &mut self,
+        entry_id: u64,
+        ctx: &mut C,
+        serial: u64,
+        expected: HotSnapshot,
+        cold_status: Status,
+        words: Vec<MaybeUninit<u64>>,
+    ) where
+        C: RmwContext<K, V> + Clone + 'static,
+    {
+        match cold_status {
+            Status::Ok => self.try_publish_rmw_async(entry_id, ctx, serial, expected, Some(words)),
+            Status::NotFound => self.try_publish_rmw_async(entry_id, ctx, serial, expected, None),
+            other => {
+                self.with_hot(|hot| hot.finish_pending_entry(entry_id));
+                ctx.on_complete(other);
+            }
+        }
+    }
+
+    fn try_publish_rmw_async<C>(
+        &mut self,
+        entry_id: u64,
+        ctx: &mut C,
+        serial: u64,
+        expected: HotSnapshot,
+        mut words: Option<Vec<MaybeUninit<u64>>>,
+    ) where
+        C: RmwContext<K, V> + Clone + 'static,
+    {
+        if self.hot().growing() {
+            self.schedule_publish_retry(entry_id, ctx.clone(), serial, expected, words, false);
+            return;
+        }
+        let outcome = {
+            let _cut = self.hot_cut.read().unwrap();
+            self.with_hot(|hot| {
+                if hot.store().hlog.begin.load() != expected.begin {
+                    return Outcome::Done(Status::Aborted);
+                }
+                let mode = hot.entry_mode_by_id(entry_id);
+                let source = words.as_mut().map(|w| {
+                    // SAFETY: A successful cold read copied a complete `V` into
+                    // 8-byte-aligned mutable storage (`as_mut_ptr()` preserves
+                    // provenance for `V` with `UnsafeCell`) that lives through the append.
+                    unsafe { &*w.as_mut_ptr().cast::<V>() }
+                });
+                hot.insert_rmw_if_head(ctx, mode, expected.head, source)
+            })
+        };
+        // `_cut` is released before any retry, shift, or hot restart.
+        match outcome {
+            Outcome::Done(Status::Aborted) => self.restart_hot_rmw_async(entry_id, ctx, serial),
+            Outcome::Done(status) => {
+                self.with_hot(|hot| hot.finish_pending_entry(entry_id));
+                ctx.on_complete(status);
+            }
+            Outcome::RetryLater { marked } => {
+                self.schedule_publish_retry(entry_id, ctx.clone(), serial, expected, words, marked);
+            }
+            Outcome::Shift => {
+                // Guardrail 3: never overwrite a later operation's serial on
+                // `self.hot` when recovering an asynchronous pending entry.
+                self.with_hot(|hot| {
+                    hot.refresh_until_next_version();
+                    hot.reset_pending_version(entry_id);
+                });
+                self.restart_hot_rmw_async(entry_id, ctx, serial);
+            }
+            Outcome::Disk { .. } => unreachable!("insert_rmw_if_head never reads disk"),
+        }
+    }
+
+    fn restart_hot_rmw_async<C>(&mut self, entry_id: u64, ctx: &mut C, serial: u64)
+    where
+        C: RmwContext<K, V> + Clone + 'static,
+    {
+        let ready = self.ready.clone();
+        let (begin, head, outcome) = self.with_hot(|hot| {
+            hot.retry_hot_rmw_on_entry(entry_id, ctx, move |id, begin, head, ctx, status| {
+                let mut pending = ctx.clone();
+                let expected = HotSnapshot { begin, head };
+                ready.borrow_mut().push(Box::new(move |session| {
+                    session.continue_routed_rmw_after_hot(
+                        id,
+                        &mut pending,
+                        serial,
+                        expected,
+                        status,
+                    );
+                }));
+            })
+        });
+        let expected = HotSnapshot { begin, head };
+        match outcome {
+            Outcome::Done(Status::Pending) => {}
+            Outcome::Done(status @ (Status::NotFound | Status::Aborted)) => {
+                self.continue_routed_rmw_after_hot(entry_id, ctx, serial, expected, status);
+            }
+            Outcome::Done(status) => {
+                self.with_hot(|hot| hot.finish_pending_entry(entry_id));
+                ctx.on_complete(status);
+            }
+            Outcome::Shift => {
+                self.with_hot(|hot| {
+                    hot.refresh_until_next_version();
+                    hot.reset_pending_version(entry_id);
+                });
+                self.restart_hot_rmw_async(entry_id, ctx, serial);
+            }
+            Outcome::Disk { .. } | Outcome::RetryLater { .. } => {
+                unreachable!("retry_hot_rmw_on_entry handles pending outcomes")
+            }
+        }
+    }
+
+    fn schedule_publish_retry<C>(
+        &mut self,
+        entry_id: u64,
+        ctx: C,
+        serial: u64,
+        expected: HotSnapshot,
+        words: Option<Vec<MaybeUninit<u64>>>,
+        marked: bool,
+    ) where
+        C: RmwContext<K, V> + Clone + 'static,
+    {
+        let hash = ctx.key_hash();
+        let ready = self.ready.clone();
+        let state = RefCell::new(Some((ctx, words)));
+        self.with_hot(|hot| {
+            hot.set_external_retry(
+                entry_id,
+                hash,
+                marked,
+                Box::new(move || {
+                    if let Some((mut ctx, words)) = state.borrow_mut().take() {
+                        ready.borrow_mut().push(Box::new(move |session| {
+                            session
+                                .try_publish_rmw_async(entry_id, &mut ctx, serial, expected, words);
+                        }));
+                    }
+                }),
+            );
+        });
+    }
+
+    pub(super) fn with_hot<T>(&mut self, operation: impl FnOnce(&mut Session<'_, K, V>) -> T) -> T {
+        let hot = self.hot.as_mut().expect("live F2 session");
+        let _guard = hot.epoch_scope();
+        operation(hot)
+    }
+
+    #[inline(always)]
+    fn heavy_enter(&self) {
+        if self.user {
+            self.store.checkpoint.heavy_enter(self.guid);
+        }
+    }
+
+    fn drain_ready(&mut self) {
+        let ready = std::mem::take(&mut *self.ready.borrow_mut());
+        for resume in ready {
+            resume(self);
+        }
     }
 
     pub fn refresh(&mut self) {
         self.with_hot(|hot| hot.refresh());
-        self.cold.refresh();
+        self.cold_mut().refresh();
+        self.heavy_enter();
     }
 
     fn has_pending(&self) -> bool {
-        self.hot.pending_count() != 0 || self.cold.has_pending() || !self.ready.borrow().is_empty()
+        self.hot().pending_count() != 0
+            || self.cold().has_pending()
+            || !self.ready.borrow().is_empty()
     }
 
     #[inline(always)]
@@ -1002,23 +1387,21 @@ impl<K: Key, V: Value> F2Session<'_, K, V> {
     pub fn complete_pending(&mut self, wait: bool) -> bool {
         self.in_complete_pending = true;
         let done = loop {
-            let hot_done = self.with_hot(|hot| hot.complete_pending(false));
-            let ready = std::mem::take(&mut *self.ready.borrow_mut());
-            for resume in ready {
-                resume(self);
-            }
-            let cold_done = self.cold.complete_pending(false);
-            if !self.ready.borrow().is_empty() {
-                let ready = std::mem::take(&mut *self.ready.borrow_mut());
-                for resume in ready {
-                    resume(self);
-                }
-                continue;
-            }
+            // Drain hot disk responses and hand off any parked routed RMWs to
+            // `cold.read` BEFORE `hot.refresh_and_retry()` so `WaitPending`
+            // never observes a transiently empty `hot.pending`.
+            self.with_hot(|hot| hot.drain_responses());
+            self.drain_ready();
+            let hot_done = self.with_hot(|hot| hot.refresh_and_retry());
+            self.drain_ready();
+            let cold_done = self.cold_mut().complete_pending(false);
+            self.drain_ready();
+            self.heavy_enter();
             if hot_done
-                && self.hot.pending_count() == 0
+                && self.hot().pending_count() == 0
                 && cold_done
                 && self.ready.borrow().is_empty()
+                && (!self.user || !self.store.checkpoint.is_pending_for(self.guid))
             {
                 break true;
             }
@@ -1045,24 +1428,80 @@ impl<K: Key, V: Value> F2Session<'_, K, V> {
 
 impl<K: Key, V: Value> Drop for F2Session<'_, K, V> {
     fn drop(&mut self) {
-        struct PinReleaseGuard<'s, 'a, K: Key, V: Value>(&'s mut F2Session<'a, K, V>);
-        impl<K: Key, V: Value> Drop for PinReleaseGuard<'_, '_, K, V> {
+        struct CleanupGuard<'s, 'a, K: Key, V: Value> {
+            session: &'s mut F2Session<'a, K, V>,
+            finished: bool,
+        }
+        impl<K: Key, V: Value> Drop for CleanupGuard<'_, '_, K, V> {
             fn drop(&mut self) {
-                if let Some(idx) = self.0.pin_slot.take()
-                    && self.0.store.reclaim.release(idx)
+                if self.session.user && !self.finished {
+                    // Mark this session abandoned before dropping `hot`/`cold` so
+                    // any `PersistenceCallback` executed during `Session::drop`
+                    // skips re-adding `guid` to `pending_callbacks`.
+                    self.session
+                        .store
+                        .checkpoint
+                        .cancel_dropped_session_callback(self.session.guid);
+                }
+                self.session.hot.take();
+                self.session.cold.take();
+                if self.session.user
+                    && let Ok(mut guids) = self.session.store.active_user_guids.lock()
                 {
-                    self.0.store.try_truncate_logs();
+                    guids.remove(&self.session.guid);
+                }
+                if let Some(idx) = self.session.pin_slot.take()
+                    && self.session.store.reclaim.release(idx)
+                {
+                    self.session.store.try_truncate_logs();
                 }
             }
         }
-        let guard = PinReleaseGuard(self);
-        guard.0.complete_pending(true);
-        guard.0.unpin_if_idle();
-        if let Some(history) = guard.0.history {
-            history
-                .lock()
-                .unwrap()
-                .record(guard.0.guid(), guard.0.serial());
+        let mut guard = CleanupGuard {
+            session: self,
+            finished: false,
+        };
+        if !guard.session.user {
+            guard.session.complete_pending(true);
+            guard.session.unpin_if_idle();
+            guard.finished = true;
+            return;
+        }
+        // User session: participate in any in-flight F2 checkpoint until the
+        // session can detach cleanly under `session_gate.read()`.
+        loop {
+            guard.session.complete_pending(false);
+            guard.session.refresh();
+            let _gate = guard.session.store.session_gate.read().unwrap();
+            let phase = guard.session.store.checkpoint.phase();
+            let ready_to_exit = !guard.session.has_pending()
+                && !guard.session.hot().in_checkpoint()
+                && !guard.session.cold().in_checkpoint()
+                && phase != F2CheckpointPhase::HotStoreCheckpoint
+                && !guard
+                    .session
+                    .store
+                    .checkpoint
+                    .is_pending_for(guard.session.guid);
+            if ready_to_exit {
+                let serial = guard.session.serial();
+                let guid = guard.session.guid;
+                // Drop `hot` and `cold` while holding `session_gate.read()` so
+                // no new `checkpoint_async` can capture this dying session's
+                // epoch slots after we stop refreshing.
+                guard.session.hot.take();
+                guard.session.cold.take();
+                if let Some(history) = guard.session.history {
+                    history.lock().unwrap().record(guid, serial);
+                }
+                if let Ok(mut guids) = guard.session.store.active_user_guids.lock() {
+                    guids.remove(&guid);
+                }
+                guard.finished = true;
+                break;
+            }
+            drop(_gate);
+            std::thread::yield_now();
         }
     }
 }

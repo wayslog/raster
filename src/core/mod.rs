@@ -43,7 +43,10 @@ pub use cpr::{IndexCallback, LogCallback};
 pub use device::{
     DEFAULT_MAX_PENDING_IOS, Device, DeviceOptions, FileDevice, IoBackend, NullDevice,
 };
-pub use f2::{F2CompactionOptions, F2Config, F2IndexDistribution, F2Kv, F2Session};
+pub use f2::{
+    DEFAULT_LAZY_COMPACTION_WAIT, F2CheckpointPhase, F2CompactionOptions, F2Config,
+    F2IndexDistribution, F2Kv, F2Session,
+};
 pub use gc::{GcCompleteCallback, TruncateCallback};
 pub use grow::GrowCallback;
 pub use guid::Guid;

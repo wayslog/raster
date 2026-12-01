@@ -26,6 +26,24 @@ pub(crate) fn pin_for_disk(
     !((freshly_pinned && hlog.begin.load() != pinned) || address < pinned)
 }
 
+/// Releases an old-side checkpoint lock freshly acquired during `Phase::Prepare`
+/// when an `Outcome::Disk` attempt is discarded to retry after `pin_for_disk` / `pin_log`.
+#[cold]
+#[inline(never)]
+pub(crate) fn unlock_discarded_old_lock<K: Key, V: Value>(
+    store: &FasterKvCore<K, V>,
+    hash: u64,
+    marked: bool,
+    mode: OpMode,
+) {
+    if marked && !mode.holds_old {
+        store
+            .locks()
+            .expect("checkpoint locks exist outside REST")
+            .unlock_old(hash);
+    }
+}
+
 /// Owned device bytes with enough initialized padding for record copies.
 struct DiskBuffer(Vec<u8>);
 
@@ -103,6 +121,11 @@ pub(crate) enum Step {
     },
     /// Re-run the operation after the session refreshes.
     RetryLater {
+        marked: bool,
+    },
+    /// Keep the pending entry (and any held old-side lock) alive in
+    /// `Session::pending` while an external tier (e.g. F2 cold read) completes.
+    Park {
         marked: bool,
     },
 }
@@ -292,9 +315,12 @@ impl<K: Key, V: Value, C: ReadContext<K, V>, F: FnMut(&mut C, Status), const ABO
                     continue;
                 }
                 Outcome::Disk {
-                    address, observed, ..
+                    address,
+                    observed,
+                    marked,
                 } => {
                     if !pin_for_disk(disk_pin, &store.hlog, address) {
+                        unlock_discarded_old_lock(store, self.ctx.key_hash(), marked, mode);
                         continue;
                     }
                     self.observed = observed;
@@ -376,9 +402,12 @@ impl<
             }
             Lookup::Failed(status) => Outcome::Done(status),
         };
-        if let Outcome::Disk { address, .. } = outcome
+        if let Outcome::Disk {
+            address, marked, ..
+        } = outcome
             && !pin_for_disk(disk_pin, &store.hlog, address)
         {
+            unlock_discarded_old_lock(store, self.ctx.key_hash(), marked, mode);
             return self.retry(store, slot, mode, disk_pin);
         }
         self.step(outcome)
@@ -393,9 +422,12 @@ impl<
     ) -> Step {
         loop {
             let outcome = store.internal_rmw::<CREATE, ABORT, C>(slot, &mut self.ctx, mode);
-            if let Outcome::Disk { address, .. } = outcome
+            if let Outcome::Disk {
+                address, marked, ..
+            } = outcome
                 && !pin_for_disk(disk_pin, &store.hlog, address)
             {
+                unlock_discarded_old_lock(store, self.ctx.key_hash(), marked, mode);
                 continue;
             }
             return self.step(outcome);
@@ -414,6 +446,184 @@ impl<C, F: FnMut(&mut C, Status), const CREATE: bool, const ABORT: bool>
             self.observed = observed;
         }
         Step::from_outcome::<K, V>(outcome, |status| (self.complete)(&mut self.ctx, status))
+    }
+}
+
+/// Hot-tier pending RMW for F2 routed operations (`CREATE = false, ABORT = true`).
+///
+/// When the hot lookup finishes with `NotFound` or `Aborted`, this hands off to
+/// `on_fallback` and returns `Step::Park` so the entry's version and any held
+/// old-side checkpoint lock stay alive in `hot.pending` across the cold-read handoff.
+pub(crate) struct PendingRoutedHotRmw<C, F> {
+    pub id: u64,
+    pub ctx: C,
+    pub on_fallback: F,
+    pub observed: Address,
+    pub begin: Address,
+    pub head: Address,
+}
+
+impl<K: Key, V: Value, C: RmwContext<K, V>, F: FnMut(u64, Address, Address, &mut C, Status)>
+    PendingOp<K, V> for PendingRoutedHotRmw<C, F>
+{
+    fn hash(&self) -> u64 {
+        self.ctx.key_hash()
+    }
+
+    fn resume(
+        &mut self,
+        store: &FasterKvCore<K, V>,
+        slot: &SlotId,
+        mode: OpMode,
+        mut disk: Option<DiskRecord>,
+        disk_pin: Option<DiskPin<'_>>,
+    ) -> Step {
+        let address = disk.as_ref().map_or(Address::INVALID, |disk| disk.address);
+        let outcome = match lookup(store, &self.ctx, &mut disk, store.hlog.begin.load()) {
+            Lookup::Found(value, tombstone) => {
+                // SAFETY: The disk buffer stays live through the append.
+                let value = unsafe { &*value };
+                store.rmw_from_disk::<false, true, C>(
+                    slot,
+                    &mut self.ctx,
+                    mode,
+                    self.observed,
+                    Some((value, tombstone)),
+                )
+            }
+            Lookup::Missing => store.rmw_from_disk::<false, true, C>(
+                slot,
+                &mut self.ctx,
+                mode,
+                self.observed,
+                None,
+            ),
+            Lookup::Previous(address) => {
+                return Step::Read {
+                    address,
+                    len: Layout::<K, V>::min_io_size(),
+                    marked: mode.holds_old,
+                };
+            }
+            Lookup::NeedMore(len) => {
+                return Step::Read {
+                    address,
+                    len,
+                    marked: mode.holds_old,
+                };
+            }
+            Lookup::Failed(status) => Outcome::Done(status),
+        };
+        if let Outcome::Disk {
+            address, marked, ..
+        } = outcome
+            && !pin_for_disk(disk_pin, &store.hlog, address)
+        {
+            unlock_discarded_old_lock(store, self.ctx.key_hash(), marked, mode);
+            return self.retry(store, slot, mode, disk_pin);
+        }
+        self.step(mode, outcome)
+    }
+
+    fn retry(
+        &mut self,
+        store: &FasterKvCore<K, V>,
+        slot: &SlotId,
+        mode: OpMode,
+        disk_pin: Option<DiskPin<'_>>,
+    ) -> Step {
+        loop {
+            let hash = self.ctx.key_hash();
+            self.begin = store.hlog.begin.load();
+            self.head = store.index.find(hash).map_or(Address::INVALID, |s| {
+                store.skip_read_cache(s.entry.address())
+            });
+            let outcome = store.internal_rmw::<false, true, C>(slot, &mut self.ctx, mode);
+            if let Outcome::Disk {
+                address, marked, ..
+            } = outcome
+                && !pin_for_disk(disk_pin, &store.hlog, address)
+            {
+                unlock_discarded_old_lock(store, hash, marked, mode);
+                continue;
+            }
+            return self.step(mode, outcome);
+        }
+    }
+}
+
+impl<C, F: FnMut(u64, Address, Address, &mut C, Status)> PendingRoutedHotRmw<C, F> {
+    fn step<K: Key, V: Value>(&mut self, mode: OpMode, outcome: Outcome) -> Step
+    where
+        C: RmwContext<K, V>,
+    {
+        match outcome {
+            Outcome::Done(status @ (Status::NotFound | Status::Aborted)) => {
+                (self.on_fallback)(self.id, self.begin, self.head, &mut self.ctx, status);
+                Step::Park {
+                    marked: mode.holds_old,
+                }
+            }
+            Outcome::Done(status) => {
+                self.ctx.on_complete(status);
+                Step::Done
+            }
+            Outcome::Disk {
+                address,
+                observed,
+                marked,
+            } => {
+                self.observed = observed;
+                Step::Read {
+                    address,
+                    len: Layout::<K, V>::min_io_size(),
+                    marked,
+                }
+            }
+            Outcome::RetryLater { marked } => Step::RetryLater { marked },
+            Outcome::Shift => Step::RetryLater {
+                marked: mode.holds_old,
+            },
+        }
+    }
+}
+
+/// Placeholder entry kept in `Session::pending` while an external tier
+/// (F2 cold read or routed publish retry) finishes.
+pub(crate) struct PendingExternal {
+    pub hash: u64,
+    pub on_retry: Option<Box<dyn FnMut()>>,
+}
+
+impl<K: Key, V: Value> PendingOp<K, V> for PendingExternal {
+    fn hash(&self) -> u64 {
+        self.hash
+    }
+
+    fn resume(
+        &mut self,
+        _: &FasterKvCore<K, V>,
+        _: &SlotId,
+        _: OpMode,
+        _: Option<DiskRecord>,
+        _: Option<DiskPin<'_>>,
+    ) -> Step {
+        unreachable!("external pending ops do not issue hot disk reads")
+    }
+
+    fn retry(
+        &mut self,
+        _: &FasterKvCore<K, V>,
+        _: &SlotId,
+        mode: OpMode,
+        _: Option<DiskPin<'_>>,
+    ) -> Step {
+        if let Some(callback) = self.on_retry.as_mut() {
+            callback();
+        }
+        Step::Park {
+            marked: mode.holds_old,
+        }
     }
 }
 

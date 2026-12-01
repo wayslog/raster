@@ -160,14 +160,14 @@ impl AtomicSystemState {
         SystemState::unpack(self.0.load(Ordering::Acquire))
     }
     pub fn store(&self, state: SystemState) {
-        self.0.store(state.pack(), Ordering::Release)
+        self.0.store(state.pack(), Ordering::SeqCst)
     }
     pub fn compare_exchange(&self, current: SystemState, next: SystemState) -> bool {
         self.0
             .compare_exchange(
                 current.pack(),
                 next.pack(),
-                Ordering::AcqRel,
+                Ordering::SeqCst,
                 Ordering::Acquire,
             )
             .is_ok()

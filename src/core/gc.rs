@@ -111,10 +111,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         self.index.retire_buckets(&self.epoch, retired);
     }
 
-    pub(crate) fn gc_complete(&self) {
-        let callback = self.gc.lock().unwrap().complete_callback.take();
-        if let Some(callback) = callback {
-            callback();
-        }
+    pub(crate) fn take_gc_complete_callback(&self) -> Option<GcCompleteCallback> {
+        self.gc.lock().unwrap().complete_callback.take()
     }
 }
