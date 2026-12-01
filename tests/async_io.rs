@@ -1038,7 +1038,10 @@ mod disk_tests {
                         while !armed.load(Ordering::Acquire) {
                             std::thread::yield_now();
                         }
-                        if let Some(last) = shared_dev.lock().unwrap().take() {
+                        // Bind on its own statement so the MutexGuard drops BEFORE `drop(last)`
+                        // re-entrantly dispatches sibling callbacks on the same reaper thread.
+                        let last = shared_dev.lock().unwrap().take();
+                        if let Some(last) = last {
                             dropped_in_cb.store(true, Ordering::Release);
                             // Drop the last `Arc<IoUringDevice>` on the reaper thread
                             // while sibling ops remain in flight / staged in `CqState`.
@@ -1293,12 +1296,20 @@ mod disk_tests {
             assert_eq!(recovered.pending_ios(), 0);
 
             // 2. Memory-only hot (`hot_dir = ""`) + io_uring cold.
+            // Keep the written working set inside the in-memory hot window so
+            // pages 0..`mem_until` are read-only in RAM (not evicted to `NullDevice`)
+            // when `compact_hot` migrates them into the `io_uring` cold tier.
             let mem_dir = TempDir::new("uring-f2-mem-hot");
+            let mem_hot_log = LogConfig {
+                page_bits: 12,
+                memory_pages: 8,
+                mutable_fraction: 0.25,
+            };
             let mem_f2 = F2Kv::<u64, AtomicU64>::open(F2Config {
                 hot_dir: PathBuf::new(),
                 hot_index_buckets: 128,
                 cold_index_buckets: 64,
-                hot_log: log,
+                hot_log: mem_hot_log,
                 cold_log: log,
                 cold_index_log: log,
                 io_backend: IoBackend::IoUring,
@@ -1307,9 +1318,10 @@ mod disk_tests {
                 ..F2Config::new(&mem_dir.0)
             })
             .unwrap();
+            let mem_keys = 600u64;
             {
                 let mut session = mem_f2.start_session();
-                for k in 0..900u64 {
+                for k in 0..mem_keys {
                     let mut op = KvOp::new(k, k * 5);
                     assert_eq!(session.upsert(&mut op, k + 1), Status::Ok);
                     if k % 32 == 0 {
@@ -1323,7 +1335,7 @@ mod disk_tests {
             let _ = mem_f2.compact_hot(mem_until, 1).unwrap();
             {
                 let mut session = mem_f2.start_session();
-                for k in 0..900u64 {
+                for k in 0..mem_keys {
                     let mut op = KvOp::new(k, 0);
                     let st = session.read(&mut op, k + 1000);
                     let (final_st, val) = if st == Status::Pending {
