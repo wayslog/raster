@@ -48,6 +48,12 @@ def parse_args(argv=None):
         default=8,
         help="Rust I/O worker thread count for disk/compact modes (default 8).",
     )
+    parser.add_argument(
+        "--count",
+        type=int,
+        default=COUNT,
+        help=f"Operation count for memory/disk modes (default {COUNT}, must be a positive multiple of 4).",
+    )
     parser.add_argument("--log-root", type=Path, default=Path("/dev/shm"))
     args = parser.parse_args(argv)
     if args.pair:
@@ -57,6 +63,8 @@ def parse_args(argv=None):
         parser.error("candidate binary is required unless --pair is set")
     if not 1 <= args.rust_io_threads <= 256:
         parser.error("--rust-io-threads must be in 1..=256")
+    if args.count < 4 or args.count % 4 != 0:
+        parser.error("--count must be a positive multiple of 4")
     io_settings = affinity.bench_io_settings()
     if args.mode != "memory" and io_settings["io_backend"] == "io_uring" and args.rust_io_threads != 1:
         parser.error("RASTER_BENCH_IO_BACKEND=io_uring requires --rust-io-threads 1")
@@ -65,6 +73,7 @@ def parse_args(argv=None):
 
 def main(argv=None):
     args, io_settings = parse_args(argv)
+    count = args.count
     if args.pair:
         binaries = {
             "cpp": args.cpp.resolve(strict=True),
@@ -79,6 +88,7 @@ def main(argv=None):
         "mode": args.mode,
         "pair": args.pair,
         "p99_gate": args.p99_gate,
+        "count": count,
         "rounds": len(orders),
         "direct": io_settings["direct"],
         "io_backend": io_settings["io_backend"],
@@ -108,12 +118,12 @@ def main(argv=None):
             directory = None
             engine = "cpp" if name == "cpp" else "rust"
             if args.mode == "memory":
-                arguments = [op, detail, threads, COUNT, STRIDE]
+                arguments = [op, detail, threads, count, STRIDE]
                 workers, io_threads, worker_first = threads, 0, 0
             else:
                 directory = Path(tempfile.mkdtemp(prefix="raster-fixed-review-", dir=args.log_root))
                 path = str(directory) + "/"
-                arguments = ([op, threads, KEYS, COUNT, STRIDE, path, detail] if args.mode == "disk"
+                arguments = ([op, threads, KEYS, count, STRIDE, path, detail] if args.mode == "disk"
                              else [threads, KEYS, path])
                 # Compaction's calling thread also does work on the coordinator CPU.
                 workers = threads if args.mode == "disk" else threads - 1
@@ -136,10 +146,10 @@ def main(argv=None):
                 assert row["keys"] == KEYS and row["sum"] == row["expected"]
                 actual = {field: row[field] for field in ("sum", "compacted_bytes", "size_before", "size_after")}
             else:
-                assert row["count"] == COUNT
+                assert row["count"] == count
                 actual = {field: row[field] for field in ("checksum", "digest", "samples")}
                 if args.mode == "disk":
-                    expected = threads * sum((i & 63) == ((i // 64) & 63) for i in range(COUNT // threads))
+                    expected = threads * sum((i & 63) == ((i // 64) & 63) for i in range(count // threads))
                     assert row["keys"] == KEYS and row["latency_scope"] == "end_to_end"
                     assert row["samples"] == expected and 0 < row["pending_samples"] <= row["samples"]
             if business is None:
@@ -166,7 +176,7 @@ def main(argv=None):
             if args.mode == "compact":
                 result[name] = {"compact_ns": statistics.median(row["compact_ns"] for row in rows)}
             else:
-                result[name] = {"mops": statistics.median(COUNT * 1000 / row["elapsed_ns"] for row in rows),
+                result[name] = {"mops": statistics.median(count * 1000 / row["elapsed_ns"] for row in rows),
                                 "p99_ns": statistics.median(row["p99_ns"] for row in rows),
                                 "pending": statistics.median(row.get("pending", 0) for row in rows)}
         if args.mode == "memory":
@@ -177,7 +187,7 @@ def main(argv=None):
                     stat_runs[name].append(invoke(name, f"{tag}-stat-{iteration}-{name}", True))
             for name, rows in stat_runs.items():
                 for metric in ("cycles:u", "instructions:u"):
-                    result[name][metric] = statistics.median(row[metric] for row in rows) / COUNT
+                    result[name][metric] = statistics.median(row[metric] for row in rows) / count
             if not args.pair:
                 result["cycles_ratio"] = result["candidate"]["cycles:u"] / result["base"]["cycles:u"]
             else:

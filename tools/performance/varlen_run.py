@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Run alternating variable-record benchmark pairs on a Linux benchmark host.
 
-Usage: varlen_run.py OUTDIR CPP_BIN RUST_BIN LOG_ROOT [resident|disk] [IO_THREADS]
+Usage: varlen_run.py OUTDIR CPP_BIN RUST_BIN LOG_ROOT [resident|disk] [IO_THREADS] [COUNT]
 Only benchmark-local paths are supplied by the caller; no host information is saved.
 """
 import hashlib
 import json
+import os
 import shutil
 import statistics
 import subprocess
@@ -13,22 +14,34 @@ import sys
 from pathlib import Path
 import affinity
 
+DEFAULT_COUNT = 2_000_000
+
+
 def parse_args(argv):
-    if len(argv) < 4 or len(argv) > 6:
-        raise SystemExit("usage: varlen_run.py OUTDIR CPP_BIN RUST_BIN LOG_ROOT [resident|disk] [IO_THREADS]")
+    if len(argv) < 4 or len(argv) > 7:
+        raise SystemExit(
+            "usage: varlen_run.py OUTDIR CPP_BIN RUST_BIN LOG_ROOT [resident|disk] [IO_THREADS] [COUNT]"
+        )
     out, cpp, rust, log_root = map(Path, argv[0:4])
     selected = argv[4] if len(argv) > 4 else None
     assert selected in (None, "resident", "disk")
     io_threads = int(argv[5]) if len(argv) > 5 else 8
     assert io_threads in (1, 8)
+    if len(argv) > 6:
+        count = int(argv[6])
+    else:
+        raw_count = os.environ.get("RASTER_BENCH_COUNT", "")
+        count = int(raw_count) if raw_count else DEFAULT_COUNT
+    if count < 4 or count % 4 != 0:
+        raise SystemExit(f"COUNT must be a positive multiple of 4, got {count}")
     io_settings = affinity.bench_io_settings()
     if io_settings["io_backend"] == "io_uring" and io_threads != 1:
         raise SystemExit("RASTER_BENCH_IO_BACKEND=io_uring requires IO_THREADS=1")
-    return out, cpp, rust, log_root, selected, io_threads, io_settings
+    return out, cpp, rust, log_root, selected, io_threads, count, io_settings
 
 
 def main(argv=None):
-    out, cpp, rust, log_root, selected, io_threads, io_settings = parse_args(
+    out, cpp, rust, log_root, selected, io_threads, count, io_settings = parse_args(
         sys.argv[1:] if argv is None else argv
     )
     out.mkdir(parents=True, exist_ok=False)
@@ -38,6 +51,7 @@ def main(argv=None):
     (out / "measurement.json").write_text(json.dumps({
         "latency_scope": "end_to_end",
         "io_threads": io_threads,
+        "count": count,
         "direct": io_settings["direct"],
         "io_backend": io_settings["io_backend"],
         "rounds": 3,
@@ -62,7 +76,7 @@ def main(argv=None):
                         worker_first = affinity.rust_aux_threads(io_threads, devices=1) if engine == "rust" else 0
                         command = affinity.command(
                             binaries[engine],
-                            [op, threads, keys, 2_000_000, 64, str(directory) + "/", 8, 256],
+                            [op, threads, keys, count, 64, str(directory) + "/", 8, 256],
                             engine,
                             threads,
                             io_threads,
@@ -77,9 +91,9 @@ def main(argv=None):
                         receipts = affinity.verify(result.stderr, threads)
                         (out / (label + ".affinity.json")).write_text(json.dumps(receipts, indent=2))
                         row = json.loads(result.stdout.strip().splitlines()[-1])
-                        assert row["engine"] == engine and row["count"] == 2_000_000 and row["keys"] == keys
+                        assert row["engine"] == engine and row["count"] == count and row["keys"] == keys
                         expected_samples = threads * sum((i & 63) == ((i // 64) & 63)
-                                                        for i in range(2_000_000 // threads))
+                                                        for i in range(count // threads))
                         assert row["latency_scope"] == "end_to_end" and row["samples"] == expected_samples
                         assert 0 <= row["pending_samples"] <= min(row["samples"], row["pending"])
                         if engine == "rust":
@@ -95,7 +109,7 @@ def main(argv=None):
                         shutil.rmtree(directory)
                 row = {"case": case}
                 for engine in runs:
-                    row[engine] = {"mops": statistics.median(2_000_000 * 1000 / r["elapsed_ns"] for r in runs[engine]),
+                    row[engine] = {"mops": statistics.median(count * 1000 / r["elapsed_ns"] for r in runs[engine]),
                                    "p99_ns": statistics.median(r["p99_ns"] for r in runs[engine]),
                                    "samples": statistics.median(r["samples"] for r in runs[engine]),
                                    "pending_samples": statistics.median(r["pending_samples"] for r in runs[engine]),

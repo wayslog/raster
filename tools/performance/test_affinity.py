@@ -174,20 +174,24 @@ class AffinityAndRunnerTests(unittest.TestCase):
         b = str(self.fake_bin)
         with mock.patch.dict(os.environ, {"RASTER_BENCH_IO_BACKEND": "io_uring", "RASTER_BENCH_DIRECT": "1"}):
             args, io_settings = fixed_run.parse_args(
-                ["disk", out, b, b, "--pair", "--p99-gate", "--rust-io-threads", "1"]
+                ["disk", out, b, b, "--pair", "--p99-gate", "--rust-io-threads", "1", "--count", "65536"]
             )
             self.assertTrue(args.pair)
             self.assertTrue(args.p99_gate)
+            self.assertEqual(args.count, 65536)
             self.assertEqual(io_settings, {"direct": True, "io_backend": "io_uring"})
             args_compact, _ = fixed_run.parse_args(
                 ["compact", out, b, b, "--pair", "--p99-gate", "--rust-io-threads", "1"]
             )
             self.assertEqual(args_compact.mode, "compact")
+            self.assertEqual(args_compact.count, fixed_run.COUNT)
             with contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaises(SystemExit):
                     fixed_run.parse_args(["disk", out, b, b, "--pair", "--rust-io-threads", "8"])
                 with self.assertRaises(SystemExit):
                     fixed_run.parse_args(["disk", out, b, b, b, "--pair", "--rust-io-threads", "1"])
+                with self.assertRaises(SystemExit):
+                    fixed_run.parse_args(["disk", out, b, b, "--pair", "--rust-io-threads", "1", "--count", "10"])
         with mock.patch.dict(os.environ, {"RASTER_BENCH_IO_BACKEND": "thread_pool"}):
             with contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaises(SystemExit):
@@ -201,7 +205,18 @@ class AffinityAndRunnerTests(unittest.TestCase):
                 varlen_run.parse_args([out, b, b, self.tmpdir.name, "disk", "8"])
             parsed = varlen_run.parse_args([out, b, b, self.tmpdir.name, "disk", "1"])
             self.assertEqual(parsed[5], 1)
-            self.assertEqual(parsed[6], {"direct": True, "io_backend": "io_uring"})
+            self.assertEqual(parsed[6], varlen_run.DEFAULT_COUNT)
+            self.assertEqual(parsed[7], {"direct": True, "io_backend": "io_uring"})
+            parsed_arg = varlen_run.parse_args([out, b, b, self.tmpdir.name, "disk", "1", "65536"])
+            self.assertEqual(parsed_arg[6], 65536)
+            with self.assertRaises(SystemExit):
+                varlen_run.parse_args([out, b, b, self.tmpdir.name, "disk", "1", "7"])
+        with mock.patch.dict(
+            os.environ,
+            {"RASTER_BENCH_IO_BACKEND": "io_uring", "RASTER_BENCH_DIRECT": "1", "RASTER_BENCH_COUNT": "32768"},
+        ):
+            parsed_env = varlen_run.parse_args([out, b, b, self.tmpdir.name, "disk", "1"])
+            self.assertEqual(parsed_env[6], 32768)
 
     def test_checkpoint_run_pair_validation(self):
         out = str(Path(self.tmpdir.name) / "out")

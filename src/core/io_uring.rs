@@ -1056,6 +1056,10 @@ impl Device for IoUringDevice {
     fn try_complete(&self) -> bool {
         self.inner.reap_cqes_once(false)
     }
+
+    fn is_direct(&self) -> bool {
+        self.inner.direct
+    }
 }
 
 impl Drop for IoUringDevice {

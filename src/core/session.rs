@@ -997,15 +997,25 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
     fn issue(&self, id: u64, address: Address, len: usize) {
         let guard = self.acquire_pending_io_guard();
         let responses = self.responses.clone();
+        let read_len = if self.store.hlog.is_direct_device() {
+            let page_rem = self.store.hlog.page_size().saturating_sub(address.offset()) as usize;
+            let sector_end =
+                (address.offset() + len as u64).next_multiple_of(crate::core::device::SECTOR);
+            ((sector_end - address.offset()) as usize)
+                .min(page_rem)
+                .max(len)
+        } else {
+            len
+        };
         self.store.hlog.read_async(
             address,
-            len,
+            read_len,
             Box::new(move |result| {
                 // Decrement pending I/O count strictly before making the response
                 // observable to `complete_pending`, while unwinding safely on panic.
                 drop(guard);
                 let result = result.and_then(|bytes| {
-                    if bytes.len() == len {
+                    if bytes.len() == read_len {
                         Ok(bytes)
                     } else {
                         Err(io::Error::from(io::ErrorKind::UnexpectedEof))
