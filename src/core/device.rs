@@ -220,6 +220,12 @@ impl FileInner {
         len: usize,
         mut f: impl FnMut(&File, u64, usize, usize) -> io::Result<()>,
     ) -> io::Result<()> {
+        if offset.checked_add(len as u64).is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "device offset overflow",
+            ));
+        }
         let segment_size = 1u64 << self.segment_bits;
         let mut done = 0usize;
         while done < len {
@@ -245,7 +251,12 @@ impl FileInner {
             return Ok(buffer);
         }
         let start = offset & !(SECTOR - 1);
-        let end = (offset + len as u64).next_multiple_of(SECTOR);
+        let end = offset
+            .checked_add(len as u64)
+            .and_then(|v| v.checked_next_multiple_of(SECTOR))
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "direct read offset overflow")
+            })?;
         let total = (end - start) as usize;
         let mut aligned = self.pool.acquire(total);
         self.for_each_piece(start, total, |file, at, from, piece| {

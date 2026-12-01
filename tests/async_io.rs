@@ -747,6 +747,37 @@ mod disk_tests {
     }
 
     #[test]
+    fn file_device_rejects_u64_max_offset_overflow() {
+        use raster::core::FileDevice;
+        use std::sync::mpsc;
+
+        let dir = TempDir::new("file-overflow");
+        let dev = FileDevice::open_with(&dir.0, 12, 1, false).unwrap();
+        let buf = [0u8; 16];
+        let (tx, rx) = mpsc::channel();
+        // SAFETY: `buf` outlives the wait below.
+        unsafe {
+            dev.write_async(
+                u64::MAX - 4,
+                buf.as_ptr(),
+                buf.len(),
+                Box::new(move |r| tx.send(r).unwrap()),
+            );
+        }
+        assert_eq!(
+            rx.recv().unwrap().unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        let (tx, rx) = mpsc::channel();
+        dev.read_async(u64::MAX - 4, 16, Box::new(move |r| tx.send(r).unwrap()));
+        assert_eq!(
+            rx.recv().unwrap().unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
     fn f2_with_tight_max_pending_ios_is_deadlock_free() {
         let dir = TempDir::new("f2-throttle");
         let log = LogConfig {
@@ -893,6 +924,28 @@ mod disk_tests {
                 let got = rx.recv().unwrap().unwrap();
                 assert_eq!(got, &payload.as_slice()[3804..5304]);
 
+                // Offset overflow returns InvalidInput without panicking or wrapping.
+                let (tx, rx) = mpsc::channel();
+                // SAFETY: `payload` outlives the wait below.
+                unsafe {
+                    device.write_async(
+                        u64::MAX - 4,
+                        payload.as_ptr(),
+                        512,
+                        Box::new(move |r| tx.send(r).unwrap()),
+                    );
+                }
+                assert_eq!(
+                    rx.recv().unwrap().unwrap_err().kind(),
+                    io::ErrorKind::InvalidInput
+                );
+                let (tx, rx) = mpsc::channel();
+                device.read_async(u64::MAX - 4, 512, Box::new(move |r| tx.send(r).unwrap()));
+                assert_eq!(
+                    rx.recv().unwrap().unwrap_err().kind(),
+                    io::ErrorKind::InvalidInput
+                );
+
                 // Verify O_DIRECT mid-sector short read returns UnexpectedEof rather than EINVAL.
                 if direct {
                     let short_dir = TempDir::new("uring-short-eof");
@@ -951,7 +1004,9 @@ mod disk_tests {
                 }
             }
 
-            // Callback dropping the last Arc<IoUringDevice> on the reaper thread must not deadlock.
+            // Callback dropping the last Arc<IoUringDevice> on the reaper thread while
+            // multiple concurrent operations are in flight / staged in the CQ batch must
+            // drain every sibling completion without deadlocking.
             let drop_dir = TempDir::new("uring-self-drop");
             let dev = Arc::new(IoUringDevice::open_with(&drop_dir.0, 12, false).unwrap());
             let (wtx, wrx) = mpsc::channel();
@@ -966,21 +1021,47 @@ mod disk_tests {
             }
             wrx.recv().unwrap().unwrap();
 
-            let (done_tx, done_rx) = mpsc::channel();
-            let dev_for_cb = dev.clone();
-            dev.read_async(
-                0,
-                512,
-                Box::new(move |res| {
-                    // Drop the last `Arc<IoUringDevice>` right here on the reaper thread!
-                    drop(dev_for_cb);
-                    done_tx.send(res).unwrap();
-                }),
-            );
-            // Drop the caller's handle so the callback owns the last `Arc`.
+            let shared_dev = Arc::new(Mutex::new(Some(dev.clone())));
+            let armed = Arc::new(AtomicBool::new(false));
+            let dropped_in_cb = Arc::new(AtomicBool::new(false));
+            let mut done_rxs = Vec::new();
+            for i in 0..8usize {
+                let (done_tx, done_rx) = mpsc::channel();
+                let shared_dev = shared_dev.clone();
+                let armed = armed.clone();
+                let dropped_in_cb = dropped_in_cb.clone();
+                let off = (i * 256) as u64;
+                dev.read_async(
+                    off,
+                    256,
+                    Box::new(move |res| {
+                        while !armed.load(Ordering::Acquire) {
+                            std::thread::yield_now();
+                        }
+                        if let Some(last) = shared_dev.lock().unwrap().take() {
+                            dropped_in_cb.store(true, Ordering::Release);
+                            // Drop the last `Arc<IoUringDevice>` on the reaper thread
+                            // while sibling ops remain in flight / staged in `CqState`.
+                            drop(last);
+                        }
+                        done_tx.send((i, res)).unwrap();
+                    }),
+                );
+                done_rxs.push(done_rx);
+            }
+            // Drop the caller's handle so `shared_dev` owns the last `Arc`, then arm.
             drop(dev);
-            let bytes = done_rx.recv().unwrap().unwrap();
-            assert_eq!(bytes, &payload.as_slice()[..512]);
+            armed.store(true, Ordering::Release);
+            for rx in done_rxs {
+                let (i, res) = rx.recv().unwrap();
+                let bytes = res.unwrap();
+                let start = i * 256;
+                assert_eq!(bytes, &payload.as_slice()[start..start + 256]);
+            }
+            assert!(
+                dropped_in_cb.load(Ordering::Acquire),
+                "expected callback on reaper thread to drop the last Arc<IoUringDevice>"
+            );
         }
 
         #[test]
@@ -1086,17 +1167,18 @@ mod disk_tests {
                     let _ = session.compact(until, true, 1, false).unwrap();
                     session.complete_pending(true);
 
-                    let (tx, rx) = mpsc::channel();
+                    let log_status = Arc::new(Mutex::new(None));
+                    let log_status_cb = log_status.clone();
                     let token = store
                         .checkpoint(
                             None,
-                            Some(Box::new(move |status, _| {
-                                tx.send(status).unwrap();
+                            Some(Arc::new(move |status, _| {
+                                *log_status_cb.lock().unwrap() = Some(status);
                             })),
                         )
                         .unwrap();
                     assert!(session.complete_pending(true));
-                    assert_eq!(rx.recv().unwrap(), Status::Ok);
+                    assert_eq!(*log_status.lock().unwrap(), Some(Status::Ok));
                     token
                 };
                 assert_eq!(store.pending_ios(), 0);

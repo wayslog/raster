@@ -5,7 +5,7 @@
 //! builds stay self-contained.
 use super::buffer_pool::{AlignedBufferPool, PooledAlignedBuffer};
 use super::device::{Device, ReadCallback, SECTOR, WriteCallback, validate_device_params};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_int, c_long, c_ulong, c_void};
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -333,6 +333,11 @@ struct CqState {
     tail: *const AtomicU32,
     ring_mask: u32,
     cqes: *const IoUringCqe,
+    /// CQEs popped from the kernel ring but not yet dispatched to `handle_cqe`.
+    /// Stored under `self.cq` rather than a stack-local batch so re-entrant
+    /// `reap_cqes_once(false)` from `IoUringDevice::drop` inside a callback
+    /// can drain sibling completions without deadlocking.
+    staged: VecDeque<(u64, i32)>,
 }
 
 // SAFETY: `CqState` is guarded by a `Mutex` and its pointers reference the live
@@ -510,6 +515,14 @@ impl RingInner {
         Ok(file)
     }
 
+    fn backoff_while_submitting(&self) {
+        // Never reap CQEs once shutdown is flagged so `Drop`'s shutdown NOP
+        // submission cannot steal a wakeup CQE from the reaper thread.
+        if self.closing.load(Ordering::Acquire) || !self.reap_cqes_once(false) {
+            std::thread::yield_now();
+        }
+    }
+
     fn submit_sqe(
         &self,
         opcode: u8,
@@ -522,8 +535,12 @@ impl RingInner {
         let mut sq = self.sq.lock().unwrap();
         let my_tail = loop {
             // SAFETY: `sq.head` and `sq.flags` point into the live SQ ring mapping.
-            let khead = unsafe { (*sq.head).load(Ordering::Acquire) };
-            let flags = unsafe { (*sq.flags).load(Ordering::Acquire) };
+            let (khead, flags) = unsafe {
+                (
+                    (*sq.head).load(Ordering::Acquire),
+                    (*sq.flags).load(Ordering::Acquire),
+                )
+            };
             let pending_sq = sq.local_tail.wrapping_sub(khead);
             let cq_overflow = (flags & IORING_SQ_CQ_OVERFLOW) != 0;
             if pending_sq < sq.ring_entries && !cq_overflow {
@@ -551,9 +568,7 @@ impl RingInner {
             // SQ full or CQ overflow: release `sq` lock before reaping CQEs so completion
             // callbacks that re-submit retries or continuations cannot deadlock.
             drop(sq);
-            if !self.reap_cqes_once(false) {
-                std::thread::yield_now();
-            }
+            self.backoff_while_submitting();
             sq = self.sq.lock().unwrap();
         };
 
@@ -578,9 +593,7 @@ impl RingInner {
                     }
                     if submitted == 0 {
                         drop(sq);
-                        if !self.reap_cqes_once(false) {
-                            std::thread::yield_now();
-                        }
+                        self.backoff_while_submitting();
                         sq = self.sq.lock().unwrap();
                     }
                 }
@@ -591,9 +604,7 @@ impl RingInner {
                     }
                     if raw == Some(EBUSY) || raw == Some(EAGAIN) {
                         drop(sq);
-                        if !self.reap_cqes_once(false) {
-                            std::thread::yield_now();
-                        }
+                        self.backoff_while_submitting();
                         sq = self.sq.lock().unwrap();
                         continue;
                     }
@@ -687,48 +698,53 @@ impl RingInner {
     }
 
     fn reap_cqes_once(&self, drain_all: bool) -> bool {
-        let mut processed_any = false;
+        const MAX_BATCH: usize = 64;
+        let mut processed = 0usize;
         loop {
-            let mut batch = [(0u64, 0i32); 64];
-            let mut count = 0usize;
-            {
-                let cq = if drain_all {
+            if !drain_all && processed >= MAX_BATCH {
+                break;
+            }
+            let next = {
+                let mut cq = if drain_all {
                     self.cq.lock().unwrap()
                 } else {
                     match self.cq.try_lock() {
                         Ok(guard) => guard,
-                        Err(_) => return processed_any,
+                        Err(_) => return processed > 0,
                     }
                 };
-                // SAFETY: `cq.head` and `cq.tail` point into the live CQ ring mapping.
-                let mut head = unsafe { (*cq.head).load(Ordering::Relaxed) };
-                let tail = unsafe { (*cq.tail).load(Ordering::Acquire) };
-                while head != tail && count < batch.len() {
-                    let idx = (head & cq.ring_mask) as usize;
-                    // SAFETY: `idx < cq.ring_entries`, and the kernel published CQE `idx`
-                    // prior to advancing `cq.tail` with Release semantics.
-                    let cqe = unsafe { &*cq.cqes.add(idx) };
-                    batch[count] = (cqe.user_data, cqe.res);
-                    count += 1;
-                    head = head.wrapping_add(1);
+                if cq.staged.is_empty() {
+                    // SAFETY: `cq.head` and `cq.tail` point into the live CQ ring mapping.
+                    let (mut head, tail) = unsafe {
+                        (
+                            (*cq.head).load(Ordering::Relaxed),
+                            (*cq.tail).load(Ordering::Acquire),
+                        )
+                    };
+                    let mut pulled = 0usize;
+                    while head != tail && pulled < MAX_BATCH {
+                        let idx = (head & cq.ring_mask) as usize;
+                        // SAFETY: `idx < cq.ring_entries`, and the kernel published CQE `idx`
+                        // prior to advancing `cq.tail` with Release semantics.
+                        let cqe = unsafe { &*cq.cqes.add(idx) };
+                        cq.staged.push_back((cqe.user_data, cqe.res));
+                        pulled += 1;
+                        head = head.wrapping_add(1);
+                    }
+                    if pulled > 0 {
+                        // SAFETY: Release store publishes consumption of the CQEs to the kernel.
+                        unsafe { (*cq.head).store(head, Ordering::Release) };
+                    }
                 }
-                if count > 0 {
-                    // SAFETY: Release store publishes consumption of the CQEs to the kernel.
-                    unsafe { (*cq.head).store(head, Ordering::Release) };
-                }
-            }
-            if count == 0 {
+                cq.staged.pop_front()
+            };
+            let Some((user_data, res)) = next else {
                 break;
-            }
-            processed_any = true;
-            for &(user_data, res) in &batch[..count] {
-                self.handle_cqe(user_data, res);
-            }
-            if !drain_all {
-                break;
-            }
+            };
+            processed += 1;
+            self.handle_cqe(user_data, res);
         }
-        processed_any
+        processed > 0
     }
 
     fn handle_cqe(&self, user_data: u64, res: i32) {
@@ -780,10 +796,15 @@ impl RingInner {
             return;
         }
 
+        let prev_seg = (op.base_offset + op.bytes_done as u64) >> self.segment_bits;
         op.bytes_done += transferred;
         if op.bytes_done < op.total_len() {
-            op.current_file = None;
-            self.submit_piece(op, guard, false);
+            let next_seg = (op.base_offset + op.bytes_done as u64) >> self.segment_bits;
+            let same_segment = prev_seg == next_seg;
+            if !same_segment {
+                op.current_file = None;
+            }
+            self.submit_piece(op, guard, same_segment);
         } else {
             guard.release_now();
             op.finish_ok();
@@ -810,6 +831,16 @@ impl RingInner {
 pub struct IoUringDevice {
     inner: Arc<RingInner>,
     reaper: Option<JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for IoUringDevice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IoUringDevice")
+            .field("directory", &self.inner.directory)
+            .field("direct", &self.inner.direct)
+            .field("segment_bits", &self.inner.segment_bits)
+            .finish()
+    }
 }
 
 impl IoUringDevice {
@@ -895,6 +926,7 @@ impl IoUringDevice {
                     tail: cq_tail,
                     ring_mask: cq_ring_mask,
                     cqes,
+                    staged: VecDeque::with_capacity(64),
                 },
             )
         };
@@ -931,6 +963,12 @@ impl Device for IoUringDevice {
         if len == 0 {
             return done(Ok(()));
         }
+        if offset.checked_add(len as u64).is_none() {
+            return done(Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "write offset overflow",
+            )));
+        }
         let op = Box::new(OpState {
             base_offset: offset,
             bytes_done: 0,
@@ -962,6 +1000,12 @@ impl Device for IoUringDevice {
             };
             (start, (offset - start) as usize, (end - start) as usize)
         } else {
+            if offset.checked_add(len as u64).is_none() {
+                return done(Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "read offset overflow",
+                )));
+            }
             (offset, 0, len)
         };
         let buffer = self.inner.pool.acquire(total_len);
