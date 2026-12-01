@@ -230,7 +230,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
                 session.hot().validate_compaction_boundary(until)
             };
             if let Err(status) = valid {
-                if clamped_by_checkpoint {
+                if clamped_by_checkpoint && status == Status::InvalidArgument {
                     until = Address::new(until.page(), 0).max(begin);
                     if until == begin {
                         return Ok(CompactionResult {

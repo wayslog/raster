@@ -12,7 +12,7 @@ use crate::core::device::{
 };
 use crate::core::hlog::{HybridLog, LogConfig};
 use crate::core::{FasterKv, ReadCacheConfig, StoreConfig};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -74,6 +74,7 @@ struct CheckpointRuntime {
     joint_result: Status,
     last_result: Status,
     pending_callbacks: HashMap<Guid, u64>,
+    abandoned_guids: HashSet<Guid>,
     callbacks_remaining: usize,
 }
 
@@ -87,6 +88,7 @@ impl Default for CheckpointRuntime {
             joint_result: Status::Ok,
             last_result: Status::Ok,
             pending_callbacks: HashMap::new(),
+            abandoned_guids: HashSet::new(),
             callbacks_remaining: 0,
         }
     }
@@ -165,6 +167,33 @@ impl F2CheckpointState {
         let mut lazy = self.lazy_lock.lock().unwrap();
         lazy.abort_wait = true;
         self.lazy_cv.notify_all();
+    }
+
+    /// Cancels any pending callback accounting for a user session whose
+    /// `Drop` unwound prematurely (e.g. a user operation callback panicked
+    /// during `F2Session::drop`), preventing `callbacks_remaining` from wedging.
+    pub(super) fn cancel_dropped_session_callback(&self, guid: Guid) {
+        if self.phase() == F2CheckpointPhase::Rest {
+            return;
+        }
+        let mut rt = self.runtime.lock().unwrap();
+        rt.abandoned_guids.insert(guid);
+        if rt.pending_callbacks.remove(&guid).is_some()
+            && matches!(
+                rt.cold_status,
+                StoreCheckpointStatus::Finished | StoreCheckpointStatus::Failed
+            )
+        {
+            rt.callbacks_remaining = rt.callbacks_remaining.saturating_sub(1);
+            if rt.callbacks_remaining == 0 {
+                rt.callback = None;
+                rt.hot_checkpoint_ceiling = None;
+                rt.cold_status = StoreCheckpointStatus::Idle;
+                self.phase
+                    .store(F2CheckpointPhase::Rest as u8, Ordering::Release);
+                self.done_cv.notify_all();
+            }
+        }
     }
 
     /// Delivers the joint checkpoint `LogCallback` on the calling `F2Session`
@@ -603,6 +632,13 @@ impl<K: Key, V: Value> F2Kv<K, V> {
         lazy_wait: Duration,
         callback: Option<LogCallback>,
     ) -> Result<Guid, Status> {
+        if self.inner.persistent.is_none() {
+            return Err(Status::InvalidArgument);
+        }
+        if !self.inner.ready || self.inner.checkpoint.phase() != F2CheckpointPhase::Rest {
+            return Err(Status::Aborted);
+        }
+        let mut worker_guard = self.checkpoint_worker.lock().unwrap();
         let (joint_token, completed_snapshot, snapshot_seq) = {
             let _gate = self.inner.session_gate.write().unwrap();
             let p = self
@@ -624,6 +660,7 @@ impl<K: Key, V: Value> F2Kv<K, V> {
                 rt.cold_status = StoreCheckpointStatus::Idle;
                 rt.joint_result = Status::Ok;
                 rt.pending_callbacks.clear();
+                rt.abandoned_guids.clear();
                 rt.callbacks_remaining = 0;
             }
             {
@@ -639,8 +676,10 @@ impl<K: Key, V: Value> F2Kv<K, V> {
             (joint_token, completed_snapshot, snapshot_seq)
         };
 
-        // Join any already-finished worker handle from a prior concurrent checkpoint.
-        if let Some(prev) = self.checkpoint_worker.lock().unwrap().take() {
+        // Join any already-finished worker handle from a prior concurrent checkpoint
+        // while holding `worker_guard` (with `session_gate` already released) so no
+        // concurrent caller can race on or detach a live `JoinHandle`.
+        if let Some(prev) = worker_guard.take() {
             let _ = prev.join();
         }
 
@@ -656,7 +695,7 @@ impl<K: Key, V: Value> F2Kv<K, V> {
                 );
             }) {
             Ok(handle) => {
-                *self.checkpoint_worker.lock().unwrap() = Some(handle);
+                *worker_guard = Some(handle);
                 Ok(joint_token)
             }
             Err(_) => {
@@ -670,6 +709,7 @@ impl<K: Key, V: Value> F2Kv<K, V> {
                 rt.joint_result = Status::IoError;
                 rt.last_result = Status::IoError;
                 rt.pending_callbacks.clear();
+                rt.abandoned_guids.clear();
                 rt.callbacks_remaining = 0;
                 self.inner
                     .checkpoint
@@ -850,7 +890,9 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
         let mut rt = self.checkpoint.runtime.lock().unwrap();
         if let Some(guids) = fallback_guids {
             for guid in guids {
-                rt.pending_callbacks.entry(guid).or_insert(0);
+                if !rt.abandoned_guids.contains(&guid) {
+                    rt.pending_callbacks.entry(guid).or_insert(0);
+                }
             }
         }
         rt.joint_result = final_status;
@@ -919,13 +961,10 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
                 if driver_guid == Some(guid) {
                     return;
                 }
-                core_cb
-                    .checkpoint
-                    .runtime
-                    .lock()
-                    .unwrap()
-                    .pending_callbacks
-                    .insert(guid, serial);
+                let mut rt = core_cb.checkpoint.runtime.lock().unwrap();
+                if !rt.abandoned_guids.contains(&guid) {
+                    rt.pending_callbacks.insert(guid, serial);
+                }
             });
         let Some(hot_token) = self.hot.inner.checkpoint_with_hooks(
             None,

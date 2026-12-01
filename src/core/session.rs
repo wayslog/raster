@@ -259,9 +259,17 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
     {
         let observed = match outcome {
             Outcome::Disk {
-                address, observed, ..
+                address,
+                observed,
+                marked,
             } => {
                 if !self.pin_for_disk(address) {
+                    super::pending::unlock_discarded_old_lock(
+                        self.store,
+                        ctx.key_hash(),
+                        marked,
+                        self.mode(),
+                    );
                     return ControlFlow::Continue(complete);
                 }
                 observed
@@ -316,7 +324,9 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                     let serial = self.serial;
                     self.shift(serial, serial);
                 }
-                Outcome::Disk { address, .. } => {
+                Outcome::Disk {
+                    address, marked, ..
+                } => {
                     if let Some(pin) = self.disk_pin {
                         let (b_data, freshly_pinned) = super::f2::pin_log(pin, &self.store.hlog);
                         if (freshly_pinned
@@ -324,6 +334,12 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                             || entry < b_data
                             || address < b_data
                         {
+                            super::pending::unlock_discarded_old_lock(
+                                self.store,
+                                ctx.key_hash(),
+                                marked,
+                                self.mode(),
+                            );
                             return ControlFlow::Continue(());
                         }
                     }
@@ -472,9 +488,17 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
     {
         let observed = match outcome {
             Outcome::Disk {
-                address, observed, ..
+                address,
+                observed,
+                marked,
             } => {
                 if !self.pin_for_disk(address) {
+                    super::pending::unlock_discarded_old_lock(
+                        self.store,
+                        ctx.key_hash(),
+                        marked,
+                        self.mode(),
+                    );
                     return ControlFlow::Continue(complete);
                 }
                 observed
@@ -550,9 +574,17 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                 outcome => {
                     let observed = match outcome {
                         Outcome::Disk {
-                            address, observed, ..
+                            address,
+                            observed,
+                            marked,
                         } => {
                             if !self.pin_for_disk(address) {
+                                super::pending::unlock_discarded_old_lock(
+                                    self.store,
+                                    hash,
+                                    marked,
+                                    self.mode(),
+                                );
                                 continue;
                             }
                             observed
@@ -622,6 +654,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                     marked,
                 } => {
                     if !self.pin_for_disk(address) {
+                        super::pending::unlock_discarded_old_lock(self.store, hash, marked, mode);
                         continue;
                     }
                     let op = PendingRoutedHotRmw {
@@ -1194,6 +1227,78 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         }
     }
 
+    /// Runs one pending entry while removing it from `self.pending` up front so
+    /// a panic inside a user completion callback never leaves a stranded entry
+    /// or leaked old-side checkpoint lock behind for `Session::drop`.
+    fn run_pending_entry<F>(&mut self, id: u64, f: F)
+    where
+        F: FnOnce(
+            &mut Entry<K, V>,
+            &FasterKvCore<K, V>,
+            &SlotId,
+            OpMode,
+            Option<DiskPin<'_>>,
+        ) -> Step,
+    {
+        let Some(mut entry) = self.pending.remove(&id) else {
+            return;
+        };
+        struct UnwindLockGuard<'a, K: Key, V: Value> {
+            store: &'a FasterKvCore<K, V>,
+            hash: u64,
+            marked: bool,
+        }
+        impl<K: Key, V: Value> Drop for UnwindLockGuard<'_, K, V> {
+            fn drop(&mut self) {
+                if self.marked
+                    && let Some(locks) = self.store.locks()
+                {
+                    locks.unlock_old(self.hash);
+                }
+            }
+        }
+        let mode = self.entry_mode(&entry);
+        let slot = self.slot.as_ref().expect("live session");
+        let disk_pin = self.disk_pin;
+        let mut unwind = UnwindLockGuard {
+            store: self.store,
+            hash: entry.op.hash(),
+            marked: entry.marked,
+        };
+        let step = f(&mut entry, self.store, slot, mode, disk_pin);
+        unwind.marked = false;
+        match step {
+            Step::Done => {
+                if entry.marked {
+                    let locks = self
+                        .store
+                        .locks()
+                        .expect("marked requests outlive the checkpoint");
+                    locks.unlock_old(entry.op.hash());
+                }
+            }
+            Step::Read {
+                address,
+                len,
+                marked,
+            } => {
+                entry.marked |= marked;
+                entry.address = address;
+                self.pending.insert(id, entry);
+                self.issue(id, address, len);
+            }
+            Step::RetryLater { marked } => {
+                entry.marked |= marked;
+                self.pending.insert(id, entry);
+                self.retry.push(id);
+            }
+            Step::Park { marked } => {
+                entry.marked |= marked;
+                self.pending.insert(id, entry);
+            }
+        }
+    }
+
     /// Drains ready asynchronous disk responses without refreshing the state
     /// machine or running queued retries. Used by `F2Session::complete_pending`
     /// so parked routed RMWs hand off to cold reads before `WaitPending` checks
@@ -1202,24 +1307,39 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         if self.growing() {
             self.heavy_enter();
         }
+        struct RemainingResponses<'a> {
+            responses: &'a Mutex<Vec<Response>>,
+            remaining: std::vec::IntoIter<Response>,
+        }
+        impl Drop for RemainingResponses<'_> {
+            fn drop(&mut self) {
+                if self.remaining.len() > 0
+                    && let Ok(mut queue) = self.responses.lock()
+                {
+                    queue.extend(&mut self.remaining);
+                }
+            }
+        }
         loop {
             self.store.hlog.try_complete_device();
             let batch = std::mem::take(&mut *self.responses.lock().unwrap());
             if batch.is_empty() {
                 break;
             }
+            let responses = self.responses.clone();
+            let mut cursor = RemainingResponses {
+                responses: &responses,
+                remaining: batch.into_iter(),
+            };
             // Staged record reads can complete synchronously. Drain their
             // ready continuations before returning to the caller's work.
-            for (id, result) in batch {
-                let disk = result
-                    .ok()
-                    .map(|bytes| DiskRecord::new(bytes, self.pending[&id].address));
-                let mode = self.entry_mode(&self.pending[&id]);
-                let slot = self.slot.as_ref().expect("live session");
-                let disk_pin = self.disk_pin;
-                let entry = self.pending.get_mut(&id).expect("pending entry");
-                let step = entry.op.resume(self.store, slot, mode, disk, disk_pin);
-                self.advance(id, step);
+            for (id, result) in cursor.remaining.by_ref() {
+                self.run_pending_entry(id, |entry, store, slot, mode, disk_pin| {
+                    let disk = result
+                        .ok()
+                        .map(|bytes| DiskRecord::new(bytes, entry.address));
+                    entry.op.resume(store, slot, mode, disk, disk_pin)
+                });
             }
         }
     }
@@ -1231,13 +1351,31 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         if self.growing() {
             return false;
         }
-        for id in std::mem::take(&mut self.retry) {
-            let mode = self.entry_mode(&self.pending[&id]);
-            let slot = self.slot.as_ref().expect("live session");
-            let disk_pin = self.disk_pin;
-            let entry = self.pending.get_mut(&id).expect("pending entry");
-            let step = entry.op.retry(self.store, slot, mode, disk_pin);
-            self.advance(id, step);
+        let mut remaining = std::mem::take(&mut self.retry).into_iter();
+        while let Some(id) = remaining.next() {
+            struct RestoreRetry<'a, 's, K: Key, V: Value> {
+                session: &'s mut Session<'a, K, V>,
+                remaining: &'s mut std::vec::IntoIter<u64>,
+                armed: bool,
+            }
+            impl<K: Key, V: Value> Drop for RestoreRetry<'_, '_, K, V> {
+                fn drop(&mut self) {
+                    if self.armed {
+                        self.session.retry.extend(&mut *self.remaining);
+                    }
+                }
+            }
+            let mut guard = RestoreRetry {
+                session: self,
+                remaining: &mut remaining,
+                armed: true,
+            };
+            guard
+                .session
+                .run_pending_entry(id, |entry, store, slot, mode, disk_pin| {
+                    entry.op.retry(store, slot, mode, disk_pin)
+                });
+            guard.armed = false;
         }
         let global = self.store.state.load();
         self.pending.is_empty()

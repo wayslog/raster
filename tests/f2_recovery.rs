@@ -1343,3 +1343,145 @@ fn concurrent_f2_routed_rmw_disk_collision_and_shared_key_cpr() {
         "shared cold-promoted key 0 must match exact sum of persisted CPR prefixes"
     );
 }
+
+#[test]
+fn concurrent_f2_simultaneous_checkpoint_starts_and_drop_op_panic() {
+    use raster::core::{F2CheckpointPhase, KeyContext, LogCallback};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
+    use std::time::Duration;
+
+    // Part A: Multiple threads racing `checkpoint_async_with_wait` simultaneously
+    // must admit exactly one winner per round and never detach a live JoinHandle.
+    let dir = TestDirectory::new("f2-conc-race-start");
+    let cfg = config(&dir);
+    let mut store = Arc::new(Store::open(cfg.clone()).unwrap());
+    for _round in 0..5 {
+        let racers = 4usize;
+        let barrier = Arc::new(Barrier::new(racers));
+        let winners: usize = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..racers)
+                .map(|_| {
+                    let store = &store;
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        match store.checkpoint_async_with_wait(Duration::ZERO, None) {
+                            Ok(_) => 1,
+                            Err(Status::Aborted) => 0,
+                            Err(other) => panic!("unexpected checkpoint_async error: {other:?}"),
+                        }
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).sum()
+        });
+        assert_eq!(winners, 1, "exactly one racing checkpoint_async must win");
+        assert_eq!(store.wait_for_checkpoint(), Ok(()));
+    }
+    // `core_mut()` (via quiescent checkpoint) must observe the live worker cleanly joined.
+    let _ = Arc::get_mut(&mut store).unwrap().checkpoint().unwrap();
+    drop(store);
+
+    // Part B: A user operation callback panicking inside `F2Session::drop` while
+    // a concurrent checkpoint is running must not wedge `callbacks_remaining`.
+    #[derive(Clone)]
+    struct PanickingRead(VarRequest<false>);
+    // SAFETY: Delegates all key operations to the owned `VarRequest`.
+    unsafe impl KeyContext<VarKey> for PanickingRead {
+        fn key(&self) -> &VarKey {
+            self.0.key()
+        }
+        fn key_hash(&self) -> u64 {
+            self.0.key_hash()
+        }
+        fn key_size(&self) -> u32 {
+            self.0.key_size()
+        }
+        fn key_equals(&self, other: &VarKey) -> bool {
+            self.0.key_equals(other)
+        }
+        unsafe fn write_key(&self, dst: *mut VarKey) {
+            // SAFETY: Caller supplies exclusive unpublished key storage.
+            unsafe { self.0.write_key(dst) };
+        }
+    }
+    impl ReadContext<VarKey, VarValue> for PanickingRead {
+        fn get(&mut self, value: &VarValue) {
+            self.0.get(value);
+        }
+        fn on_complete(&mut self, _status: Status) {
+            panic!("simulated user read callback panic during F2Session::drop");
+        }
+    }
+
+    let panic_dir = TestDirectory::new("f2-conc-drop-op-panic");
+    let panic_cfg = config(&panic_dir);
+    let store = Arc::new(Store::open(panic_cfg).unwrap());
+    // Spill records to disk so a read goes pending asynchronously.
+    {
+        let mut s = store.try_start_session().unwrap();
+        for key in 0..96u64 {
+            let mut req = VarRequest::<false>::new(key, 73, 400);
+            req.data.fill(key as u8);
+            assert_eq!(s.upsert(&mut req, key + 1), Status::Ok);
+        }
+    }
+    let cut = store.hot_compaction_limit();
+    assert!(cut.page() > 0);
+    assert_eq!(store.compact_hot(cut, 2).unwrap().begin_address, cut);
+
+    let ok_callbacks = Arc::new(AtomicUsize::new(0));
+    let ok_cb_count = ok_callbacks.clone();
+    let cb: LogCallback = Arc::new(move |status, _| {
+        assert_eq!(status, Status::Ok);
+        ok_cb_count.fetch_add(1, Ordering::AcqRel);
+    });
+
+    let ready = Arc::new(Barrier::new(3));
+    let ckpt_active = Arc::new(Barrier::new(3));
+    std::thread::scope(|scope| {
+        let store1 = &store;
+        let ready1 = &ready;
+        let active1 = &ckpt_active;
+        let panicker = scope.spawn(move || {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut session = store1.try_start_session().unwrap();
+                let mut req = PanickingRead(VarRequest::<false>::new(0, 73, 0));
+                assert_eq!(session.read(&mut req, 1), Status::Pending);
+                ready1.wait();
+                active1.wait();
+                // Dropping `session` drives the pending cold read, whose
+                // `on_complete` panics mid-checkpoint!
+                drop(session);
+            }));
+            assert!(res.is_err(), "panicking read callback must unwind drop");
+        });
+
+        let store2 = &store;
+        let ready2 = &ready;
+        let active2 = &ckpt_active;
+        let healthy = scope.spawn(move || {
+            let mut session = store2.try_start_session().unwrap();
+            let mut req = VarRequest::<false>::new(500, 73, 32);
+            req.data.fill(5);
+            assert_eq!(session.upsert(&mut req, 1), Status::Ok);
+            ready2.wait();
+            active2.wait();
+            while store2.checkpoint_phase() != F2CheckpointPhase::Rest {
+                session.complete_pending(false);
+                session.refresh();
+                std::thread::yield_now();
+            }
+        });
+
+        ready.wait();
+        let _token = store.checkpoint_async(false, Some(cb)).unwrap();
+        ckpt_active.wait();
+        panicker.join().unwrap();
+        healthy.join().unwrap();
+        assert_eq!(store.wait_for_checkpoint(), Ok(()));
+        assert_eq!(store.checkpoint_phase(), F2CheckpointPhase::Rest);
+    });
+    assert_eq!(ok_callbacks.load(Ordering::Acquire), 1);
+}

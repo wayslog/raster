@@ -1428,55 +1428,76 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
 
 impl<K: Key, V: Value> Drop for F2Session<'_, K, V> {
     fn drop(&mut self) {
-        struct CleanupGuard<'s, 'a, K: Key, V: Value>(&'s mut F2Session<'a, K, V>);
+        struct CleanupGuard<'s, 'a, K: Key, V: Value> {
+            session: &'s mut F2Session<'a, K, V>,
+            finished: bool,
+        }
         impl<K: Key, V: Value> Drop for CleanupGuard<'_, '_, K, V> {
             fn drop(&mut self) {
-                if self.0.user
-                    && let Ok(mut guids) = self.0.store.active_user_guids.lock()
-                {
-                    guids.remove(&self.0.guid);
+                if self.session.user && !self.finished {
+                    // Mark this session abandoned before dropping `hot`/`cold` so
+                    // any `PersistenceCallback` executed during `Session::drop`
+                    // skips re-adding `guid` to `pending_callbacks`.
+                    self.session
+                        .store
+                        .checkpoint
+                        .cancel_dropped_session_callback(self.session.guid);
                 }
-                self.0.hot.take();
-                self.0.cold.take();
-                if let Some(idx) = self.0.pin_slot.take()
-                    && self.0.store.reclaim.release(idx)
+                self.session.hot.take();
+                self.session.cold.take();
+                if self.session.user
+                    && let Ok(mut guids) = self.session.store.active_user_guids.lock()
                 {
-                    self.0.store.try_truncate_logs();
+                    guids.remove(&self.session.guid);
+                }
+                if let Some(idx) = self.session.pin_slot.take()
+                    && self.session.store.reclaim.release(idx)
+                {
+                    self.session.store.try_truncate_logs();
                 }
             }
         }
-        let guard = CleanupGuard(self);
-        if !guard.0.user {
-            guard.0.complete_pending(true);
-            guard.0.unpin_if_idle();
+        let mut guard = CleanupGuard {
+            session: self,
+            finished: false,
+        };
+        if !guard.session.user {
+            guard.session.complete_pending(true);
+            guard.session.unpin_if_idle();
+            guard.finished = true;
             return;
         }
         // User session: participate in any in-flight F2 checkpoint until the
         // session can detach cleanly under `session_gate.read()`.
         loop {
-            guard.0.complete_pending(false);
-            guard.0.refresh();
-            let _gate = guard.0.store.session_gate.read().unwrap();
-            let phase = guard.0.store.checkpoint.phase();
-            let ready_to_exit = !guard.0.has_pending()
-                && !guard.0.hot().in_checkpoint()
-                && !guard.0.cold().in_checkpoint()
+            guard.session.complete_pending(false);
+            guard.session.refresh();
+            let _gate = guard.session.store.session_gate.read().unwrap();
+            let phase = guard.session.store.checkpoint.phase();
+            let ready_to_exit = !guard.session.has_pending()
+                && !guard.session.hot().in_checkpoint()
+                && !guard.session.cold().in_checkpoint()
                 && phase != F2CheckpointPhase::HotStoreCheckpoint
-                && !guard.0.store.checkpoint.is_pending_for(guard.0.guid);
+                && !guard
+                    .session
+                    .store
+                    .checkpoint
+                    .is_pending_for(guard.session.guid);
             if ready_to_exit {
-                let serial = guard.0.serial();
-                let guid = guard.0.guid;
+                let serial = guard.session.serial();
+                let guid = guard.session.guid;
                 // Drop `hot` and `cold` while holding `session_gate.read()` so
                 // no new `checkpoint_async` can capture this dying session's
                 // epoch slots after we stop refreshing.
-                guard.0.hot.take();
-                guard.0.cold.take();
-                if let Some(history) = guard.0.history {
+                guard.session.hot.take();
+                guard.session.cold.take();
+                if let Some(history) = guard.session.history {
                     history.lock().unwrap().record(guid, serial);
                 }
-                if let Ok(mut guids) = guard.0.store.active_user_guids.lock() {
+                if let Ok(mut guids) = guard.session.store.active_user_guids.lock() {
                     guids.remove(&guid);
                 }
+                guard.finished = true;
                 break;
             }
             drop(_gate);

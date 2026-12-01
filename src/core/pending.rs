@@ -26,6 +26,24 @@ pub(crate) fn pin_for_disk(
     !((freshly_pinned && hlog.begin.load() != pinned) || address < pinned)
 }
 
+/// Releases an old-side checkpoint lock freshly acquired during `Phase::Prepare`
+/// when an `Outcome::Disk` attempt is discarded to retry after `pin_for_disk` / `pin_log`.
+#[cold]
+#[inline(never)]
+pub(crate) fn unlock_discarded_old_lock<K: Key, V: Value>(
+    store: &FasterKvCore<K, V>,
+    hash: u64,
+    marked: bool,
+    mode: OpMode,
+) {
+    if marked && !mode.holds_old {
+        store
+            .locks()
+            .expect("checkpoint locks exist outside REST")
+            .unlock_old(hash);
+    }
+}
+
 /// Owned device bytes with enough initialized padding for record copies.
 struct DiskBuffer(Vec<u8>);
 
@@ -297,9 +315,12 @@ impl<K: Key, V: Value, C: ReadContext<K, V>, F: FnMut(&mut C, Status), const ABO
                     continue;
                 }
                 Outcome::Disk {
-                    address, observed, ..
+                    address,
+                    observed,
+                    marked,
                 } => {
                     if !pin_for_disk(disk_pin, &store.hlog, address) {
+                        unlock_discarded_old_lock(store, self.ctx.key_hash(), marked, mode);
                         continue;
                     }
                     self.observed = observed;
@@ -381,9 +402,12 @@ impl<
             }
             Lookup::Failed(status) => Outcome::Done(status),
         };
-        if let Outcome::Disk { address, .. } = outcome
+        if let Outcome::Disk {
+            address, marked, ..
+        } = outcome
             && !pin_for_disk(disk_pin, &store.hlog, address)
         {
+            unlock_discarded_old_lock(store, self.ctx.key_hash(), marked, mode);
             return self.retry(store, slot, mode, disk_pin);
         }
         self.step(outcome)
@@ -398,9 +422,12 @@ impl<
     ) -> Step {
         loop {
             let outcome = store.internal_rmw::<CREATE, ABORT, C>(slot, &mut self.ctx, mode);
-            if let Outcome::Disk { address, .. } = outcome
+            if let Outcome::Disk {
+                address, marked, ..
+            } = outcome
                 && !pin_for_disk(disk_pin, &store.hlog, address)
             {
+                unlock_discarded_old_lock(store, self.ctx.key_hash(), marked, mode);
                 continue;
             }
             return self.step(outcome);
@@ -487,9 +514,12 @@ impl<K: Key, V: Value, C: RmwContext<K, V>, F: FnMut(u64, Address, Address, &mut
             }
             Lookup::Failed(status) => Outcome::Done(status),
         };
-        if let Outcome::Disk { address, .. } = outcome
+        if let Outcome::Disk {
+            address, marked, ..
+        } = outcome
             && !pin_for_disk(disk_pin, &store.hlog, address)
         {
+            unlock_discarded_old_lock(store, self.ctx.key_hash(), marked, mode);
             return self.retry(store, slot, mode, disk_pin);
         }
         self.step(mode, outcome)
@@ -509,9 +539,12 @@ impl<K: Key, V: Value, C: RmwContext<K, V>, F: FnMut(u64, Address, Address, &mut
                 store.skip_read_cache(s.entry.address())
             });
             let outcome = store.internal_rmw::<false, true, C>(slot, &mut self.ctx, mode);
-            if let Outcome::Disk { address, .. } = outcome
+            if let Outcome::Disk {
+                address, marked, ..
+            } = outcome
                 && !pin_for_disk(disk_pin, &store.hlog, address)
             {
+                unlock_discarded_old_lock(store, hash, marked, mode);
                 continue;
             }
             return self.step(mode, outcome);
