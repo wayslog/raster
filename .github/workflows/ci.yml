@@ -36,5 +36,10 @@ jobs:
         run: |
           cargo fmt --all -- --check
           cargo clippy --locked --all-targets -- -D warnings
+          cargo clippy --locked --all-targets --features io_uring -- -D warnings
           cargo test --locked
           cargo test --locked --release
+      - name: Run io_uring tests (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          cargo test --locked --features io_uring

@@ -9,6 +9,10 @@ description = "RasterKV: a Rust implementation of the FASTER key-value store fol
 [lib]
 path = "src/lib.rs"
 
+[features]
+default = []
+io_uring = []
+
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 

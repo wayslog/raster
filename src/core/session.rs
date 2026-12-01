@@ -21,10 +21,18 @@ use super::store::{FasterKvCore, OpMode, Outcome, Status};
 use std::collections::HashMap;
 use std::io;
 use std::ops::ControlFlow;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 type Response = (u64, io::Result<Vec<u8>>);
+
+struct PendingIoGuard(Arc<AtomicUsize>);
+
+impl Drop for PendingIoGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 struct Entry<K, V> {
     op: Box<dyn PendingOp<K, V>>,
@@ -625,12 +633,57 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         Status::Pending
     }
 
+    #[cold]
+    fn throttle_pending_io(&self) {
+        let limit = self.store.max_pending_ios;
+        if limit == 0 {
+            return;
+        }
+        while self.store.pending_ios.load(Ordering::Acquire) >= limit {
+            if !self.store.hlog.try_complete_device() {
+                std::thread::yield_now();
+            }
+            if self.is_epoch_protected() {
+                self.store.epoch.protect_and_drain(self.slot());
+            }
+        }
+    }
+
+    fn acquire_pending_io_guard(&self) -> PendingIoGuard {
+        let limit = self.store.max_pending_ios;
+        if limit == 0 {
+            self.store.pending_ios.fetch_add(1, Ordering::AcqRel);
+            return PendingIoGuard(self.store.pending_ios.clone());
+        }
+        let mut cur = self.store.pending_ios.load(Ordering::Acquire);
+        loop {
+            if cur >= limit {
+                self.throttle_pending_io();
+                cur = self.store.pending_ios.load(Ordering::Acquire);
+                continue;
+            }
+            match self.store.pending_ios.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return PendingIoGuard(self.store.pending_ios.clone()),
+                Err(observed) => cur = observed,
+            }
+        }
+    }
+
     fn issue(&self, id: u64, address: Address, len: usize) {
+        let guard = self.acquire_pending_io_guard();
         let responses = self.responses.clone();
         self.store.hlog.read_async(
             address,
             len,
             Box::new(move |result| {
+                // Decrement pending I/O count strictly before making the response
+                // observable to `complete_pending`, while unwinding safely on panic.
+                drop(guard);
                 let result = result.and_then(|bytes| {
                     if bytes.len() == len {
                         Ok(bytes)
@@ -834,6 +887,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                 self.heavy_enter();
             }
             loop {
+                self.store.hlog.try_complete_device();
                 let batch = std::mem::take(&mut *self.responses.lock().unwrap());
                 if batch.is_empty() {
                     break;

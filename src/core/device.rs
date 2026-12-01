@@ -2,11 +2,12 @@
 //!
 //! Devices run I/O asynchronously and invoke the completion callback on an I/O
 //! thread. Callbacks must only touch thread-safe state.
+use super::buffer_pool::AlignedBufferPool;
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::unix::fs::FileExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
@@ -36,6 +37,12 @@ pub trait Device: Send + Sync + 'static {
     fn truncate(&self, offset: u64, done: Box<dyn FnOnce(u64) + Send>) {
         let _ = offset;
         done(0);
+    }
+
+    /// Opportunistically reaps completed asynchronous I/Os on the calling thread.
+    /// Returns `true` if at least one completion was processed.
+    fn try_complete(&self) -> bool {
+        false
     }
 }
 
@@ -73,6 +80,7 @@ struct FileInner {
     direct: bool,
     segment_bits: u32,
     segments: Mutex<HashMap<u64, Arc<File>>>,
+    pool: Arc<AlignedBufferPool>,
 }
 
 struct SendPtr(*const u8);
@@ -93,8 +101,20 @@ pub const MIN_SEGMENT_BITS: u32 = 9;
 pub const MAX_SEGMENT_BITS: u32 = 62;
 /// Maximum allowed `io_threads` for `FileDevice`.
 pub const MAX_IO_THREADS: usize = 256;
+/// Default maximum concurrent in-flight async reads per store (`0` disables throttling).
+pub const DEFAULT_MAX_PENDING_IOS: usize = 128;
 
-/// Device and frame allocation options for `FileDevice`-backed stores.
+/// Asynchronous storage I/O backend selection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IoBackend {
+    /// Portable worker-thread backend (`FileDevice`).
+    #[default]
+    ThreadPool,
+    /// Linux kernel `io_uring` asynchronous backend (`IoUringDevice`).
+    IoUring,
+}
+
+/// Device and frame allocation options for file-backed stores.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeviceOptions {
     /// Allocate and zero all log frames upfront when `true`; lazily on demand when `false`.
@@ -105,6 +125,10 @@ pub struct DeviceOptions {
     pub segment_bits: u32,
     /// Number of I/O worker threads (range `1..=256`). Default: `8`.
     pub io_threads: usize,
+    /// Asynchronous I/O backend. Default: `IoBackend::ThreadPool`.
+    pub io_backend: IoBackend,
+    /// Maximum concurrent in-flight async reads per store (`0` disables throttling).
+    pub max_pending_ios: usize,
 }
 
 impl Default for DeviceOptions {
@@ -114,6 +138,37 @@ impl Default for DeviceOptions {
             direct: false,
             segment_bits: 30,
             io_threads: 8,
+            io_backend: IoBackend::ThreadPool,
+            max_pending_ios: DEFAULT_MAX_PENDING_IOS,
+        }
+    }
+}
+
+pub(crate) fn open_device(dir: &Path, options: DeviceOptions) -> io::Result<Arc<dyn Device>> {
+    match options.io_backend {
+        IoBackend::ThreadPool => Ok(Arc::new(FileDevice::open_with(
+            dir,
+            options.segment_bits,
+            options.io_threads,
+            options.direct,
+        )?)),
+        IoBackend::IoUring => {
+            #[cfg(all(target_os = "linux", feature = "io_uring", not(miri)))]
+            {
+                Ok(Arc::new(super::io_uring::IoUringDevice::open_with(
+                    dir,
+                    options.segment_bits,
+                    options.direct,
+                )?))
+            }
+            #[cfg(not(all(target_os = "linux", feature = "io_uring", not(miri))))]
+            {
+                let _ = dir;
+                Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "io_uring backend requires Linux with the `io_uring` Cargo feature",
+                ))
+            }
         }
     }
 }
@@ -179,6 +234,9 @@ impl FileInner {
     }
 
     fn read(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        if len == 0 {
+            return Ok(Vec::new());
+        }
         if !self.direct {
             let mut buffer = vec![0u8; len];
             self.for_each_piece(offset, len, |file, at, from, piece| {
@@ -188,13 +246,13 @@ impl FileInner {
         }
         let start = offset & !(SECTOR - 1);
         let end = (offset + len as u64).next_multiple_of(SECTOR);
-        let mut aligned = AlignedBuffer::new((end - start) as usize);
-        let total = aligned.len();
+        let total = (end - start) as usize;
+        let mut aligned = self.pool.acquire(total);
         self.for_each_piece(start, total, |file, at, from, piece| {
-            file.read_exact_at(&mut aligned.as_mut()[from..from + piece], at)
+            file.read_exact_at(&mut aligned.as_mut_slice()[from..from + piece], at)
         })?;
         let skip = (offset - start) as usize;
-        Ok(aligned.as_mut()[skip..skip + len].to_vec())
+        Ok(aligned.as_slice()[skip..skip + len].to_vec())
     }
 }
 
@@ -287,6 +345,7 @@ impl FileDevice {
                 direct: direct && cfg!(target_os = "linux"),
                 segment_bits,
                 segments: Mutex::new(HashMap::new()),
+                pool: AlignedBufferPool::new(),
             }),
             queue,
             workers,
@@ -301,6 +360,9 @@ impl FileDevice {
 
 impl Device for FileDevice {
     unsafe fn write_async(&self, offset: u64, data: *const u8, len: usize, done: WriteCallback) {
+        if len == 0 {
+            return done(Ok(()));
+        }
         if !self.inner.direct {
             // Like libaio on a buffered file, copy into the page cache on the
             // caller instead of waking another thread.

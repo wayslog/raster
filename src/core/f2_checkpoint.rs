@@ -6,7 +6,9 @@ use crate::core::checkpoint::{
     CheckpointDirs, Decoder, Encoder, IndexMetadata, LogMetadata, write_durable,
 };
 use crate::core::cold_store::ColdStore;
-use crate::core::device::{DeviceOptions, validate_device_params};
+use crate::core::device::{
+    DEFAULT_MAX_PENDING_IOS, DeviceOptions, IoBackend, validate_device_params,
+};
 use crate::core::hlog::{HybridLog, LogConfig};
 use crate::core::{FasterKv, ReadCacheConfig, StoreConfig};
 use std::collections::{BTreeMap, VecDeque};
@@ -47,6 +49,10 @@ pub struct F2Config {
     pub segment_bits: u32,
     /// Number of I/O worker threads per F2 `FileDevice` (range `1..=256`).
     pub io_threads: usize,
+    /// Asynchronous I/O backend for F2 storage devices. Default: `IoBackend::ThreadPool`.
+    pub io_backend: IoBackend,
+    /// Maximum concurrent in-flight async reads per underlying store (`0` disables throttling).
+    pub max_pending_ios: usize,
     pub hot_read_cache: Option<ReadCacheConfig>,
     pub hot_compaction: Option<AutoCompactionConfig>,
     pub cold_compaction: Option<AutoCompactionConfig>,
@@ -69,6 +75,8 @@ impl F2Config {
             direct: false,
             segment_bits: 30,
             io_threads: 8,
+            io_backend: IoBackend::ThreadPool,
+            max_pending_ios: DEFAULT_MAX_PENDING_IOS,
             hot_read_cache: None,
             hot_compaction: None,
             cold_compaction: None,
@@ -236,6 +244,8 @@ impl<K: Key, V: Value> F2Kv<K, V> {
                     direct: config.direct,
                     segment_bits: config.segment_bits,
                     io_threads: config.io_threads,
+                    io_backend: config.io_backend,
+                    max_pending_ios: config.max_pending_ios,
                     log: config.hot_log,
                     read_cache: config.hot_read_cache,
                     ..StoreConfig::default()
@@ -251,6 +261,8 @@ impl<K: Key, V: Value> F2Kv<K, V> {
                     direct: config.direct,
                     segment_bits: config.segment_bits,
                     io_threads: config.io_threads,
+                    io_backend: config.io_backend,
+                    max_pending_ios: config.max_pending_ios,
                     log: config.hot_log,
                     read_cache: config.hot_read_cache,
                     ..StoreConfig::default()
@@ -269,6 +281,8 @@ impl<K: Key, V: Value> F2Kv<K, V> {
                 direct: config.direct,
                 segment_bits: config.segment_bits,
                 io_threads: config.io_threads,
+                io_backend: config.io_backend,
+                max_pending_ios: config.max_pending_ios,
             },
             config.cold_log,
             DeviceOptions {
@@ -276,6 +290,8 @@ impl<K: Key, V: Value> F2Kv<K, V> {
                 direct: config.direct,
                 segment_bits: config.segment_bits,
                 io_threads: config.io_threads,
+                io_backend: config.io_backend,
+                max_pending_ios: config.max_pending_ios,
             },
         )?;
         let mut store = Self::new(hot, cold);
