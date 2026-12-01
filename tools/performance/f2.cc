@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <iostream>
 #include <memory>
@@ -17,10 +18,16 @@
 using namespace FASTER::core;
 using Clock = std::chrono::steady_clock;
 using base_disk_t = FASTER::device::FileSystemDisk<FASTER::environment::QueueIoHandler, 1_GiB>;
+bool bench_direct() {
+  const char* v = std::getenv("RASTER_BENCH_DIRECT");
+  if (!v || !*v || std::string(v) == "0") return false;
+  if (std::string(v) == "1") return true;
+  throw std::runtime_error(std::string("invalid RASTER_BENCH_DIRECT: ") + v);
+}
 class Disk : public base_disk_t {
  public:
   Disk(const std::string& path, LightEpoch& epoch, const std::string& config)
-      : base_disk_t(path, epoch, config, false, false) {}
+      : base_disk_t(path, epoch, config, false, bench_direct()) {}
 };
 
 constexpr uint64_t Buckets = 1ull << 18;

@@ -2,12 +2,10 @@
 //! Usage: disk OP THREADS KEYS COUNT SAMPLE_STRIDE DIR [READ_CACHE_MB]
 mod bench_support;
 use bench_support::{Sample, Samples};
-use raster::core::device::FileDevice;
 use raster::core::hlog::LogConfig;
 use raster::core::*;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -121,8 +119,8 @@ fn main() {
     let hot = operation == "hotread";
     let read_cache_mb: u64 = args.get(6).map_or(0, |mb| mb.parse().unwrap());
     assert!(count.is_multiple_of(threads) && stride.is_power_of_two());
-    let io_threads = bench_support::io_threads();
-    let device = Arc::new(FileDevice::open_with(&args[5], 30, io_threads, false).unwrap());
+    let io_threads = bench_support::bench_io_threads(8);
+    let device = bench_support::open_bench_device(&args[5], 30, io_threads);
     let config = StoreConfig {
         index_buckets: 1 << 22,
         filepath: None,

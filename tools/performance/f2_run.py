@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Alternate buffered F2 measurements on one or more Linux CPUs."""
+"""Alternate F2 measurements on one or more Linux CPUs."""
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import statistics
@@ -20,6 +21,7 @@ WORKLOADS = (
 )
 MULTI_WORKER_DEFAULTS = ("resident", "index", "both", "rmw")
 WARMUP_AND_PAIRS = 7
+RUST_F2_DEVICES = 3
 RUST_F2_AUX_THREADS = 24
 CPP_F2_AUX_THREADS = 1
 
@@ -78,20 +80,28 @@ def build_command(args, binary, engine, workload, root, requests, cpu_spec):
         engine_args.append(str(args.threads))
     if args.pin:
         pin_workers = args.threads - 1 if workload == "migrate" else args.threads
-        worker_first = RUST_F2_AUX_THREADS if engine == "rust" else CPP_F2_AUX_THREADS
+        worker_first = (
+            affinity.rust_aux_threads(args.rust_io_threads, devices=RUST_F2_DEVICES)
+            if engine == "rust"
+            else CPP_F2_AUX_THREADS
+        )
         command = affinity.command(
             binary,
             engine_args,
             engine,
             pin_workers,
+            io_threads=args.rust_io_threads,
             worker_first=worker_first,
         )
         return command, affinity.process_environment(), pin_workers
     command = ["taskset", "-c", cpu_spec, str(binary), *engine_args]
-    return command, None, None
+    env = affinity.process_environment()
+    if engine == "rust":
+        env["RASTER_BENCH_IO_THREADS"] = str(args.rust_io_threads)
+    return command, env, None
 
 
-def main():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
     parser.add_argument("cpp", type=Path)
@@ -110,16 +120,24 @@ def main():
     )
     parser.add_argument("--threads", type=int, default=1, help="Number of F2 worker threads.")
     parser.add_argument(
+        "--rust-io-threads",
+        type=int,
+        default=8,
+        help="Rust I/O worker thread count per device (default 8).",
+    )
+    parser.add_argument(
         "--workloads",
         type=str,
         default=None,
         help="Optional comma-separated subset of migrate,resident,index,both,rmw.",
     )
     parser.add_argument("--log-root", type=Path, default=Path("/tmp"))
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     if args.threads < 1:
         parser.error("--threads must be at least 1")
+    if not 1 <= args.rust_io_threads <= 256:
+        parser.error("--rust-io-threads must be in 1..=256")
     if args.cpu is not None and args.cpu < 0:
         parser.error("--cpu must be non-negative")
     cpu_spec = None
@@ -135,12 +153,34 @@ def main():
         if not 1 <= args.threads <= len(affinity.WORKERS):
             parser.error(f"--pin supports 1..={len(affinity.WORKERS)} threads")
         affinity.pin_library()
+    io_settings = affinity.bench_io_settings()
+    return args, cpu_spec, io_settings
+
+
+def main(argv=None):
+    args, cpu_spec, io_settings = parse_args(argv)
 
     selected = select_workloads(args.workloads, args.threads)
     binaries = {engine: getattr(args, engine).resolve(strict=True) for engine in ("cpp", "rust")}
     args.output.mkdir(parents=True, exist_ok=False)
+    manifest = {
+        "threads": args.threads,
+        "workloads": [name for name, _ in selected],
+        "direct": io_settings["direct"],
+        "io_backend": io_settings["io_backend"],
+        "rust_io_threads": args.rust_io_threads,
+        "binary_hashes": {
+            engine: hashlib.sha256(path.read_bytes()).hexdigest()
+            for engine, path in binaries.items()
+        },
+        "runner_hash": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+        "affinity_hash": hashlib.sha256(Path(affinity.__file__).read_bytes()).hexdigest(),
+    }
     if args.pin:
-        (args.output / "affinity.json").write_text(json.dumps(affinity.manifest(), indent=2) + "\n")
+        binding = affinity.manifest()
+        manifest["binding"] = binding
+        (args.output / "affinity.json").write_text(json.dumps(binding, indent=2) + "\n")
+    (args.output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
 
     results = {}
     for workload, requests in selected:
@@ -149,14 +189,15 @@ def main():
             pair = {}
             order = ("cpp", "rust") if index % 2 == 0 else ("rust", "cpp")
             for engine in order:
+                label = args.output / f"{workload}-{engine}-{index}"
                 with tempfile.TemporaryDirectory(prefix="raster-f2-", dir=args.log_root) as root:
                     command, env, pin_workers = build_command(
                         args, binaries[engine], engine, workload, root, requests, cpu_spec
                     )
+                    label.with_suffix(".command.json").write_text(json.dumps(command) + "\n")
                     run = subprocess.run(
-                        command, env=env, capture_output=True, text=True, timeout=300
+                        command, env=env, capture_output=True, text=True, timeout=900
                     )
-                label = args.output / f"{workload}-{engine}-{index}"
                 label.with_suffix(".stdout").write_text(run.stdout)
                 label.with_suffix(".stderr").write_text(run.stderr)
                 run.check_returncode()

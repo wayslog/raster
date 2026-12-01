@@ -17,11 +17,17 @@ using namespace FASTER::core;
 using Clock = std::chrono::steady_clock;
 using handler_t = FASTER::environment::QueueIoHandler;
 using base_disk_t = FASTER::device::FileSystemDisk<handler_t, 1073741824ull>;
-// Buffered files so the log can live on tmpfs; only the driver chooses this.
+bool bench_direct() {
+  const char* v = std::getenv("RASTER_BENCH_DIRECT");
+  if (!v || !*v || std::string(v) == "0") return false;
+  if (std::string(v) == "1") return true;
+  throw std::runtime_error(std::string("invalid RASTER_BENCH_DIRECT: ") + v);
+}
+// Buffered by default so the log can live on tmpfs; RASTER_BENCH_DIRECT=1 enables O_DIRECT.
 class disk_t : public base_disk_t {
  public:
   disk_t(const std::string& path, LightEpoch& epoch, const std::string& config)
-    : base_disk_t(path, epoch, config, false, /*unbuffered=*/false) {}
+    : base_disk_t(path, epoch, config, false, bench_direct()) {}
 };
 
 struct Key {
