@@ -1,6 +1,8 @@
 //! TOML configuration using the FASTER store field names.
 use super::auto_compact::AutoCompactionConfig;
-use super::device::{MAX_IO_THREADS, MAX_SEGMENT_BITS, MIN_SEGMENT_BITS};
+use super::device::{
+    DEFAULT_MAX_PENDING_IOS, IoBackend, MAX_IO_THREADS, MAX_SEGMENT_BITS, MIN_SEGMENT_BITS,
+};
 use super::f2::F2Config;
 use super::hlog::LogConfig;
 use super::read_cache::ReadCacheConfig;
@@ -29,6 +31,22 @@ fn invalid(message: &str) -> ConfigError {
     ConfigError::Invalid(message.into())
 }
 
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum TomlIoBackend {
+    ThreadPool,
+    IoUring,
+}
+
+impl From<TomlIoBackend> for IoBackend {
+    fn from(value: TomlIoBackend) -> Self {
+        match value {
+            TomlIoBackend::ThreadPool => IoBackend::ThreadPool,
+            TomlIoBackend::IoUring => IoBackend::IoUring,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct F2File {
@@ -45,6 +63,10 @@ struct F2Tables {
     segment_bits: u32,
     #[serde(default = "default_io_threads")]
     io_threads: usize,
+    #[serde(default = "default_io_backend")]
+    io_backend: TomlIoBackend,
+    #[serde(default = "default_max_pending_ios")]
+    max_pending_ios: usize,
     hot: HotTable,
     cold: ColdTable,
 }
@@ -89,6 +111,10 @@ struct ConfigFile {
     segment_bits: u32,
     #[serde(default = "default_io_threads")]
     io_threads: usize,
+    #[serde(default = "default_io_backend")]
+    io_backend: TomlIoBackend,
+    #[serde(default = "default_max_pending_ios")]
+    max_pending_ios: usize,
     hlog: Hlog,
     index: Index,
     read_cache: Option<Cache>,
@@ -158,6 +184,12 @@ fn default_segment_bits() -> u32 {
 }
 fn default_io_threads() -> usize {
     8
+}
+fn default_io_backend() -> TomlIoBackend {
+    TomlIoBackend::ThreadPool
+}
+fn default_max_pending_ios() -> usize {
+    DEFAULT_MAX_PENDING_IOS
 }
 fn validate_device(segment_bits: u32, io_threads: usize) -> Result<(), ConfigError> {
     if !(MIN_SEGMENT_BITS..=MAX_SEGMENT_BITS).contains(&segment_bits) {
@@ -299,6 +331,8 @@ impl StoreConfig {
             direct: parsed.direct,
             segment_bits: parsed.segment_bits,
             io_threads: parsed.io_threads,
+            io_backend: parsed.io_backend.into(),
+            max_pending_ios: parsed.max_pending_ios,
             checkpoint_dir: parsed.checkpoint_dir,
             read_cache,
             auto_compaction,
@@ -320,6 +354,8 @@ impl F2Config {
             direct,
             segment_bits,
             io_threads,
+            io_backend,
+            max_pending_ios,
             hot,
             cold,
         } = file.f2;
@@ -338,6 +374,8 @@ impl F2Config {
             direct,
             segment_bits,
             io_threads,
+            io_backend,
+            max_pending_ios,
             hlog: hot.hlog,
             index: hot.index,
             read_cache: hot.read_cache,
@@ -362,6 +400,8 @@ impl F2Config {
             direct,
             segment_bits,
             io_threads,
+            io_backend: io_backend.into(),
+            max_pending_ios,
             hot_read_cache: hot.read_cache,
             hot_compaction: hot.auto_compaction,
             cold_compaction: compaction_config(cold_log, cold.hlog.compaction)?,

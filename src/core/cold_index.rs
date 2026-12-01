@@ -126,6 +126,8 @@ impl ColdIndex {
                 direct: options.direct,
                 segment_bits: options.segment_bits,
                 io_threads: options.io_threads,
+                io_backend: options.io_backend,
+                max_pending_ios: options.max_pending_ios,
                 log,
                 ..StoreConfig::default()
             })?,
@@ -169,6 +171,11 @@ impl ColdIndex {
 
     pub(crate) fn log(&self) -> &super::hlog::HybridLog {
         &self.store.hlog
+    }
+
+    /// Number of asynchronous read I/Os currently in flight on the cold index.
+    pub fn pending_ios(&self) -> usize {
+        self.store.pending_ios()
     }
 
     /// Advances only past blocks no longer referenced by the in-memory index.

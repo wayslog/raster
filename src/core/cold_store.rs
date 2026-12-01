@@ -93,6 +93,8 @@ impl<K: Key, V: Value> ColdStore<K, V> {
                 direct: data_options.direct,
                 segment_bits: data_options.segment_bits,
                 io_threads: data_options.io_threads,
+                io_backend: data_options.io_backend,
+                max_pending_ios: data_options.max_pending_ios,
                 log: data_log,
                 ..StoreConfig::default()
             })?,
@@ -163,6 +165,11 @@ impl<K: Key, V: Value> ColdStore<K, V> {
     /// Active sessions on this cold store.
     pub fn num_active_sessions(&self) -> usize {
         self.data.num_active_sessions()
+    }
+
+    /// Number of asynchronous read I/Os currently in flight across the cold index and cold data stores.
+    pub fn pending_ios(&self) -> usize {
+        self.index.pending_ios() + self.data.pending_ios()
     }
 
     /// Bucket chain-head histogram for the cold index's in-memory hash table.

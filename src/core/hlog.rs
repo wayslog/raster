@@ -6,7 +6,8 @@
 //! Boundary shifts run as epoch actions so that no protected session can still
 //! use a closed frame.
 use super::address::{Address, AtomicAddress};
-use super::device::{AlignedBuffer, Device, SECTOR};
+use super::buffer_pool::{AlignedBufferPool, PooledAlignedBuffer};
+use super::device::{Device, SECTOR};
 use super::epoch::LightEpoch;
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::ptr::NonNull;
@@ -116,6 +117,8 @@ pub struct HybridLogStorage {
     pending_flushes: AtomicU64,
     /// Set when a flush write fails; the failed range never becomes flushed.
     flush_failed: std::sync::atomic::AtomicBool,
+    /// Pool of sector-aligned staging buffers for partial-sector flushes.
+    pool: Arc<AlignedBufferPool>,
     /// Recovery may overwrite a fresh log only once, including partial loads.
     recovery_written: bool,
 }
@@ -186,6 +189,7 @@ impl HybridLog {
             alloc_order: Default::default(),
             pending_flushes: AtomicU64::new(0),
             flush_failed: Default::default(),
+            pool: AlignedBufferPool::new(),
             recovery_written: false,
         });
         // Allocate frames after constructing `storage` so an OOM panic drops
@@ -585,6 +589,12 @@ impl HybridLog {
             .read_async(self.device_offset(address), len, done);
     }
 
+    /// Opportunistically reaps completed asynchronous I/Os from the device.
+    #[inline]
+    pub(crate) fn try_complete_device(&self) -> bool {
+        self.device.try_complete()
+    }
+
     /// Makes everything below `address` read-only. Once every session has
     /// observed the shift, the newly read-only range is flushed.
     ///
@@ -692,16 +702,18 @@ impl HybridLogStorage {
             }
             if aligned_end < end_offset {
                 let tail_start = aligned_end.max(aligned_start);
-                let mut copy = AlignedBuffer::new(SECTOR as usize);
+                let mut copy = self.pool.acquire(SECTOR as usize);
                 let stable = (end_offset - tail_start) as usize;
-                // SAFETY: `[tail_start, end_offset)` is read-only and stable.
+                // SAFETY: `[tail_start, end_offset)` is read-only and stable,
+                // and `copy` has usable length `SECTOR >= stable`.
                 unsafe {
                     std::ptr::copy_nonoverlapping(
                         frame.add(tail_start as usize),
-                        copy.as_mut().as_mut_ptr(),
+                        copy.as_mut_ptr(),
                         stable,
                     )
                 };
+                copy.zero_tail(stable);
                 let range_start = start.max(Address::new(start.page(), tail_start));
                 let data = copy.as_ptr();
                 self.write_range(
@@ -724,7 +736,7 @@ impl HybridLogStorage {
         offset: u64,
         data: *const u8,
         len: usize,
-        buffer: Option<AlignedBuffer>,
+        buffer: Option<PooledAlignedBuffer>,
     ) {
         self.pending_flushes.fetch_add(1, Ordering::AcqRel);
         let log = self.clone();
@@ -775,7 +787,9 @@ impl HybridLog {
 impl Drop for HybridLog {
     fn drop(&mut self) {
         while self.pending_flushes.load(Ordering::Acquire) != 0 {
-            std::thread::yield_now();
+            if !self.device.try_complete() {
+                std::thread::yield_now();
+            }
         }
     }
 }

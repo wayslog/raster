@@ -311,6 +311,11 @@ impl<K: Key, V: Value> F2Kv<K, V> {
         self.inner.num_active_sessions()
     }
 
+    /// Number of asynchronous read I/Os currently in flight across the hot and cold stores.
+    pub fn pending_ios(&self) -> usize {
+        self.inner.pending_ios()
+    }
+
     /// Bucket chain-head histograms for both hot and cold indexes (matching C++ `DumpDistribution`).
     pub fn index_distribution(&self) -> Result<F2IndexDistribution, Status> {
         self.inner.index_distribution()
@@ -407,6 +412,10 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
         self.hot
             .num_active_sessions()
             .max(self.cold.num_active_sessions())
+    }
+
+    pub(super) fn pending_ios(&self) -> usize {
+        self.hot.pending_ios() + self.cold.pending_ios()
     }
 
     pub(super) fn index_distribution(&self) -> Result<F2IndexDistribution, Status> {

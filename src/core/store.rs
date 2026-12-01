@@ -41,6 +41,10 @@ pub struct StoreConfig {
     pub segment_bits: u32,
     /// Number of I/O worker threads for `FileDevice` (range `1..=256`).
     pub io_threads: usize,
+    /// Asynchronous I/O backend when opening a file-backed device. Default: `IoBackend::ThreadPool`.
+    pub io_backend: super::device::IoBackend,
+    /// Maximum concurrent in-flight async reads per store (`0` disables throttling).
+    pub max_pending_ios: usize,
     pub read_cache: Option<super::read_cache::ReadCacheConfig>,
     /// Optional background compaction policy. When `Some`, background compaction
     /// starts automatically on `open` / `with_device` and stops cleanly on `Drop`.
@@ -62,6 +66,8 @@ impl Default for StoreConfig {
             direct: false,
             segment_bits: 30,
             io_threads: 8,
+            io_backend: super::device::IoBackend::ThreadPool,
+            max_pending_ios: super::device::DEFAULT_MAX_PENDING_IOS,
             read_cache: None,
             auto_compaction: None,
             log_size_budget: 0,
@@ -103,6 +109,10 @@ pub struct FasterKvCore<K: Key, V: Value> {
     /// Highest configured auto-compaction budget (for `hlog_max_size_reached` without
     /// altering `maintenance.budget` or `Session::plain`).
     pub(crate) auto_compaction_budget: std::sync::atomic::AtomicU64,
+    /// Current number of in-flight async read operations across all sessions.
+    pub(crate) pending_ios: Arc<std::sync::atomic::AtomicUsize>,
+    /// Maximum allowed concurrent pending async reads (`0` disables throttling).
+    pub(crate) max_pending_ios: usize,
     _types: PhantomData<Types<K, V>>,
 }
 
@@ -168,6 +178,11 @@ impl<K: Key, V: Value> FasterKv<K, V> {
         self.inner.num_active_sessions()
     }
 
+    /// Number of asynchronous read I/Os currently in flight on this store.
+    pub fn pending_ios(&self) -> usize {
+        self.inner.pending_ios()
+    }
+
     /// Histogram: chain-head entries per primary bucket, including overflow.
     /// This is a concurrent snapshot of entries, not a count of live keys.
     /// Returns OutOfMemory when no helper epoch slot is available.
@@ -196,12 +211,17 @@ impl<K: Key, V: Value> FasterKv<K, V> {
             compaction.validate()?;
         }
         let device: Arc<dyn super::device::Device> = match config.filepath.as_ref() {
-            Some(path) => Arc::new(super::device::FileDevice::open_with(
+            Some(path) => super::device::open_device(
                 path,
-                config.segment_bits,
-                config.io_threads,
-                config.direct,
-            )?),
+                super::device::DeviceOptions {
+                    pre_allocate: config.pre_allocate,
+                    direct: config.direct,
+                    segment_bits: config.segment_bits,
+                    io_threads: config.io_threads,
+                    io_backend: config.io_backend,
+                    max_pending_ios: config.max_pending_ios,
+                },
+            )?,
             None => Arc::new(super::device::NullDevice),
         };
         Ok(Self::with_device(config, device))
@@ -263,6 +283,8 @@ impl<K: Key, V: Value> FasterKv<K, V> {
             active_guids: Default::default(),
             compaction_scheduled: Default::default(),
             auto_compaction_budget: std::sync::atomic::AtomicU64::new(auto_budget),
+            pending_ios: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            max_pending_ios: config.max_pending_ios,
             _types: PhantomData,
         });
         let store = Self {
@@ -343,6 +365,10 @@ impl<K: Key, V: Value> FasterKv<K, V> {
 impl<K: Key, V: Value> FasterKvCore<K, V> {
     pub(crate) fn num_active_sessions(&self) -> usize {
         self.epoch.num_active_sessions()
+    }
+
+    pub(crate) fn pending_ios(&self) -> usize {
+        self.pending_ios.load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub(crate) fn index_distribution(
