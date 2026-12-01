@@ -24,7 +24,7 @@ use std::mem::MaybeUninit;
 use std::ops::ControlFlow;
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 pub struct ColdStore<K: Key, V: Value> {
     index: ColdIndex,
@@ -262,6 +262,113 @@ impl<K: Key, V: Value> ColdStore<K, V> {
         Ok(data_token)
     }
 
+    /// Concurrently checkpoints the cold index and cold data log while active
+    /// user sessions continue reading and refreshing. Uses an optional driver
+    /// session when an epoch slot is available, falling back to waiting on
+    /// active user sessions when all `MAX_SLOTS` slots are occupied.
+    pub(crate) fn checkpoint_concurrent(&self) -> Result<(Guid, Guid), Status> {
+        let cleanup = |dirs: &super::checkpoint::CheckpointDirs, token: Guid| {
+            let _ = std::fs::remove_dir_all(dirs.index(token));
+            let _ = std::fs::remove_dir_all(dirs.log(token));
+        };
+
+        // Phase 1: ColdIndex concurrent CPR checkpoint.
+        let index_done = Arc::new((Mutex::new(None::<Status>), Condvar::new()));
+        let index_cb = index_done.clone();
+        let index_driver = self.index.try_start_session();
+        let Some(index_token) = self.index.checkpoint_with_hooks(
+            None,
+            None,
+            Some(Box::new(move |status| {
+                let mut guard = index_cb.0.lock().unwrap();
+                *guard = Some(status);
+                index_cb.1.notify_all();
+            })),
+        ) else {
+            drop(index_driver);
+            return Err(Status::IoError);
+        };
+        let index_status = if let Some(mut driver) = index_driver {
+            let status = loop {
+                driver.complete_pending(false);
+                if let Some(status) = *index_done.0.lock().unwrap() {
+                    break status;
+                }
+                std::thread::yield_now();
+            };
+            drop(driver);
+            status
+        } else {
+            let mut guard = index_done.0.lock().unwrap();
+            while guard.is_none() {
+                guard = index_done.1.wait(guard).unwrap();
+            }
+            guard.expect("cold index checkpoint completed")
+        };
+        if index_status != Status::Ok {
+            cleanup(self.index.checkpoint_dirs(), index_token);
+            return Err(index_status);
+        }
+
+        // Phase 2: Cold data hybrid log concurrent CPR checkpoint.
+        let data_done = Arc::new((Mutex::new(None::<Status>), Condvar::new()));
+        let data_cb = data_done.clone();
+        let data_driver = self.data.try_start_session();
+        let Some(data_token) = self.data.inner.checkpoint_with_hooks(
+            None,
+            None,
+            None,
+            Some(Box::new(move |status| {
+                let mut guard = data_cb.0.lock().unwrap();
+                *guard = Some(status);
+                data_cb.1.notify_all();
+            })),
+        ) else {
+            drop(data_driver);
+            cleanup(self.index.checkpoint_dirs(), index_token);
+            return Err(Status::IoError);
+        };
+        let data_status = if let Some(mut driver) = data_driver {
+            let status = loop {
+                driver.complete_pending(false);
+                if let Some(status) = *data_done.0.lock().unwrap() {
+                    break status;
+                }
+                std::thread::yield_now();
+            };
+            drop(driver);
+            status
+        } else {
+            let mut guard = data_done.0.lock().unwrap();
+            while guard.is_none() {
+                guard = data_done.1.wait(guard).unwrap();
+            }
+            guard.expect("cold data checkpoint completed")
+        };
+        let dirs = self
+            .data
+            .dirs
+            .as_ref()
+            .expect("cold data checkpoint directories");
+        if data_status != Status::Ok {
+            cleanup(dirs, data_token);
+            cleanup(self.index.checkpoint_dirs(), index_token);
+            return Err(data_status);
+        }
+
+        if write_durable(
+            &dirs.index(data_token).join("cold-index-token"),
+            &index_token.0.to_le_bytes(),
+        )
+        .is_err()
+        {
+            cleanup(dirs, data_token);
+            cleanup(self.index.checkpoint_dirs(), index_token);
+            return Err(Status::IoError);
+        }
+        Ok((data_token, index_token))
+    }
+
     /// Restores the cold index before replaying the data log. A partial
     /// recovery requires a fresh store before accepting more sessions.
     pub fn recover(&mut self, token: Guid) -> Result<RecoveryInfo, Status> {
@@ -467,6 +574,10 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
         self.index.pending_count() != 0
             || self.data.pending_count() != 0
             || !self.ready.borrow().is_empty()
+    }
+
+    pub(crate) fn in_checkpoint(&self) -> bool {
+        self.index.in_checkpoint() || self.data.in_checkpoint()
     }
 
     pub(crate) fn compact_index_prefix(&mut self, threads: usize) -> Result<Address, Status> {

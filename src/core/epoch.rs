@@ -120,7 +120,9 @@ impl LightEpoch {
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
         })?;
-        self.slots[index].session.store(session, Ordering::Release);
+        // SeqCst orders session visibility before `Session::try_new`'s subsequent
+        // state check so no state-machine barrier can miss an admitted session.
+        self.slots[index].session.store(session, Ordering::SeqCst);
         Some(SlotId(index))
     }
 
@@ -253,17 +255,22 @@ impl LightEpoch {
         }
     }
 
-    /// Marks `phase` finished for this slot; returns true if every protected
-    /// slot has finished it, so the caller should advance the global state.
+    /// Returns true if every active session slot (including parked F2/cold
+    /// sessions) has finished `phase`.
+    pub fn all_sessions_finished(&self, phase: u8) -> bool {
+        self.slots.iter().all(|slot| {
+            !slot.session.load(Ordering::SeqCst)
+                || slot.phase_finished.load(Ordering::SeqCst) == phase
+        })
+    }
+
+    /// Marks `phase` finished for this slot; returns true if every active
+    /// session slot has finished it, so the caller should advance the global state.
     pub fn finish_thread_phase(&self, id: &SlotId, phase: u8) -> bool {
         self.slots[id.0]
             .phase_finished
             .store(phase, Ordering::SeqCst);
-        self.slots.iter().all(|slot| {
-            !slot.session.load(Ordering::Acquire)
-                || slot.local_epoch.load(Ordering::SeqCst) == UNPROTECTED
-                || slot.phase_finished.load(Ordering::SeqCst) == phase
-        })
+        self.all_sessions_finished(phase)
     }
 
     pub fn has_thread_finished_phase(&self, id: &SlotId, phase: u8) -> bool {
@@ -344,5 +351,30 @@ mod tests {
         assert!(epoch.reserve().is_none());
         ids.into_iter().for_each(|id| epoch.release(id));
         assert!(epoch.reserve().is_some());
+    }
+
+    #[test]
+    fn phase_barrier_includes_parked_sessions_and_recovers_after_release() {
+        let epoch = LightEpoch::new();
+        let s1 = epoch.reserve().unwrap();
+        let s2 = epoch.reserve().unwrap();
+        let helper = epoch.reserve_helper().unwrap();
+        epoch.protect(&s1);
+        // s2 is parked (unprotected) like an idle F2/ColdStore session.
+        epoch.unprotect(&s2);
+        epoch.protect(&helper);
+
+        epoch.reset_phase_finished();
+        // s1 finishing must NOT complete the barrier while s2 is still active.
+        assert!(!epoch.finish_thread_phase(&s1, 3));
+        assert!(!epoch.all_sessions_finished(3));
+
+        // Releasing s2 (e.g. an aborted try_new) allows the barrier to complete
+        // on the next recheck without s1 having to re-run the phase.
+        epoch.release(s2);
+        assert!(epoch.all_sessions_finished(3));
+
+        epoch.release(s1);
+        epoch.release(helper);
     }
 }

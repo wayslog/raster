@@ -212,6 +212,17 @@ impl ColdIndex {
         self.store.checkpoint(index, log)
     }
 
+    pub(crate) fn checkpoint_with_hooks(
+        &self,
+        index: Option<IndexCallback>,
+        log: Option<LogCallback>,
+        on_rest: Option<super::cpr::OnRestCallback>,
+    ) -> Option<Guid> {
+        self.store
+            .inner
+            .checkpoint_with_hooks(index, log, None, on_rest)
+    }
+
     pub fn recover(&mut self, token: Guid) -> Result<RecoveryInfo, Status> {
         self.store.recover(token, token)
     }
@@ -246,6 +257,10 @@ impl<'a> ColdIndexSession<'a> {
 
     pub(crate) fn pending_count(&self) -> usize {
         self.session.pending_count()
+    }
+
+    pub(crate) fn in_checkpoint(&self) -> bool {
+        self.session.in_checkpoint()
     }
 
     pub(crate) fn set_disk_pin(&mut self, pin: DiskPin<'a>) {

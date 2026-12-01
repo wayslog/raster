@@ -120,8 +120,8 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         Route::Side { upper, other }
     }
 
-    /// Global work on returning to REST: retire the old table and report.
-    pub(crate) fn grow_complete(&self) {
+    /// Global work on returning to REST: retire the old table and extract the callback.
+    pub(crate) fn grow_retire_and_take_callback(&self) -> (u64, Option<GrowCallback>) {
         let (growth, callback) = {
             let mut run = self.grow.lock().unwrap();
             (run.growth.take(), run.callback.take())
@@ -134,8 +134,6 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             self.epoch
                 .bump_with_action(move || unsafe { growth.retire() });
         }
-        if let Some(callback) = callback {
-            callback(buckets);
-        }
+        (buckets, callback)
     }
 }

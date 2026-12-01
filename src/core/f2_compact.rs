@@ -1,11 +1,12 @@
 //! Explicit F2 log compaction and migration.
 
 use super::{
-    Address, F2Kv, F2KvCore, F2Session, Guid, Key, KeyContext, Session, Status, UpsertContext,
-    Value,
+    Address, F2CheckpointPhase, F2Kv, F2KvCore, F2Session, Guid, Key, KeyContext, Session, Status,
+    UpsertContext, Value,
 };
 use crate::core::auto_compact::{AutoCompaction, AutoCompactionConfig, ScheduledGuard};
 use crate::core::cold_index::{ColdIndexEntry, ColdIndexOutcome};
+use crate::core::cold_store::ColdStoreSession;
 use crate::core::maintenance::CompactionWork;
 use crate::core::pending::{DiskError, DiskRecord};
 use crate::core::record::{Layout, Record};
@@ -193,13 +194,25 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             return Err(Status::Aborted);
         }
         let _maintenance = self.maintenance.try_lock().map_err(|_| Status::Aborted)?;
+        if hot_source && self.checkpoint.phase() == F2CheckpointPhase::HotStoreCheckpoint {
+            return Err(Status::Aborted);
+        }
         let source = if hot_source {
             &self.hot
         } else {
             self.cold.data_store()
         };
         let begin = source.hlog.begin.load();
-        let until = until.min(source.hlog.safe_read_only.load()).max(begin);
+        let mut until = until.min(source.hlog.safe_read_only.load());
+        let mut clamped_by_checkpoint = false;
+        if hot_source
+            && let Some(ceiling) = self.checkpoint.hot_compaction_ceiling()
+            && until > ceiling
+        {
+            until = ceiling;
+            clamped_by_checkpoint = true;
+        }
+        let mut until = until.max(begin);
         if until == begin {
             return Ok(CompactionResult {
                 until,
@@ -208,44 +221,53 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             });
         }
         let threads = options.threads.max(1);
-        let mut session = self
-            .start_session_inner(Guid::new(), 0, false)
-            .ok_or(Status::OutOfMemory)?;
-        let source_session = if hot_source {
-            &session.hot
-        } else {
-            session.cold.data_session()
-        };
-        {
-            let _epoch = source_session.epoch_scope();
-            source_session.validate_compaction_boundary(until)?;
-        }
-        let work = CompactionWork::new(begin, until);
-        std::thread::scope(|scope| {
-            for _ in 1..threads {
-                let work = &work;
-                scope.spawn(move || {
-                    if let Some(mut session) = self.start_session_inner(Guid::new(), 0, false)
-                        && let Err(status) = copy_pages(&mut session, source, work, hot_source)
-                    {
-                        work.fail(status);
+        if hot_source {
+            let mut session = self
+                .start_session_inner(Guid::new(), 0, false)
+                .ok_or(Status::OutOfMemory)?;
+            let valid = {
+                let _epoch = session.hot().epoch_scope();
+                session.hot().validate_compaction_boundary(until)
+            };
+            if let Err(status) = valid {
+                if clamped_by_checkpoint {
+                    until = Address::new(until.page(), 0).max(begin);
+                    if until == begin {
+                        return Ok(CompactionResult {
+                            until,
+                            begin_address: begin,
+                            checkpoint: None,
+                        });
                     }
-                });
+                } else {
+                    return Err(status);
+                }
             }
-            if let Err(status) = copy_pages(&mut session, source, &work, hot_source) {
-                work.fail(status);
+            let work = CompactionWork::new(begin, until);
+            std::thread::scope(|scope| {
+                for _ in 1..threads {
+                    let work = &work;
+                    scope.spawn(move || {
+                        if let Some(mut session) = self.start_session_inner(Guid::new(), 0, false)
+                            && let Err(status) = copy_pages_hot(&mut session, source, work)
+                        {
+                            work.fail(status);
+                        }
+                    });
+                }
+                if let Err(status) = copy_pages_hot(&mut session, source, &work) {
+                    work.fail(status);
+                }
+            });
+            if let Some(status) = *work.failure.lock().unwrap() {
+                return Err(status);
             }
-        });
-        if let Some(status) = *work.failure.lock().unwrap() {
-            return Err(status);
-        }
 
-        // Compact the cold index prefix before shifting the source boundary so
-        // an index compaction failure leaves the source boundary intact.
-        session.cold.compact_index_prefix(threads)?;
+            // Compact the cold index prefix before shifting the source boundary so
+            // an index compaction failure leaves the source boundary intact.
+            session.cold_mut().compact_index_prefix(threads)?;
 
-        if options.shift_begin {
-            if hot_source {
+            if options.shift_begin {
                 let mut retired = crate::core::index::RetiredBuckets::default();
                 {
                     let _cut = self.hot_cut.write().unwrap();
@@ -268,11 +290,45 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
                     }
                 }
                 source.index.retire_buckets(&source.epoch, retired);
-            } else {
-                source.hlog.begin.monotonic_update(until);
+                self.try_truncate_logs();
             }
-            self.try_truncate_logs();
+        } else {
+            // Cold compaction opens ONLY `ColdStoreSession` (no hot epoch slot)
+            // so it never participates in or blocks `HotStoreCheckpoint`.
+            let mut session = self.cold.try_start_session().ok_or(Status::OutOfMemory)?;
+            {
+                let _epoch = session.data_session().epoch_scope();
+                session.data_session().validate_compaction_boundary(until)?;
+            }
+            let work = CompactionWork::new(begin, until);
+            std::thread::scope(|scope| {
+                for _ in 1..threads {
+                    let work = &work;
+                    scope.spawn(move || {
+                        if let Some(mut session) = self.cold.try_start_session()
+                            && let Err(status) = copy_pages_cold(&mut session, source, work)
+                        {
+                            work.fail(status);
+                        }
+                    });
+                }
+                if let Err(status) = copy_pages_cold(&mut session, source, &work) {
+                    work.fail(status);
+                }
+            });
+            if let Some(status) = *work.failure.lock().unwrap() {
+                return Err(status);
+            }
+
+            session.compact_index_prefix(threads)?;
+
+            if options.shift_begin {
+                source.hlog.begin.monotonic_update(until);
+                self.try_truncate_logs();
+            }
         }
+
+        self.checkpoint.notify_compaction_done();
         Ok(CompactionResult {
             until,
             begin_address: source.hlog.begin.load(),
@@ -281,11 +337,10 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
     }
 }
 
-fn copy_pages<K: Key, V: Value>(
+fn copy_pages_hot<K: Key, V: Value>(
     session: &mut F2Session<'_, K, V>,
     source: &FasterKv<K, V>,
     work: &CompactionWork,
-    hot_source: bool,
 ) -> Result<(), Status> {
     let mut scan = source.scan(work.begin, work.until);
     let mut serial = 0;
@@ -301,65 +356,123 @@ fn copy_pages<K: Key, V: Value>(
             serial += 1;
             let hash = record.key.hash();
             let origin = record.address;
-            if hot_source {
-                let head = session.with_hot(|hot| hot.rmw_head(hash));
-                if !is_live(&session.hot, record.key, origin, head)? {
-                    continue;
-                }
+            let head = session.with_hot(|hot| hot.rmw_head(hash));
+            if !is_live(session.hot(), record.key, origin, head)? {
+                continue;
             }
-            loop {
-                let completed = Rc::new(Cell::new(None));
-                let result = session.cold.lookup_head(hash, serial, {
-                    let completed = completed.clone();
-                    move |result| completed.set(Some(result))
-                });
-                let result = if result == Err(Status::Pending) {
-                    session.cold.complete_pending(true);
-                    completed.take().expect("cold index lookup completed")
-                } else {
-                    result
-                };
-                let ColdIndexOutcome::Entry(expected) = result? else {
-                    unreachable!("lookup cannot conflict");
-                };
-                if !hot_source {
-                    let ColdIndexEntry::Published(head) = expected else {
-                        break;
-                    };
-                    if !is_live(session.cold.data_session(), record.key, origin, head)? {
-                        break;
-                    }
-                }
-                // SAFETY: The scan page belongs to this worker, which only
-                // reads its typed key and value.
-                let words = unsafe { record.raw_words() };
-                let mut copy = MigrationRecord::<K, V> {
-                    words: Rc::from(words),
-                    status: Rc::new(Cell::new(None)),
-                    types: PhantomData,
-                };
-                let status =
-                    session
-                        .cold
-                        .copy_if_head(&mut copy, expected, record.info.tombstone(), serial);
-                let status = if status == Status::Pending {
-                    session.cold.complete_pending(true);
-                    copy.status.take().expect("cold copy completed")
-                } else {
-                    status
-                };
-                match status {
-                    Status::Ok => break,
-                    Status::Aborted => continue,
-                    status => return Err(status),
-                }
-            }
+            // SAFETY: The scan page belongs to this worker, which only reads
+            // its typed key and value.
+            let words = unsafe { record.raw_words() };
+            migrate_record(
+                session.cold_mut(),
+                hash,
+                record.key,
+                origin,
+                record.info.tombstone(),
+                words,
+                serial,
+                true,
+            )?;
         }
         if let Some(status) = page.error() {
             return Err(status);
         }
     }
     Ok(())
+}
+
+fn copy_pages_cold<K: Key, V: Value>(
+    cold: &mut ColdStoreSession<'_, K, V>,
+    source: &FasterKv<K, V>,
+    work: &CompactionWork,
+) -> Result<(), Status> {
+    let mut scan = source.scan(work.begin, work.until);
+    let mut serial = 0;
+    while let Some(start) = work.claim() {
+        scan.seek(start);
+        let Some(mut page) = scan.next_page()? else {
+            break;
+        };
+        for record in page.records() {
+            if record.info.invalid() {
+                continue;
+            }
+            serial += 1;
+            let hash = record.key.hash();
+            let origin = record.address;
+            // SAFETY: The scan page belongs to this worker, which only reads
+            // its typed key and value.
+            let words = unsafe { record.raw_words() };
+            migrate_record(
+                cold,
+                hash,
+                record.key,
+                origin,
+                record.info.tombstone(),
+                words,
+                serial,
+                false,
+            )?;
+        }
+        if let Some(status) = page.error() {
+            return Err(status);
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn migrate_record<K: Key, V: Value>(
+    cold: &mut ColdStoreSession<'_, K, V>,
+    hash: u64,
+    key: &K,
+    origin: Address,
+    tombstone: bool,
+    words: &[u64],
+    serial: u64,
+    hot_source: bool,
+) -> Result<(), Status> {
+    loop {
+        let completed = Rc::new(Cell::new(None));
+        let result = cold.lookup_head(hash, serial, {
+            let completed = completed.clone();
+            move |result| completed.set(Some(result))
+        });
+        let result = if result == Err(Status::Pending) {
+            cold.complete_pending(true);
+            completed.take().expect("cold index lookup completed")
+        } else {
+            result
+        };
+        let ColdIndexOutcome::Entry(expected) = result? else {
+            unreachable!("lookup cannot conflict");
+        };
+        if !hot_source {
+            let ColdIndexEntry::Published(head) = expected else {
+                return Ok(());
+            };
+            if !is_live(cold.data_session(), key, origin, head)? {
+                return Ok(());
+            }
+        }
+        let mut copy = MigrationRecord::<K, V> {
+            words: Rc::from(words),
+            status: Rc::new(Cell::new(None)),
+            types: PhantomData,
+        };
+        let status = cold.copy_if_head(&mut copy, expected, tombstone, serial);
+        let status = if status == Status::Pending {
+            cold.complete_pending(true);
+            copy.status.take().expect("cold copy completed")
+        } else {
+            status
+        };
+        match status {
+            Status::Ok => return Ok(()),
+            Status::Aborted => continue,
+            status => return Err(status),
+        }
+    }
 }
 
 /// Tests whether the source is reachable and no later record shadows it.
