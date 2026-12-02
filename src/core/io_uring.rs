@@ -313,9 +313,20 @@ impl Drop for RingMappings {
     }
 }
 
+struct RingPtrs {
+    sq_head: *const AtomicU32,
+    sq_tail: *const AtomicU32,
+    cq_head: *const AtomicU32,
+    cq_tail: *const AtomicU32,
+}
+
+// SAFETY: `RingPtrs` only holds immutable pointers into the kernel ring `mmap`
+// regions owned by `RingInner.mappings`, which drops last.
+unsafe impl Send for RingPtrs {}
+// SAFETY: See above.
+unsafe impl Sync for RingPtrs {}
+
 struct SqState {
-    head: *const AtomicU32,
-    tail: *const AtomicU32,
     flags: *const AtomicU32,
     ring_mask: u32,
     ring_entries: u32,
@@ -329,8 +340,6 @@ struct SqState {
 unsafe impl Send for SqState {}
 
 struct CqState {
-    head: *const AtomicU32,
-    tail: *const AtomicU32,
     ring_mask: u32,
     cqes: *const IoUringCqe,
     /// CQEs popped from the kernel ring but not yet dispatched to `handle_cqe`.
@@ -481,13 +490,17 @@ struct RingInner {
     direct: bool,
     segment_bits: u32,
     segments: RwLock<HashMap<u64, Arc<File>>>,
+    ptrs: RingPtrs,
     sq: Mutex<SqState>,
+    sq_submit: Mutex<()>,
     cq: Mutex<CqState>,
+    staged_count: AtomicUsize,
     in_flight: AtomicUsize,
     closing: AtomicBool,
     reaper_tid: OnceLock<ThreadId>,
     pool: Arc<AlignedBufferPool>,
-    // Declared last so `sq` and `cq` drop before `mappings` unmaps rings and closes `fd`.
+    // Declared last so `ptrs`, `sq`, `sq_submit`, and `cq` drop before `mappings`
+    // unmaps rings and closes `fd`.
     mappings: RingMappings,
 }
 
@@ -532,69 +545,74 @@ impl RingInner {
         len: u32,
         user_data: u64,
     ) -> io::Result<()> {
-        let mut sq = self.sq.lock().unwrap();
-        let my_tail = loop {
-            // SAFETY: `sq.head` and `sq.flags` point into the live SQ ring mapping.
-            let (khead, flags) = unsafe {
-                (
-                    (*sq.head).load(Ordering::Acquire),
-                    (*sq.flags).load(Ordering::Acquire),
-                )
-            };
-            let pending_sq = sq.local_tail.wrapping_sub(khead);
-            let cq_overflow = (flags & IORING_SQ_CQ_OVERFLOW) != 0;
-            if pending_sq < sq.ring_entries && !cq_overflow {
-                let tail = sq.local_tail;
-                let idx = tail & sq.ring_mask;
-                // SAFETY: `idx < sq.ring_entries`, we hold `self.sq`, and `pending_sq < ring_entries`
-                // guarantees the kernel has already consumed the previous occupant of slot `idx`.
-                unsafe {
-                    let sqe = sq.sqes.add(idx as usize);
-                    std::ptr::write_bytes(sqe, 0, 1);
-                    (*sqe).opcode = opcode;
-                    (*sqe).fd = fd;
-                    (*sqe).off = off;
-                    (*sqe).addr = addr;
-                    (*sqe).len = len;
-                    (*sqe).user_data = user_data;
-                    *sq.array.add(idx as usize) = idx;
+        let my_tail = {
+            let mut sq = self.sq.lock().unwrap();
+            loop {
+                // SAFETY: `ptrs.sq_head` and `sq.flags` point into the live SQ ring mapping.
+                let (khead, flags) = unsafe {
+                    (
+                        (*self.ptrs.sq_head).load(Ordering::Acquire),
+                        (*sq.flags).load(Ordering::Acquire),
+                    )
+                };
+                let pending_sq = sq.local_tail.wrapping_sub(khead);
+                let cq_overflow = (flags & IORING_SQ_CQ_OVERFLOW) != 0;
+                if pending_sq < sq.ring_entries && !cq_overflow {
+                    let tail = sq.local_tail;
+                    let idx = tail & sq.ring_mask;
+                    // SAFETY: `idx < sq.ring_entries`, we hold `self.sq`, and `pending_sq < ring_entries`
+                    // guarantees the kernel has already consumed the previous occupant of slot `idx`.
+                    unsafe {
+                        let sqe = sq.sqes.add(idx as usize);
+                        std::ptr::write_bytes(sqe, 0, 1);
+                        (*sqe).opcode = opcode;
+                        (*sqe).fd = fd;
+                        (*sqe).off = off;
+                        (*sqe).addr = addr;
+                        (*sqe).len = len;
+                        (*sqe).user_data = user_data;
+                        *sq.array.add(idx as usize) = idx;
+                    }
+                    let next_tail = tail.wrapping_add(1);
+                    sq.local_tail = next_tail;
+                    // SAFETY: Release store publishes the initialized SQE and array entry to the kernel.
+                    unsafe { (*self.ptrs.sq_tail).store(next_tail, Ordering::Release) };
+                    break next_tail;
                 }
-                let next_tail = tail.wrapping_add(1);
-                sq.local_tail = next_tail;
-                // SAFETY: Release store publishes the initialized SQE and array entry to the kernel.
-                unsafe { (*sq.tail).store(next_tail, Ordering::Release) };
-                break next_tail;
+                // SQ full or CQ overflow: release `sq` lock before reaping CQEs so completion
+                // callbacks that re-submit retries or continuations cannot deadlock.
+                drop(sq);
+                self.backoff_while_submitting();
+                sq = self.sq.lock().unwrap();
             }
-            // SQ full or CQ overflow: release `sq` lock before reaping CQEs so completion
-            // callbacks that re-submit retries or continuations cannot deadlock.
-            drop(sq);
-            self.backoff_while_submitting();
-            sq = self.sq.lock().unwrap();
         };
 
+        let mut sq_submit = self.sq_submit.lock().unwrap();
         loop {
-            // SAFETY: `sq.head` points into the live SQ ring mapping.
-            let khead = unsafe { (*sq.head).load(Ordering::Acquire) };
-            // If another submitter already pushed our queued SQE into the kernel
-            // while we released `sq` to reap CQEs, we are done.
+            // SAFETY: `ptrs.sq_head` points into the live SQ ring mapping.
+            let khead = unsafe { (*self.ptrs.sq_head).load(Ordering::Acquire) };
+            // If another submitter already pushed our queued SQE into the kernel,
+            // we are done with zero syscalls.
             if (khead.wrapping_sub(my_tail) as i32) >= 0 {
                 return Ok(());
             }
-            let to_submit = sq.local_tail.wrapping_sub(khead);
+            // SAFETY: `ptrs.sq_tail` points into the live SQ ring mapping.
+            let tail = unsafe { (*self.ptrs.sq_tail).load(Ordering::Acquire) };
+            let to_submit = tail.wrapping_sub(khead);
             if to_submit == 0 {
                 return Ok(());
             }
             match io_uring_enter(self.mappings.fd, to_submit, 0, 0) {
                 Ok(submitted) => {
-                    // SAFETY: `sq.head` points into the live SQ ring mapping.
-                    let khead_after = unsafe { (*sq.head).load(Ordering::Acquire) };
+                    // SAFETY: `ptrs.sq_head` points into the live SQ ring mapping.
+                    let khead_after = unsafe { (*self.ptrs.sq_head).load(Ordering::Acquire) };
                     if (khead_after.wrapping_sub(my_tail) as i32) >= 0 {
                         return Ok(());
                     }
                     if submitted == 0 {
-                        drop(sq);
+                        drop(sq_submit);
                         self.backoff_while_submitting();
-                        sq = self.sq.lock().unwrap();
+                        sq_submit = self.sq_submit.lock().unwrap();
                     }
                 }
                 Err(err) => {
@@ -603,13 +621,15 @@ impl RingInner {
                         continue;
                     }
                     if raw == Some(EBUSY) || raw == Some(EAGAIN) {
-                        drop(sq);
+                        drop(sq_submit);
                         self.backoff_while_submitting();
-                        sq = self.sq.lock().unwrap();
+                        sq_submit = self.sq_submit.lock().unwrap();
                         continue;
                     }
-                    // SAFETY: `sq.head` points into the live SQ ring mapping.
-                    let khead_now = unsafe { (*sq.head).load(Ordering::Acquire) };
+                    // Strict lock order: `sq_submit` -> `sq`.
+                    let mut sq = self.sq.lock().unwrap();
+                    // SAFETY: `ptrs.sq_head` points into the live SQ ring mapping.
+                    let khead_now = unsafe { (*self.ptrs.sq_head).load(Ordering::Acquire) };
                     if (khead_now.wrapping_sub(my_tail) as i32) >= 0 {
                         // Already consumed by the kernel; a CQE will arrive for it.
                         return Ok(());
@@ -617,15 +637,18 @@ impl RingInner {
                     if sq.local_tail == my_tail {
                         let prev_tail = my_tail.wrapping_sub(1);
                         sq.local_tail = prev_tail;
-                        // SAFETY: Without SQPOLL, the kernel only reads `sq.tail` during
-                        // `io_uring_enter`, and we hold `self.sq`, so rolling back is safe.
-                        unsafe { (*sq.tail).store(prev_tail, Ordering::Release) };
+                        // SAFETY: Without SQPOLL, the kernel only reads `sq_tail` during
+                        // `io_uring_enter`, and we hold both `self.sq_submit` and `self.sq`,
+                        // so rolling back is safe.
+                        unsafe { (*self.ptrs.sq_tail).store(prev_tail, Ordering::Release) };
                     } else {
-                        // Another thread queued SQEs after ours while we yielded on EBUSY/EAGAIN.
-                        // Replace our unconsumed slot with an inert NOP so reclaiming `OpState`
-                        // cannot cause a use-after-free on a later submit.
+                        // Another thread queued SQEs after ours while `sq` was unlocked.
+                        // Replace our unconsumed slot with an inert NOP (leaving
+                        // `sq.array[idx] == idx`) so reclaiming `OpState` cannot cause a
+                        // use-after-free on a later submit.
                         let idx = my_tail.wrapping_sub(1) & sq.ring_mask;
-                        // SAFETY: `khead_now` has not reached `my_tail` and we hold `self.sq`.
+                        // SAFETY: `khead_now` has not reached `my_tail` and we hold both
+                        // `self.sq_submit` and `self.sq`.
                         unsafe {
                             let sqe = sq.sqes.add(idx as usize);
                             std::ptr::write_bytes(sqe, 0, 1);
@@ -701,8 +724,22 @@ impl RingInner {
         const MAX_BATCH: usize = 64;
         let mut processed = 0usize;
         loop {
-            if !drain_all && processed >= MAX_BATCH {
-                break;
+            if !drain_all {
+                if processed >= MAX_BATCH {
+                    break;
+                }
+                // Lock-free empty check: FIRST check `cq_head == cq_tail`, and ONLY
+                // when equal check `staged_count == 0`. Observing `cq_head` via
+                // Acquire synchronizes with the Release store to `staged_count`
+                // published prior to `cq_head` under `self.cq`.
+                // SAFETY: `ptrs.cq_head` and `ptrs.cq_tail` point into the live CQ ring mapping.
+                let ring_empty = unsafe {
+                    (*self.ptrs.cq_head).load(Ordering::Acquire)
+                        == (*self.ptrs.cq_tail).load(Ordering::Acquire)
+                };
+                if ring_empty && self.staged_count.load(Ordering::Acquire) == 0 {
+                    break;
+                }
             }
             let next = {
                 let mut cq = if drain_all {
@@ -713,30 +750,37 @@ impl RingInner {
                         Err(_) => return processed > 0,
                     }
                 };
+                let mut head_to_store = None;
                 if cq.staged.is_empty() {
-                    // SAFETY: `cq.head` and `cq.tail` point into the live CQ ring mapping.
+                    // SAFETY: `ptrs.cq_head` and `ptrs.cq_tail` point into the live CQ ring mapping.
                     let (mut head, tail) = unsafe {
                         (
-                            (*cq.head).load(Ordering::Relaxed),
-                            (*cq.tail).load(Ordering::Acquire),
+                            (*self.ptrs.cq_head).load(Ordering::Relaxed),
+                            (*self.ptrs.cq_tail).load(Ordering::Acquire),
                         )
                     };
                     let mut pulled = 0usize;
                     while head != tail && pulled < MAX_BATCH {
                         let idx = (head & cq.ring_mask) as usize;
                         // SAFETY: `idx < cq.ring_entries`, and the kernel published CQE `idx`
-                        // prior to advancing `cq.tail` with Release semantics.
+                        // prior to advancing `cq_tail` with Release semantics.
                         let cqe = unsafe { &*cq.cqes.add(idx) };
                         cq.staged.push_back((cqe.user_data, cqe.res));
                         pulled += 1;
                         head = head.wrapping_add(1);
                     }
                     if pulled > 0 {
-                        // SAFETY: Release store publishes consumption of the CQEs to the kernel.
-                        unsafe { (*cq.head).store(head, Ordering::Release) };
+                        head_to_store = Some(head);
                     }
                 }
-                cq.staged.pop_front()
+                let next = cq.staged.pop_front();
+                self.staged_count.store(cq.staged.len(), Ordering::Release);
+                if let Some(head) = head_to_store {
+                    // SAFETY: Release store publishes consumption of the CQEs to the kernel
+                    // strictly AFTER `staged_count` is updated.
+                    unsafe { (*self.ptrs.cq_head).store(head, Ordering::Release) };
+                }
+                next
             };
             let Some((user_data, res)) = next else {
                 break;
@@ -865,7 +909,7 @@ impl IoUringDevice {
 
         // SAFETY: Offsets in `params.sq_off` and `params.cq_off` were populated by
         // the kernel for `mappings.sq_ptr` and `mappings.cq_ptr`.
-        let (sq_state, cq_state) = unsafe {
+        let (ptrs, sq_state, cq_state) = unsafe {
             let sq_head = mappings
                 .sq_ptr
                 .add(params.sq_off.head as usize)
@@ -911,9 +955,13 @@ impl IoUringDevice {
                 .cast::<IoUringCqe>();
 
             (
+                RingPtrs {
+                    sq_head,
+                    sq_tail,
+                    cq_head,
+                    cq_tail,
+                },
                 SqState {
-                    head: sq_head,
-                    tail: sq_tail,
                     flags: sq_flags,
                     ring_mask: sq_ring_mask,
                     ring_entries: sq_ring_entries,
@@ -922,8 +970,6 @@ impl IoUringDevice {
                     local_tail,
                 },
                 CqState {
-                    head: cq_head,
-                    tail: cq_tail,
                     ring_mask: cq_ring_mask,
                     cqes,
                     staged: VecDeque::with_capacity(64),
@@ -936,8 +982,11 @@ impl IoUringDevice {
             direct,
             segment_bits,
             segments: RwLock::new(HashMap::new()),
+            ptrs,
             sq: Mutex::new(sq_state),
+            sq_submit: Mutex::new(()),
             cq: Mutex::new(cq_state),
+            staged_count: AtomicUsize::new(0),
             in_flight: AtomicUsize::new(0),
             closing: AtomicBool::new(false),
             reaper_tid: OnceLock::new(),

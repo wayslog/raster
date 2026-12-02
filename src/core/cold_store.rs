@@ -19,6 +19,7 @@ use super::{
     Session, Status, StoreConfig, UpsertContext, Value, ValueSlot,
 };
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::io;
 use std::mem::MaybeUninit;
 use std::ops::ControlFlow;
@@ -209,6 +210,8 @@ impl<K: Key, V: Value> ColdStore<K, V> {
             index,
             data,
             ready: Rc::default(),
+            pending_index_ops: Rc::default(),
+            next_index_op: 0,
             cold_data_pin: None,
         })
     }
@@ -551,11 +554,14 @@ impl<K: Key, V: Value, C: KeyContext<K>, F: FnMut(&mut C, Vec<MaybeUninit<u64>>,
 }
 
 type Continuation<K, V> = Box<dyn FnOnce(&mut ColdStoreSession<'_, K, V>)>;
+type PendingIndexOp<K, V> = Box<dyn FnOnce(&mut ColdStoreSession<'_, K, V>, ColdIndexResult)>;
 
 pub struct ColdStoreSession<'a, K: Key, V: Value> {
     index: ColdIndexSession<'a>,
     data: Session<'a, K, V>,
     ready: Rc<RefCell<Vec<Continuation<K, V>>>>,
+    pending_index_ops: Rc<RefCell<HashMap<u64, PendingIndexOp<K, V>>>>,
+    next_index_op: u64,
     cold_data_pin: Option<DiskPin<'a>>,
 }
 
@@ -574,6 +580,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
         self.index.pending_count() != 0
             || self.data.pending_count() != 0
             || !self.ready.borrow().is_empty()
+            || !self.pending_index_ops.borrow().is_empty()
     }
 
     pub(crate) fn in_checkpoint(&self) -> bool {
@@ -936,13 +943,14 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
     where
         C: UpsertContext<K, V> + Clone + 'static,
     {
-        self.mutate(
+        self.apply_mutation(
             ctx,
-            serial,
             Mutation::Conditional {
                 expected,
                 tombstone,
             },
+            serial,
+            Ok(ColdIndexOutcome::Entry(expected)),
         )
     }
 
@@ -950,22 +958,42 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
         &self.data
     }
 
+    fn index_op_callback(&mut self) -> (u64, impl FnOnce(ColdIndexResult) + Clone + 'static) {
+        let op_id = self.next_index_op;
+        self.next_index_op = self.next_index_op.wrapping_add(1);
+        let ready = self.ready.clone();
+        let pending_ops = self.pending_index_ops.clone();
+        let callback = move |result| {
+            let pending_ops_exec = pending_ops.clone();
+            ready.borrow_mut().push(Box::new(move |session| {
+                let op = pending_ops_exec.borrow_mut().remove(&op_id);
+                if let Some(op) = op {
+                    op(session, result);
+                }
+            }));
+        };
+        (op_id, callback)
+    }
+
     fn mutate<C>(&mut self, ctx: &mut C, serial: u64, mutation: Mutation) -> Status
     where
         C: UpsertContext<K, V> + Clone + 'static,
     {
-        let ready = self.ready.clone();
-        let mut pending = ctx.clone();
-        let result = self.with_index(|index| {
-            index.lookup(ctx.key_hash(), serial, move |result| {
-                ready.borrow_mut().push(Box::new(move |session| {
+        let (op_id, callback) = self.index_op_callback();
+        let result = self.with_index(|index| index.lookup(ctx.key_hash(), serial, callback));
+        if result == Err(Status::Pending) {
+            let mut pending = ctx.clone();
+            self.pending_index_ops.borrow_mut().insert(
+                op_id,
+                Box::new(move |session, result| {
                     let status = session.apply_mutation(&mut pending, mutation, serial, result);
                     if status != Status::Pending {
                         pending.on_complete(status);
                     }
-                }));
-            })
-        });
+                }),
+            );
+            return Status::Pending;
+        }
         self.apply_mutation(ctx, mutation, serial, result)
     }
 
@@ -1068,31 +1096,36 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
                 }
         );
         let address = self.with_data(|data| data.append_cold_record(ctx, previous, tombstone));
-        let ready = self.ready.clone();
-        let mut pending = ctx.clone();
+        let (op_id, callback) = self.index_op_callback();
         let result = self.with_index(|index| {
             index.update(
                 ctx.key_hash(),
                 ColdIndexUpdate::CompareExchange { expected, address },
                 serial,
-                move |result| {
-                    ready.borrow_mut().push(Box::new(move |session| {
-                        let status = match session.finish_publication(address, result) {
-                            ControlFlow::Continue(observed) => session.apply_mutation(
-                                &mut pending,
-                                mutation,
-                                serial,
-                                Ok(ColdIndexOutcome::Conflict(observed)),
-                            ),
-                            ControlFlow::Break(status) => status,
-                        };
-                        if status != Status::Pending {
-                            pending.on_complete(status);
-                        }
-                    }));
-                },
+                callback,
             )
         });
+        if result == Err(Status::Pending) {
+            let mut pending = ctx.clone();
+            self.pending_index_ops.borrow_mut().insert(
+                op_id,
+                Box::new(move |session, result| {
+                    let status = match session.finish_publication(address, result) {
+                        ControlFlow::Continue(observed) => session.apply_mutation(
+                            &mut pending,
+                            mutation,
+                            serial,
+                            Ok(ColdIndexOutcome::Conflict(observed)),
+                        ),
+                        ControlFlow::Break(status) => status,
+                    };
+                    if status != Status::Pending {
+                        pending.on_complete(status);
+                    }
+                }),
+            );
+            return ControlFlow::Break(Status::Pending);
+        }
         self.finish_publication(address, result)
     }
 
@@ -1133,9 +1166,14 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
     }
 
     pub fn complete_pending(&mut self, wait: bool) -> bool {
+        const MAX_SPIN_ITERS: u32 = 32;
+        let mut spins = 0u32;
         loop {
+            let index_before = self.index.pending_count();
+            let data_before = self.data.pending_count();
             let index_done = self.with_index(|index| index.complete_pending(false));
             let ready = std::mem::take(&mut *self.ready.borrow_mut());
+            let ran_ready = !ready.is_empty();
             for resume in ready {
                 resume(self);
             }
@@ -1143,14 +1181,27 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
             if index_done
                 && self.index.pending_count() == 0
                 && data_done
+                && self.data.pending_count() == 0
                 && self.ready.borrow().is_empty()
+                && self.pending_index_ops.borrow().is_empty()
             {
                 return true;
             }
             if !wait {
                 return false;
             }
-            std::thread::yield_now();
+            let progressed = ran_ready
+                || self.index.pending_count() != index_before
+                || self.data.pending_count() != data_before
+                || !self.ready.borrow().is_empty();
+            if progressed {
+                spins = 0;
+            } else if spins < MAX_SPIN_ITERS {
+                spins += 1;
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
         }
     }
 }

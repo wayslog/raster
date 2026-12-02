@@ -1244,6 +1244,94 @@ mod disk_tests {
         }
 
         #[test]
+        fn io_uring_multithreaded_read_async_and_try_complete_stress() {
+            if !io_uring_available() {
+                return;
+            }
+            for direct in [false, true] {
+                let dir = TempDir::new(if direct {
+                    "uring-mt-direct"
+                } else {
+                    "uring-mt-buf"
+                });
+                if direct && !supports_o_direct(&dir.0) {
+                    continue;
+                }
+                let device = Arc::new(IoUringDevice::open_with(&dir.0, 15, direct).unwrap());
+                let pool = AlignedBufferPool::new();
+                let mut payload = pool.acquire(65_536);
+                for (i, b) in payload.as_mut_slice().iter_mut().enumerate() {
+                    *b = (i.wrapping_mul(29) ^ 0x6D) as u8;
+                }
+                let (wtx, wrx) = mpsc::channel();
+                // SAFETY: `payload` outlives the write completion below.
+                unsafe {
+                    device.write_async(
+                        0,
+                        payload.as_ptr(),
+                        payload.len(),
+                        Box::new(move |r| wtx.send(r).unwrap()),
+                    );
+                }
+                wrx.recv().unwrap().unwrap();
+                device.sync().unwrap();
+
+                let expected = Arc::new(payload.as_slice().to_vec());
+                let threads = 6usize;
+                let barrier = Arc::new(std::sync::Barrier::new(threads));
+                let mut handles = Vec::with_capacity(threads);
+                for tid in 0..threads {
+                    let dev = device.clone();
+                    let expected = expected.clone();
+                    let barrier = barrier.clone();
+                    handles.push(std::thread::spawn(move || {
+                        barrier.wait();
+                        let ops_per_thread = 300usize;
+                        let batch_size = 32usize;
+                        for batch_start in (0..ops_per_thread).step_by(batch_size) {
+                            let batch_end = (batch_start + batch_size).min(ops_per_thread);
+                            let mut rxs = Vec::with_capacity(batch_end - batch_start);
+                            for i in batch_start..batch_end {
+                                let len = 192 + (i % 7) * 64;
+                                let off = ((tid * ops_per_thread + i) * 192) % (65_536 - len);
+                                let (tx, rx) = mpsc::channel();
+                                dev.read_async(
+                                    off as u64,
+                                    len,
+                                    Box::new(move |r| tx.send((off, len, r)).unwrap()),
+                                );
+                                rxs.push(rx);
+                                let _ = dev.try_complete();
+                            }
+                            for rx in rxs {
+                                loop {
+                                    match rx.try_recv() {
+                                        Ok((off, len, res)) => {
+                                            let bytes = res.unwrap();
+                                            assert_eq!(bytes, &expected[off..off + len]);
+                                            break;
+                                        }
+                                        Err(mpsc::TryRecvError::Empty) => {
+                                            if !dev.try_complete() {
+                                                std::thread::yield_now();
+                                            }
+                                        }
+                                        Err(mpsc::TryRecvError::Disconnected) => {
+                                            panic!("completion sender disconnected");
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }));
+                }
+                for h in handles {
+                    h.join().unwrap();
+                }
+            }
+        }
+
+        #[test]
         fn faster_kv_full_lifecycle_on_io_uring() {
             if !io_uring_available() {
                 return;

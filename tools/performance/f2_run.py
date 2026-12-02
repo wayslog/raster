@@ -154,6 +154,8 @@ def parse_args(argv=None):
             parser.error(f"--pin supports 1..={len(affinity.WORKERS)} threads")
         affinity.pin_library()
     io_settings = affinity.bench_io_settings()
+    if io_settings["io_backend"] == "io_uring" and args.rust_io_threads != 1:
+        parser.error("RASTER_BENCH_IO_BACKEND=io_uring requires --rust-io-threads 1")
     return args, cpu_spec, io_settings
 
 

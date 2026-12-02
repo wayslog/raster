@@ -270,11 +270,12 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             let dir = self.dirs.as_ref().expect("checkpoint dir").index(run.token);
             drop(run);
             // This session stays protected, so cache records stay readable.
-            let result =
-                self.index
-                    .write_checkpoint(&dir.join("ht.dat"), &dir.join("ofb.dat"), &|entry| {
-                        self.skip_read_cache(entry)
-                    });
+            let result = self.index.write_checkpoint_with_direct(
+                &dir.join("ht.dat"),
+                &dir.join("ofb.dat"),
+                &|entry| self.skip_read_cache(entry),
+                self.hlog.is_direct_device(),
+            );
             self.cpr.lock().unwrap().index_result = Some(result);
             return true;
         }
@@ -348,9 +349,13 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     }
 
     pub(crate) fn persist_session(&self, record: SessionRecord) {
-        let mut run = self.cpr.lock().unwrap();
-        let dir = self.dirs.as_ref().expect("checkpoint dir").log(run.token);
-        run.failed |= record.write(&dir).is_err();
+        let dir = {
+            let run = self.cpr.lock().unwrap();
+            self.dirs.as_ref().expect("checkpoint dir").log(run.token)
+        };
+        if record.write(&dir).is_err() {
+            self.cpr.lock().unwrap().failed = true;
+        }
     }
 
     pub(crate) fn persistence_callback(&self, guid: Guid, serial: u64) {

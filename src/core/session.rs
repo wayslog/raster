@@ -998,10 +998,13 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         let guard = self.acquire_pending_io_guard();
         let responses = self.responses.clone();
         let read_len = if self.store.hlog.is_direct_device() {
-            let page_rem = self.store.hlog.page_size().saturating_sub(address.offset()) as usize;
+            let page_rem =
+                usize::try_from(self.store.hlog.page_size().saturating_sub(address.offset()))
+                    .unwrap_or(usize::MAX);
             let sector_end =
                 (address.offset() + len as u64).next_multiple_of(crate::core::device::SECTOR);
-            ((sector_end - address.offset()) as usize)
+            usize::try_from(sector_end - address.offset())
+                .unwrap_or(usize::MAX)
                 .min(page_rem)
                 .max(len)
         } else {
@@ -1310,10 +1313,11 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
     }
 
     /// Drains ready asynchronous disk responses without refreshing the state
-    /// machine or running queued retries. Used by `F2Session::complete_pending`
-    /// so parked routed RMWs hand off to cold reads before `WaitPending` checks
+    /// machine or running queued retries. Returns `true` if at least one
+    /// response was processed. Used by `F2Session::complete_pending` so parked
+    /// routed RMWs hand off to cold reads before `WaitPending` checks
     /// `self.pending`.
-    pub(crate) fn drain_responses(&mut self) {
+    pub(crate) fn drain_responses(&mut self) -> bool {
         if self.growing() {
             self.heavy_enter();
         }
@@ -1330,12 +1334,14 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                 }
             }
         }
+        let mut progressed = false;
         loop {
             self.store.hlog.try_complete_device();
             let batch = std::mem::take(&mut *self.responses.lock().unwrap());
             if batch.is_empty() {
                 break;
             }
+            progressed = true;
             let responses = self.responses.clone();
             let mut cursor = RemainingResponses {
                 responses: &responses,
@@ -1352,6 +1358,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                 });
             }
         }
+        progressed
     }
 
     /// Refreshes the epoch/state machine and runs any queued `RetryLater` entries.
@@ -1397,15 +1404,27 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
     /// Completes pending operations on this thread. With `wait`, blocks until
     /// none remain and the session is back in REST. Returns true in that case.
     pub fn complete_pending(&mut self, wait: bool) -> bool {
+        const MAX_SPIN_ITERS: u32 = 32;
+        let mut spins = 0u32;
         loop {
-            self.drain_responses();
+            let drained = self.drain_responses();
+            let pending_before = self.pending.len();
+            let phase_before = self.phase;
             if self.refresh_and_retry() {
                 return true;
             }
             if !wait {
                 return false;
             }
-            std::thread::yield_now();
+            if drained || self.pending.len() != pending_before || self.phase != phase_before {
+                spins = 0;
+            }
+            if spins < MAX_SPIN_ITERS {
+                spins += 1;
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
         }
     }
     /// Drives pending operations and epoch/phase refreshes while an automatic

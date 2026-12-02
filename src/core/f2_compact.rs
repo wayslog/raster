@@ -5,13 +5,14 @@ use super::{
     UpsertContext, Value,
 };
 use crate::core::auto_compact::{AutoCompaction, AutoCompactionConfig, ScheduledGuard};
-use crate::core::cold_index::{ColdIndexEntry, ColdIndexOutcome};
+use crate::core::cold_index::{ColdIndexEntry, ColdIndexOutcome, ColdIndexResult};
 use crate::core::cold_store::ColdStoreSession;
 use crate::core::maintenance::CompactionWork;
 use crate::core::pending::{DiskError, DiskRecord};
 use crate::core::record::{Layout, Record};
+use crate::core::scan::{LogBuffering, ScannedRecord};
 use crate::core::{CompactionResult, FasterKv, ValueSlot};
-use std::cell::Cell;
+use std::cell::{Cell, UnsafeCell};
 use std::marker::PhantomData;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
@@ -243,24 +244,29 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
                     return Err(status);
                 }
             }
-            let work = CompactionWork::new(begin, until);
-            std::thread::scope(|scope| {
-                for _ in 1..threads {
-                    let work = &work;
-                    scope.spawn(move || {
-                        if let Some(mut session) = self.start_session_inner(Guid::new(), 0, false)
-                            && let Err(status) = copy_pages_hot(&mut session, source, work)
-                        {
-                            work.fail(status);
-                        }
-                    });
+            if threads == 1 {
+                copy_pages_hot_single(&mut session, source, begin, until)?;
+            } else {
+                let work = CompactionWork::new(begin, until);
+                std::thread::scope(|scope| {
+                    for _ in 1..threads {
+                        let work = &work;
+                        scope.spawn(move || {
+                            if let Some(mut session) =
+                                self.start_session_inner(Guid::new(), 0, false)
+                                && let Err(status) = copy_pages_hot(&mut session, source, work)
+                            {
+                                work.fail(status);
+                            }
+                        });
+                    }
+                    if let Err(status) = copy_pages_hot(&mut session, source, &work) {
+                        work.fail(status);
+                    }
+                });
+                if let Some(status) = *work.failure.lock().unwrap() {
+                    return Err(status);
                 }
-                if let Err(status) = copy_pages_hot(&mut session, source, &work) {
-                    work.fail(status);
-                }
-            });
-            if let Some(status) = *work.failure.lock().unwrap() {
-                return Err(status);
             }
 
             // Compact the cold index prefix before shifting the source boundary so
@@ -300,24 +306,28 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
                 let _epoch = session.data_session().epoch_scope();
                 session.data_session().validate_compaction_boundary(until)?;
             }
-            let work = CompactionWork::new(begin, until);
-            std::thread::scope(|scope| {
-                for _ in 1..threads {
-                    let work = &work;
-                    scope.spawn(move || {
-                        if let Some(mut session) = self.cold.try_start_session()
-                            && let Err(status) = copy_pages_cold(&mut session, source, work)
-                        {
-                            work.fail(status);
-                        }
-                    });
+            if threads == 1 {
+                copy_pages_cold_single(&mut session, source, begin, until)?;
+            } else {
+                let work = CompactionWork::new(begin, until);
+                std::thread::scope(|scope| {
+                    for _ in 1..threads {
+                        let work = &work;
+                        scope.spawn(move || {
+                            if let Some(mut session) = self.cold.try_start_session()
+                                && let Err(status) = copy_pages_cold(&mut session, source, work)
+                            {
+                                work.fail(status);
+                            }
+                        });
+                    }
+                    if let Err(status) = copy_pages_cold(&mut session, source, &work) {
+                        work.fail(status);
+                    }
+                });
+                if let Some(status) = *work.failure.lock().unwrap() {
+                    return Err(status);
                 }
-                if let Err(status) = copy_pages_cold(&mut session, source, &work) {
-                    work.fail(status);
-                }
-            });
-            if let Some(status) = *work.failure.lock().unwrap() {
-                return Err(status);
             }
 
             session.compact_index_prefix(threads)?;
@@ -337,12 +347,111 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
     }
 }
 
+struct MigrateScratch {
+    lookup_result: Rc<Cell<Option<ColdIndexResult>>>,
+    copy_status: Rc<Cell<Option<Status>>>,
+}
+
+impl MigrateScratch {
+    fn new() -> Self {
+        Self {
+            lookup_result: Rc::new(Cell::new(None)),
+            copy_status: Rc::new(Cell::new(None)),
+        }
+    }
+}
+
+fn migrate_hot_record<K: Key, V: Value>(
+    session: &mut F2Session<'_, K, V>,
+    record: &ScannedRecord<'_, K, V>,
+    serial: &mut u64,
+    scratch: &MigrateScratch,
+) -> Result<(), Status> {
+    if record.info.invalid() {
+        return Ok(());
+    }
+    *serial += 1;
+    let hash = record.key.hash();
+    let origin = record.address;
+    let head = session.with_hot(|hot| hot.rmw_head(hash));
+    if !is_live(session.hot(), record.key, origin, head)? {
+        return Ok(());
+    }
+    migrate_record(
+        session.cold_mut(),
+        hash,
+        record.key,
+        origin,
+        record.info.tombstone(),
+        record.raw_ptr(),
+        *serial,
+        true,
+        scratch,
+    )
+}
+
+fn migrate_cold_record<K: Key, V: Value>(
+    cold: &mut ColdStoreSession<'_, K, V>,
+    record: &ScannedRecord<'_, K, V>,
+    serial: &mut u64,
+    scratch: &MigrateScratch,
+) -> Result<(), Status> {
+    if record.info.invalid() {
+        return Ok(());
+    }
+    *serial += 1;
+    let hash = record.key.hash();
+    let origin = record.address;
+    migrate_record(
+        cold,
+        hash,
+        record.key,
+        origin,
+        record.info.tombstone(),
+        record.raw_ptr(),
+        *serial,
+        false,
+        scratch,
+    )
+}
+
+fn copy_pages_hot_single<K: Key, V: Value>(
+    session: &mut F2Session<'_, K, V>,
+    source: &FasterKv<K, V>,
+    begin: Address,
+    until: Address,
+) -> Result<(), Status> {
+    let mut iter = source.scan_records(begin, until, LogBuffering::DoublePage);
+    let scratch = MigrateScratch::new();
+    let mut serial = 0;
+    while let Some(record) = iter.next_record()? {
+        migrate_hot_record(session, &record, &mut serial, &scratch)?;
+    }
+    Ok(())
+}
+
+fn copy_pages_cold_single<K: Key, V: Value>(
+    cold: &mut ColdStoreSession<'_, K, V>,
+    source: &FasterKv<K, V>,
+    begin: Address,
+    until: Address,
+) -> Result<(), Status> {
+    let mut iter = source.scan_records(begin, until, LogBuffering::DoublePage);
+    let scratch = MigrateScratch::new();
+    let mut serial = 0;
+    while let Some(record) = iter.next_record()? {
+        migrate_cold_record(cold, &record, &mut serial, &scratch)?;
+    }
+    Ok(())
+}
+
 fn copy_pages_hot<K: Key, V: Value>(
     session: &mut F2Session<'_, K, V>,
     source: &FasterKv<K, V>,
     work: &CompactionWork,
 ) -> Result<(), Status> {
     let mut scan = source.scan(work.begin, work.until);
+    let scratch = MigrateScratch::new();
     let mut serial = 0;
     while let Some(start) = work.claim() {
         scan.seek(start);
@@ -350,29 +459,7 @@ fn copy_pages_hot<K: Key, V: Value>(
             break;
         };
         for record in page.records() {
-            if record.info.invalid() {
-                continue;
-            }
-            serial += 1;
-            let hash = record.key.hash();
-            let origin = record.address;
-            let head = session.with_hot(|hot| hot.rmw_head(hash));
-            if !is_live(session.hot(), record.key, origin, head)? {
-                continue;
-            }
-            // SAFETY: The scan page belongs to this worker, which only reads
-            // its typed key and value.
-            let words = unsafe { record.raw_words() };
-            migrate_record(
-                session.cold_mut(),
-                hash,
-                record.key,
-                origin,
-                record.info.tombstone(),
-                words,
-                serial,
-                true,
-            )?;
+            migrate_hot_record(session, &record, &mut serial, &scratch)?;
         }
         if let Some(status) = page.error() {
             return Err(status);
@@ -387,6 +474,7 @@ fn copy_pages_cold<K: Key, V: Value>(
     work: &CompactionWork,
 ) -> Result<(), Status> {
     let mut scan = source.scan(work.begin, work.until);
+    let scratch = MigrateScratch::new();
     let mut serial = 0;
     while let Some(start) = work.claim() {
         scan.seek(start);
@@ -394,25 +482,7 @@ fn copy_pages_cold<K: Key, V: Value>(
             break;
         };
         for record in page.records() {
-            if record.info.invalid() {
-                continue;
-            }
-            serial += 1;
-            let hash = record.key.hash();
-            let origin = record.address;
-            // SAFETY: The scan page belongs to this worker, which only reads
-            // its typed key and value.
-            let words = unsafe { record.raw_words() };
-            migrate_record(
-                cold,
-                hash,
-                record.key,
-                origin,
-                record.info.tombstone(),
-                words,
-                serial,
-                false,
-            )?;
+            migrate_cold_record(cold, &record, &mut serial, &scratch)?;
         }
         if let Some(status) = page.error() {
             return Err(status);
@@ -428,19 +498,25 @@ fn migrate_record<K: Key, V: Value>(
     key: &K,
     origin: Address,
     tombstone: bool,
-    words: &[u64],
+    raw_record: (*const u64, usize),
     serial: u64,
     hot_source: bool,
+    scratch: &MigrateScratch,
 ) -> Result<(), Status> {
+    let (raw_ptr, word_len) = raw_record;
     loop {
-        let completed = Rc::new(Cell::new(None));
+        debug_assert_eq!(Rc::strong_count(&scratch.lookup_result), 1);
+        scratch.lookup_result.set(None);
         let result = cold.lookup_head(hash, serial, {
-            let completed = completed.clone();
+            let completed = scratch.lookup_result.clone();
             move |result| completed.set(Some(result))
         });
         let result = if result == Err(Status::Pending) {
             cold.complete_pending(true);
-            completed.take().expect("cold index lookup completed")
+            scratch
+                .lookup_result
+                .take()
+                .expect("cold index lookup completed")
         } else {
             result
         };
@@ -455,9 +531,11 @@ fn migrate_record<K: Key, V: Value>(
                 return Ok(());
             }
         }
+        debug_assert_eq!(Rc::strong_count(&scratch.copy_status), 1);
+        scratch.copy_status.set(None);
         let mut copy = MigrationRecord::<K, V> {
-            words: Rc::from(words),
-            status: Rc::new(Cell::new(None)),
+            words: MigrationWords::Borrowed(raw_ptr, word_len),
+            status: scratch.copy_status.clone(),
             types: PhantomData,
         };
         let status = cold.copy_if_head(&mut copy, expected, tombstone, serial);
@@ -531,8 +609,36 @@ fn is_live<K: Key, V: Value>(
     Ok(cursor == origin)
 }
 
+enum MigrationWords {
+    Borrowed(*const u64, usize),
+    Owned(Rc<[UnsafeCell<u64>]>),
+}
+
+impl Clone for MigrationWords {
+    fn clone(&self) -> Self {
+        match *self {
+            Self::Borrowed(ptr, word_len) => {
+                let mut vec: Vec<UnsafeCell<u64>> = Vec::with_capacity(word_len);
+                // SAFETY: `UnsafeCell<u64>` has the exact layout of `u64`, `vec` owns
+                // `word_len * 8` writable bytes, and `ptr` points to `word_len * 8`
+                // aligned readable bytes of the live scan record without forming `&[u64]`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        ptr.cast::<u8>(),
+                        vec.as_mut_ptr().cast::<u8>(),
+                        word_len * 8,
+                    );
+                    vec.set_len(word_len);
+                }
+                Self::Owned(Rc::from(vec))
+            }
+            Self::Owned(ref rc) => Self::Owned(Rc::clone(rc)),
+        }
+    }
+}
+
 struct MigrationRecord<K, V> {
-    words: Rc<[u64]>,
+    words: MigrationWords,
     status: Rc<Cell<Option<Status>>>,
     types: PhantomData<(K, V)>,
 }
@@ -548,25 +654,25 @@ impl<K, V> Clone for MigrationRecord<K, V> {
 }
 
 impl<K: Key, V: Value> MigrationRecord<K, V> {
+    fn as_ptr(&self) -> *mut u8 {
+        match &self.words {
+            MigrationWords::Borrowed(ptr, _) => ptr.cast_mut().cast::<u8>(),
+            MigrationWords::Owned(rc) => UnsafeCell::raw_get(rc.as_ptr()).cast::<u8>(),
+        }
+    }
+
     fn record(&self) -> Record<K, V> {
-        // SAFETY: This private allocation contains a complete aligned record
-        // copied from a scan page. All accesses through this pointer are reads.
-        unsafe { Record::from_ptr(self.words.as_ptr().cast_mut().cast()) }
+        // SAFETY: `as_ptr()` yields an 8-byte-aligned pointer with `SharedReadWrite`
+        // provenance over the complete borrowed or owned record allocation.
+        unsafe { Record::from_ptr(self.as_ptr()) }
     }
 }
 
-// SAFETY: The context owns a complete aligned key through all pending clones.
+// SAFETY: The context borrows or owns a complete aligned key through all pending clones.
 unsafe impl<K: Key, V: Value> KeyContext<K> for MigrationRecord<K, V> {
     fn key(&self) -> &K {
         // SAFETY: The scan key lives as long as this context.
-        unsafe {
-            &*self
-                .words
-                .as_ptr()
-                .cast::<u8>()
-                .add(Layout::<K, V>::KEY_OFFSET)
-                .cast()
-        }
+        unsafe { &*self.as_ptr().add(Layout::<K, V>::KEY_OFFSET).cast() }
     }
 
     unsafe fn write_key(&self, dst: *mut K) {
@@ -574,10 +680,7 @@ unsafe impl<K: Key, V: Value> KeyContext<K> for MigrationRecord<K, V> {
         // supplied a disjoint destination of that same size.
         unsafe {
             std::ptr::copy_nonoverlapping(
-                self.words
-                    .as_ptr()
-                    .cast::<u8>()
-                    .add(Layout::<K, V>::KEY_OFFSET),
+                self.as_ptr().add(Layout::<K, V>::KEY_OFFSET),
                 dst.cast::<u8>(),
                 self.key().size() as usize,
             );

@@ -146,7 +146,6 @@ class AffinityAndRunnerTests(unittest.TestCase):
             ("thread_pool", 8, "24"),
             ("thread_pool", 1, "3"),
             ("io_uring", 1, "3"),
-            ("io_uring", 8, "3"),
         ):
             with mock.patch.dict(os.environ, {**base_env, "RASTER_BENCH_IO_BACKEND": backend}):
                 args, cpu_spec, _ = f2_run.parse_args([
@@ -168,6 +167,28 @@ class AffinityAndRunnerTests(unittest.TestCase):
                 self.assertEqual(env_value(rust_cmd, "RASTER_BENCH_WORKER_FIRST"), expected_rust_aux)
                 self.assertEqual(env_value(rust_cmd, "RASTER_BENCH_IO_THREADS"), str(io_threads))
                 self.assertEqual(env_value(cpp_cmd, "RASTER_BENCH_WORKER_FIRST"), "1")
+
+    def test_f2_run_rejects_mismatched_io_uring_threads(self):
+        out = str(Path(self.tmpdir.name) / "out")
+        b = str(self.fake_bin)
+        with mock.patch.dict(
+            os.environ,
+            {
+                "RASTER_BENCH_PIN_LIBRARY": str(self.pin_lib),
+                "RASTER_BENCH_IO_BACKEND": "io_uring",
+                "RASTER_BENCH_DIRECT": "1",
+            },
+        ):
+            args, _, io_settings = f2_run.parse_args(
+                [out, b, b, "--pin", "--threads", "4", "--rust-io-threads", "1"]
+            )
+            self.assertEqual(args.rust_io_threads, 1)
+            self.assertEqual(io_settings, {"direct": True, "io_backend": "io_uring"})
+            with contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    f2_run.parse_args(
+                        [out, b, b, "--pin", "--threads", "4", "--rust-io-threads", "8"]
+                    )
 
     def test_fixed_run_cli_validation(self):
         out = str(Path(self.tmpdir.name) / "out")

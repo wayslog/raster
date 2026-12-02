@@ -70,6 +70,12 @@ impl<K, V> ScannedRecord<'_, K, V> {
         self.size
     }
 
+    /// Raw record pointer and 8-byte word count without forming `&[u64]`,
+    /// preserving `SharedReadWrite` provenance for interior-mutable values.
+    pub(crate) fn raw_ptr(&self) -> (*const u64, usize) {
+        (self.raw, self.size / 8)
+    }
+
     /// Raw bytes for internal compaction of a privately owned scan page.
     ///
     /// # Safety

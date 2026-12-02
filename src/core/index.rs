@@ -596,6 +596,91 @@ fn resolved(entry: Entry, resolve: Resolve<'_>) -> Entry {
 }
 
 const CHECKPOINT_MAGIC: u64 = 0x5241_5354_4552_4854; // "RASTERHT"
+const CHECKPOINT_MAGIC_V2: u64 = 0x5241_5354_4552_4832; // "RASTERH2"
+const HEADER_SIZE_V2: usize = 4096;
+
+struct AlignedDirectBuf {
+    ptr: NonNull<u8>,
+    layout: std::alloc::Layout,
+}
+
+impl AlignedDirectBuf {
+    fn new(size: usize) -> Self {
+        assert!(size > 0 && size.is_multiple_of(HEADER_SIZE_V2));
+        let layout = std::alloc::Layout::from_size_align(size, HEADER_SIZE_V2)
+            .expect("direct checkpoint buffer layout overflow");
+        // SAFETY: `size > 0` and `HEADER_SIZE_V2` is a power of two.
+        let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+        let ptr = NonNull::new(raw).unwrap_or_else(|| std::alloc::handle_alloc_error(layout));
+        Self { ptr, layout }
+    }
+
+    fn as_mut_slice(&mut self, len: usize) -> &mut [u8] {
+        assert!(len <= self.layout.size());
+        // SAFETY: `self.ptr` points to `self.layout.size()` initialized bytes
+        // exclusively owned by `self` for `&mut self`.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), len) }
+    }
+}
+
+impl Drop for AlignedDirectBuf {
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` was allocated with `self.layout` via the global allocator.
+        unsafe { std::alloc::dealloc(self.ptr.as_ptr(), self.layout) };
+    }
+}
+
+fn fill_v2_header(buf: &mut [u8], buckets: u64, parts: usize) {
+    buf[..HEADER_SIZE_V2].fill(0);
+    for (i, word) in [CHECKPOINT_MAGIC_V2, buckets, parts as u64]
+        .into_iter()
+        .enumerate()
+    {
+        buf[i * 8..i * 8 + 8].copy_from_slice(&word.to_le_bytes());
+    }
+}
+
+#[cfg(all(target_os = "linux", not(miri)))]
+fn open_direct_ht(ht: &Path) -> io::Result<Option<File>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    #[cfg(target_arch = "aarch64")]
+    const O_DIRECT: i32 = 0o200000;
+    #[cfg(not(target_arch = "aarch64"))]
+    const O_DIRECT: i32 = 0o40000;
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .custom_flags(O_DIRECT)
+        .open(ht)
+    {
+        Ok(file) => Ok(Some(file)),
+        Err(err) if err.kind() == io::ErrorKind::InvalidInput => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(not(all(target_os = "linux", not(miri))))]
+fn open_direct_ht(_ht: &Path) -> io::Result<Option<File>> {
+    Ok(None)
+}
+
+fn parent_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    }
+}
+
+fn sync_parent_dirs(ht: &Path, ofb: &Path) -> io::Result<()> {
+    let ht_dir = parent_dir(ht);
+    File::open(ht_dir)?.sync_all()?;
+    let ofb_dir = parent_dir(ofb);
+    if ofb_dir != ht_dir {
+        File::open(ofb_dir)?.sync_all()?;
+    }
+    Ok(())
+}
 
 impl Table {
     pub fn buckets(&self) -> u64 {
@@ -610,18 +695,102 @@ impl Table {
     /// repair the difference. Read-cache entries are written as the log
     /// address behind them. Returns the number of overflow buckets written.
     pub fn write_checkpoint(&self, ht: &Path, ofb: &Path, resolve: Resolve<'_>) -> io::Result<u64> {
-        use std::os::unix::fs::FileExt;
+        self.write_checkpoint_with_direct(ht, ofb, resolve, false)
+    }
+
+    /// Writes a fuzzy checkpoint of the table, attempting `O_DIRECT` v2 sector-aligned
+    /// writes on Linux when `direct` is enabled and `buckets >= 64`, falling back
+    /// cleanly to buffered v1 on `EINVAL` or unsupported platforms.
+    pub(crate) fn write_checkpoint_with_direct(
+        &self,
+        ht: &Path,
+        ofb: &Path,
+        resolve: Resolve<'_>,
+        direct: bool,
+    ) -> io::Result<u64> {
         let parts = self.checkpoint_parts();
-        let ht = File::create(ht)?;
+        let total =
+            if direct && cfg!(all(target_os = "linux", not(miri))) && self.buckets.len() >= 64 {
+                if let Some(ht_file) = self.try_open_direct_v2(ht, parts)? {
+                    self.write_checkpoint_v2_parts(&ht_file, ofb, parts, resolve)?
+                } else {
+                    self.write_checkpoint_v1(ht, ofb, parts, resolve)?
+                }
+            } else {
+                self.write_checkpoint_v1(ht, ofb, parts, resolve)?
+            };
+        sync_parent_dirs(ht, ofb)?;
+        Ok(total)
+    }
+
+    fn try_open_direct_v2(&self, ht: &Path, parts: usize) -> io::Result<Option<File>> {
+        use std::os::unix::fs::FileExt;
+        let Some(file) = open_direct_ht(ht)? else {
+            return Ok(None);
+        };
+        let mut header = AlignedDirectBuf::new(HEADER_SIZE_V2);
+        let bytes = header.as_mut_slice(HEADER_SIZE_V2);
+        fill_v2_header(bytes, self.buckets(), parts);
+        match file.write_all_at(bytes, 0) {
+            Ok(()) => Ok(Some(file)),
+            Err(err) if err.kind() == io::ErrorKind::InvalidInput => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn write_checkpoint_v2_parts(
+        &self,
+        ht: &File,
+        ofb: &Path,
+        parts: usize,
+        resolve: Resolve<'_>,
+    ) -> io::Result<u64> {
+        const DIRECT_CHUNK_BUCKETS: usize = 1 << 16;
+        let part_len = self.buckets.len() / parts;
+        let buf_bytes = (part_len.min(DIRECT_CHUNK_BUCKETS) * 64).max(HEADER_SIZE_V2);
+        let mut buf = AlignedDirectBuf::new(buf_bytes);
+        let mut total = 0u64;
+        for part in 0..parts {
+            total += self.write_part(
+                ht,
+                &Self::overflow_path(ofb, part),
+                part,
+                parts,
+                resolve,
+                Some(&mut buf),
+            )?;
+        }
+        ht.sync_all()?;
+        Ok(total)
+    }
+
+    fn write_checkpoint_v1(
+        &self,
+        ht: &Path,
+        ofb: &Path,
+        parts: usize,
+        resolve: Resolve<'_>,
+    ) -> io::Result<u64> {
+        use std::os::unix::fs::FileExt;
+        let ht_file = File::create(ht)?;
         let mut header = Vec::with_capacity(24);
         for word in [CHECKPOINT_MAGIC, self.buckets(), parts as u64] {
             header.extend_from_slice(&word.to_le_bytes());
         }
-        ht.write_all_at(&header, 0)?;
+        ht_file.write_all_at(&header, 0)?;
         let total = (0..parts)
-            .map(|part| self.write_part(&ht, &Self::overflow_path(ofb, part), part, parts, resolve))
+            .map(|part| {
+                self.write_part(
+                    &ht_file,
+                    &Self::overflow_path(ofb, part),
+                    part,
+                    parts,
+                    resolve,
+                    None,
+                )
+            })
             .sum::<io::Result<u64>>()?;
-        ht.sync_all()?;
+        ht_file.sync_all()?;
         Ok(total)
     }
 
@@ -639,6 +808,39 @@ impl Table {
         ofb.with_file_name(format!("{stem}.{part}.dat"))
     }
 
+    fn encode_bucket(
+        bucket: &Bucket,
+        resolve: Resolve<'_>,
+        has_next: bool,
+        count: &mut u64,
+    ) -> [u64; ENTRIES + 1] {
+        let mut words = [0u64; ENTRIES + 1];
+        for (word, atomic) in words[..ENTRIES].iter_mut().zip(&bucket.entries) {
+            *word = resolved(Entry(atomic.load(Ordering::Acquire)), resolve).0;
+        }
+        if has_next {
+            *count += 1;
+            words[ENTRIES] = *count;
+        }
+        words
+    }
+
+    fn collect_bucket_chain(
+        bucket: &Bucket,
+        resolve: Resolve<'_>,
+        count: &mut u64,
+        overflow: &mut Vec<u64>,
+    ) -> [u64; ENTRIES + 1] {
+        let mut next = Self::next(bucket);
+        let primary = Self::encode_bucket(bucket, resolve, next.is_some(), count);
+        while let Some(ov) = next {
+            next = Self::next(ov);
+            let words = Self::encode_bucket(ov, resolve, next.is_some(), count);
+            overflow.extend_from_slice(&words);
+        }
+        primary
+    }
+
     fn write_part(
         &self,
         ht: &File,
@@ -646,45 +848,60 @@ impl Table {
         part: usize,
         parts: usize,
         resolve: Resolve<'_>,
+        mut direct_buf: Option<&mut AlignedDirectBuf>,
     ) -> io::Result<u64> {
         use std::os::unix::fs::FileExt;
-        const CHUNK_BUCKETS: usize = 1 << 14;
-        let push = |out: &mut Vec<u64>, bucket: &Bucket, has_next: bool, count: &mut u64| {
-            let mut words = [0u64; ENTRIES + 1];
-            for (word, atomic) in words.iter_mut().zip(&bucket.entries) {
-                *word = resolved(Entry(atomic.load(Ordering::Acquire)), resolve).0;
-            }
-            if has_next {
-                *count += 1;
-                words[ENTRIES] = *count;
-            }
-            out.extend_from_slice(&words);
+        const BUFFERED_CHUNK_BUCKETS: usize = 1 << 14;
+        const DIRECT_CHUNK_BUCKETS: usize = 1 << 16;
+        const OFB_FLUSH_WORDS: usize = (1 << 14) * 8;
+
+        let chunk_buckets = if direct_buf.is_some() {
+            DIRECT_CHUNK_BUCKETS
+        } else {
+            BUFFERED_CHUNK_BUCKETS
         };
         let mut ofb_out = File::create(ofb)?;
         let range = self.part_range(part, parts);
-        let mut main = Vec::with_capacity(CHUNK_BUCKETS * 8);
+        let mut main = if direct_buf.is_none() {
+            Vec::with_capacity(BUFFERED_CHUNK_BUCKETS * 8)
+        } else {
+            Vec::new()
+        };
         let mut overflow = Vec::new();
         let mut count = 0u64;
         let mut index = range.start;
-        for chunk in self.buckets[range].chunks(CHUNK_BUCKETS) {
-            main.clear();
-            for bucket in chunk {
-                let mut next = Self::next(bucket);
-                push(&mut main, bucket, next.is_some(), &mut count);
-                while let Some(bucket) = next {
-                    next = Self::next(bucket);
-                    push(&mut overflow, bucket, next.is_some(), &mut count);
+        for chunk in self.buckets[range].chunks(chunk_buckets) {
+            if let Some(buf) = direct_buf.as_deref_mut() {
+                let bytes = buf.as_mut_slice(chunk.len() * 64);
+                for (slot, bucket) in bytes.as_chunks_mut::<64>().0.iter_mut().zip(chunk) {
+                    let words =
+                        Self::collect_bucket_chain(bucket, resolve, &mut count, &mut overflow);
+                    for (dst, word) in slot.as_chunks_mut::<8>().0.iter_mut().zip(words) {
+                        *dst = word.to_le_bytes();
+                    }
                 }
+                ht.write_all_at(bytes, HEADER_SIZE_V2 as u64 + index as u64 * 64)?;
+            } else {
+                main.clear();
+                for bucket in chunk {
+                    let words =
+                        Self::collect_bucket_chain(bucket, resolve, &mut count, &mut overflow);
+                    main.extend_from_slice(&words);
+                }
+                ht.write_all_at(&words_as_bytes(&main), 24 + index as u64 * 64)?;
             }
-            ht.write_all_at(&words_as_bytes(&main), 24 + index as u64 * 64)?;
             index += chunk.len();
-            if overflow.len() >= CHUNK_BUCKETS * 8 {
+            if overflow.len() >= OFB_FLUSH_WORDS {
                 ofb_out.write_all(&words_as_bytes(&overflow))?;
                 overflow.clear();
             }
         }
-        ofb_out.write_all(&words_as_bytes(&overflow))?;
-        ofb_out.sync_all()?;
+        if !overflow.is_empty() {
+            ofb_out.write_all(&words_as_bytes(&overflow))?;
+        }
+        if count > 0 {
+            ofb_out.sync_all()?;
+        }
         Ok(count)
     }
 
@@ -699,7 +916,11 @@ impl Table {
         let word = |bytes: &[u8], i: usize| {
             u64::from_le_bytes(bytes[i * 8..i * 8 + 8].try_into().expect("8 bytes"))
         };
-        if word(&header, 0) != CHECKPOINT_MAGIC {
+        let magic = word(&header, 0);
+        if magic == CHECKPOINT_MAGIC_V2 {
+            let mut pad = [0u8; HEADER_SIZE_V2 - 24];
+            ht.read_exact(&mut pad)?;
+        } else if magic != CHECKPOINT_MAGIC {
             return Err(invalid("not an index checkpoint"));
         }
         if word(&header, 1) != self.buckets() {
@@ -999,7 +1220,18 @@ impl HashIndex {
     }
 
     pub fn write_checkpoint(&self, ht: &Path, ofb: &Path, resolve: Resolve<'_>) -> io::Result<u64> {
-        self.table().write_checkpoint(ht, ofb, resolve)
+        self.write_checkpoint_with_direct(ht, ofb, resolve, false)
+    }
+
+    pub(crate) fn write_checkpoint_with_direct(
+        &self,
+        ht: &Path,
+        ofb: &Path,
+        resolve: Resolve<'_>,
+        direct: bool,
+    ) -> io::Result<u64> {
+        self.table()
+            .write_checkpoint_with_direct(ht, ofb, resolve, direct)
     }
 
     /// Loads a checkpoint, first resizing the (empty) table to the
@@ -1008,6 +1240,13 @@ impl HashIndex {
         use std::io::Read;
         let mut header = [0u8; 24];
         File::open(ht)?.read_exact(&mut header)?;
+        let magic = u64::from_le_bytes(header[0..8].try_into().expect("8 bytes"));
+        if magic != CHECKPOINT_MAGIC && magic != CHECKPOINT_MAGIC_V2 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "not an index checkpoint",
+            ));
+        }
         let buckets = u64::from_le_bytes(header[8..16].try_into().expect("8 bytes"));
         if buckets != self.buckets() && buckets.is_power_of_two() {
             let fresh = Box::into_raw(Box::new(Table::new(buckets)));
@@ -1440,6 +1679,217 @@ mod checkpoint_tests {
         let resized = HashIndex::new(4);
         resized.read_checkpoint(&ht, &ofb).unwrap();
         assert_eq!(resized.buckets(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn write_table_v2_buffered(
+        table: &Table,
+        ht: &Path,
+        ofb: &Path,
+        resolve: Resolve<'_>,
+    ) -> io::Result<u64> {
+        use std::os::unix::fs::FileExt;
+        assert!(table.buckets.len() >= 64);
+        let parts = table.checkpoint_parts();
+        let ht_file = File::create(ht)?;
+        let mut header = AlignedDirectBuf::new(HEADER_SIZE_V2);
+        let bytes = header.as_mut_slice(HEADER_SIZE_V2);
+        fill_v2_header(bytes, table.buckets(), parts);
+        ht_file.write_all_at(bytes, 0)?;
+        let total = table.write_checkpoint_v2_parts(&ht_file, ofb, parts, resolve)?;
+        sync_parent_dirs(ht, ofb)?;
+        Ok(total)
+    }
+
+    #[test]
+    fn direct_checkpoint_round_trip_small_and_fallback() {
+        let dir = std::env::temp_dir().join(format!(
+            "raster-index-direct-small-{}",
+            super::super::guid::Guid::new()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // buckets < 64 falls back to v1 even when `direct == true`.
+        let small = HashIndex::new(16);
+        let small_hash = 5u64 << TAG_SHIFT | 3;
+        let small_addr = Address::new(2, 64);
+        assert!(small.find_or_create(small_hash).try_update(small_addr));
+        let (ht_small, ofb_small) = (dir.join("small_ht.dat"), dir.join("small_ofb.dat"));
+        assert_eq!(
+            small
+                .write_checkpoint_with_direct(&ht_small, &ofb_small, &|a| a, true)
+                .unwrap(),
+            0
+        );
+        let header_bytes = std::fs::read(&ht_small).unwrap();
+        assert_eq!(
+            u64::from_le_bytes(header_bytes[..8].try_into().unwrap()),
+            CHECKPOINT_MAGIC
+        );
+        let restored_small = HashIndex::new(16);
+        restored_small
+            .read_checkpoint(&ht_small, &ofb_small)
+            .unwrap();
+        assert_eq!(
+            restored_small.find(small_hash).unwrap().entry.address(),
+            small_addr
+        );
+
+        // buckets == 64: exercises both `write_checkpoint_with_direct(..., true)`
+        // and the v2 4096-byte-header + aligned-chunk path with overflow & read-cache.
+        let index = HashIndex::new(64);
+        let cold_rc = Address::new(1, 64).to_read_cache();
+        let live_rc = Address::new(1, 128).to_read_cache();
+        let live_log = Address::new(4, 256);
+        for tag in 0..20u64 {
+            let hash = (tag << TAG_SHIFT) | 7;
+            let addr = Address::new(3, 64 + tag * 24);
+            assert!(index.find_or_create(hash).try_update(addr));
+        }
+        let rc_hash = 30u64 << TAG_SHIFT | 7;
+        let cold_hash = 31u64 << TAG_SHIFT | 7;
+        assert!(index.find_or_create(rc_hash).try_update(live_rc));
+        assert!(index.find_or_create(cold_hash).try_update(cold_rc));
+
+        let resolve = |addr: Address| {
+            if addr == live_rc {
+                live_log
+            } else if addr == cold_rc {
+                Address::INVALID
+            } else {
+                addr
+            }
+        };
+
+        let (ht_direct, ofb_direct) = (dir.join("direct_ht.dat"), dir.join("direct_ofb.dat"));
+        let ofb_count = index
+            .write_checkpoint_with_direct(&ht_direct, &ofb_direct, &resolve, true)
+            .unwrap();
+        assert!(ofb_count > 0);
+        let restored = HashIndex::new(8);
+        restored.read_checkpoint(&ht_direct, &ofb_direct).unwrap();
+        assert_eq!(restored.buckets(), 64);
+        for tag in 0..20u64 {
+            assert_eq!(
+                restored
+                    .find((tag << TAG_SHIFT) | 7)
+                    .unwrap()
+                    .entry
+                    .address(),
+                Address::new(3, 64 + tag * 24)
+            );
+        }
+        assert_eq!(restored.find(rc_hash).unwrap().entry.address(), live_log);
+        assert!(restored.find(cold_hash).is_none());
+
+        // Also test the v2 format writer/reader explicitly on all platforms.
+        let (ht_v2, ofb_v2) = (dir.join("v2_ht.dat"), dir.join("v2_ofb.dat"));
+        assert_eq!(
+            write_table_v2_buffered(index.table(), &ht_v2, &ofb_v2, &resolve).unwrap(),
+            ofb_count
+        );
+        let v2_bytes = std::fs::read(&ht_v2).unwrap();
+        assert_eq!(v2_bytes.len(), HEADER_SIZE_V2 + 64 * 64);
+        assert_eq!(
+            u64::from_le_bytes(v2_bytes[..8].try_into().unwrap()),
+            CHECKPOINT_MAGIC_V2
+        );
+        let restored_v2 = HashIndex::new(4);
+        restored_v2.read_checkpoint(&ht_v2, &ofb_v2).unwrap();
+        assert_eq!(restored_v2.buckets(), 64);
+        assert_eq!(restored_v2.find(rc_hash).unwrap().entry.address(), live_log);
+        assert!(restored_v2.find(cold_hash).is_none());
+        for tag in 0..20u64 {
+            assert_eq!(
+                restored_v2
+                    .find((tag << TAG_SHIFT) | 7)
+                    .unwrap()
+                    .entry
+                    .address(),
+                Address::new(3, 64 + tag * 24)
+            );
+        }
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn direct_v2_multi_part_round_trip() {
+        let dir = std::env::temp_dir().join(format!(
+            "raster-index-v2-parts-{}",
+            super::super::guid::Guid::new()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let index = HashIndex::new(1 << 17);
+        assert_eq!(index.table().checkpoint_parts(), 2);
+        let buckets = [5u64, (1 << 16) + 9];
+        for &bucket in &buckets {
+            for tag in 0..20u64 {
+                assert!(
+                    index
+                        .find_or_create((tag << TAG_SHIFT) | bucket)
+                        .try_update(Address::new(2, 64 + tag * 24 + bucket))
+                );
+            }
+        }
+        let (ht, ofb) = (dir.join("ht.dat"), dir.join("ofb.dat"));
+        assert_eq!(
+            write_table_v2_buffered(index.table(), &ht, &ofb, &|a| a).unwrap(),
+            4
+        );
+        assert_eq!(
+            std::fs::metadata(&ht).unwrap().len(),
+            HEADER_SIZE_V2 as u64 + (1u64 << 17) * 64
+        );
+        let restored = HashIndex::new(1 << 17);
+        restored.read_checkpoint(&ht, &ofb).unwrap();
+        for &bucket in &buckets {
+            for tag in 0..20u64 {
+                assert_eq!(
+                    restored
+                        .find((tag << TAG_SHIFT) | bucket)
+                        .unwrap()
+                        .entry
+                        .address(),
+                    Address::new(2, 64 + tag * 24 + bucket)
+                );
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn read_checkpoint_rejects_truncated_v2_and_bad_magic() {
+        let dir = std::env::temp_dir().join(format!(
+            "raster-index-invalid-{}",
+            super::super::guid::Guid::new()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ofb = dir.join("ofb.dat");
+
+        // Truncated v2 header (100 bytes < 4096).
+        let ht_trunc = dir.join("trunc_ht.dat");
+        let mut trunc = vec![0u8; 100];
+        trunc[0..8].copy_from_slice(&CHECKPOINT_MAGIC_V2.to_le_bytes());
+        trunc[8..16].copy_from_slice(&64u64.to_le_bytes());
+        trunc[16..24].copy_from_slice(&1u64.to_le_bytes());
+        std::fs::write(&ht_trunc, &trunc).unwrap();
+        let table = HashIndex::new(64);
+        let err = table.read_checkpoint(&ht_trunc, &ofb).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+        // Invalid magic with huge power-of-two bucket count must fail before resizing.
+        let ht_bad = dir.join("bad_ht.dat");
+        let mut bad = Vec::with_capacity(24);
+        bad.extend_from_slice(&0xBAD0_0000_0000_0001u64.to_le_bytes());
+        bad.extend_from_slice(&(1u64 << 50).to_le_bytes());
+        bad.extend_from_slice(&1u64.to_le_bytes());
+        std::fs::write(&ht_bad, &bad).unwrap();
+        let small = HashIndex::new(8);
+        let err = small.read_checkpoint(&ht_bad, &ofb).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(small.buckets(), 8);
+
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

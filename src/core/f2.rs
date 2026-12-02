@@ -1348,11 +1348,13 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
         }
     }
 
-    fn drain_ready(&mut self) {
+    fn drain_ready(&mut self) -> bool {
         let ready = std::mem::take(&mut *self.ready.borrow_mut());
+        let progressed = !ready.is_empty();
         for resume in ready {
             resume(self);
         }
+        progressed
     }
 
     pub fn refresh(&mut self) {
@@ -1385,17 +1387,21 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
     }
 
     pub fn complete_pending(&mut self, wait: bool) -> bool {
+        const MAX_SPIN_ITERS: u32 = 32;
         self.in_complete_pending = true;
+        let mut spins = 0u32;
         let done = loop {
             // Drain hot disk responses and hand off any parked routed RMWs to
             // `cold.read` BEFORE `hot.refresh_and_retry()` so `WaitPending`
             // never observes a transiently empty `hot.pending`.
-            self.with_hot(|hot| hot.drain_responses());
-            self.drain_ready();
+            let hot_drained = self.with_hot(|hot| hot.drain_responses());
+            let ready1 = self.drain_ready();
+            let hot_pending_before = self.hot().pending_count();
             let hot_done = self.with_hot(|hot| hot.refresh_and_retry());
-            self.drain_ready();
+            let ready2 = self.drain_ready();
+            let cold_pending_before = self.cold().has_pending();
             let cold_done = self.cold_mut().complete_pending(false);
-            self.drain_ready();
+            let ready3 = self.drain_ready();
             self.heavy_enter();
             if hot_done
                 && self.hot().pending_count() == 0
@@ -1408,7 +1414,21 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
             if !wait {
                 break false;
             }
-            std::thread::yield_now();
+            let progressed = hot_drained
+                || ready1
+                || ready2
+                || ready3
+                || self.hot().pending_count() != hot_pending_before
+                || self.cold().has_pending() != cold_pending_before;
+            if progressed {
+                spins = 0;
+            }
+            if spins < MAX_SPIN_ITERS {
+                spins += 1;
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
         };
         self.in_complete_pending = false;
         if done {
