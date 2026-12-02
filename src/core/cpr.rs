@@ -270,10 +270,11 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             let dir = self.dirs.as_ref().expect("checkpoint dir").index(run.token);
             drop(run);
             // This session stays protected, so cache records stay readable.
+            let resolve = |entry| self.skip_read_cache(entry);
             let result = self.index.write_checkpoint_with_direct(
                 &dir.join("ht.dat"),
                 &dir.join("ofb.dat"),
-                &|entry| self.skip_read_cache(entry),
+                self.read_cache.is_some().then_some(&resolve as _),
                 self.hlog.is_direct_device(),
             );
             self.cpr.lock().unwrap().index_result = Some(result);

@@ -106,6 +106,14 @@ void run(const std::string& root, uint64_t records, uint64_t requests, bool rmw,
     }
     require(status == Status::Ok);
   }
+  const Address data_ro = store.cold_store.hlog.read_only_address.load();
+  const Address index_ro = store.cold_store.hash_index_.store_->hlog.read_only_address.load();
+  while (store.cold_store.hlog.flushed_until_address.load() < data_ro ||
+         store.cold_store.hash_index_.store_->hlog.flushed_until_address.load() < index_ro) {
+    store.Refresh();
+    store.CompletePending(false);
+    std::this_thread::yield();
+  }
   store.StopSession();
 
   struct alignas(64) WorkerResult {
@@ -191,6 +199,12 @@ void migrate(const std::string& root, uint64_t threads) {
     Completion done;
     Request<N> request{key, done};
     require(store.Upsert(request, callback, key + 1) == Status::Ok);
+  }
+  const Address hot_ro = store.hot_store.hlog.read_only_address.load();
+  while (store.hot_store.hlog.flushed_until_address.load() < hot_ro) {
+    store.Refresh();
+    store.CompletePending(false);
+    std::this_thread::yield();
   }
   const Address cutoff{2, 0};
   require(store.hot_store.hlog.safe_read_only_address.load() >= cutoff);

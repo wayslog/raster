@@ -339,6 +339,13 @@ impl<K: Key, V: Value> F2Kv<K, V> {
         self.inner.pending_ios()
     }
 
+    /// Waits for all already-initiated read-only page flushes across both hot
+    /// and cold stores to reach their backing devices.
+    pub fn wait_for_flushes(&self) -> Result<(), Status> {
+        self.inner.hot.wait_for_flushes()?;
+        self.inner.cold.wait_for_flushes()
+    }
+
     /// Bucket chain-head histograms for both hot and cold indexes (matching C++ `DumpDistribution`).
     pub fn index_distribution(&self) -> Result<F2IndexDistribution, Status> {
         self.inner.index_distribution()

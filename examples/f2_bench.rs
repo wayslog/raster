@@ -154,6 +154,7 @@ fn run<const N: usize>(root: &Path, records: u64, requests: u64, rmw: bool, thre
             }
         }
     }
+    cold.wait_for_flushes().unwrap();
     let hot = FasterKv::open(StoreConfig {
         filepath: Some(root.join("hot")),
         index_buckets: BUCKETS,
@@ -283,6 +284,7 @@ fn migrate(root: &Path, threads: usize) {
             assert_eq!(session.upsert(&mut request, key + 1), Status::Ok);
         }
     }
+    store.wait_for_flushes().unwrap();
     let cutoff = Address::new(2, 0);
     assert!(store.hot_compaction_limit() >= cutoff);
     let started = Instant::now();

@@ -421,7 +421,7 @@ fn copy_pages_hot_single<K: Key, V: Value>(
     begin: Address,
     until: Address,
 ) -> Result<(), Status> {
-    let mut iter = source.scan_records(begin, until, LogBuffering::DoublePage);
+    let mut iter = source.scan_records(begin, until, LogBuffering::SinglePage);
     let scratch = MigrateScratch::new();
     let mut serial = 0;
     while let Some(record) = iter.next_record()? {
@@ -436,7 +436,7 @@ fn copy_pages_cold_single<K: Key, V: Value>(
     begin: Address,
     until: Address,
 ) -> Result<(), Status> {
-    let mut iter = source.scan_records(begin, until, LogBuffering::DoublePage);
+    let mut iter = source.scan_records(begin, until, LogBuffering::SinglePage);
     let scratch = MigrateScratch::new();
     let mut serial = 0;
     while let Some(record) = iter.next_record()? {

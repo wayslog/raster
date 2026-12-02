@@ -178,6 +178,13 @@ impl<K: Key, V: Value> ColdStore<K, V> {
         self.index.index_distribution()
     }
 
+    /// Waits for all already-initiated read-only page flushes on both the cold
+    /// data log and cold index log to reach the backing devices.
+    pub fn wait_for_flushes(&self) -> Result<(), Status> {
+        self.data.wait_for_flushes()?;
+        self.index.wait_for_flushes()
+    }
+
     /// Starts a cold store session; panics if unrecovered, not in REST, or slots exhausted.
     pub fn start_session(&self) -> ColdStoreSession<'_, K, V> {
         self.try_start_session()

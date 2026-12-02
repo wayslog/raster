@@ -231,6 +231,12 @@ impl ColdIndex {
     pub fn index_distribution(&self) -> Result<std::collections::BTreeMap<usize, usize>, Status> {
         self.store.index_distribution()
     }
+
+    /// Waits for all already-initiated read-only page flushes on the cold
+    /// index log to reach the backing device.
+    pub fn wait_for_flushes(&self) -> Result<(), Status> {
+        self.store.wait_for_flushes()
+    }
 }
 
 pub struct ColdIndexSession<'a> {

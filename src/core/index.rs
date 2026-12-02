@@ -615,11 +615,34 @@ impl AlignedDirectBuf {
         Self { ptr, layout }
     }
 
+    fn as_slice(&self, len: usize) -> &[u8] {
+        assert!(len <= self.layout.size());
+        // SAFETY: `self.ptr` points to `self.layout.size()` initialized bytes
+        // exclusively owned by `self` for `&self`.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), len) }
+    }
+
     fn as_mut_slice(&mut self, len: usize) -> &mut [u8] {
         assert!(len <= self.layout.size());
         // SAFETY: `self.ptr` points to `self.layout.size()` initialized bytes
         // exclusively owned by `self` for `&mut self`.
         unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), len) }
+    }
+
+    #[cfg(target_endian = "little")]
+    fn as_u64_slice(&self, words: usize) -> &[u64] {
+        assert!(words * 8 <= self.layout.size());
+        // SAFETY: `self.ptr` is 4096-byte aligned (a multiple of `align_of::<u64>()`)
+        // and points to `self.layout.size()` initialized bytes.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr().cast::<u64>(), words) }
+    }
+
+    #[cfg(target_endian = "little")]
+    fn as_mut_u64_slice(&mut self, words: usize) -> &mut [u64] {
+        assert!(words * 8 <= self.layout.size());
+        // SAFETY: `self.ptr` is 4096-byte aligned (a multiple of `align_of::<u64>()`)
+        // and points to `self.layout.size()` initialized bytes owned exclusively by `self`.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr().cast::<u64>(), words) }
     }
 }
 
@@ -665,6 +688,29 @@ fn open_direct_ht(_ht: &Path) -> io::Result<Option<File>> {
     Ok(None)
 }
 
+#[cfg(all(target_os = "linux", not(miri)))]
+fn open_direct_ht_read(ht: &Path) -> io::Result<Option<File>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    #[cfg(target_arch = "aarch64")]
+    const O_DIRECT: i32 = 0o200000;
+    #[cfg(not(target_arch = "aarch64"))]
+    const O_DIRECT: i32 = 0o40000;
+    match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_DIRECT)
+        .open(ht)
+    {
+        Ok(file) => Ok(Some(file)),
+        Err(err) if err.kind() == io::ErrorKind::InvalidInput => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(not(all(target_os = "linux", not(miri))))]
+fn open_direct_ht_read(_ht: &Path) -> io::Result<Option<File>> {
+    Ok(None)
+}
+
 fn parent_dir(path: &Path) -> &Path {
     match path.parent() {
         Some(dir) if !dir.as_os_str().is_empty() => dir,
@@ -695,7 +741,7 @@ impl Table {
     /// repair the difference. Read-cache entries are written as the log
     /// address behind them. Returns the number of overflow buckets written.
     pub fn write_checkpoint(&self, ht: &Path, ofb: &Path, resolve: Resolve<'_>) -> io::Result<u64> {
-        self.write_checkpoint_with_direct(ht, ofb, resolve, false)
+        self.write_checkpoint_with_direct(ht, ofb, Some(resolve), false)
     }
 
     /// Writes a fuzzy checkpoint of the table, attempting `O_DIRECT` v2 sector-aligned
@@ -705,7 +751,7 @@ impl Table {
         &self,
         ht: &Path,
         ofb: &Path,
-        resolve: Resolve<'_>,
+        resolve: Option<Resolve<'_>>,
         direct: bool,
     ) -> io::Result<u64> {
         let parts = self.checkpoint_parts();
@@ -743,23 +789,131 @@ impl Table {
         ht: &File,
         ofb: &Path,
         parts: usize,
-        resolve: Resolve<'_>,
+        resolve: Option<Resolve<'_>>,
     ) -> io::Result<u64> {
+        use std::os::unix::fs::FileExt;
         const DIRECT_CHUNK_BUCKETS: usize = 1 << 16;
+        const OFB_FLUSH_WORDS: usize = (1 << 14) * 8;
         let part_len = self.buckets.len() / parts;
         let buf_bytes = (part_len.min(DIRECT_CHUNK_BUCKETS) * 64).max(HEADER_SIZE_V2);
-        let mut buf = AlignedDirectBuf::new(buf_bytes);
+
+        // Declare `bufs` strictly before any async `DirectWriter` so `DirectWriter::drop`
+        // drains all in-flight kernel writes before `bufs` are deallocated.
+        let mut bufs = [
+            AlignedDirectBuf::new(buf_bytes),
+            AlignedDirectBuf::new(buf_bytes),
+        ];
+
+        #[cfg(all(target_os = "linux", feature = "io_uring", not(miri)))]
+        let mut async_writer = {
+            use std::os::fd::AsRawFd;
+            super::io_uring::DirectWriter::new(ht.as_raw_fd()).ok()
+        };
+
+        #[cfg(all(target_os = "linux", feature = "io_uring", not(miri)))]
+        let mut pending: [Option<(u64, usize)>; 2] = [None, None];
+        #[cfg(all(target_os = "linux", feature = "io_uring", not(miri)))]
+        let mut next_slot = 0usize;
+
         let mut total = 0u64;
         for part in 0..parts {
-            total += self.write_part(
-                ht,
-                &Self::overflow_path(ofb, part),
-                part,
-                parts,
-                resolve,
-                Some(&mut buf),
-            )?;
+            let mut ofb_out = File::create(Self::overflow_path(ofb, part))?;
+            let range = self.part_range(part, parts);
+            let mut overflow = Vec::new();
+            let mut count = 0u64;
+            let mut index = range.start;
+
+            for chunk in self.buckets[range].chunks(DIRECT_CHUNK_BUCKETS) {
+                let byte_len = chunk.len() * 64;
+                let offset = HEADER_SIZE_V2 as u64 + index as u64 * 64;
+
+                #[cfg(all(target_os = "linux", feature = "io_uring", not(miri)))]
+                if let Some(writer) = async_writer.as_mut() {
+                    let slot = next_slot;
+                    while pending[slot].is_some() {
+                        let (done_id, written) = writer.wait_one()?;
+                        let done_slot = done_id as usize;
+                        if let Some((done_off, done_len)) = pending[done_slot].take()
+                            && written < done_len
+                        {
+                            ht.write_all_at(
+                                &bufs[done_slot].as_slice(done_len)[written..],
+                                done_off + written as u64,
+                            )?;
+                        }
+                    }
+                    Self::encode_chunk_direct(
+                        chunk,
+                        &mut bufs[slot],
+                        resolve,
+                        &mut count,
+                        &mut overflow,
+                    );
+                    let ptr = bufs[slot].as_slice(byte_len).as_ptr();
+                    // SAFETY: `bufs` outlives `async_writer`, and we wait for `slot` before
+                    // mutating `bufs[slot]` again; `DirectWriter::drop` drains on early error.
+                    unsafe {
+                        writer.submit_write(offset, ptr, byte_len, slot as u64)?;
+                    }
+                    pending[slot] = Some((offset, byte_len));
+                    next_slot ^= 1;
+                } else {
+                    Self::encode_chunk_direct(
+                        chunk,
+                        &mut bufs[0],
+                        resolve,
+                        &mut count,
+                        &mut overflow,
+                    );
+                    ht.write_all_at(bufs[0].as_slice(byte_len), offset)?;
+                }
+
+                #[cfg(not(all(target_os = "linux", feature = "io_uring", not(miri))))]
+                {
+                    Self::encode_chunk_direct(
+                        chunk,
+                        &mut bufs[0],
+                        resolve,
+                        &mut count,
+                        &mut overflow,
+                    );
+                    ht.write_all_at(bufs[0].as_slice(byte_len), offset)?;
+                }
+
+                index += chunk.len();
+                if overflow.len() >= OFB_FLUSH_WORDS {
+                    ofb_out.write_all(&words_as_bytes(&overflow))?;
+                    overflow.clear();
+                }
+            }
+
+            if !overflow.is_empty() {
+                ofb_out.write_all(&words_as_bytes(&overflow))?;
+            }
+            if count > 0 {
+                ofb_out.sync_all()?;
+            }
+            total += count;
         }
+
+        #[cfg(all(target_os = "linux", feature = "io_uring", not(miri)))]
+        if let Some(writer) = async_writer.as_mut() {
+            while writer.in_flight() > 0 {
+                let (done_id, written) = writer.wait_one()?;
+                let done_slot = done_id as usize;
+                if let Some((done_off, done_len)) = pending[done_slot].take()
+                    && written < done_len
+                {
+                    ht.write_all_at(
+                        &bufs[done_slot].as_slice(done_len)[written..],
+                        done_off + written as u64,
+                    )?;
+                }
+            }
+        }
+        #[cfg(all(target_os = "linux", feature = "io_uring", not(miri)))]
+        drop(async_writer);
+
         ht.sync_all()?;
         Ok(total)
     }
@@ -769,7 +923,7 @@ impl Table {
         ht: &Path,
         ofb: &Path,
         parts: usize,
-        resolve: Resolve<'_>,
+        resolve: Option<Resolve<'_>>,
     ) -> io::Result<u64> {
         use std::os::unix::fs::FileExt;
         let ht_file = File::create(ht)?;
@@ -780,13 +934,12 @@ impl Table {
         ht_file.write_all_at(&header, 0)?;
         let total = (0..parts)
             .map(|part| {
-                self.write_part(
+                self.write_part_v1(
                     &ht_file,
                     &Self::overflow_path(ofb, part),
                     part,
                     parts,
                     resolve,
-                    None,
                 )
             })
             .sum::<io::Result<u64>>()?;
@@ -808,15 +961,22 @@ impl Table {
         ofb.with_file_name(format!("{stem}.{part}.dat"))
     }
 
+    #[inline(always)]
     fn encode_bucket(
         bucket: &Bucket,
-        resolve: Resolve<'_>,
+        resolve: Option<Resolve<'_>>,
         has_next: bool,
         count: &mut u64,
     ) -> [u64; ENTRIES + 1] {
         let mut words = [0u64; ENTRIES + 1];
-        for (word, atomic) in words[..ENTRIES].iter_mut().zip(&bucket.entries) {
-            *word = resolved(Entry(atomic.load(Ordering::Acquire)), resolve).0;
+        if let Some(resolve) = resolve {
+            for (word, atomic) in words[..ENTRIES].iter_mut().zip(&bucket.entries) {
+                *word = resolved(Entry(atomic.load(Ordering::Acquire)), resolve).0;
+            }
+        } else {
+            for (word, atomic) in words[..ENTRIES].iter_mut().zip(&bucket.entries) {
+                *word = atomic.load(Ordering::Relaxed);
+            }
         }
         if has_next {
             *count += 1;
@@ -825,9 +985,10 @@ impl Table {
         words
     }
 
+    #[inline(always)]
     fn collect_bucket_chain(
         bucket: &Bucket,
-        resolve: Resolve<'_>,
+        resolve: Option<Resolve<'_>>,
         count: &mut u64,
         overflow: &mut Vec<u64>,
     ) -> [u64; ENTRIES + 1] {
@@ -841,55 +1002,79 @@ impl Table {
         primary
     }
 
-    fn write_part(
+    fn encode_chunk_direct(
+        chunk: &[Bucket],
+        buf: &mut AlignedDirectBuf,
+        resolve: Option<Resolve<'_>>,
+        count: &mut u64,
+        overflow: &mut Vec<u64>,
+    ) {
+        #[cfg(target_endian = "little")]
+        {
+            const BUCKET_WORDS: usize = ENTRIES + 1;
+            let dst = buf.as_mut_u64_slice(chunk.len() * BUCKET_WORDS);
+            if let Some(resolve) = resolve {
+                for (slot, bucket) in dst.as_chunks_mut::<BUCKET_WORDS>().0.iter_mut().zip(chunk) {
+                    let words = Self::collect_bucket_chain(bucket, Some(resolve), count, overflow);
+                    slot.copy_from_slice(&words);
+                }
+            } else {
+                for (slot, bucket) in dst.as_chunks_mut::<BUCKET_WORDS>().0.iter_mut().zip(chunk) {
+                    for (dst_w, atomic) in slot[..ENTRIES].iter_mut().zip(&bucket.entries) {
+                        *dst_w = atomic.load(Ordering::Relaxed);
+                    }
+                    let mut next = Self::next(bucket);
+                    if next.is_some() {
+                        *count += 1;
+                        slot[ENTRIES] = *count;
+                        while let Some(ov) = next {
+                            next = Self::next(ov);
+                            let words = Self::encode_bucket(ov, None, next.is_some(), count);
+                            overflow.extend_from_slice(&words);
+                        }
+                    } else {
+                        slot[ENTRIES] = 0;
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            let bytes = buf.as_mut_slice(chunk.len() * 64);
+            for (slot, bucket) in bytes.as_chunks_mut::<64>().0.iter_mut().zip(chunk) {
+                let words = Self::collect_bucket_chain(bucket, resolve, count, overflow);
+                for (dst, word) in slot.as_chunks_mut::<8>().0.iter_mut().zip(words) {
+                    *dst = word.to_le_bytes();
+                }
+            }
+        }
+    }
+
+    fn write_part_v1(
         &self,
         ht: &File,
         ofb: &Path,
         part: usize,
         parts: usize,
-        resolve: Resolve<'_>,
-        mut direct_buf: Option<&mut AlignedDirectBuf>,
+        resolve: Option<Resolve<'_>>,
     ) -> io::Result<u64> {
         use std::os::unix::fs::FileExt;
         const BUFFERED_CHUNK_BUCKETS: usize = 1 << 14;
-        const DIRECT_CHUNK_BUCKETS: usize = 1 << 16;
         const OFB_FLUSH_WORDS: usize = (1 << 14) * 8;
 
-        let chunk_buckets = if direct_buf.is_some() {
-            DIRECT_CHUNK_BUCKETS
-        } else {
-            BUFFERED_CHUNK_BUCKETS
-        };
         let mut ofb_out = File::create(ofb)?;
         let range = self.part_range(part, parts);
-        let mut main = if direct_buf.is_none() {
-            Vec::with_capacity(BUFFERED_CHUNK_BUCKETS * 8)
-        } else {
-            Vec::new()
-        };
+        let mut main = Vec::with_capacity(BUFFERED_CHUNK_BUCKETS * 8);
         let mut overflow = Vec::new();
         let mut count = 0u64;
         let mut index = range.start;
-        for chunk in self.buckets[range].chunks(chunk_buckets) {
-            if let Some(buf) = direct_buf.as_deref_mut() {
-                let bytes = buf.as_mut_slice(chunk.len() * 64);
-                for (slot, bucket) in bytes.as_chunks_mut::<64>().0.iter_mut().zip(chunk) {
-                    let words =
-                        Self::collect_bucket_chain(bucket, resolve, &mut count, &mut overflow);
-                    for (dst, word) in slot.as_chunks_mut::<8>().0.iter_mut().zip(words) {
-                        *dst = word.to_le_bytes();
-                    }
-                }
-                ht.write_all_at(bytes, HEADER_SIZE_V2 as u64 + index as u64 * 64)?;
-            } else {
-                main.clear();
-                for bucket in chunk {
-                    let words =
-                        Self::collect_bucket_chain(bucket, resolve, &mut count, &mut overflow);
-                    main.extend_from_slice(&words);
-                }
-                ht.write_all_at(&words_as_bytes(&main), 24 + index as u64 * 64)?;
+        for chunk in self.buckets[range].chunks(BUFFERED_CHUNK_BUCKETS) {
+            main.clear();
+            for bucket in chunk {
+                let words = Self::collect_bucket_chain(bucket, resolve, &mut count, &mut overflow);
+                main.extend_from_slice(&words);
             }
+            ht.write_all_at(&words_as_bytes(&main), 24 + index as u64 * 64)?;
             index += chunk.len();
             if overflow.len() >= OFB_FLUSH_WORDS {
                 ofb_out.write_all(&words_as_bytes(&overflow))?;
@@ -909,8 +1094,10 @@ impl Table {
     /// empty table and clears tentative entries.
     pub fn read_checkpoint(&self, ht: &Path, ofb: &Path) -> io::Result<()> {
         use std::io::Read;
+        use std::os::unix::fs::FileExt;
         let invalid = |what: &str| io::Error::new(io::ErrorKind::InvalidData, what.to_string());
-        let mut ht = File::open(ht)?;
+        let ht_path = ht;
+        let mut ht = File::open(ht_path)?;
         let mut header = [0u8; 24];
         ht.read_exact(&mut header)?;
         let word = |bytes: &[u8], i: usize| {
@@ -930,7 +1117,7 @@ impl Table {
         if parts == 0 || parts > self.buckets.len() {
             return Err(invalid("invalid index checkpoint part count"));
         }
-        let load = |bucket: &Bucket, bytes: &[u8]| -> bool {
+        let load_bytes = |bucket: &Bucket, bytes: &[u8]| -> bool {
             for (i, atomic) in bucket.entries.iter().enumerate() {
                 let entry = Entry(word(bytes, i));
                 atomic.store(
@@ -940,25 +1127,125 @@ impl Table {
             }
             word(bytes, ENTRIES) != 0
         };
+        let open_ofb = |part: usize| -> io::Result<Option<io::BufReader<File>>> {
+            let file = File::open(Self::overflow_path(ofb, part))?;
+            if file.metadata()?.len() == 0 {
+                Ok(None)
+            } else {
+                Ok(Some(io::BufReader::with_capacity(1 << 20, file)))
+            }
+        };
+        let mut overflow = [0u8; 64];
+
+        // On Linux, read v2 sector-aligned `ht.dat` using `O_DIRECT` in 4 MiB chunks
+        // to avoid cold page-cache misses and double copies after direct checkpoints.
+        if magic == CHECKPOINT_MAGIC_V2
+            && cfg!(all(target_os = "linux", not(miri)))
+            && self.buckets.len() >= 64
+            && self.buckets.len().is_multiple_of(parts)
+            && (self.buckets.len() / parts).is_multiple_of(64)
+            && let Some(direct_ht) = open_direct_ht_read(ht_path)?
+        {
+            const DIRECT_CHUNK_BUCKETS: usize = 1 << 16;
+            let part_len = self.buckets.len() / parts;
+            let buf_bytes = (part_len.min(DIRECT_CHUNK_BUCKETS) * 64).max(HEADER_SIZE_V2);
+            let mut direct_buf = AlignedDirectBuf::new(buf_bytes);
+            let mut direct_failed = false;
+            let mut offset = HEADER_SIZE_V2 as u64;
+            'parts: for part in 0..parts {
+                let mut ofb_reader = open_ofb(part)?;
+                for buckets in
+                    self.buckets[self.part_range(part, parts)].chunks(DIRECT_CHUNK_BUCKETS)
+                {
+                    let byte_len = buckets.len() * 64;
+                    let slice = direct_buf.as_mut_slice(byte_len);
+                    match direct_ht.read_exact_at(slice, offset) {
+                        Ok(()) => {}
+                        Err(err)
+                            if offset == HEADER_SIZE_V2 as u64
+                                && err.kind() == io::ErrorKind::InvalidInput =>
+                        {
+                            direct_failed = true;
+                            break 'parts;
+                        }
+                        Err(err) => return Err(err),
+                    }
+                    offset += byte_len as u64;
+                    #[cfg(target_endian = "little")]
+                    {
+                        const BUCKET_WORDS: usize = ENTRIES + 1;
+                        let words = direct_buf.as_u64_slice(buckets.len() * BUCKET_WORDS);
+                        for (bucket, w) in buckets.iter().zip(words.as_chunks::<BUCKET_WORDS>().0) {
+                            for (i, atomic) in bucket.entries.iter().enumerate() {
+                                let entry = Entry(w[i]);
+                                atomic.store(
+                                    if entry.tentative() { 0 } else { entry.0 },
+                                    Ordering::Relaxed,
+                                );
+                            }
+                            let mut current = bucket;
+                            let mut has_next = w[ENTRIES] != 0;
+                            while has_next {
+                                let Some(reader) = ofb_reader.as_mut() else {
+                                    return Err(invalid("missing overflow bucket"));
+                                };
+                                reader
+                                    .read_exact(&mut overflow)
+                                    .map_err(|_| invalid("missing overflow bucket"))?;
+                                current = self
+                                    .append_bucket(current)
+                                    .expect("checkpoint recovery runs without concurrent GC");
+                                has_next = load_bytes(current, &overflow);
+                            }
+                        }
+                    }
+                    #[cfg(not(target_endian = "little"))]
+                    {
+                        for (bucket, bytes) in buckets.iter().zip(slice.as_chunks::<64>().0) {
+                            let mut current = bucket;
+                            let mut has_next = load_bytes(current, bytes);
+                            while has_next {
+                                let Some(reader) = ofb_reader.as_mut() else {
+                                    return Err(invalid("missing overflow bucket"));
+                                };
+                                reader
+                                    .read_exact(&mut overflow)
+                                    .map_err(|_| invalid("missing overflow bucket"))?;
+                                current = self
+                                    .append_bucket(current)
+                                    .expect("checkpoint recovery runs without concurrent GC");
+                                has_next = load_bytes(current, &overflow);
+                            }
+                        }
+                    }
+                }
+            }
+            if !direct_failed {
+                return Ok(());
+            }
+        }
+
         const CHUNK_BUCKETS: usize = 1 << 14;
         let mut chunk = vec![0u8; CHUNK_BUCKETS * 64];
-        let mut overflow = [0u8; 64];
         for part in 0..parts {
-            let mut ofb =
-                io::BufReader::with_capacity(1 << 20, File::open(Self::overflow_path(ofb, part))?);
+            let mut ofb_reader = open_ofb(part)?;
             for buckets in self.buckets[self.part_range(part, parts)].chunks(CHUNK_BUCKETS) {
                 let bytes = &mut chunk[..buckets.len() * 64];
                 ht.read_exact(bytes)?;
                 for (bucket, bytes) in buckets.iter().zip(bytes.as_chunks::<64>().0) {
                     let mut current = bucket;
-                    let mut has_next = load(current, bytes);
+                    let mut has_next = load_bytes(current, bytes);
                     while has_next {
-                        ofb.read_exact(&mut overflow)
+                        let Some(reader) = ofb_reader.as_mut() else {
+                            return Err(invalid("missing overflow bucket"));
+                        };
+                        reader
+                            .read_exact(&mut overflow)
                             .map_err(|_| invalid("missing overflow bucket"))?;
                         current = self
                             .append_bucket(current)
                             .expect("checkpoint recovery runs without concurrent GC");
-                        has_next = load(current, &overflow);
+                        has_next = load_bytes(current, &overflow);
                     }
                 }
             }
@@ -1220,14 +1507,14 @@ impl HashIndex {
     }
 
     pub fn write_checkpoint(&self, ht: &Path, ofb: &Path, resolve: Resolve<'_>) -> io::Result<u64> {
-        self.write_checkpoint_with_direct(ht, ofb, resolve, false)
+        self.write_checkpoint_with_direct(ht, ofb, Some(resolve), false)
     }
 
     pub(crate) fn write_checkpoint_with_direct(
         &self,
         ht: &Path,
         ofb: &Path,
-        resolve: Resolve<'_>,
+        resolve: Option<Resolve<'_>>,
         direct: bool,
     ) -> io::Result<u64> {
         self.table()
@@ -1696,7 +1983,7 @@ mod checkpoint_tests {
         let bytes = header.as_mut_slice(HEADER_SIZE_V2);
         fill_v2_header(bytes, table.buckets(), parts);
         ht_file.write_all_at(bytes, 0)?;
-        let total = table.write_checkpoint_v2_parts(&ht_file, ofb, parts, resolve)?;
+        let total = table.write_checkpoint_v2_parts(&ht_file, ofb, parts, Some(resolve))?;
         sync_parent_dirs(ht, ofb)?;
         Ok(total)
     }
@@ -1717,7 +2004,7 @@ mod checkpoint_tests {
         let (ht_small, ofb_small) = (dir.join("small_ht.dat"), dir.join("small_ofb.dat"));
         assert_eq!(
             small
-                .write_checkpoint_with_direct(&ht_small, &ofb_small, &|a| a, true)
+                .write_checkpoint_with_direct(&ht_small, &ofb_small, None, true)
                 .unwrap(),
             0
         );
@@ -1763,7 +2050,7 @@ mod checkpoint_tests {
 
         let (ht_direct, ofb_direct) = (dir.join("direct_ht.dat"), dir.join("direct_ofb.dat"));
         let ofb_count = index
-            .write_checkpoint_with_direct(&ht_direct, &ofb_direct, &resolve, true)
+            .write_checkpoint_with_direct(&ht_direct, &ofb_direct, Some(&resolve), true)
             .unwrap();
         assert!(ofb_count > 0);
         let restored = HashIndex::new(8);
