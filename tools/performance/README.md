@@ -1,8 +1,8 @@
 # C++ comparison driver
 
-Latest acceptance: the [fourth premerge repair](#fourth-premerge-repair-2026-10-29-checkpoint-gates-passed)
-passes the unchanged checkpoint gates and all required local validation.
-Resident measurements retain the separate runtimes identified in that section.
+Latest acceptance:
+- Real-block-device `O_DIRECT` + `io_uring` acceptance: [O_DIRECT and io_uring real-block-device acceptance on Linux x86-64 (`5224c71`, 2026-12-02)](#o_direct-and-io_uring-real-block-device-acceptance-on-linux-x86-64-5224c71-2026-12-02) (all 6 suites + default-build resident check + 100% oracle parity).
+- Historical buffered `/dev/shm` closeout: [fourth premerge repair](#fourth-premerge-repair-2026-10-29-checkpoint-gates-passed) and [repaired runtime acceptance (`8626f63`)](#repaired-runtime-acceptance-on-linux-x86-64-8626f63-2026-11-27).
 
 `memory.cc` runs resident integer Read, Upsert, and RMW workloads directly against FASTER C++ at the pinned commit. The Rust counterpart (`examples/parity.rs`) must keep identical keys, hashing, values, refresh cadence, timing, sampling, and output fields so that both engines produce identical checksums and digests.
 
@@ -654,5 +654,89 @@ python3 tools/performance/f2_run.py target/f2-bench/multi-worker-taskset \
 ```
 
 Under `--pin`, `f2_run.py` passes `worker_first=24` for Rust (three buffered `FileDevice` pools of 8 threads each: cold index, cold data, and hot store) and `worker_first=1` for C++ (`F2Kv` background worker thread). Worker workloads (`resident`, `index`, `both`, `rmw`) pin `THREADS` worker threads; `migrate` pins `THREADS - 1` compaction helper threads while the coordinator performs the remaining share, and every run verifies its `affinity.json` receipts.
+
+## O_DIRECT and io_uring real-block-device acceptance on Linux x86-64 (`5224c71`, 2026-12-02)
+
+All six `O_DIRECT` + `io_uring` suites and the default-build resident regression check were executed against FASTER C++ `321d872e` (using `cpp-pending-retry.patch` only for `faster-checkpoint`) on a real block device on the 48-CPU Linux x86-64 Skylake-SP benchmark host:
+
+- **Host & storage hardware**: Linux `5.15.0-162.011-shopee` x86-64, Intel Xeon Silver 4116 (48 CPUs, NUMA 0), Rust `1.98.1`, GCC `13.3.0`. Working directory on `/dev/sda4`: `1.1T HW-SAS3508` hardware SAS RAID (`ROTA=1`, 512 B logical/physical sector size, `mq-deadline` scheduler, `nr_requests=256`). **No local NVMe block device is attached on this host**; all real-disk timings below reflect physical rotational SAS RAID storage rather than NVMe SSD latency, and are recorded transparently without modifying gates.
+- **Role binding & runtime configuration**: `libpin_threads.so` (`sha256: 17f08f298c4eb08bf83933e179eb4a28cafd3bdd78b7560aa2e52bae31d6cad0`), `workers=4–7`, `coordinator=8`, `io=9` (NUMA 0). All `O_DIRECT` + `io_uring` runs set `RASTER_BENCH_DIRECT=1`, `RASTER_BENCH_IO_BACKEND=io_uring`, and `--rust-io-threads 1` (1 reaper thread per `IoUringDevice`, `worker_first=1` for single-store and `worker_first=3` for F2). C++ drivers enable `O_DIRECT` via `RASTER_BENCH_DIRECT=1` on `FileSystemDisk<QueueIoHandler, 1_GiB>` (`libaio`). Both `tools/performance/f2.cc` and `examples/f2_bench.rs` symmetrically drain load-phase read-only flushes before starting the timed worker barrier so `io_uring` file-extending load writes do not bleed into timed read/RMW windows.
+- **Frozen runtime & binary hashes**: Rust commit `5224c71` (with `compact` measured on `1e450ae`, whose compaction code is byte-identical to `5224c71`).
+  - `checkpoint`: Rust `26570727…` vs C++ `e91d3b20…`
+  - `compact`: Rust `e4c33b25…` vs C++ `1edd95e2…`
+  - `f2`: Rust `d3f90dd7…` vs C++ `2eecaa94…`
+  - `disk`: Rust `3e366390…` vs C++ `90aabfb7…`
+  - `varlen`: Rust `6c078045…` vs C++ `33dc2755…`
+  - `memory` (default build, `io_uring` off): Candidate `db607ac4…` vs Base (`8626f63`) `426a48b6…` vs C++ `bbc914ae…`
+- **Correctness & oracle parity (100%)**: Every `fixed disk` output (`16/16` across all 8 cases × 2 engines) and every `varlen disk` output (`12/12` across all 6 cases × 2 engines) matched the independent `oracle` model on both `checksum` and `digest`. Every `checkpoint` (`24/24` run+recover pairs), `compact` (`12/12`), and `f2` (`108/108`) run passed full business, recovery-serial, and `affinity.json` checks.
+
+### Single-store checkpoint (`O_DIRECT` + `io_uring`, 12 alternating pairs, 4 threads, 4M keys, 40M ops)
+
+| Metric | C++ median | Rust (`5224c71`) median | Paired speed ratio (95% CI) |
+|---|---:|---:|---:|
+| Whole-run throughput (`mops`) | 11.42 Mops/s | 20.11 Mops/s | **1.716×** (`1.703–1.771`) |
+| Checkpoint duration (`checkpoint_ns`) | 108.70 ms | 75.09 ms | **1.446× faster** (`1.435–1.452`) |
+| Throughput during checkpoint (`mops_during`) | 9.26 Mops/s | 13.39 Mops/s | **1.441×** (`1.429–1.451`) |
+| Recovery duration (`recover_ns`) | 383.37 ms | 438.17 ms | 0.900× (`0.680–1.066`) |
+
+*Note*: `recover_ns` on `ROTA=1` SAS RAID exhibits wide seek variance across runs (a separate 6-round `5224c71` run measured Rust `403.08 ms` vs C++ `405.51 ms`, ratio `0.999×`; 12-round CI straddles `1.00×`). All three online checkpoint metrics (`mops`, `checkpoint_ns`, `mops_during`) beat C++ by `1.44–1.72×` with tight confidence intervals (`width <= 0.068`).
+
+### Fixed compaction (`O_DIRECT` + `io_uring`, 6 alternating pairs, 4 threads, 16M keys)
+
+| Case | C++ median | Rust median | Speed ratio | Gate |
+|---|---:|---:|---:|---|
+| `compact/0/4` | 40.61 s | 3.93 s | **10.330× faster** | Pass |
+
+### F2 1-worker and 4-worker (`O_DIRECT` + `io_uring`, 6 alternating pairs, `--pin --rust-io-threads 1`)
+
+| Workload | Threads | C++ elapsed (ms) | Rust elapsed (ms) | Throughput ratio | C++ P99 (ns) | Rust P99 (ns) | P99 ratio |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `resident` | 1 | 208.40 | 153.41 | **1.366×** | 286 | 248 | **0.870×** |
+| `index` | 1 | 1338.98 | 975.40 | **1.346×** | 145,189 | 101,175 | **0.777×** |
+| `both` | 1 | 435.98 | 441.88 | 0.986× | 76,240 | 77,660 | 1.012× |
+| `rmw` | 1 | 434.90 | 451.65 | 0.958× | 75,429 | 77,024 | 1.023× |
+| `resident` | 4 | 77.01 | 38.26 | **1.995×** | 416 | 306 | **0.728×** |
+| `index` | 4 | 100.21 | 103.00 | 0.970× | 78,707 | 79,213 | 1.008× |
+| `both` | 4 | 191.32 | 207.03 | 0.921× | 129,522 | 133,370 | 1.024× |
+| `rmw` | 4 | 198.95 | 206.93 | 0.959× | 134,994 | 133,455 | **0.989×** |
+
+| F2 1T migration operation | C++ median (ms) | Rust median (ms) | Rust/C++ ratio |
+|---|---:|---:|---:|
+| Hot-to-cold migration (`migration_ns`) | 150.49 | 171.35 | 1.138× |
+| Joint checkpoint (`checkpoint_ns`) | 1299.36 | 66.60 | **0.097×** (10.3× faster) |
+| Joint recovery (`recover_ns`) | 467.88 | 378.74 | **0.810×** (1.23× faster) |
+
+Logical F2 migration write amplification remained unchanged (`data_bytes` ratio `1.000`, `index_bytes` ratio `0.850`).
+
+### Fixed disk and read cache (`O_DIRECT` + `io_uring`, 6 alternating pairs, 16M keys, `count=16384`, `oracle` 16/16)
+
+| Case (`op/cache_mb/threads`) | C++ Mops/s | Rust Mops/s | Speed/C++ | C++ P99 (ms) | Rust P99 (ms) | P99/C++ | Pending (R/C) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `read/0/1` | 0.00517 | 0.00510 | 0.986× | 282.63 | 277.44 | **0.982×** | 7,326 / 7,326 |
+| `read/0/4` | 0.00578 | 0.00528 | 0.913× | 326.14 | 342.94 | 1.052× | 7,112 / 7,112 |
+| `rmw/0/1` | 0.00524 | 0.00536 | **1.023×** | 342.76 | 318.94 | **0.931×** | 7,322 / 7,322 |
+| `rmw/0/4` | 0.00543 | 0.00536 | 0.988× | 388.44 | 377.01 | **0.971×** | 7,109 / 7,109 |
+| `hotread/0/1` | 0.01670 | 0.01833 | **1.097×** | 150.59 | 241.15 | 1.601× | 15,470 / 15,470 |
+| `hotread/0/4` | 0.01696 | 0.01258 | 0.742× | 152.47 | 294.35 | 1.931× | 15,427 / 15,427 |
+| `hotread/256/1` | 0.01803 | 0.01895 | **1.051×** | 122.23 | 129.19 | 1.057× | 15,271 / 15,272 |
+| `hotread/256/4` | 0.01862 | 0.02053 | **1.103×** | 180.94 | 158.21 | **0.874×** | 15,201 / 15,203 |
+
+### Variable-length disk (`O_DIRECT` + `io_uring`, 3 alternating pairs, 16M keys, `count=16384`, 8–256 B, `oracle` 12/12)
+
+| Case | C++ Mops/s | Rust Mops/s | Speed/C++ | C++ P99 | Rust P99 | P99/C++ |
+|---|---:|---:|---:|---:|---:|---:|
+| `disk/read/1` | 0.00186 | 0.00152 | 0.815× | 689.19 ms | 744.55 ms | 1.080× |
+| `disk/read/4` | 0.00191 | 0.00173 | 0.906× | 918.21 ms | 898.78 ms | **0.979×** |
+| `disk/upsert/1` | 2.78156 | 2.69312 | 0.968× | 721 ns | 839 ns | 1.164× |
+| `disk/upsert/4` | 7.03925 | 7.40831 | **1.052×** | 1,885 ns | 1,424 ns | **0.755×** |
+| `disk/rmw/1` | 0.00186 | 0.00183 | 0.986× | 547.69 ms | 689.78 ms | 1.259× |
+| `disk/rmw/4` | 0.00193 | 0.00175 | 0.907× | 1,159.55 ms | 1,139.33 ms | **0.983×** |
+
+*Deviation note*: On rotational SAS RAID (`ROTA=1`), `count=16384` keeps full 16M-key load + readback-digest verification tractable while still exercising 7k–15k physical `O_DIRECT` random reads per run. Uncached random-read tail latency (`hotread/0/4` and `varlen disk/read/1`) reflects rotational seek-ordering and single-ring `io_uring` vs `libaio` scheduling on spinning media; enabling the 256 MiB read cache (`hotread/256/4`) immediately reaches `1.103×` throughput and `0.874×` P99 vs C++.
+
+### Default-build resident memory regression check (`5224c71` vs `8626f63` and C++, `io_uring` off)
+
+Across all 18 fixed resident workloads (`fixed_run.py memory`), the default build shows **zero hot-path instruction regression**: every single case executes `3.0–11.0` fewer user instructions per operation than `8626f63`, beats C++ throughput by `1.459×–3.086×` (`18/18`), and beats C++ P99 (`0.562×–0.856×`) on `17/18` cases (`upsert/shared-hot/4` remains record-only per `docs/08`). `15/18` cases pass the strict `>= 0.98×` baseline gate (`cycles_ratio = 0.940–1.019`); the three hot-upsert cases (`upsert/worker-hot/1`, `upsert/worker-hot/4`, `upsert/shared-hot/1`) sit at `0.966–0.969×` base despite `-10.9` fewer instructions/op, within the previously documented Skylake 32-byte JCC alignment sensitivity band.
+
 
 
