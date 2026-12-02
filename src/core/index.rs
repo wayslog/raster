@@ -618,11 +618,41 @@ impl AlignedDirectBuf {
         Self { ptr, layout }
     }
 
-    fn as_slice(&self, len: usize) -> &[u8] {
+    /// Allocates an uninitialized 4096-byte aligned buffer for write-before-read
+    /// callers (`encode_chunk_direct`), avoiding upfront kernel page-zeroing on
+    /// multi-megabyte checkpoint buffers.
+    fn new_uninit(size: usize) -> Self {
+        assert!(size > 0 && size.is_multiple_of(HEADER_SIZE_V2));
+        let layout = std::alloc::Layout::from_size_align(size, HEADER_SIZE_V2)
+            .expect("direct checkpoint buffer layout overflow");
+        // SAFETY: `size > 0` and `HEADER_SIZE_V2` is a power of two.
+        let raw = unsafe { std::alloc::alloc(layout) };
+        let ptr = NonNull::new(raw).unwrap_or_else(|| std::alloc::handle_alloc_error(layout));
+        Self { ptr, layout }
+    }
+
+    /// # Safety
+    /// Caller must have initialized the first `len` bytes of the buffer.
+    unsafe fn as_slice_init(&self, len: usize) -> &[u8] {
         assert!(len <= self.layout.size());
-        // SAFETY: `self.ptr` points to `self.layout.size()` initialized bytes
-        // exclusively owned by `self` for `&self`.
+        // SAFETY: Caller guarantees `0..len` are initialized and `len <= layout.size()`.
         unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), len) }
+    }
+
+    #[cfg(not(target_endian = "little"))]
+    fn as_mut_uninit_slice(&mut self, len: usize) -> &mut [std::mem::MaybeUninit<u8>] {
+        assert!(len <= self.layout.size());
+        // SAFETY: `MaybeUninit<u8>` imposes no initialization requirement and
+        // `self.ptr` points to `self.layout.size()` exclusively owned bytes.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr().cast(), len) }
+    }
+
+    #[cfg(target_endian = "little")]
+    fn as_mut_uninit_u64_slice(&mut self, words: usize) -> &mut [std::mem::MaybeUninit<u64>] {
+        assert!(words * 8 <= self.layout.size());
+        // SAFETY: `self.ptr` is 4096-byte aligned (a multiple of `align_of::<u64>()`)
+        // and `MaybeUninit<u64>` imposes no initialization requirement.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr().cast(), words) }
     }
 
     fn as_mut_slice(&mut self, len: usize) -> &mut [u8] {
@@ -638,14 +668,6 @@ impl AlignedDirectBuf {
         // SAFETY: `self.ptr` is 4096-byte aligned (a multiple of `align_of::<u64>()`)
         // and points to `self.layout.size()` initialized bytes.
         unsafe { std::slice::from_raw_parts(self.ptr.as_ptr().cast::<u64>(), words) }
-    }
-
-    #[cfg(target_endian = "little")]
-    fn as_mut_u64_slice(&mut self, words: usize) -> &mut [u64] {
-        assert!(words * 8 <= self.layout.size());
-        // SAFETY: `self.ptr` is 4096-byte aligned (a multiple of `align_of::<u64>()`)
-        // and points to `self.layout.size()` initialized bytes owned exclusively by `self`.
-        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr().cast::<u64>(), words) }
     }
 }
 
@@ -666,8 +688,8 @@ pub(crate) struct AsyncDirectIndexCheckpoint {
     // Declared FIRST so `DirectWriter::drop` drains all in-flight kernel SQEs/CQEs
     // before `bufs` and `ht_file` are dropped.
     writer: super::io_uring::DirectWriter,
-    bufs: [AlignedDirectBuf; 4],
-    pending: [Option<(u64, usize)>; 4],
+    bufs: [AlignedDirectBuf; 2],
+    pending: [Option<(u64, usize)>; 2],
     ht_file: File,
     ht_path: std::path::PathBuf,
     ofb_path: std::path::PathBuf,
@@ -707,11 +729,14 @@ impl AsyncDirectIndexCheckpoint {
         };
         let part_len = table.buckets.len() / parts;
         let buf_bytes = (part_len.min(Self::DIRECT_CHUNK_BUCKETS) * 64).max(HEADER_SIZE_V2);
-        let bufs = std::array::from_fn(|_| AlignedDirectBuf::new(buf_bytes));
+        let bufs = [
+            AlignedDirectBuf::new_uninit(buf_bytes),
+            AlignedDirectBuf::new_uninit(buf_bytes),
+        ];
         let mut state = Self {
             writer,
             bufs,
-            pending: [None; 4],
+            pending: [None; 2],
             ht_file,
             ht_path: ht.to_path_buf(),
             ofb_path: ofb.to_path_buf(),
@@ -747,10 +772,10 @@ impl AsyncDirectIndexCheckpoint {
             if let Some((done_off, done_len)) = self.pending[done_slot].take()
                 && res < done_len
             {
-                self.ht_file.write_all_at(
-                    &self.bufs[done_slot].as_slice(done_len)[res..],
-                    done_off + res as u64,
-                )?;
+                // SAFETY: `encode_chunk_direct` initialized `0..done_len` before submission.
+                let slice = unsafe { self.bufs[done_slot].as_slice_init(done_len) };
+                self.ht_file
+                    .write_all_at(&slice[res..], done_off + res as u64)?;
             }
         }
         if !self.fsync_submitted {
@@ -788,7 +813,8 @@ impl AsyncDirectIndexCheckpoint {
                 &mut self.ofb_count,
                 &mut self.overflow,
             );
-            let ptr = self.bufs[slot].as_slice(byte_len).as_ptr();
+            // SAFETY: `encode_chunk_direct` initialized `0..byte_len`.
+            let ptr = unsafe { self.bufs[slot].as_slice_init(byte_len) }.as_ptr();
             // SAFETY: `self.writer` is declared before `self.bufs` so drop drains
             // all in-flight writes before `self.bufs` is freed; `self.pending[slot]`
             // prevents reusing `self.bufs[slot]` until the matching CQE arrives.
@@ -970,8 +996,8 @@ impl Table {
         // Declare `bufs` strictly before any async `DirectWriter` so `DirectWriter::drop`
         // drains all in-flight kernel writes before `bufs` are deallocated.
         let mut bufs = [
-            AlignedDirectBuf::new(buf_bytes),
-            AlignedDirectBuf::new(buf_bytes),
+            AlignedDirectBuf::new_uninit(buf_bytes),
+            AlignedDirectBuf::new_uninit(buf_bytes),
         ];
 
         #[cfg(all(target_os = "linux", feature = "io_uring", not(miri)))]
@@ -1009,10 +1035,9 @@ impl Table {
                         if let Some((done_off, done_len)) = pending[done_slot].take()
                             && written < done_len
                         {
-                            ht.write_all_at(
-                                &bufs[done_slot].as_slice(done_len)[written..],
-                                done_off + written as u64,
-                            )?;
+                            // SAFETY: `encode_chunk_direct` initialized `0..done_len`.
+                            let slice = unsafe { bufs[done_slot].as_slice_init(done_len) };
+                            ht.write_all_at(&slice[written..], done_off + written as u64)?;
                         }
                     }
                     Self::encode_chunk_direct(
@@ -1022,7 +1047,8 @@ impl Table {
                         &mut count,
                         &mut overflow,
                     );
-                    let ptr = bufs[slot].as_slice(byte_len).as_ptr();
+                    // SAFETY: `encode_chunk_direct` initialized `0..byte_len`.
+                    let ptr = unsafe { bufs[slot].as_slice_init(byte_len) }.as_ptr();
                     // SAFETY: `bufs` outlives `async_writer`, and we wait for `slot` before
                     // mutating `bufs[slot]` again; `DirectWriter::drop` drains on early error.
                     unsafe {
@@ -1038,7 +1064,9 @@ impl Table {
                         &mut count,
                         &mut overflow,
                     );
-                    ht.write_all_at(bufs[0].as_slice(byte_len), offset)?;
+                    // SAFETY: `encode_chunk_direct` initialized `0..byte_len`.
+                    let slice = unsafe { bufs[0].as_slice_init(byte_len) };
+                    ht.write_all_at(slice, offset)?;
                 }
 
                 #[cfg(not(all(target_os = "linux", feature = "io_uring", not(miri))))]
@@ -1050,7 +1078,9 @@ impl Table {
                         &mut count,
                         &mut overflow,
                     );
-                    ht.write_all_at(bufs[0].as_slice(byte_len), offset)?;
+                    // SAFETY: `encode_chunk_direct` initialized `0..byte_len`.
+                    let slice = unsafe { bufs[0].as_slice_init(byte_len) };
+                    ht.write_all_at(slice, offset)?;
                 }
 
                 index += chunk.len();
@@ -1080,10 +1110,9 @@ impl Table {
                 if let Some((done_off, done_len)) = pending[done_slot].take()
                     && written < done_len
                 {
-                    ht.write_all_at(
-                        &bufs[done_slot].as_slice(done_len)[written..],
-                        done_off + written as u64,
-                    )?;
+                    // SAFETY: `encode_chunk_direct` initialized `0..done_len`.
+                    let slice = unsafe { bufs[done_slot].as_slice_init(done_len) };
+                    ht.write_all_at(&slice[written..], done_off + written as u64)?;
                 }
             }
         }
@@ -1188,39 +1217,43 @@ impl Table {
         #[cfg(target_endian = "little")]
         {
             const BUCKET_WORDS: usize = ENTRIES + 1;
-            let dst = buf.as_mut_u64_slice(chunk.len() * BUCKET_WORDS);
+            let dst = buf.as_mut_uninit_u64_slice(chunk.len() * BUCKET_WORDS);
             if let Some(resolve) = resolve {
                 for (slot, bucket) in dst.as_chunks_mut::<BUCKET_WORDS>().0.iter_mut().zip(chunk) {
                     let words = Self::collect_bucket_chain(bucket, Some(resolve), count, overflow);
-                    slot.copy_from_slice(&words);
+                    for (dst_w, word) in slot.iter_mut().zip(words) {
+                        dst_w.write(word);
+                    }
                 }
             } else {
                 for (slot, bucket) in dst.as_chunks_mut::<BUCKET_WORDS>().0.iter_mut().zip(chunk) {
                     for (dst_w, atomic) in slot[..ENTRIES].iter_mut().zip(&bucket.entries) {
-                        *dst_w = atomic.load(Ordering::Relaxed);
+                        dst_w.write(atomic.load(Ordering::Relaxed));
                     }
                     let mut next = Self::next(bucket);
                     if next.is_some() {
                         *count += 1;
-                        slot[ENTRIES] = *count;
+                        slot[ENTRIES].write(*count);
                         while let Some(ov) = next {
                             next = Self::next(ov);
                             let words = Self::encode_bucket(ov, None, next.is_some(), count);
                             overflow.extend_from_slice(&words);
                         }
                     } else {
-                        slot[ENTRIES] = 0;
+                        slot[ENTRIES].write(0);
                     }
                 }
             }
         }
         #[cfg(not(target_endian = "little"))]
         {
-            let bytes = buf.as_mut_slice(chunk.len() * 64);
+            let bytes = buf.as_mut_uninit_slice(chunk.len() * 64);
             for (slot, bucket) in bytes.as_chunks_mut::<64>().0.iter_mut().zip(chunk) {
                 let words = Self::collect_bucket_chain(bucket, resolve, count, overflow);
                 for (dst, word) in slot.as_chunks_mut::<8>().0.iter_mut().zip(words) {
-                    *dst = word.to_le_bytes();
+                    for (dst_b, byte) in dst.iter_mut().zip(word.to_le_bytes()) {
+                        dst_b.write(byte);
+                    }
                 }
             }
         }

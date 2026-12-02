@@ -1091,8 +1091,10 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
     #[cold]
     fn handle_special_phases(&mut self) {
         self.follow_state_machine();
-        self.plain = self.phase == Phase::Rest
-            && self.store.read_cache.is_none()
+        self.plain = matches!(
+            self.phase,
+            Phase::Rest | Phase::PrepIndexCheckpoint | Phase::IndexCheckpoint
+        ) && self.store.read_cache.is_none()
             && self.store.maintenance.budget == 0;
     }
 
