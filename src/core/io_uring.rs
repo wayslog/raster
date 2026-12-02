@@ -37,6 +37,7 @@ const IORING_FEAT_SINGLE_MMAP: u32 = 1 << 0;
 const IORING_SQ_CQ_OVERFLOW: u32 = 1 << 1;
 
 const IORING_OP_NOP: u8 = 0;
+const IORING_OP_FSYNC: u8 = 3;
 const IORING_OP_READ: u8 = 22;
 const IORING_OP_WRITE: u8 = 23;
 
@@ -1158,6 +1159,10 @@ pub(crate) struct DirectWriter {
     mappings: RingMappings,
 }
 
+// SAFETY: `DirectWriter` uniquely owns its `RingMappings` and all raw ring
+// pointers point into those mappings; callers serialize `&mut self` access.
+unsafe impl Send for DirectWriter {}
+
 impl DirectWriter {
     pub(crate) fn new(file_fd: c_int) -> io::Result<Self> {
         let mut params = IoUringParams::default();
@@ -1231,8 +1236,9 @@ impl DirectWriter {
     ///
     /// # Safety
     /// The caller must keep `ptr..ptr + len` valid and unmodified until the
-    /// matching completion for `slot_id` is returned by [`Self::wait_one`] (or
-    /// [`Self`] is dropped, which drains all in-flight CQEs first).
+    /// matching completion for `slot_id` is returned by [`Self::wait_one`] or
+    /// [`Self::try_complete_one`] (or [`Self`] is dropped, which drains all
+    /// in-flight CQEs first).
     pub(crate) unsafe fn submit_write(
         &mut self,
         offset: u64,
@@ -1241,6 +1247,24 @@ impl DirectWriter {
         slot_id: u64,
     ) -> io::Result<()> {
         debug_assert!(len > 0 && len <= MAX_RW_COUNT);
+        // SAFETY: Caller guarantees buffer lifetime until CQE completion or drop.
+        unsafe { self.submit_sqe_raw(IORING_OP_WRITE, offset, ptr as u64, len as u32, slot_id) }
+    }
+
+    /// Submits one asynchronous `IORING_OP_FSYNC` on `self.file_fd`.
+    pub(crate) fn submit_fsync(&mut self, slot_id: u64) -> io::Result<()> {
+        // SAFETY: `IORING_OP_FSYNC` references no user memory buffer.
+        unsafe { self.submit_sqe_raw(IORING_OP_FSYNC, 0, 0, 0, slot_id) }
+    }
+
+    unsafe fn submit_sqe_raw(
+        &mut self,
+        opcode: u8,
+        offset: u64,
+        addr: u64,
+        len: u32,
+        slot_id: u64,
+    ) -> io::Result<()> {
         debug_assert!(self.in_flight < self.sq_entries as usize);
         // SAFETY: `sq_head` points into the live SQ mapping; single-threaded owner.
         let khead = unsafe { (*self.sq_head).load(Ordering::Acquire) };
@@ -1256,11 +1280,11 @@ impl DirectWriter {
         unsafe {
             let sqe = self.sqes.add(idx as usize);
             std::ptr::write_bytes(sqe, 0, 1);
-            (*sqe).opcode = IORING_OP_WRITE;
+            (*sqe).opcode = opcode;
             (*sqe).fd = self.file_fd;
             (*sqe).off = offset;
-            (*sqe).addr = ptr as u64;
-            (*sqe).len = len as u32;
+            (*sqe).addr = addr;
+            (*sqe).len = len;
             (*sqe).user_data = slot_id;
             *self.sq_array.add(idx as usize) = idx;
             let next_tail = tail.wrapping_add(1);
@@ -1299,33 +1323,38 @@ impl DirectWriter {
         }
     }
 
+    /// Reaps one completed CQE without making a syscall if the CQ ring is empty.
+    pub(crate) fn try_complete_one(&mut self) -> io::Result<Option<(u64, usize)>> {
+        // SAFETY: `cq_head` and `cq_tail` point into the live CQ mapping.
+        let (head, tail) = unsafe {
+            (
+                (*self.cq_head).load(Ordering::Relaxed),
+                (*self.cq_tail).load(Ordering::Acquire),
+            )
+        };
+        if head == tail {
+            return Ok(None);
+        }
+        let idx = (head & self.cq_mask) as usize;
+        // SAFETY: `idx < cq_entries` and kernel published the CQE before `cq_tail`.
+        let (user_data, res) = unsafe {
+            let cqe = &*self.cqes.add(idx);
+            (cqe.user_data, cqe.res)
+        };
+        // SAFETY: Release store publishes consumption of the CQE to the kernel.
+        unsafe { (*self.cq_head).store(head.wrapping_add(1), Ordering::Release) };
+        self.in_flight -= 1;
+        if res < 0 {
+            return Err(io::Error::from_raw_os_error(-res));
+        }
+        Ok(Some((user_data, res as usize)))
+    }
+
     pub(crate) fn wait_one(&mut self) -> io::Result<(u64, usize)> {
         debug_assert!(self.in_flight > 0);
         loop {
-            // SAFETY: `cq_head` and `cq_tail` point into the live CQ mapping.
-            let (head, tail) = unsafe {
-                (
-                    (*self.cq_head).load(Ordering::Relaxed),
-                    (*self.cq_tail).load(Ordering::Acquire),
-                )
-            };
-            if head != tail {
-                let idx = (head & self.cq_mask) as usize;
-                // SAFETY: `idx < cq_entries` and kernel published the CQE before `cq_tail`.
-                let (user_data, res) = unsafe {
-                    let cqe = &*self.cqes.add(idx);
-                    (cqe.user_data, cqe.res)
-                };
-                // SAFETY: Release store publishes consumption of the CQE to the kernel.
-                unsafe { (*self.cq_head).store(head.wrapping_add(1), Ordering::Release) };
-                self.in_flight -= 1;
-                if res < 0 {
-                    return Err(io::Error::from_raw_os_error(-res));
-                }
-                if res == 0 {
-                    return Err(io::Error::from(io::ErrorKind::WriteZero));
-                }
-                return Ok((user_data, res as usize));
+            if let Some(done) = self.try_complete_one()? {
+                return Ok(done);
             }
             if let Err(err) = io_uring_enter(self.mappings.fd, 0, 1, IORING_ENTER_GETEVENTS) {
                 let raw = err.raw_os_error();

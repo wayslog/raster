@@ -604,6 +604,9 @@ struct AlignedDirectBuf {
     layout: std::alloc::Layout,
 }
 
+// SAFETY: `AlignedDirectBuf` uniquely owns its heap allocation and frees it on `Drop`.
+unsafe impl Send for AlignedDirectBuf {}
+
 impl AlignedDirectBuf {
     fn new(size: usize) -> Self {
         assert!(size > 0 && size.is_multiple_of(HEADER_SIZE_V2));
@@ -650,6 +653,173 @@ impl Drop for AlignedDirectBuf {
     fn drop(&mut self) {
         // SAFETY: `self.ptr` was allocated with `self.layout` via the global allocator.
         unsafe { std::alloc::dealloc(self.ptr.as_ptr(), self.layout) };
+    }
+}
+
+/// Incremental, zero-thread asynchronous `O_DIRECT` + `io_uring` index
+/// checkpoint state polled cooperatively from `FasterKvCore::index_checkpoint_complete`.
+///
+/// Keeps worker threads serving user operations during `Phase::IndexCheckpoint`
+/// instead of blocking one worker for the full duration of `ht.dat` writes and `fsync`.
+#[cfg(all(target_os = "linux", feature = "io_uring", not(miri)))]
+pub(crate) struct AsyncDirectIndexCheckpoint {
+    // Declared FIRST so `DirectWriter::drop` drains all in-flight kernel SQEs/CQEs
+    // before `bufs` and `ht_file` are dropped.
+    writer: super::io_uring::DirectWriter,
+    bufs: [AlignedDirectBuf; 4],
+    pending: [Option<(u64, usize)>; 4],
+    ht_file: File,
+    ht_path: std::path::PathBuf,
+    ofb_path: std::path::PathBuf,
+    parts: usize,
+    part: usize,
+    part_end: usize,
+    next_bucket: usize,
+    ofb_file: Option<File>,
+    ofb_count: u64,
+    ofb_total: u64,
+    overflow: Vec<u64>,
+    fsync_submitted: bool,
+}
+
+#[cfg(all(target_os = "linux", feature = "io_uring", not(miri)))]
+impl AsyncDirectIndexCheckpoint {
+    const DIRECT_CHUNK_BUCKETS: usize = 1 << 16;
+    const OFB_FLUSH_WORDS: usize = (1 << 14) * 8;
+    const FSYNC_SLOT_ID: u64 = u64::MAX;
+
+    pub(crate) fn start(
+        table: &Table,
+        ht: &Path,
+        ofb: &Path,
+        resolve: Option<Resolve<'_>>,
+    ) -> io::Result<Option<Self>> {
+        use std::os::fd::AsRawFd;
+        if table.buckets.len() < 64 {
+            return Ok(None);
+        }
+        let parts = table.checkpoint_parts();
+        let Some(ht_file) = table.try_open_direct_v2(ht, parts)? else {
+            return Ok(None);
+        };
+        let Ok(writer) = super::io_uring::DirectWriter::new(ht_file.as_raw_fd()) else {
+            return Ok(None);
+        };
+        let part_len = table.buckets.len() / parts;
+        let buf_bytes = (part_len.min(Self::DIRECT_CHUNK_BUCKETS) * 64).max(HEADER_SIZE_V2);
+        let bufs = std::array::from_fn(|_| AlignedDirectBuf::new(buf_bytes));
+        let mut state = Self {
+            writer,
+            bufs,
+            pending: [None; 4],
+            ht_file,
+            ht_path: ht.to_path_buf(),
+            ofb_path: ofb.to_path_buf(),
+            parts,
+            part: 0,
+            part_end: 0,
+            next_bucket: 0,
+            ofb_file: None,
+            ofb_count: 0,
+            ofb_total: 0,
+            overflow: Vec::new(),
+            fsync_submitted: false,
+        };
+        state.fill_slots(table, resolve)?;
+        Ok(Some(state))
+    }
+
+    pub(crate) fn poll_step(
+        &mut self,
+        table: &Table,
+        resolve: Option<Resolve<'_>>,
+    ) -> io::Result<Option<u64>> {
+        use std::os::unix::fs::FileExt;
+        while let Some((done_id, res)) = self.writer.try_complete_one()? {
+            if done_id == Self::FSYNC_SLOT_ID {
+                sync_parent_dirs(&self.ht_path, &self.ofb_path)?;
+                return Ok(Some(self.ofb_total));
+            }
+            if res == 0 {
+                return Err(io::Error::from(io::ErrorKind::WriteZero));
+            }
+            let done_slot = done_id as usize;
+            if let Some((done_off, done_len)) = self.pending[done_slot].take()
+                && res < done_len
+            {
+                self.ht_file.write_all_at(
+                    &self.bufs[done_slot].as_slice(done_len)[res..],
+                    done_off + res as u64,
+                )?;
+            }
+        }
+        if !self.fsync_submitted {
+            self.fill_slots(table, resolve)?;
+            if self.part >= self.parts && self.writer.in_flight() == 0 {
+                self.writer.submit_fsync(Self::FSYNC_SLOT_ID)?;
+                self.fsync_submitted = true;
+            }
+        }
+        Ok(None)
+    }
+
+    fn fill_slots(&mut self, table: &Table, resolve: Option<Resolve<'_>>) -> io::Result<()> {
+        while self.part < self.parts {
+            let Some(slot) = self.pending.iter().position(Option::is_none) else {
+                break;
+            };
+            if self.ofb_file.is_none() {
+                let ofb_out = File::create(Table::overflow_path(&self.ofb_path, self.part))?;
+                let range = table.part_range(self.part, self.parts);
+                self.next_bucket = range.start;
+                self.part_end = range.end;
+                self.ofb_count = 0;
+                self.overflow.clear();
+                self.ofb_file = Some(ofb_out);
+            }
+            let chunk_end = (self.next_bucket + Self::DIRECT_CHUNK_BUCKETS).min(self.part_end);
+            let chunk = &table.buckets[self.next_bucket..chunk_end];
+            let byte_len = chunk.len() * 64;
+            let offset = HEADER_SIZE_V2 as u64 + self.next_bucket as u64 * 64;
+            Table::encode_chunk_direct(
+                chunk,
+                &mut self.bufs[slot],
+                resolve,
+                &mut self.ofb_count,
+                &mut self.overflow,
+            );
+            let ptr = self.bufs[slot].as_slice(byte_len).as_ptr();
+            // SAFETY: `self.writer` is declared before `self.bufs` so drop drains
+            // all in-flight writes before `self.bufs` is freed; `self.pending[slot]`
+            // prevents reusing `self.bufs[slot]` until the matching CQE arrives.
+            unsafe {
+                self.writer
+                    .submit_write(offset, ptr, byte_len, slot as u64)?;
+            }
+            self.pending[slot] = Some((offset, byte_len));
+            self.next_bucket = chunk_end;
+
+            if self.overflow.len() >= Self::OFB_FLUSH_WORDS
+                && let Some(ofb_out) = self.ofb_file.as_mut()
+            {
+                ofb_out.write_all(&words_as_bytes(&self.overflow))?;
+                self.overflow.clear();
+            }
+            if self.next_bucket >= self.part_end {
+                if let Some(mut ofb_out) = self.ofb_file.take() {
+                    if !self.overflow.is_empty() {
+                        ofb_out.write_all(&words_as_bytes(&self.overflow))?;
+                        self.overflow.clear();
+                    }
+                    if self.ofb_count > 0 {
+                        ofb_out.sync_all()?;
+                    }
+                }
+                self.ofb_total += self.ofb_count;
+                self.part += 1;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -832,6 +1002,9 @@ impl Table {
                     let slot = next_slot;
                     while pending[slot].is_some() {
                         let (done_id, written) = writer.wait_one()?;
+                        if written == 0 {
+                            return Err(io::Error::from(io::ErrorKind::WriteZero));
+                        }
                         let done_slot = done_id as usize;
                         if let Some((done_off, done_len)) = pending[done_slot].take()
                             && written < done_len
@@ -900,6 +1073,9 @@ impl Table {
         if let Some(writer) = async_writer.as_mut() {
             while writer.in_flight() > 0 {
                 let (done_id, written) = writer.wait_one()?;
+                if written == 0 {
+                    return Err(io::Error::from(io::ErrorKind::WriteZero));
+                }
                 let done_slot = done_id as usize;
                 if let Some((done_off, done_len)) = pending[done_slot].take()
                     && written < done_len
@@ -1519,6 +1695,16 @@ impl HashIndex {
     ) -> io::Result<u64> {
         self.table()
             .write_checkpoint_with_direct(ht, ofb, resolve, direct)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "io_uring", not(miri)))]
+    pub(crate) fn start_async_direct_checkpoint(
+        &self,
+        ht: &Path,
+        ofb: &Path,
+        resolve: Option<Resolve<'_>>,
+    ) -> io::Result<Option<AsyncDirectIndexCheckpoint>> {
+        AsyncDirectIndexCheckpoint::start(self.table(), ht, ofb, resolve)
     }
 
     /// Loads a checkpoint, first resizing the (empty) table to the
