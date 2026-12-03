@@ -57,7 +57,7 @@ Linux x86-64（Skylake-SP）双端性能验收结果已归档于 [性能基准�
 |---|---|---|---|---|
 | **M3-1** | 并发非阻塞 F2 检查点与 `lazy` 策略 | `f2.h:115-117, 584-692, 878-958`；`checkpoint_state_f2.h`；`f2_recovery_test.cc` | ✅ 已合并（PR #29，`3414e94`） | 在保留两代目录崩溃安全保证与既有 `recover` 正确修复的基础上，增加支持并发运行会话、热→延迟窗口→冷两阶段流水线与每会话持久化回调的异步联合检查点入口；同步更新 `ADR-0004` 与并发恢复矩阵测试 |
 | **M3-2** | Linux `io_uring` / `libaio` 异步后端与在途 I/O 节流 | `environment/file_linux.h`；`faster.h:133, 2155-2169` | ✅ 已合并（PR #28，`1c2f437`） | 实现 Linux 可选 `io_uring` `Device` 后端、sector 对齐缓冲池复用与在途 I/O 限流（保证跨线程 I/O 完成与单层/F2 epoch 安全边界） |
-| **M3-3** | 真实块设备 `O_DIRECT` + 异步后端性能验收 | `docs/05` 第 5 节（L92, L163） | ✅ 已完成（#17，实盘 `1.1T HW-SAS3508` 验收与归档） | 在 Linux 真盘块设备（`HW-SAS3508` SAS RAID，无本地 NVMe 显式披露）上完成单存储、检查点、压缩、变长与 F2 1T/4T 的 `O_DIRECT` + `io_uring` 全量双端回归与 `oracle` 100% 校验并归档至 `tools/performance/README.md` |
+| **M3-3** | 真实块设备 `O_DIRECT` + 异步后端性能验收 | `docs/05` 第 5 节（L92, L163） | ✅ 已完成（PR #30，实盘 `1.1T HW-SAS3508` 验收与归档） | 在 Linux 真盘块设备（`HW-SAS3508` SAS RAID，无本地 NVMe 显式披露）上完成单存储、检查点、压缩、变长与 F2 1T/4T 的 `O_DIRECT` + `io_uring` 全量双端回归与 `oracle` 100% 校验并归档至 `tools/performance/README.md` |
 
 ### 阶段 4（M4）：跨平台、可观测性与扩展存储 Triage
 
@@ -97,7 +97,7 @@ Linux x86-64（Skylake-SP）双端性能验收结果已归档于 [性能基准�
 | **M2-4** | [#14](https://github.com/wayslog/raster/issues/14) Reclaim empty index overflow buckets on GC and align single-store delete elision | M2 | ✅ 已关闭（PR #26） | `ready-for-agent` | — |
 | **M3-1** | [#15](https://github.com/wayslog/raster/issues/15) Support concurrent non-blocking F2 checkpoints with lazy compaction window and persistence callbacks | M3 | ✅ 已关闭（PR #29） | `ready-for-agent` | — |
 | **M3-2** | [#16](https://github.com/wayslog/raster/issues/16) Add Linux `io_uring` / `libaio` async `Device` backend, buffer pool reuse, and pending I/O throttling | M3 | ✅ 已关闭（PR #28） | `ready-for-agent` | — |
-| **M3-3** | [#17](https://github.com/wayslog/raster/issues/17) Run `O_DIRECT` and async I/O parity acceptance on real NVMe/SSD hardware | M3 | ✅ 已关闭（M3-3 PR） | `ready-for-human` | — |
+| **M3-3** | [#17](https://github.com/wayslog/raster/issues/17) Run `O_DIRECT` and async I/O parity acceptance on real NVMe/SSD hardware | M3 | ✅ 已关闭（PR #30） | `ready-for-human` | — |
 | **M4-1** | [#18](https://github.com/wayslog/raster/issues/18) Add opt-in `'stats'` Cargo feature for FASTER `STATISTICS` and `IO_STATISTICS` counters | M4 | 开放 | `ready-for-agent` | — |
 | **M4-2** | [#19](https://github.com/wayslog/raster/issues/19) Implement Windows async `FileDevice` backend (IOCP / ThreadPool parity) | M4 | 开放 | `needs-triage` | — |
 | **M4-3** | [#20](https://github.com/wayslog/raster/issues/20) Triage scope for `StorageDevice`/Azure Blob tiered storage and C++ binary checkpoint compatibility | M4 | 开放 | `needs-triage` | — |

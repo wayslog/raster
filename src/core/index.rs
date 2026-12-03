@@ -599,6 +599,7 @@ const CHECKPOINT_MAGIC: u64 = 0x5241_5354_4552_4854; // "RASTERHT"
 const CHECKPOINT_MAGIC_V2: u64 = 0x5241_5354_4552_4832; // "RASTERH2"
 const HEADER_SIZE_V2: usize = 4096;
 
+/// 4096-byte aligned, zero-initialized buffer for `O_DIRECT` header and read I/O.
 struct AlignedDirectBuf {
     ptr: NonNull<u8>,
     layout: std::alloc::Layout,
@@ -618,10 +619,42 @@ impl AlignedDirectBuf {
         Self { ptr, layout }
     }
 
-    /// Allocates an uninitialized 4096-byte aligned buffer for write-before-read
-    /// callers (`encode_chunk_direct`), avoiding upfront kernel page-zeroing on
-    /// multi-megabyte checkpoint buffers.
-    fn new_uninit(size: usize) -> Self {
+    fn as_mut_slice(&mut self, len: usize) -> &mut [u8] {
+        assert!(len <= self.layout.size());
+        // SAFETY: `self.ptr` points to `self.layout.size()` zero-initialized bytes
+        // exclusively owned by `self` for `&mut self`.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), len) }
+    }
+
+    #[cfg(target_endian = "little")]
+    fn as_u64_slice(&self, words: usize) -> &[u64] {
+        assert!(words * 8 <= self.layout.size());
+        // SAFETY: `self.ptr` is 4096-byte aligned (a multiple of `align_of::<u64>()`)
+        // and points to `self.layout.size()` zero-initialized bytes.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr().cast::<u64>(), words) }
+    }
+}
+
+impl Drop for AlignedDirectBuf {
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` was allocated with `self.layout` via the global allocator.
+        unsafe { std::alloc::dealloc(self.ptr.as_ptr(), self.layout) };
+    }
+}
+
+/// 4096-byte aligned, uninitialized buffer for write-before-read `O_DIRECT`
+/// chunk encoding, avoiding upfront kernel page-zeroing while preventing safe
+/// reads of uninitialized memory.
+struct UninitDirectBuf {
+    ptr: NonNull<u8>,
+    layout: std::alloc::Layout,
+}
+
+// SAFETY: `UninitDirectBuf` uniquely owns its heap allocation and frees it on `Drop`.
+unsafe impl Send for UninitDirectBuf {}
+
+impl UninitDirectBuf {
+    fn new(size: usize) -> Self {
         assert!(size > 0 && size.is_multiple_of(HEADER_SIZE_V2));
         let layout = std::alloc::Layout::from_size_align(size, HEADER_SIZE_V2)
             .expect("direct checkpoint buffer layout overflow");
@@ -654,24 +687,9 @@ impl AlignedDirectBuf {
         // and `MaybeUninit<u64>` imposes no initialization requirement.
         unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr().cast(), words) }
     }
-
-    fn as_mut_slice(&mut self, len: usize) -> &mut [u8] {
-        assert!(len <= self.layout.size());
-        // SAFETY: `self.ptr` points to `self.layout.size()` initialized bytes
-        // exclusively owned by `self` for `&mut self`.
-        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), len) }
-    }
-
-    #[cfg(target_endian = "little")]
-    fn as_u64_slice(&self, words: usize) -> &[u64] {
-        assert!(words * 8 <= self.layout.size());
-        // SAFETY: `self.ptr` is 4096-byte aligned (a multiple of `align_of::<u64>()`)
-        // and points to `self.layout.size()` initialized bytes.
-        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr().cast::<u64>(), words) }
-    }
 }
 
-impl Drop for AlignedDirectBuf {
+impl Drop for UninitDirectBuf {
     fn drop(&mut self) {
         // SAFETY: `self.ptr` was allocated with `self.layout` via the global allocator.
         unsafe { std::alloc::dealloc(self.ptr.as_ptr(), self.layout) };
@@ -688,7 +706,7 @@ pub(crate) struct AsyncDirectIndexCheckpoint {
     // Declared FIRST so `DirectWriter::drop` drains all in-flight kernel SQEs/CQEs
     // before `bufs` and `ht_file` are dropped.
     writer: super::io_uring::DirectWriter,
-    bufs: [AlignedDirectBuf; 2],
+    bufs: [UninitDirectBuf; 2],
     pending: [Option<(u64, usize)>; 2],
     ht_file: File,
     ht_path: std::path::PathBuf,
@@ -730,8 +748,8 @@ impl AsyncDirectIndexCheckpoint {
         let part_len = table.buckets.len() / parts;
         let buf_bytes = (part_len.min(Self::DIRECT_CHUNK_BUCKETS) * 64).max(HEADER_SIZE_V2);
         let bufs = [
-            AlignedDirectBuf::new_uninit(buf_bytes),
-            AlignedDirectBuf::new_uninit(buf_bytes),
+            UninitDirectBuf::new(buf_bytes),
+            UninitDirectBuf::new(buf_bytes),
         ];
         let mut state = Self {
             writer,
@@ -769,13 +787,18 @@ impl AsyncDirectIndexCheckpoint {
                 return Err(io::Error::from(io::ErrorKind::WriteZero));
             }
             let done_slot = done_id as usize;
-            if let Some((done_off, done_len)) = self.pending[done_slot].take()
-                && res < done_len
-            {
-                // SAFETY: `encode_chunk_direct` initialized `0..done_len` before submission.
-                let slice = unsafe { self.bufs[done_slot].as_slice_init(done_len) };
-                self.ht_file
-                    .write_all_at(&slice[res..], done_off + res as u64)?;
+            if let Some((done_off, done_len)) = self.pending[done_slot].take() {
+                if res > done_len {
+                    return Err(io::Error::other(
+                        "io_uring direct index write exceeded requested length",
+                    ));
+                }
+                if res < done_len {
+                    // SAFETY: `encode_chunk_direct` initialized `0..done_len` before submission.
+                    let slice = unsafe { self.bufs[done_slot].as_slice_init(done_len) };
+                    self.ht_file
+                        .write_all_at(&slice[res..], done_off + res as u64)?;
+                }
             }
         }
         if !self.fsync_submitted {
@@ -996,8 +1019,8 @@ impl Table {
         // Declare `bufs` strictly before any async `DirectWriter` so `DirectWriter::drop`
         // drains all in-flight kernel writes before `bufs` are deallocated.
         let mut bufs = [
-            AlignedDirectBuf::new_uninit(buf_bytes),
-            AlignedDirectBuf::new_uninit(buf_bytes),
+            UninitDirectBuf::new(buf_bytes),
+            UninitDirectBuf::new(buf_bytes),
         ];
 
         #[cfg(all(target_os = "linux", feature = "io_uring", not(miri)))]
@@ -1032,12 +1055,17 @@ impl Table {
                             return Err(io::Error::from(io::ErrorKind::WriteZero));
                         }
                         let done_slot = done_id as usize;
-                        if let Some((done_off, done_len)) = pending[done_slot].take()
-                            && written < done_len
-                        {
-                            // SAFETY: `encode_chunk_direct` initialized `0..done_len`.
-                            let slice = unsafe { bufs[done_slot].as_slice_init(done_len) };
-                            ht.write_all_at(&slice[written..], done_off + written as u64)?;
+                        if let Some((done_off, done_len)) = pending[done_slot].take() {
+                            if written > done_len {
+                                return Err(io::Error::other(
+                                    "io_uring direct index write exceeded requested length",
+                                ));
+                            }
+                            if written < done_len {
+                                // SAFETY: `encode_chunk_direct` initialized `0..done_len`.
+                                let slice = unsafe { bufs[done_slot].as_slice_init(done_len) };
+                                ht.write_all_at(&slice[written..], done_off + written as u64)?;
+                            }
                         }
                     }
                     Self::encode_chunk_direct(
@@ -1107,12 +1135,17 @@ impl Table {
                     return Err(io::Error::from(io::ErrorKind::WriteZero));
                 }
                 let done_slot = done_id as usize;
-                if let Some((done_off, done_len)) = pending[done_slot].take()
-                    && written < done_len
-                {
-                    // SAFETY: `encode_chunk_direct` initialized `0..done_len`.
-                    let slice = unsafe { bufs[done_slot].as_slice_init(done_len) };
-                    ht.write_all_at(&slice[written..], done_off + written as u64)?;
+                if let Some((done_off, done_len)) = pending[done_slot].take() {
+                    if written > done_len {
+                        return Err(io::Error::other(
+                            "io_uring direct index write exceeded requested length",
+                        ));
+                    }
+                    if written < done_len {
+                        // SAFETY: `encode_chunk_direct` initialized `0..done_len`.
+                        let slice = unsafe { bufs[done_slot].as_slice_init(done_len) };
+                        ht.write_all_at(&slice[written..], done_off + written as u64)?;
+                    }
                 }
             }
         }
@@ -1209,7 +1242,7 @@ impl Table {
 
     fn encode_chunk_direct(
         chunk: &[Bucket],
-        buf: &mut AlignedDirectBuf,
+        buf: &mut UninitDirectBuf,
         resolve: Option<Resolve<'_>>,
         count: &mut u64,
         overflow: &mut Vec<u64>,

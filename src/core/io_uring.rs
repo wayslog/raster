@@ -1316,6 +1316,8 @@ impl DirectWriter {
                         return Ok(());
                     }
                     self.local_tail = tail;
+                    // SAFETY: Without SQPOLL, the kernel only reads `sq_tail` during
+                    // `io_uring_enter`, and `&mut self` guarantees exclusive access.
                     unsafe { (*self.sq_tail).store(tail, Ordering::Release) };
                     return Err(err);
                 }

@@ -689,7 +689,9 @@ All six `O_DIRECT` + `io_uring` suites and the default-build resident regression
 
 ### F2 1-worker and 4-worker (`O_DIRECT` + `io_uring`, 6 alternating pairs, `--pin --rust-io-threads 1`)
 
-| Workload | Threads | C++ elapsed (ms) | Rust elapsed (ms) | Throughput ratio | C++ P99 (ns) | Rust P99 (ns) | P99 ratio |
+*Note*: Individual engine columns report each engine's median across the 6 rounds, while ratio columns report `f2_run.py`'s median of per-pair ratios (`median(cpp_i / rust_i)` for throughput, `median(rust_i / cpp_i)` for P99 and migration durations).
+
+| Workload | Threads | C++ elapsed (ms) | Rust elapsed (ms) | Paired throughput ratio | C++ P99 (ns) | Rust P99 (ns) | Paired P99 ratio |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | `resident` | 1 | 208.40 | 153.41 | **1.366×** | 286 | 248 | **0.870×** |
 | `index` | 1 | 1338.98 | 975.40 | **1.346×** | 145,189 | 101,175 | **0.777×** |
@@ -700,7 +702,7 @@ All six `O_DIRECT` + `io_uring` suites and the default-build resident regression
 | `both` | 4 | 191.32 | 207.03 | 0.921× | 129,522 | 133,370 | 1.024× |
 | `rmw` | 4 | 198.95 | 206.93 | 0.959× | 134,994 | 133,455 | **0.989×** |
 
-| F2 1T migration operation | C++ median (ms) | Rust median (ms) | Rust/C++ ratio |
+| F2 1T migration operation | C++ median (ms) | Rust median (ms) | Paired Rust/C++ ratio |
 |---|---:|---:|---:|
 | Hot-to-cold migration (`migration_ns`) | 150.49 | 171.35 | 1.138× |
 | Joint checkpoint (`checkpoint_ns`) | 1299.36 | 66.60 | **0.097×** (10.3× faster) |

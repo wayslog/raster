@@ -1,4 +1,4 @@
-// Buffered F2 benchmark paired with examples/f2_bench.rs.
+// Buffered / O_DIRECT F2 benchmark paired with examples/f2_bench.rs.
 #include <algorithm>
 #include <array>
 #include <atomic>

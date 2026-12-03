@@ -24,9 +24,11 @@ def parse_args(argv):
         )
     out, cpp, rust, log_root = map(Path, argv[0:4])
     selected = argv[4] if len(argv) > 4 else None
-    assert selected in (None, "resident", "disk")
+    if selected not in (None, "resident", "disk"):
+        raise SystemExit(f"scene must be 'resident' or 'disk', got {selected!r}")
     io_threads = int(argv[5]) if len(argv) > 5 else 8
-    assert io_threads in (1, 8)
+    if not 1 <= io_threads <= 256:
+        raise SystemExit(f"IO_THREADS must be in 1..=256, got {io_threads}")
     if len(argv) > 6:
         count = int(argv[6])
     else:
