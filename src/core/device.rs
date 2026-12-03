@@ -44,6 +44,11 @@ pub trait Device: Send + Sync + 'static {
     fn try_complete(&self) -> bool {
         false
     }
+
+    /// Returns `true` when the device already widens reads to [`SECTOR`] boundaries (e.g. `O_DIRECT`).
+    fn is_direct(&self) -> bool {
+        false
+    }
 }
 
 /// Discards writes; reads complete with an error because nothing was stored.
@@ -426,6 +431,10 @@ impl Device for FileDevice {
         }
         let inner = self.inner.clone();
         self.submit(Box::new(move || done(inner.read(offset, len))));
+    }
+
+    fn is_direct(&self) -> bool {
+        self.inner.direct
     }
 }
 

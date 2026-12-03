@@ -33,6 +33,9 @@ pub(crate) struct CprRun {
     pub on_rest: Option<OnRestCallback>,
     /// Outcome of the fuzzy index write (overflow bucket count).
     pub index_result: Option<io::Result<u64>>,
+    /// In-flight cooperative async `O_DIRECT` + `io_uring` index checkpoint.
+    #[cfg(all(target_os = "linux", feature = "io_uring", not(miri)))]
+    pub async_index: Option<super::index::AsyncDirectIndexCheckpoint>,
     /// Set if writing any artifact failed; callbacks then report `IoError`.
     pub failed: bool,
     pub started: Option<std::time::Instant>,
@@ -265,16 +268,38 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             eprintln!("cpr {:?} -> {:?} at {elapsed:?}", current.phase, next.phase);
         }
         if next.phase == Phase::IndexCheckpoint {
-            // Write the fuzzy index on this session thread, as FASTER's
-            // buffered I/O does, without holding the run lock.
             let dir = self.dirs.as_ref().expect("checkpoint dir").index(run.token);
             drop(run);
             // This session stays protected, so cache records stay readable.
-            let result =
-                self.index
-                    .write_checkpoint(&dir.join("ht.dat"), &dir.join("ofb.dat"), &|entry| {
-                        self.skip_read_cache(entry)
-                    });
+            let resolve = |entry| self.skip_read_cache(entry);
+            let resolve_opt = self.read_cache.is_some().then_some(&resolve as _);
+            let ht = dir.join("ht.dat");
+            let ofb = dir.join("ofb.dat");
+            #[cfg(all(target_os = "linux", feature = "io_uring", not(miri)))]
+            if self.hlog.is_direct_device() {
+                match self
+                    .index
+                    .start_async_direct_checkpoint(&ht, &ofb, resolve_opt)
+                {
+                    Ok(Some(state)) => {
+                        self.cpr.lock().unwrap().async_index = Some(state);
+                        return true;
+                    }
+                    Err(err) => {
+                        self.cpr.lock().unwrap().index_result = Some(Err(err));
+                        return true;
+                    }
+                    Ok(None) => {}
+                }
+            }
+            // Write the fuzzy index on this session thread, as FASTER's
+            // buffered I/O does, without holding the run lock.
+            let result = self.index.write_checkpoint_with_direct(
+                &ht,
+                &ofb,
+                resolve_opt,
+                self.hlog.is_direct_device(),
+            );
             self.cpr.lock().unwrap().index_result = Some(result);
             return true;
         }
@@ -325,8 +350,34 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     }
 
     pub(crate) fn index_checkpoint_complete(&self) -> bool {
-        let run = self.cpr.lock().unwrap();
-        run.index_result.is_some()
+        #[allow(unused_mut)]
+        let Ok(mut run) = self.cpr.try_lock() else {
+            return false;
+        };
+        if run.index_result.is_some() {
+            return true;
+        }
+        #[cfg(all(target_os = "linux", feature = "io_uring", not(miri)))]
+        if let Some(mut async_ckpt) = run.async_index.take() {
+            let resolve = |entry| self.skip_read_cache(entry);
+            let resolve_opt = self.read_cache.is_some().then_some(&resolve as _);
+            match async_ckpt.poll_step(self.index.table(), resolve_opt) {
+                Ok(Some(ofb_count)) => {
+                    run.index_result = Some(Ok(ofb_count));
+                    return true;
+                }
+                Ok(None) => {
+                    run.async_index = Some(async_ckpt);
+                    return false;
+                }
+                Err(err) => {
+                    drop(async_ckpt);
+                    run.index_result = Some(Err(err));
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     pub(crate) fn register_session(&self, guid: Guid) {
@@ -348,9 +399,13 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     }
 
     pub(crate) fn persist_session(&self, record: SessionRecord) {
-        let mut run = self.cpr.lock().unwrap();
-        let dir = self.dirs.as_ref().expect("checkpoint dir").log(run.token);
-        run.failed |= record.write(&dir).is_err();
+        let dir = {
+            let run = self.cpr.lock().unwrap();
+            self.dirs.as_ref().expect("checkpoint dir").log(run.token)
+        };
+        if record.write(&dir).is_err() {
+            self.cpr.lock().unwrap().failed = true;
+        }
     }
 
     pub(crate) fn persistence_callback(&self, guid: Guid, serial: u64) {

@@ -70,6 +70,12 @@ impl<K, V> ScannedRecord<'_, K, V> {
         self.size
     }
 
+    /// Raw record pointer and 8-byte word count without forming `&[u64]`,
+    /// preserving `SharedReadWrite` provenance for interior-mutable values.
+    pub(crate) fn raw_ptr(&self) -> (*const u64, usize) {
+        (self.raw, self.size / 8)
+    }
+
     /// Raw bytes for internal compaction of a privately owned scan page.
     ///
     /// # Safety
@@ -136,7 +142,9 @@ impl AlignedPageBuf {
         let layout =
             std::alloc::Layout::from_size_align(target, align).expect("scan page buffer layout");
         // SAFETY: `target` is non-zero and `align` is a valid power of two.
-        let new_ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+        // Every reader only accesses `0..valid_bytes`, which is always written
+        // via `copy_nonoverlapping` before the frame becomes readable.
+        let new_ptr = unsafe { std::alloc::alloc(layout) };
         assert!(!new_ptr.is_null(), "scan page buffer allocation failed");
         self.dealloc();
         self.ptr = new_ptr;

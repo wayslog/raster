@@ -1,9 +1,10 @@
-// Buffered F2 benchmark paired with examples/f2_bench.rs.
+// Buffered / O_DIRECT F2 benchmark paired with examples/f2_bench.rs.
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <iostream>
 #include <memory>
@@ -17,10 +18,16 @@
 using namespace FASTER::core;
 using Clock = std::chrono::steady_clock;
 using base_disk_t = FASTER::device::FileSystemDisk<FASTER::environment::QueueIoHandler, 1_GiB>;
+bool bench_direct() {
+  const char* v = std::getenv("RASTER_BENCH_DIRECT");
+  if (!v || !*v || std::string(v) == "0") return false;
+  if (std::string(v) == "1") return true;
+  throw std::runtime_error(std::string("invalid RASTER_BENCH_DIRECT: ") + v);
+}
 class Disk : public base_disk_t {
  public:
   Disk(const std::string& path, LightEpoch& epoch, const std::string& config)
-      : base_disk_t(path, epoch, config, false, false) {}
+      : base_disk_t(path, epoch, config, false, bench_direct()) {}
 };
 
 constexpr uint64_t Buckets = 1ull << 18;
@@ -98,6 +105,14 @@ void run(const std::string& root, uint64_t records, uint64_t requests, bool rmw,
       status = done.status;
     }
     require(status == Status::Ok);
+  }
+  const Address data_ro = store.cold_store.hlog.read_only_address.load();
+  const Address index_ro = store.cold_store.hash_index_.store_->hlog.read_only_address.load();
+  while (store.cold_store.hlog.flushed_until_address.load() < data_ro ||
+         store.cold_store.hash_index_.store_->hlog.flushed_until_address.load() < index_ro) {
+    store.Refresh();
+    store.CompletePending(false);
+    std::this_thread::yield();
   }
   store.StopSession();
 
@@ -184,6 +199,12 @@ void migrate(const std::string& root, uint64_t threads) {
     Completion done;
     Request<N> request{key, done};
     require(store.Upsert(request, callback, key + 1) == Status::Ok);
+  }
+  const Address hot_ro = store.hot_store.hlog.read_only_address.load();
+  while (store.hot_store.hlog.flushed_until_address.load() < hot_ro) {
+    store.Refresh();
+    store.CompletePending(false);
+    std::this_thread::yield();
   }
   const Address cutoff{2, 0};
   require(store.hot_store.hlog.safe_read_only_address.load() >= cutoff);

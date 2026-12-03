@@ -2,12 +2,10 @@
 //! Usage: varlen OP THREADS KEYS COUNT SAMPLE_STRIDE DIR MIN_VALUE MAX_VALUE
 mod bench_support;
 use bench_support::{Sample, Samples};
-use raster::core::device::FileDevice;
 use raster::core::hlog::LogConfig;
 use raster::core::*;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -263,7 +261,7 @@ fn main() {
             && min.is_multiple_of(8)
             && max.is_multiple_of(8)
     );
-    let io_threads = bench_support::io_threads();
+    let io_threads = bench_support::bench_io_threads(8);
     let store = FasterKv::<u64, BytesValue>::with_device(
         StoreConfig {
             index_buckets: 1 << 22,
@@ -280,7 +278,7 @@ fn main() {
             },
             ..StoreConfig::default()
         },
-        Arc::new(FileDevice::open_with(&args[5], 30, io_threads, false).unwrap()),
+        bench_support::open_bench_device(&args[5], 30, io_threads),
     );
     let ignored = Rc::new(Cell::new(0));
     {

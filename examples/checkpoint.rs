@@ -3,7 +3,7 @@
 //!   checkpoint recover THREADS KEYS TOKEN DIR
 //! Values start at key and every RMW adds 1, so after recovery the sum of all
 //! values must equal sum(keys) + sum(persisted serial numbers).
-use raster::core::device::FileDevice;
+mod bench_support;
 use raster::core::guid::Guid;
 use raster::core::hlog::LogConfig;
 use raster::core::*;
@@ -85,7 +85,8 @@ fn main() {
     let threads: usize = args[1].parse().unwrap();
     let keys: u64 = args[2].parse().unwrap();
     let dir = std::path::PathBuf::from(&args[4]);
-    let device = Arc::new(FileDevice::open_with(dir.join("log"), 30, 8, false).unwrap());
+    let io_threads = bench_support::bench_io_threads(8);
+    let device = bench_support::open_bench_device(dir.join("log"), 30, io_threads);
     let mut store = FasterKv::<u64, AtomicU64>::with_device(
         StoreConfig {
             index_buckets: 1 << 22,

@@ -1,12 +1,13 @@
-//! Buffered F2 benchmark paired with tools/performance/f2.cc.
+//! Buffered / O_DIRECT F2 benchmark paired with tools/performance/f2.cc.
+mod bench_support;
 use raster::core::address::Address;
 use raster::core::checkpoint::{CheckpointDirs, LogMetadata};
 use raster::core::cold_store::ColdStore;
 use raster::core::f2::{F2Config, F2Kv};
 use raster::core::hlog::LogConfig;
 use raster::core::{
-    FasterKv, Key, KeyContext, ReadContext, RmwContext, Status, StoreConfig, UpsertContext, Value,
-    ValueSlot,
+    DeviceOptions, FasterKv, Key, KeyContext, ReadContext, RmwContext, Status, StoreConfig,
+    UpsertContext, Value, ValueSlot,
 };
 use std::cell::Cell;
 use std::path::Path;
@@ -117,8 +118,24 @@ struct WorkerResult {
 }
 
 fn run<const N: usize>(root: &Path, records: u64, requests: u64, rmw: bool, threads: usize) {
-    let cold =
-        ColdStore::<BenchKey, Payload<N>>::open(&root.join("cold"), BUCKETS, LOG, LOG).unwrap();
+    let direct = bench_support::bench_direct();
+    let io_backend = bench_support::bench_io_backend();
+    let io_threads = bench_support::bench_io_threads(8);
+    let cold_options = DeviceOptions {
+        direct,
+        io_threads,
+        io_backend,
+        ..DeviceOptions::default()
+    };
+    let cold = ColdStore::<BenchKey, Payload<N>>::open_with_options(
+        &root.join("cold"),
+        BUCKETS,
+        LOG,
+        cold_options,
+        LOG,
+        cold_options,
+    )
+    .unwrap();
     {
         let mut request = Request {
             key: BenchKey(0),
@@ -137,9 +154,13 @@ fn run<const N: usize>(root: &Path, records: u64, requests: u64, rmw: bool, thre
             }
         }
     }
+    cold.wait_for_flushes().unwrap();
     let hot = FasterKv::open(StoreConfig {
         filepath: Some(root.join("hot")),
         index_buckets: BUCKETS,
+        direct,
+        io_threads,
+        io_backend,
         log: LOG,
         ..StoreConfig::default()
     })
@@ -236,12 +257,18 @@ fn run<const N: usize>(root: &Path, records: u64, requests: u64, rmw: bool, thre
 
 fn migrate(root: &Path, threads: usize) {
     type Store = F2Kv<BenchKey, Payload<511>>;
+    let direct = bench_support::bench_direct();
+    let io_backend = bench_support::bench_io_backend();
+    let io_threads = bench_support::bench_io_threads(8);
     let config = F2Config {
         hot_index_buckets: BUCKETS,
         cold_index_buckets: BUCKETS,
         hot_log: LOG,
         cold_log: LOG,
         cold_index_log: LOG,
+        direct,
+        io_threads,
+        io_backend,
         ..F2Config::new(root)
     };
     let mut store = Store::open(config.clone()).unwrap();
@@ -257,6 +284,7 @@ fn migrate(root: &Path, threads: usize) {
             assert_eq!(session.upsert(&mut request, key + 1), Status::Ok);
         }
     }
+    store.wait_for_flushes().unwrap();
     let cutoff = Address::new(2, 0);
     assert!(store.hot_compaction_limit() >= cutoff);
     let started = Instant::now();

@@ -1,11 +1,10 @@
 //! Compaction benchmark paired with tools/performance/compact.cc.
 //! Usage: compact THREADS KEYS DIR
-use raster::core::device::FileDevice;
+mod bench_support;
 use raster::core::hlog::LogConfig;
 use raster::core::*;
 use std::cell::Cell;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -51,7 +50,8 @@ fn main() {
     assert_eq!(args.len(), 3, "usage: compact THREADS KEYS DIR");
     let threads: usize = args[0].parse().unwrap();
     let keys: u64 = args[1].parse().unwrap();
-    let device = Arc::new(FileDevice::open_with(&args[2], 30, 8, false).unwrap());
+    let io_threads = bench_support::bench_io_threads(8);
+    let device = bench_support::open_bench_device(&args[2], 30, io_threads);
     let store = FasterKv::<u64, AtomicU64>::with_device(
         StoreConfig {
             index_buckets: 1 << 22,

@@ -223,6 +223,11 @@ impl HybridLog {
         self.page_size
     }
 
+    #[inline(always)]
+    pub(crate) fn is_direct_device(&self) -> bool {
+        self.device.is_direct()
+    }
+
     /// Pointer to the bytes at `address`.
     ///
     /// Computing the pointer is safe for any address. Dereferencing it requires

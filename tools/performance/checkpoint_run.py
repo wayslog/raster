@@ -29,16 +29,49 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def main():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("control", "compare"))
+    parser.add_argument("mode", choices=("control", "compare", "pair"))
     parser.add_argument("out", type=Path)
     parser.add_argument("baseline", type=Path)
     parser.add_argument("--candidate", type=Path)
     parser.add_argument("--cpp", type=Path)
     parser.add_argument("--control", type=Path)
     parser.add_argument("--log-root", type=Path, default=Path("/dev/shm"))
-    args = parser.parse_args()
+    parser.add_argument(
+        "--rust-io-threads",
+        type=int,
+        default=WORKLOAD["io_threads"],
+        help="Rust I/O worker thread count for pair mode (default 8).",
+    )
+    parser.add_argument(
+        "--rounds",
+        type=int,
+        default=6,
+        help="Balanced alternating pair count for pair mode (default 6, must be even >= 2).",
+    )
+    args = parser.parse_args(argv)
+    if args.mode == "compare":
+        if not (args.candidate and args.cpp and args.control):
+            parser.error("compare requires --candidate, --cpp and --control")
+    elif args.mode == "pair":
+        if not args.cpp:
+            parser.error("pair requires --cpp")
+        if args.candidate or args.control:
+            parser.error("pair does not take --candidate or --control")
+        if not 1 <= args.rust_io_threads <= 256:
+            parser.error("--rust-io-threads must be in 1..=256")
+        if args.rounds < 2 or args.rounds % 2 != 0:
+            parser.error("--rounds must be an even integer >= 2")
+        io_settings = affinity.bench_io_settings()
+        if io_settings["io_backend"] == "io_uring" and args.rust_io_threads != 1:
+            parser.error("RASTER_BENCH_IO_BACKEND=io_uring requires --rust-io-threads 1")
+        return args, io_settings
+    return args, None
+
+
+def main(argv=None):
+    args, io_settings = parse_args(argv)
     base = args.baseline.resolve(strict=True)
     binding = affinity.manifest()
     code_hashes = {name: digest(Path(__file__).with_name(name)) for name in
@@ -46,9 +79,9 @@ def main():
     if args.mode == "control":
         binaries = {"a": base, "b": base}
         engines = {"a": "rust", "b": "rust"}
-    else:
-        if not (args.candidate and args.cpp and args.control):
-            parser.error("compare requires --candidate, --cpp and --control")
+        workload = WORKLOAD
+        policy = POLICY
+    elif args.mode == "compare":
         control = json.loads((args.control / "summary.json").read_text())
         if not control["accepted"] or control["mode"] != "control":
             raise RuntimeError("same-binary control did not pass")
@@ -58,15 +91,40 @@ def main():
             raise RuntimeError("baseline binary or runner changed after control")
         binaries = {"base": base, "candidate": args.candidate.resolve(strict=True), "cpp": args.cpp.resolve(strict=True)}
         engines = {"base": "rust", "candidate": "rust", "cpp": "cpp"}
+        workload = WORKLOAD
+        policy = POLICY
+    else:
+        binaries = {"rust": base, "cpp": args.cpp.resolve(strict=True)}
+        engines = {"rust": "rust", "cpp": "cpp"}
+        workload = {
+            **WORKLOAD,
+            "io_threads": args.rust_io_threads,
+            "direct": io_settings["direct"],
+            "io_backend": io_settings["io_backend"],
+        }
+        policy = {**POLICY, "pair_rounds": args.rounds, "gate": "median_speed_ratio >= 1.0"}
     args.out.mkdir(parents=True, exist_ok=False)
-    metadata = {"mode": args.mode, "binding": binding, "workload": WORKLOAD, "policy": POLICY,
+    metadata = {"mode": args.mode, "binding": binding, "workload": workload, "policy": policy,
                 "binary_hashes": {name: digest(path) for name, path in binaries.items()}, "code_hashes": code_hashes}
     (args.out / "manifest.json").write_text(json.dumps(metadata, indent=2))
     environment = affinity.process_environment()
-    threads, keys, ops = (WORKLOAD[k] for k in ("threads", "keys", "ops"))
+    threads, keys, ops = (workload[k] for k in ("threads", "keys", "ops"))
 
     def invoke(label, arguments, stem, workers):
-        command = affinity.command(binaries[label], arguments, engines[label], workers, WORKLOAD["io_threads"])
+        io_threads = workload["io_threads"]
+        worker_first = (
+            affinity.rust_aux_threads(io_threads, devices=1)
+            if engines[label] == "rust"
+            else 0
+        )
+        command = affinity.command(
+            binaries[label],
+            arguments,
+            engines[label],
+            workers,
+            io_threads,
+            worker_first=worker_first,
+        )
         (args.out / (stem + ".command.json")).write_text(json.dumps(command))
         run = subprocess.run(command, capture_output=True, text=True, env=environment, timeout=900)
         (args.out / (stem + ".stdout")).write_text(run.stdout)
@@ -91,13 +149,20 @@ def main():
         shutil.rmtree(directory)
         return row
 
-    for warmup in range(POLICY["warmups_per_label"]):
+    for warmup in range(policy["warmups_per_label"]):
         for label in binaries:
             measure(label, f"warmup-{warmup}-{label}")
             print(f"warmup {warmup + 1} {label}: verified", flush=True)
     pairs = []
-    orders = [("a", "b"), ("b", "a")] if args.mode == "control" else list(itertools.permutations(binaries))
-    rounds = POLICY["control_pairs"] if args.mode == "control" else POLICY["comparison_rounds"]
+    if args.mode == "control":
+        orders = [("a", "b"), ("b", "a")]
+        rounds = policy["control_pairs"]
+    elif args.mode == "compare":
+        orders = list(itertools.permutations(binaries))
+        rounds = policy["comparison_rounds"]
+    else:
+        orders = [("cpp", "rust"), ("rust", "cpp")]
+        rounds = args.rounds
     for iteration in range(rounds):
         order = orders[iteration % len(orders)]
         rows = {label: measure(label, f"round-{iteration:02d}-{label}") for label in order}
@@ -106,10 +171,17 @@ def main():
         print(f"{args.mode} {iteration + 1}/{rounds}: business and affinity verified", flush=True)
     if args.mode == "control":
         results = [stats.evaluate(pairs, "a", "b", control=True)]
-    else:
+        accepted = all(result["accepted"] for result in results)
+    elif args.mode == "compare":
         results = [stats.evaluate(pairs, "base", "candidate"), stats.evaluate(pairs, "cpp", "candidate", minimum=1.0)]
+        accepted = all(result["accepted"] for result in results)
+    else:
+        comparison = stats.evaluate(pairs, "cpp", "rust", minimum=1.0)
+        accepted = all(metric["speed_ratio"] >= 1.0 for metric in comparison["metrics"].values())
+        comparison["median_accepted"] = accepted
+        results = [comparison]
     medians = {label: {metric: statistics.median(pair["rows"][label][metric] for pair in pairs) for metric in stats.METRICS} for label in binaries}
-    summary = {**metadata, "medians": medians, "comparisons": results, "accepted": all(result["accepted"] for result in results)}
+    summary = {**metadata, "medians": medians, "comparisons": results, "accepted": accepted}
     (args.out / "summary.json").write_text(json.dumps(summary, indent=2))
     print(json.dumps(summary), flush=True)
     if not summary["accepted"]:

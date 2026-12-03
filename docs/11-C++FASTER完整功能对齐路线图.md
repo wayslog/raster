@@ -1,21 +1,23 @@
 # C++ FASTER 完整功能对齐目标与路线图
 
-日期：2026-11-30。基线提交：`main`（`f69cecb`，M1 与 M2 已完成）。参考上游 C++ `FASTER` 提交：`321d872eabda6a0345c8bd76419f89723ed864ae`。
+日期：2026-12-02。基线提交：`main`（M1、M2、M3 已完成）。参考上游 C++ `FASTER` 提交：`321d872eabda6a0345c8bd76419f89723ed864ae`。
 
 本文基于对 `FASTER/cc/src`、`FASTER/cc/test` 与当前 RasterKV 仓库的逐模块源码审计，确立达成与 C++ `FASTER` 完整功能性对齐的完成目标、缺口清单、验收门槛与 GitHub Issue 追踪映射。
 
 ---
 
-## 1. 当前对齐基线（`f69cecb`）
+## 1. 当前对齐基线（M3 完成）
 
-本地与 CI 执行 `cargo test --locked`：共 **270 项通过、0 项失败、1 项忽略**（102 项单元测试 + 1 项忽略的 `core::index::checkpoint_timing::time_large_index_checkpoint`；19 个集成测试集共 154 项；14 项 `compile_fail` 文档测试）。
+本地与 CI 执行 `cargo test --locked`（Linux 下另含 `--features io_uring`）：覆盖全量单存储、F2 并发检查点、`io_uring` 与 `O_DIRECT` 异步设备、缓冲池与在途 I/O 节流、变长与压缩回收及 14 项 `compile_fail` 文档测试，全部通过。
 
-Linux x86-64（Skylake-SP）双端性能验收结果已归档于 [性能基准结果](../tools/performance/README.md)：单存储变长（12/12）、定长磁盘与读缓存（8/8）、定长压缩、单层检查点 C++ 四项门槛（4/4）、定长驻留吞吐与 P99、`oracle` 模型交叉校验（240/240），以及 M1/M2 后的单线程与 4 线程 F2 绑定核心回归全部通过（M2 全量回归较 M1 结束基线每操作进一步减少 3~10 条指令，F2 吞吐领先 C++ 1.42×~1.72×）。
+Linux x86-64（Skylake-SP）双端性能验收结果已归档于 [性能基准结果](../tools/performance/README.md)：
+- `/dev/shm` 缓冲基线：单存储变长（12/12）、定长磁盘与读缓存（8/8）、定长压缩、单层检查点 C++ 四项门槛（4/4）、定长驻留吞吐与 P99、`oracle` 模型交叉校验（240/240）与 M1/M2 F2 绑定核心回归全部通过。
+- 真盘块设备（`1.1T HW-SAS3508` 硬件 SAS RAID `ROTA=1`，无本地 NVMe）`O_DIRECT` + `io_uring` 实测验收（M3-3）：单层检查点 12 轮对比 `mops` `1.716×`、`checkpoint_ns` `1.446×`、`mops_during` `1.441×`；定长压缩 `10.330×`；F2 1T 联合检查点 `0.097×`（快 10.3×）、联合恢复 `0.810×`、`resident` `1.366×`、`index` `1.346×`、`both` `0.986×`；F2 4T `resident` `1.995×`、`rmw` P99 `0.989×`；`fixed disk`（16/16）与 `varlen disk`（12/12）`oracle` 100% 校验一致；默认构建 18 项驻留热路径指令数全部减少 3–11 条/op、吞吐全面领先 C++ `1.459×–3.086×`。
 
 ### 已实现对齐模块
 
-- **单存储核心（`FasterKv`）**：48 位 `Address`、缓存行对齐 `LightEpoch`、8 字节 `RecordInfo` 与变长对齐内联布局、`unsafe trait Key`/`Value`/`KeyContext`/`UpsertContext`/`RmwContext`/`DeleteContext` + `ReadContext`、`ValueSlot`、操作选项（`ReadOptions`、`RmwOptions`、`DeleteOptions`）、分级磁盘重读与延迟日志所有权（ADR 0001–0003）、惰性帧分配（`pre_allocate = false`，PR #24）、缓冲记录迭代器 `LogRecordIterator`（`UnBuffered`/`SinglePage`/`DoublePage`）与并发页迭代器 `ConcurrentLogPageIterator`（PR #25）、在线 `HashIndex`（64 字节桶 + 溢出桶 + 并发扩容 `grow_index` + GC `shift_begin_address` + 无锁空溢出桶 epoch 回收与单存储链头 delete 消去，PR #26）、查找式压缩 `compact`（含写侧协作与可选检查点）、自动压缩（显式及 `open` 自动托管、`auto_compaction_scheduled`/`complete_pending_compactions`/`hlog_max_size_reached`）、自定义 GUID 会话、`DeviceOptions`（`direct`/`segment_bits`/`io_threads`）、`faster_hash` 工具函数与 `raster::core::*` 顶层导出（PR #27）、读缓存 `ReadCache`、在线 fold-over 检查点与恢复（`checkpoint`、`checkpoint_index`、`checkpoint_hybrid_log`、`recover`、`continue_session`）、`FileDevice`/`NullDevice`、TOML 配置解析。
-- **F2 分层核心（`F2Kv` / `ColdStore` / `ColdIndex`）**：32 槽位块式磁盘冷索引（嵌套 `FasterKv<ChunkKey, Chunk>`）、热冷路由（读、写、强墓碑删除与跨层 RMW 重试）、`ColdStore::rmw`、冷层命中回填热层 `ReadCache`（`in_cold_hlog` 位，PR #21）、热→冷迁移（`compact_hot` / `compact_hot_with_options`）与冷层压缩（`compact_cold` / `compact_cold_with_options`）、无检查点安全段截断与冷索引前缀压缩、淘汰检查点目录自动清理与有界 `SessionHistory`（PR #22）、F2 托管后台自动压缩与诊断访问器（`log_size`/`num_active_sessions`/`index_distribution`/`hot_index_stats`/`hot_store`/`cold_store`）、`F2Config::with_cpp_defaults` 与空 `f2.hot.filepath = ""` 内存热层模式（PR #27）、静态双代目录联合检查点与崩溃恢复（PR #6、ADR-0004），以及多线程 F2 基准与文档同步（PR #23）。
+- **单存储核心（`FasterKv`）**：48 位 `Address`、缓存行对齐 `LightEpoch`、8 字节 `RecordInfo` 与变长对齐内联布局、`unsafe trait Key`/`Value`/`KeyContext`/`UpsertContext`/`RmwContext`/`DeleteContext` + `ReadContext`、`ValueSlot`、操作选项（`ReadOptions`、`RmwOptions`、`DeleteOptions`）、分级磁盘重读与延迟日志所有权（ADR 0001–0003）、惰性帧分配（`pre_allocate = false`，PR #24）、缓冲记录迭代器 `LogRecordIterator`（`UnBuffered`/`SinglePage`/`DoublePage`）与并发页迭代器 `ConcurrentLogPageIterator`（PR #25）、在线 `HashIndex`（64 字节桶 + 溢出桶 + 并发扩容 `grow_index` + GC `shift_begin_address` + 无锁空溢出桶 epoch 回收与单存储链头 delete 消去，PR #26）、查找式压缩 `compact`（含写侧协作与可选检查点）、自动压缩（显式及 `open` 自动托管、`auto_compaction_scheduled`/`complete_pending_compactions`/`hlog_max_size_reached`）、自定义 GUID 会话、`DeviceOptions`（`direct`/`segment_bits`/`io_threads`/`io_backend`/`max_pending_ios`）、Linux 原生 `io_uring` 异步设备后端（`--features io_uring`）、扇区对齐缓冲池与在途 I/O 限流（PR #28）、`O_DIRECT` v2 扇区对齐索引检查点与协作式 `io_uring` 异步落盘/直读、`wait_for_flushes`、`faster_hash` 工具函数与 `raster::core::*` 顶层导出（PR #27）、读缓存 `ReadCache`、在线 fold-over 检查点与恢复（`checkpoint`、`checkpoint_index`、`checkpoint_hybrid_log`、`recover`、`continue_session`）、`FileDevice`/`NullDevice`、TOML 配置解析。
+- **F2 分层核心（`F2Kv` / `ColdStore` / `ColdIndex`）**：32 槽位块式磁盘冷索引（嵌套 `FasterKv<ChunkKey, Chunk>`）、热冷路由（读、写、强墓碑删除与跨层 RMW 重试）、`ColdStore::rmw`、冷层命中回填热层 `ReadCache`（`in_cold_hlog` 位，PR #21）、热→冷迁移（`compact_hot` / `compact_hot_with_options`）与冷层压缩（`compact_cold` / `compact_cold_with_options`）、无检查点安全段截断与冷索引前缀压缩、淘汰检查点目录自动清理与有界 `SessionHistory`（PR #22）、F2 托管后台自动压缩与诊断访问器（`log_size`/`num_active_sessions`/`pending_ios`/`index_distribution`/`hot_index_stats`/`hot_store`/`cold_store`/`wait_for_flushes`）、`F2Config::with_cpp_defaults` 与空 `f2.hot.filepath = ""` 内存热层模式（PR #27）、静态与并发非阻塞双代目录联合检查点（`checkpoint` / `checkpoint_async` / `checkpoint_async_with_wait` + `lazy` 压缩窗口 + 每会话 `LogCallback` 投递，PR #6、PR #29、ADR-0004），以及多线程 F2 与真盘 `O_DIRECT` + `io_uring` 双端基准与文档同步（PR #23、#17）。
 
 ---
 
@@ -49,13 +51,13 @@ Linux x86-64（Skylake-SP）双端性能验收结果已归档于 [性能基准�
 | **M2-3** | `FasterKv` / `ColdStore` / `F2Kv` 公开 API、自定义 GUID 会话与 TOML 对齐 | `faster.h:135-274, 696, 979`；`f2.h:43-170, 729-736`；`config.h:76-245` | ✅ 已合并（PR #27，`f69cecb`） | 补齐上述全部 API 与安全访问器，完善 `StoreConfig`/`F2Config` 对 `direct`/`segment_bits`/`io_threads`、`f2.hot.filepath = ""` 与 `DEFAULT_F2_COMPACTION_CONFIG` 辅助构造的支持，并保持无 ReadCache/无预算热路径零开销 |
 | **M2-4** | GC 溢出桶回收与单层 `Delete` 索引项消除 | `mem_index.h:482-516`；`faster.h:1907-1912` | ✅ 已合并（PR #26，`87a2eb6`） | 在 epoch 保护下安全回收全空溢出桶；在非 F2、非强制墓碑且 `previous < begin` 的单节点链头场景按需消去索引槽位（严格禁止影响 F2 墓碑遮蔽），补齐长稳 GC 内存测试 |
 
-### 阶段 3（M3）：并发 F2 检查点与 Linux 原生内核异步 I/O
+### 阶段 3（M3）：并发 F2 检查点与 Linux 原生内核异步 I/O（✅ 已完成并关闭）
 
-| 编号 | 工作项 | C++ 对照源码 | Rust 现状与缺口 | 完成目标与验收标准 |
+| 编号 | 工作项 | C++ 对照源码 | 交付结果与状态 | 完成目标与验收标准 |
 |---|---|---|---|---|
-| **M3-1** | 并发非阻塞 F2 检查点与 `lazy` 策略 | `f2.h:115-117, 584-692, 878-958`；`checkpoint_state_f2.h`；`f2_recovery_test.cc` | 目前 `F2Kv::checkpoint(&mut self)` 为静态独占模式，要求停止全部会话与压缩线程 | 在保留两代目录崩溃安全保证与既有 `recover` 正确修复的基础上，增加支持并发运行会话、热→延迟窗口→冷两阶段流水线与每会话持久化回调的异步联合检查点入口；同步更新 `ADR-0004` 与并发恢复矩阵测试 |
-| **M3-2** | Linux `io_uring` / `libaio` 异步后端与在途 I/O 节流 | `environment/file_linux.h`；`faster.h:133, 2155-2169` | `FileDevice` 缓冲路径同步完成，直接路径依赖锁调度线程池；无 `io_uring`/`libaio` 与 `kMaxPendingIOs` 节流，无 `NativeSectorAlignedBufferPool` | 实现 Linux 可选 `io_uring`（或 `libaio`）`Device` 后端、sector 对齐缓冲池复用与在途 I/O 限流（注意跨线程 I/O 完成与单层/F2 epoch 安全边界） |
-| **M3-3** | 真实高速 NVMe/SSD `O_DIRECT` + 异步后端性能验收 | `docs/05` 第 5 节（L92, L163） | 目前性能验收全部在 `/dev/shm` tmpfs 缓冲模式运行，缺真盘验证 | 在配备真实高速 NVMe SSD 的 Linux 测试机上，完成单存储与 F2 在 `O_DIRECT`（及 `io_uring`）下相对 C++ 的吞吐/P99 双端回归验收并归档 |
+| **M3-1** | 并发非阻塞 F2 检查点与 `lazy` 策略 | `f2.h:115-117, 584-692, 878-958`；`checkpoint_state_f2.h`；`f2_recovery_test.cc` | ✅ 已合并（PR #29，`3414e94`） | 在保留两代目录崩溃安全保证与既有 `recover` 正确修复的基础上，增加支持并发运行会话、热→延迟窗口→冷两阶段流水线与每会话持久化回调的异步联合检查点入口；同步更新 `ADR-0004` 与并发恢复矩阵测试 |
+| **M3-2** | Linux `io_uring` / `libaio` 异步后端与在途 I/O 节流 | `environment/file_linux.h`；`faster.h:133, 2155-2169` | ✅ 已合并（PR #28，`1c2f437`） | 实现 Linux 可选 `io_uring` `Device` 后端、sector 对齐缓冲池复用与在途 I/O 限流（保证跨线程 I/O 完成与单层/F2 epoch 安全边界） |
+| **M3-3** | 真实块设备 `O_DIRECT` + 异步后端性能验收 | `docs/05` 第 5 节（L92, L163） | ✅ 已完成（PR #30，实盘 `1.1T HW-SAS3508` 验收与归档） | 在 Linux 真盘块设备（`HW-SAS3508` SAS RAID，无本地 NVMe 显式披露）上完成单存储、检查点、压缩、变长与 F2 1T/4T 的 `O_DIRECT` + `io_uring` 全量双端回归与 `oracle` 100% 校验并归档至 `tools/performance/README.md` |
 
 ### 阶段 4（M4）：跨平台、可观测性与扩展存储 Triage
 
@@ -77,11 +79,11 @@ Linux x86-64（Skylake-SP）双端性能验收结果已归档于 [性能基准�
 
 ## 5. GitHub Issue 追踪映射
 
-- **总览 Wayfinding Map Issue**：[#7](https://github.com/wayslog/raster/issues/7)（当前进度：7/13 子任务已完成，M1、M2 已关闭）
+- **总览 Wayfinding Map Issue**：[#7](https://github.com/wayslog/raster/issues/7)（当前进度：10/13 子任务已完成，M1、M2、M3 已关闭）
 - **Milestones**：
   - [M1: F2 ReadCache, Lifecycle & Docs Alignment](https://github.com/wayslog/raster/milestone/1)（✅ 已关闭，3/3）
   - [M2: Core API, Lazy Allocation & Iterators](https://github.com/wayslog/raster/milestone/2)（✅ 已关闭，4/4）
-  - [M3: Concurrent F2 Checkpoints & Kernel Async I/O](https://github.com/wayslog/raster/milestone/3)（未开始，0/3）
+  - [M3: Concurrent F2 Checkpoints & Kernel Async I/O](https://github.com/wayslog/raster/milestone/3)（✅ 已关闭，3/3）
   - [M4: Platform, Stats & Extended Storage Triage](https://github.com/wayslog/raster/milestone/4)（未开始，0/3）
 
 | 阶段编号 | GitHub Issue | 里程碑 | 状态 | Triage 标签 | 阻塞依赖 |
@@ -93,9 +95,9 @@ Linux x86-64（Skylake-SP）双端性能验收结果已归档于 [性能基准�
 | **M2-2** | [#12](https://github.com/wayslog/raster/issues/12) Implement buffered `LogRecordIterator` and `ConcurrentLogPageIterator` parity | M2 | ✅ 已关闭（PR #25） | `ready-for-agent` | — |
 | **M2-3** | [#13](https://github.com/wayslog/raster/issues/13) Align `FasterKv`, `ColdStore`, and `F2Kv` public APIs, custom-GUID sessions, and TOML config parity | M2 | ✅ 已关闭（PR #27） | `ready-for-agent` | — |
 | **M2-4** | [#14](https://github.com/wayslog/raster/issues/14) Reclaim empty index overflow buckets on GC and align single-store delete elision | M2 | ✅ 已关闭（PR #26） | `ready-for-agent` | — |
-| **M3-1** | [#15](https://github.com/wayslog/raster/issues/15) Support concurrent non-blocking F2 checkpoints with lazy compaction window and persistence callbacks | M3 | 开放 | `needs-triage` | 已解除（#8, #9, #10 已关闭） |
-| **M3-2** | [#16](https://github.com/wayslog/raster/issues/16) Add Linux `io_uring` / `libaio` async `Device` backend, buffer pool reuse, and pending I/O throttling | M3 | 开放 | `ready-for-agent` | — |
-| **M3-3** | [#17](https://github.com/wayslog/raster/issues/17) Run `O_DIRECT` and async I/O parity acceptance on real NVMe/SSD hardware | M3 | 开放 | `ready-for-human` | blocked by #16（#13 已关闭） |
+| **M3-1** | [#15](https://github.com/wayslog/raster/issues/15) Support concurrent non-blocking F2 checkpoints with lazy compaction window and persistence callbacks | M3 | ✅ 已关闭（PR #29） | `ready-for-agent` | — |
+| **M3-2** | [#16](https://github.com/wayslog/raster/issues/16) Add Linux `io_uring` / `libaio` async `Device` backend, buffer pool reuse, and pending I/O throttling | M3 | ✅ 已关闭（PR #28） | `ready-for-agent` | — |
+| **M3-3** | [#17](https://github.com/wayslog/raster/issues/17) Run `O_DIRECT` and async I/O parity acceptance on real NVMe/SSD hardware | M3 | ✅ 已关闭（PR #30） | `ready-for-human` | — |
 | **M4-1** | [#18](https://github.com/wayslog/raster/issues/18) Add opt-in `'stats'` Cargo feature for FASTER `STATISTICS` and `IO_STATISTICS` counters | M4 | 开放 | `ready-for-agent` | — |
 | **M4-2** | [#19](https://github.com/wayslog/raster/issues/19) Implement Windows async `FileDevice` backend (IOCP / ThreadPool parity) | M4 | 开放 | `needs-triage` | — |
 | **M4-3** | [#20](https://github.com/wayslog/raster/issues/20) Triage scope for `StorageDevice`/Azure Blob tiered storage and C++ binary checkpoint compatibility | M4 | 开放 | `needs-triage` | — |

@@ -3,6 +3,8 @@
 //! - `max_pending_ios` throttling (exact cap, concurrent writers, epoch drain, F2 deadlock freedom)
 //! - TOML configuration (`io_backend`, `max_pending_ios`)
 //! - Linux `io_uring` `Device`, `FasterKv`, and `F2Kv` end-to-end coverage
+mod common;
+
 use raster::core::buffer_pool::MAX_BUFFERS_PER_LEVEL;
 use raster::core::device::{ReadCallback, SECTOR, WriteCallback};
 use raster::core::{
@@ -845,6 +847,127 @@ mod disk_tests {
         assert_eq!(store.pending_ios(), 0);
     }
 
+    #[test]
+    fn direct_device_widens_varlen_read_to_single_sector_io() {
+        use crate::common::varlen::{VarKey, VarRequest, VarValue};
+        use raster::core::{FasterKv, FileDevice, NullDevice};
+
+        struct DirectCountingDevice {
+            file: FileDevice,
+            reads: Mutex<Vec<(u64, usize)>>,
+        }
+
+        impl Device for DirectCountingDevice {
+            unsafe fn write_async(
+                &self,
+                offset: u64,
+                data: *const u8,
+                len: usize,
+                done: WriteCallback,
+            ) {
+                // SAFETY: forwarded from the caller.
+                unsafe { self.file.write_async(offset, data, len, done) };
+            }
+
+            fn read_async(&self, offset: u64, len: usize, done: ReadCallback) {
+                self.reads.lock().unwrap().push((offset, len));
+                self.file.read_async(offset, len, done);
+            }
+
+            fn is_direct(&self) -> bool {
+                true
+            }
+        }
+
+        assert!(!NullDevice.is_direct());
+        let dir = TempDir::new("direct-varlen-sector");
+        let file = FileDevice::open(dir.0.join("log"), 16, 2).unwrap();
+        assert!(!file.is_direct());
+        let device = Arc::new(DirectCountingDevice {
+            file,
+            reads: Mutex::new(Vec::new()),
+        });
+        let store = FasterKv::<VarKey, VarValue>::with_device(
+            StoreConfig {
+                index_buckets: 1 << 12,
+                pre_allocate: true,
+                log: LogConfig {
+                    page_bits: 12,
+                    memory_pages: 4,
+                    mutable_fraction: 0.5,
+                },
+                ..StoreConfig::default()
+            },
+            device.clone(),
+        );
+        let mut session = store.start_session();
+
+        // Key 0 starts at offset 64 with a 128-byte value, fitting completely inside
+        // the first 512-byte sector `[0, 512)`.
+        let small_addr = store.hlog.tail();
+        let mut small_op = VarRequest::new(0, 16, 128);
+        assert_eq!(session.upsert(&mut small_op, 1), Status::Ok);
+
+        // Key 1 spans > 1 sector (701-byte key + 713-byte value) so `NeedMore` expansion runs.
+        let large_addr = store.hlog.tail();
+        let mut large_op = VarRequest::new(1, 701, 713);
+        assert_eq!(session.upsert(&mut large_op, 2), Status::Ok);
+
+        // Evict both records to disk.
+        for id in 2..400u64 {
+            let mut filler = VarRequest::new(id, 24, 256);
+            assert_eq!(session.upsert(&mut filler, id + 1), Status::Ok);
+            if id % 16 == 0 {
+                session.refresh();
+            }
+        }
+        session.complete_pending(true);
+        assert!(small_addr < store.hlog.head.load());
+        assert!(large_addr < store.hlog.head.load());
+
+        // Reading the single-sector record must issue exactly 1 `read_async` call,
+        // widened to the end of its 512-byte sector.
+        device.reads.lock().unwrap().clear();
+        let (status, bytes, pending) = small_op.read(&mut session, 500);
+        assert_eq!((status, bytes, pending), (Status::Ok, vec![88; 128], true));
+        let small_offset = store.hlog.device_offset(small_addr);
+        let small_reads: Vec<usize> = device
+            .reads
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(at, _)| *at == small_offset)
+            .map(|(_, len)| *len)
+            .collect();
+        assert_eq!(small_reads.len(), 1);
+        assert_eq!(
+            (small_offset + small_reads[0] as u64) % SECTOR,
+            0,
+            "direct read should widen to sector boundary"
+        );
+
+        // Reading the multi-sector record must still expand cleanly via `NeedMore`
+        // and finish with a sector-aligned read covering the full record.
+        device.reads.lock().unwrap().clear();
+        let (status, bytes, pending) = large_op.read(&mut session, 501);
+        assert_eq!((status, bytes, pending), (Status::Ok, vec![88; 713], true));
+        let large_offset = store.hlog.device_offset(large_addr);
+        let large_reads: Vec<usize> = device
+            .reads
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(at, _)| *at == large_offset)
+            .map(|(_, len)| *len)
+            .collect();
+        assert!(large_reads.len() >= 2);
+        assert!(large_reads.windows(2).all(|w| w[1] > w[0]));
+        assert_eq!(
+            (large_offset + *large_reads.last().unwrap() as u64) % SECTOR,
+            0
+        );
+    }
+
     #[cfg(all(target_os = "linux", feature = "io_uring"))]
     mod linux_io_uring {
         use super::*;
@@ -1117,6 +1240,94 @@ mod disk_tests {
             }
             for h in handles {
                 h.join().unwrap();
+            }
+        }
+
+        #[test]
+        fn io_uring_multithreaded_read_async_and_try_complete_stress() {
+            if !io_uring_available() {
+                return;
+            }
+            for direct in [false, true] {
+                let dir = TempDir::new(if direct {
+                    "uring-mt-direct"
+                } else {
+                    "uring-mt-buf"
+                });
+                if direct && !supports_o_direct(&dir.0) {
+                    continue;
+                }
+                let device = Arc::new(IoUringDevice::open_with(&dir.0, 15, direct).unwrap());
+                let pool = AlignedBufferPool::new();
+                let mut payload = pool.acquire(65_536);
+                for (i, b) in payload.as_mut_slice().iter_mut().enumerate() {
+                    *b = (i.wrapping_mul(29) ^ 0x6D) as u8;
+                }
+                let (wtx, wrx) = mpsc::channel();
+                // SAFETY: `payload` outlives the write completion below.
+                unsafe {
+                    device.write_async(
+                        0,
+                        payload.as_ptr(),
+                        payload.len(),
+                        Box::new(move |r| wtx.send(r).unwrap()),
+                    );
+                }
+                wrx.recv().unwrap().unwrap();
+                device.sync().unwrap();
+
+                let expected = Arc::new(payload.as_slice().to_vec());
+                let threads = 6usize;
+                let barrier = Arc::new(std::sync::Barrier::new(threads));
+                let mut handles = Vec::with_capacity(threads);
+                for tid in 0..threads {
+                    let dev = device.clone();
+                    let expected = expected.clone();
+                    let barrier = barrier.clone();
+                    handles.push(std::thread::spawn(move || {
+                        barrier.wait();
+                        let ops_per_thread = 300usize;
+                        let batch_size = 32usize;
+                        for batch_start in (0..ops_per_thread).step_by(batch_size) {
+                            let batch_end = (batch_start + batch_size).min(ops_per_thread);
+                            let mut rxs = Vec::with_capacity(batch_end - batch_start);
+                            for i in batch_start..batch_end {
+                                let len = 192 + (i % 7) * 64;
+                                let off = ((tid * ops_per_thread + i) * 192) % (65_536 - len);
+                                let (tx, rx) = mpsc::channel();
+                                dev.read_async(
+                                    off as u64,
+                                    len,
+                                    Box::new(move |r| tx.send((off, len, r)).unwrap()),
+                                );
+                                rxs.push(rx);
+                                let _ = dev.try_complete();
+                            }
+                            for rx in rxs {
+                                loop {
+                                    match rx.try_recv() {
+                                        Ok((off, len, res)) => {
+                                            let bytes = res.unwrap();
+                                            assert_eq!(bytes, &expected[off..off + len]);
+                                            break;
+                                        }
+                                        Err(mpsc::TryRecvError::Empty) => {
+                                            if !dev.try_complete() {
+                                                std::thread::yield_now();
+                                            }
+                                        }
+                                        Err(mpsc::TryRecvError::Disconnected) => {
+                                            panic!("completion sender disconnected");
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }));
+                }
+                for h in handles {
+                    h.join().unwrap();
+                }
             }
         }
 

@@ -16,9 +16,25 @@ pub struct CheckpointLocks {
 impl CheckpointLocks {
     /// One lock per index bucket; `buckets` must be a power of two.
     pub fn new(buckets: u64) -> Self {
-        debug_assert!(buckets.is_power_of_two());
+        assert!(
+            buckets.is_power_of_two(),
+            "bucket count must be a power of two"
+        );
+        let len = usize::try_from(buckets).expect("bucket count fits usize");
+        let layout = std::alloc::Layout::array::<AtomicU64>(len)
+            .expect("checkpoint locks allocation layout overflow");
+        // SAFETY: `len >= 1` (since `buckets` is a power of two), so `layout.size() > 0`.
+        // An all-zero byte pattern is a valid `AtomicU64::new(0)`.
+        let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+        if ptr.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        let slice = std::ptr::slice_from_raw_parts_mut(ptr.cast::<AtomicU64>(), len);
+        // SAFETY: `ptr` was allocated with `Layout::array::<AtomicU64>(len)` via the
+        // global allocator, which matches the layout used by `Box<[AtomicU64]>` on drop.
+        let words = unsafe { Box::from_raw(slice) };
         Self {
-            words: (0..buckets).map(|_| AtomicU64::new(0)).collect(),
+            words,
             mask: buckets - 1,
         }
     }
@@ -88,5 +104,22 @@ mod tests {
         locks.unlock_new(1);
         locks.unlock_new(1);
         assert!(locks.try_lock_old(1));
+    }
+
+    #[test]
+    fn single_bucket_locks_zero_initialized() {
+        let locks = CheckpointLocks::new(1);
+        assert!(!locks.old_locked(0));
+        assert!(locks.try_lock_old(0));
+        assert!(locks.old_locked(0));
+        locks.unlock_old(0);
+        assert!(locks.try_lock_new(0));
+        locks.unlock_new(0);
+    }
+
+    #[test]
+    #[should_panic(expected = "bucket count must be a power of two")]
+    fn rejects_non_power_of_two_buckets() {
+        let _ = CheckpointLocks::new(3);
     }
 }

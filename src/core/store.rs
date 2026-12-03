@@ -183,6 +183,29 @@ impl<K: Key, V: Value> FasterKv<K, V> {
         self.inner.pending_ios()
     }
 
+    /// Waits for all already-initiated read-only page flushes to reach the
+    /// backing device.
+    ///
+    /// Callers must not hold an unrefreshed session that blocks epoch
+    /// advancement, or `safe_read_only` will not advance past newly marked
+    /// read-only pages.
+    pub fn wait_for_flushes(&self) -> Result<(), Status> {
+        let target = self.hlog.read_only.load();
+        loop {
+            if self.hlog.flush_failed() {
+                return Err(Status::IoError);
+            }
+            if self.hlog.safe_read_only.load() < target {
+                self.epoch.bump_current_epoch();
+            }
+            if self.hlog.flushed_until.load() >= target {
+                return Ok(());
+            }
+            self.hlog.try_complete_device();
+            std::thread::yield_now();
+        }
+    }
+
     /// Histogram: chain-head entries per primary bucket, including overflow.
     /// This is a concurrent snapshot of entries, not a count of live keys.
     /// Returns OutOfMemory when no helper epoch slot is available.

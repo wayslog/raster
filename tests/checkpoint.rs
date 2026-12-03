@@ -573,3 +573,224 @@ fn recovery_concurrent_rmw_small() {
 fn recovery_concurrent_rmw_large() {
     variable_recovery("rmw", true, 4, "recover-rmw-large");
 }
+
+struct DirectTestDevice(device::FileDevice);
+
+impl Device for DirectTestDevice {
+    unsafe fn write_async(
+        &self,
+        offset: u64,
+        data: *const u8,
+        len: usize,
+        done: device::WriteCallback,
+    ) {
+        // SAFETY: forwarded directly to the underlying `FileDevice` with identical invariants.
+        unsafe { self.0.write_async(offset, data, len, done) }
+    }
+
+    fn read_async(&self, offset: u64, len: usize, done: device::ReadCallback) {
+        self.0.read_async(offset, len, done)
+    }
+
+    fn sync(&self) -> std::io::Result<()> {
+        self.0.sync()
+    }
+
+    fn truncate(&self, offset: u64, done: Box<dyn FnOnce(u64) + Send>) {
+        self.0.truncate(offset, done)
+    }
+
+    fn try_complete(&self) -> bool {
+        self.0.try_complete()
+    }
+
+    fn is_direct(&self) -> bool {
+        true
+    }
+}
+
+fn direct_rc_store(dir: &std::path::Path) -> Store {
+    let inner = device::FileDevice::open(dir.join("log"), 30, 2).unwrap();
+    let device = Arc::new(DirectTestDevice(inner));
+    Store::with_device(
+        StoreConfig {
+            index_buckets: 64,
+            filepath: None,
+            pre_allocate: true,
+            read_cache: Some(ReadCacheConfig {
+                pre_allocate: true,
+                log: LogConfig {
+                    page_bits: 12,
+                    memory_pages: 4,
+                    mutable_fraction: 0.5,
+                },
+            }),
+            auto_compaction: None,
+            log_size_budget: 0,
+            log: LogConfig {
+                page_bits: 12,
+                memory_pages: 4,
+                mutable_fraction: 0.5,
+            },
+            checkpoint_dir: Some(dir.join("checkpoints")),
+            ..StoreConfig::default()
+        },
+        device,
+    )
+}
+
+#[test]
+fn direct_checkpoint_round_trip_with_overflow_and_read_cache() {
+    let dir = temp_dir("ckpt-direct-rc");
+    const KEYS: u64 = 600;
+    let token = {
+        let store = direct_rc_store(&dir);
+        let mut session = store.start_session();
+        for key in 0..KEYS {
+            let status = session.rmw(&mut Incr { key }, key + 1);
+            assert!(matches!(status, Status::Ok | Status::Pending), "{status:?}");
+            if key % 32 == 0 {
+                session.complete_pending(false);
+            }
+        }
+        assert!(session.complete_pending(true));
+
+        // Read cold keys into the read cache so index entries carry read-cache addresses.
+        let cells: Vec<_> = (0..200)
+            .map(|_| std::rc::Rc::new(std::cell::Cell::new(None)))
+            .collect();
+        for (i, cell) in cells.iter().enumerate() {
+            let key = i as u64;
+            let status = session.read(
+                &mut Get {
+                    key,
+                    out: cell.clone(),
+                },
+                KEYS + key + 1,
+            );
+            assert!(matches!(status, Status::Ok | Status::Pending), "{status:?}");
+            if i % 32 == 0 {
+                session.complete_pending(false);
+            }
+        }
+        assert!(session.complete_pending(true));
+        assert!(cells.iter().all(|c| c.get() == Some(1)));
+
+        let token = store.checkpoint(None, None).expect("checkpoint starts");
+        while store.system_state().phase != Phase::Rest {
+            session.complete_pending(false);
+            std::thread::yield_now();
+        }
+        assert!(session.complete_pending(true));
+        token
+    };
+
+    let mut recovered = direct_rc_store(&dir);
+    recovered.recover(token, token).expect("recovery succeeds");
+    let values = read_all(&recovered, KEYS);
+    assert_eq!(values, vec![1u64; KEYS as usize]);
+    drop(recovered);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn index_checkpoint_v1_v2_compat_and_header_validation() {
+    use raster::core::index::HashIndex;
+
+    const MAGIC_V1: u64 = 0x5241_5354_4552_4854;
+    const MAGIC_V2: u64 = 0x5241_5354_4552_4832;
+    const HEADER_V2: usize = 4096;
+
+    let dir = temp_dir("ckpt-v1-v2-compat");
+    let index = HashIndex::new(64);
+    let live_rc = Address::new(1, 64).to_read_cache();
+    let live_log = Address::new(4, 128);
+    let cold_rc = Address::new(1, 192).to_read_cache();
+
+    for tag in 0..20u64 {
+        let hash = (tag << 48) | 5;
+        assert!(
+            index
+                .find_or_create(hash)
+                .try_update(Address::new(2, 64 + tag * 24))
+        );
+    }
+    let live_rc_hash = (30u64 << 48) | 5;
+    let cold_rc_hash = (31u64 << 48) | 5;
+    assert!(index.find_or_create(live_rc_hash).try_update(live_rc));
+    assert!(index.find_or_create(cold_rc_hash).try_update(cold_rc));
+
+    let (ht_v1, ofb) = (dir.join("v1_ht.dat"), dir.join("ofb.dat"));
+    let ofb_count = index
+        .write_checkpoint(&ht_v1, &ofb, &|addr| {
+            if addr == live_rc {
+                live_log
+            } else if addr == cold_rc {
+                Address::INVALID
+            } else {
+                addr
+            }
+        })
+        .unwrap();
+    assert!(ofb_count > 0);
+
+    // v1 backwards compatibility check.
+    let v1_bytes = std::fs::read(&ht_v1).unwrap();
+    assert_eq!(
+        u64::from_le_bytes(v1_bytes[..8].try_into().unwrap()),
+        MAGIC_V1
+    );
+    let restored_v1 = HashIndex::new(8);
+    restored_v1.read_checkpoint(&ht_v1, &ofb).unwrap();
+    assert_eq!(restored_v1.buckets(), 64);
+    assert_eq!(
+        restored_v1.find(live_rc_hash).unwrap().entry.address(),
+        live_log
+    );
+    assert!(restored_v1.find(cold_rc_hash).is_none());
+
+    // Construct a v2 checkpoint image (4096-byte header + main buckets) and verify recovery.
+    let ht_v2 = dir.join("v2_ht.dat");
+    let mut v2_bytes = vec![0u8; HEADER_V2 + v1_bytes.len() - 24];
+    v2_bytes[0..8].copy_from_slice(&MAGIC_V2.to_le_bytes());
+    v2_bytes[8..24].copy_from_slice(&v1_bytes[8..24]);
+    v2_bytes[HEADER_V2..].copy_from_slice(&v1_bytes[24..]);
+    std::fs::write(&ht_v2, &v2_bytes).unwrap();
+
+    let restored_v2 = HashIndex::new(4);
+    restored_v2.read_checkpoint(&ht_v2, &ofb).unwrap();
+    assert_eq!(restored_v2.buckets(), 64);
+    for tag in 0..20u64 {
+        assert_eq!(
+            restored_v2.find((tag << 48) | 5).unwrap().entry.address(),
+            Address::new(2, 64 + tag * 24)
+        );
+    }
+    assert_eq!(
+        restored_v2.find(live_rc_hash).unwrap().entry.address(),
+        live_log
+    );
+    assert!(restored_v2.find(cold_rc_hash).is_none());
+
+    // Truncated v2 header must fail immediately.
+    let ht_trunc = dir.join("trunc_v2_ht.dat");
+    std::fs::write(&ht_trunc, &v2_bytes[..512]).unwrap();
+    let trunc_err = HashIndex::new(64)
+        .read_checkpoint(&ht_trunc, &ofb)
+        .unwrap_err();
+    assert_eq!(trunc_err.kind(), std::io::ErrorKind::UnexpectedEof);
+
+    // Invalid magic must fail before resizing the table to a bogus bucket count.
+    let ht_bad = dir.join("bad_magic_ht.dat");
+    let mut bad = [0u8; 24];
+    bad[0..8].copy_from_slice(&0xDEAD_BEEF_DEAD_BEEFu64.to_le_bytes());
+    bad[8..16].copy_from_slice(&(1u64 << 50).to_le_bytes());
+    bad[16..24].copy_from_slice(&1u64.to_le_bytes());
+    std::fs::write(&ht_bad, bad).unwrap();
+    let untouched = HashIndex::new(8);
+    let bad_err = untouched.read_checkpoint(&ht_bad, &ofb).unwrap_err();
+    assert_eq!(bad_err.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(untouched.buckets(), 8);
+
+    std::fs::remove_dir_all(dir).unwrap();
+}

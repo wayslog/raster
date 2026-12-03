@@ -1367,3 +1367,402 @@ fn multi_worker_concurrent_ops_with_explicit_hot_and_cold_compaction() {
         }
     }
 }
+
+mod atomic_migration {
+    use super::TestDirectory;
+    use raster::core::f2::{F2Config, F2Kv, F2Session};
+    use raster::core::hlog::LogConfig;
+    use raster::core::{
+        DeleteContext, Key, KeyContext, ReadContext, Status, UpsertContext, Value, ValueSlot,
+    };
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[repr(transparent)]
+    struct SlotKey(u64);
+
+    impl SlotKey {
+        /// Encodes `bucket` (bits 0..4), `tag` (bits 48..51), and `id` (bits 4..48)
+        /// so tests can target exact `ColdIndex` chunks and slot 0 while keeping
+        /// distinct hot-index keys.
+        const fn new(chunk_sel: u8, id: u64) -> Self {
+            let bucket = (chunk_sel as u64) & 0x0f;
+            let tag = ((chunk_sel as u64) >> 4) & 0x07;
+            let mid = (id & ((1u64 << 44) - 1)) << 4;
+            Self(bucket | mid | (tag << 48))
+        }
+    }
+
+    // SAFETY: Fixed-size integer wrapper with no owned resources; hash keeps low
+    // bucket bits and bits `48..56` intact for `ColdIndex` targeting while mixing
+    // middle bits for hot index spread.
+    unsafe impl Key for SlotKey {
+        fn hash(&self) -> u64 {
+            let bucket = self.0 & 0x0f;
+            let mid = ((self.0 >> 4) & ((1u64 << 44) - 1)).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                & ((1u64 << 44) - 1);
+            let tag = (self.0 >> 48) & 0x07;
+            bucket | (mid << 4) | (tag << 48)
+        }
+    }
+
+    #[repr(C)]
+    struct AtomicVal {
+        counter: AtomicU64,
+        tag: u64,
+        payload: [u64; 30],
+    }
+
+    // SAFETY: `#[repr(C)]` struct with no padding or owned resources; every bit
+    // pattern is valid and `initialize_empty` writes all 256 bytes.
+    unsafe impl Value for AtomicVal {
+        fn initialize_empty(slot: ValueSlot<'_, Self>) {
+            slot.write(Self {
+                counter: AtomicU64::new(0),
+                tag: 0,
+                payload: [0; 30],
+            });
+        }
+    }
+
+    #[derive(Clone)]
+    struct AtomicReq<K> {
+        key: K,
+        counter: u64,
+        tag: u64,
+        out: Rc<Cell<Option<(Status, u64, u64)>>>,
+    }
+
+    impl<K> AtomicReq<K> {
+        fn new(key: K, counter: u64, tag: u64) -> Self {
+            Self {
+                key,
+                counter,
+                tag,
+                out: Rc::new(Cell::new(None)),
+            }
+        }
+    }
+
+    // SAFETY: Owns a complete inline key `K`.
+    unsafe impl<K: Key> KeyContext<K> for AtomicReq<K> {
+        fn key(&self) -> &K {
+            &self.key
+        }
+    }
+
+    impl<K: Key> ReadContext<K, AtomicVal> for AtomicReq<K> {
+        fn get(&mut self, value: &AtomicVal) {
+            self.counter = value.counter.load(Ordering::Acquire);
+            self.tag = value.tag;
+            assert!(value.payload.iter().all(|&word| word == value.tag));
+        }
+
+        fn on_complete(&mut self, status: Status) {
+            self.out.set(Some((status, self.counter, self.tag)));
+        }
+    }
+
+    // SAFETY: Initializes all 256 bytes of `AtomicVal` via `ValueSlot::write`.
+    unsafe impl<K: Key> UpsertContext<K, AtomicVal> for AtomicReq<K> {
+        fn put(&mut self, slot: ValueSlot<'_, AtomicVal>) {
+            slot.write(AtomicVal {
+                counter: AtomicU64::new(self.counter),
+                tag: self.tag,
+                payload: [self.tag; 30],
+            });
+        }
+
+        fn put_atomic(&mut self, _: &AtomicVal) -> bool {
+            false
+        }
+
+        fn on_complete(&mut self, status: Status) {
+            self.out.set(Some((status, self.counter, self.tag)));
+        }
+    }
+
+    // SAFETY: Owns a complete inline key `K` through deferred deletion.
+    unsafe impl<K: Key> DeleteContext<K> for AtomicReq<K> {
+        fn on_complete(&mut self, status: Status) {
+            self.out.set(Some((status, self.counter, self.tag)));
+        }
+    }
+
+    fn read_atomic<K: Key + Clone>(
+        session: &mut F2Session<'_, K, AtomicVal>,
+        key: K,
+        serial: u64,
+    ) -> (bool, Status, u64, u64) {
+        let mut req = AtomicReq::new(key, 0, 0);
+        let status = session.read(&mut req, serial);
+        let pending = status == Status::Pending;
+        if pending {
+            assert!(session.complete_pending(true));
+        } else {
+            ReadContext::on_complete(&mut req, status);
+        }
+        let (done, counter, tag) = req.out.take().expect("completed atomic read");
+        (pending, done, counter, tag)
+    }
+
+    fn small_log(memory_pages: u64) -> LogConfig {
+        LogConfig {
+            page_bits: 12,
+            memory_pages,
+            mutable_fraction: 0.5,
+        }
+    }
+
+    #[test]
+    fn atomic_value_compact_hot_and_cold_sync_and_pending() {
+        // Phase 1: Synchronous ColdIndex path (`cold_index_log` keeps all chunks in memory).
+        {
+            let dir = TestDirectory::new("f2-atomic-sync");
+            let log = small_log(4);
+            let index_log = small_log(16);
+            let store = F2Kv::<u64, AtomicVal>::open(F2Config {
+                hot_index_buckets: 16,
+                cold_index_buckets: 16,
+                hot_log: log,
+                cold_log: log,
+                cold_index_log: index_log,
+                ..F2Config::new(&dir.0)
+            })
+            .unwrap();
+
+            {
+                let mut session = store.try_start_session().unwrap();
+                let mut serial = 0u64;
+                // Populate keys 0..64 (272-byte records -> 15/page -> >4 pages).
+                for key in 0..64u64 {
+                    serial += 1;
+                    let mut req = AtomicReq::new(key, key * 10 + 1, key ^ 0x55aa);
+                    assert_eq!(session.upsert(&mut req, serial), Status::Ok);
+                }
+                // Shadow key 0 and delete key 1 in hot before compaction.
+                serial += 1;
+                let mut overwrite = AtomicReq::new(0, 999, 0xbeef);
+                assert_eq!(session.upsert(&mut overwrite, serial), Status::Ok);
+                serial += 1;
+                let del = AtomicReq::new(1, 0, 0);
+                assert_eq!(session.delete(&del, serial), Status::Ok);
+                for key in 200..264u64 {
+                    serial += 1;
+                    let mut filler = AtomicReq::new(key, key * 10 + 2, key ^ 0xaa55);
+                    assert_eq!(session.upsert(&mut filler, serial), Status::Ok);
+                }
+            }
+
+            // Single-threaded compact_hot (LogRecordIterator::DoublePage + sync ColdIndex).
+            let cut1 = store.hot_compaction_limit();
+            assert!(cut1.page() > 0);
+            assert_eq!(store.compact_hot(cut1, 1).unwrap().begin_address, cut1);
+
+            // Push one more batch and run 2-worker compact_hot.
+            {
+                let mut session = store.try_start_session().unwrap();
+                for key in 400..464u64 {
+                    let mut req = AtomicReq::new(key, key * 10 + 3, key);
+                    assert_eq!(session.upsert(&mut req, key), Status::Ok);
+                }
+            }
+            let cut2 = store.hot_compaction_limit();
+            assert!(cut2 > cut1);
+            assert_eq!(store.compact_hot(cut2, 2).unwrap().begin_address, cut2);
+
+            // Compact cold with 1 thread and then 2 threads.
+            let cold_cut1 = store.cold_compaction_limit();
+            assert!(cold_cut1.page() > 0);
+            assert_eq!(
+                store.compact_cold(cold_cut1, 1).unwrap().begin_address,
+                cold_cut1
+            );
+
+            let mut session = store.try_start_session().unwrap();
+            let (_, status, c0, t0) = read_atomic(&mut session, 0, 1);
+            assert_eq!((status, c0, t0), (Status::Ok, 999, 0xbeef));
+            assert_eq!(read_atomic(&mut session, 1, 2).1, Status::NotFound);
+            let (_, status, c2, t2) = read_atomic(&mut session, 2, 3);
+            assert_eq!((status, c2, t2), (Status::Ok, 21, 2 ^ 0x55aa));
+            let (_, status, c200, t200) = read_atomic(&mut session, 200, 4);
+            assert_eq!((status, c200, t200), (Status::Ok, 2002, 200 ^ 0xaa55));
+        }
+
+        // Phase 2: Pending ColdIndex path (small `cold_index_log` evicts chunks to disk).
+        {
+            let dir = TestDirectory::new("f2-atomic-pending");
+            let log = small_log(4);
+            let store = F2Kv::<SlotKey, AtomicVal>::open(F2Config {
+                hot_index_buckets: 32,
+                cold_index_buckets: 16,
+                hot_log: log,
+                cold_log: log,
+                cold_index_log: log,
+                ..F2Config::new(&dir.0)
+            })
+            .unwrap();
+
+            // Seed ColdStore with chunk_sel 0..80 (80 distinct chunks -> ~5.3 pages on 4-page
+            // ColdIndex, evicting chunk_sel 0..30 to disk before hot compaction runs).
+            {
+                let mut cold = store.cold_store().try_start_session().unwrap();
+                for sel in 0..80u8 {
+                    let key = SlotKey::new(sel, sel as u64);
+                    let mut req = AtomicReq::new(key, (sel as u64) + 100, sel as u64);
+                    let status = cold.upsert(&mut req, sel as u64 + 1);
+                    assert!(matches!(status, Status::Ok | Status::Pending));
+                    assert!(cold.complete_pending(true));
+                }
+            }
+
+            // Populate hot records targeting evicted chunk_sel 0..8 and push past hot pages.
+            {
+                let mut session = store.try_start_session().unwrap();
+                let mut serial = 0u64;
+                for i in 0..80u64 {
+                    serial += 1;
+                    let sel = (i % 8) as u8;
+                    let key = SlotKey::new(sel, 1000 + i);
+                    let mut req = AtomicReq::new(key, 5000 + i, sel as u64);
+                    assert_eq!(session.upsert(&mut req, serial), Status::Ok);
+                }
+            }
+
+            let hot_cut = store.hot_compaction_limit();
+            assert!(hot_cut.page() > 0);
+            assert_eq!(
+                store.compact_hot(hot_cut, 1).unwrap().begin_address,
+                hot_cut
+            );
+
+            // Cold compaction with evicted ColdIndex chunks also hits Pending and clones
+            // `MigrationWords::Borrowed` -> `MigrationWords::Owned`.
+            let cold_cut = store.cold_compaction_limit();
+            assert!(cold_cut.page() > 0);
+            assert_eq!(
+                store.compact_cold(cold_cut, 1).unwrap().begin_address,
+                cold_cut
+            );
+
+            let mut session = store.try_start_session().unwrap();
+            let mut serial = 0u64;
+            for i in 0..80u64 {
+                serial += 1;
+                let sel = (i % 8) as u8;
+                let key = SlotKey::new(sel, 1000 + i);
+                let (_, status, counter, tag) = read_atomic(&mut session, key, serial);
+                assert_eq!((status, counter, tag), (Status::Ok, 5000 + i, sel as u64));
+            }
+            for sel in 0..80u8 {
+                serial += 1;
+                let key = SlotKey::new(sel, sel as u64);
+                let (_, status, counter, tag) = read_atomic(&mut session, key, serial);
+                assert_eq!(
+                    (status, counter, tag),
+                    (Status::Ok, (sel as u64) + 100, sel as u64)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn atomic_value_compaction_concurrent_conflict_retry() {
+        let dir = TestDirectory::new("f2-atomic-conflict");
+        let log = small_log(4);
+        let store = F2Kv::<SlotKey, AtomicVal>::open(F2Config {
+            hot_index_buckets: 32,
+            cold_index_buckets: 16,
+            hot_log: log,
+            cold_log: log,
+            cold_index_log: log,
+            ..F2Config::new(&dir.0)
+        })
+        .unwrap();
+
+        // Seed chunk_sel 0..80 so chunk_sel 0 and 1 are evicted to disk.
+        {
+            let mut cold = store.cold_store().try_start_session().unwrap();
+            for sel in 0..80u8 {
+                let key = SlotKey::new(sel, 10_000 + sel as u64);
+                let mut req = AtomicReq::new(key, 700 + sel as u64, sel as u64);
+                let status = cold.upsert(&mut req, sel as u64 + 1);
+                assert!(matches!(status, Status::Ok | Status::Pending));
+                assert!(cold.complete_pending(true));
+            }
+        }
+
+        // Fill multiple hot pages where every record maps to the exact same ColdIndex
+        // slot (`chunk_sel = 0`), then run 2-worker `compact_hot` so workers contend
+        // on the same evicted ColdIndex slot and retry on `Status::Aborted`.
+        {
+            let mut session = store.try_start_session().unwrap();
+            for i in 0..80u64 {
+                let key = SlotKey::new(0, 20_000 + i);
+                let mut req = AtomicReq::new(key, 80_000 + i, i ^ 0x33);
+                assert_eq!(session.upsert(&mut req, i + 1), Status::Ok);
+            }
+        }
+        let hot_cut = store.hot_compaction_limit();
+        assert!(hot_cut.page() >= 2);
+        assert_eq!(
+            store.compact_hot(hot_cut, 2).unwrap().begin_address,
+            hot_cut
+        );
+
+        // Directly contend two ColdStore sessions on evicted `chunk_sel = 1` to
+        // exercise re-entrant `pending_index_ops` conflict retries.
+        let barrier = Barrier::new(2);
+        std::thread::scope(|scope| {
+            for worker in 0..2u64 {
+                let store = &store;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    let mut cold = store.cold_store().try_start_session().unwrap();
+                    barrier.wait();
+                    for round in 0..8u64 {
+                        let key = SlotKey::new(1, 30_000 + worker * 100 + round);
+                        let mut req = AtomicReq::new(key, 90_000 + worker * 100 + round, worker);
+                        let status = cold.upsert(&mut req, round + 1);
+                        if status == Status::Pending {
+                            assert!(cold.complete_pending(true));
+                            assert_eq!(req.out.take().map(|r| r.0), Some(Status::Ok));
+                        } else {
+                            assert_eq!(status, Status::Ok);
+                        }
+                    }
+                });
+            }
+        });
+
+        let cold_cut = store.cold_compaction_limit();
+        assert!(cold_cut.page() >= 2);
+        assert_eq!(
+            store.compact_cold(cold_cut, 2).unwrap().begin_address,
+            cold_cut
+        );
+
+        let mut session = store.try_start_session().unwrap();
+        let mut serial = 0u64;
+        for i in 0..80u64 {
+            serial += 1;
+            let key = SlotKey::new(0, 20_000 + i);
+            let (_, status, counter, tag) = read_atomic(&mut session, key, serial);
+            assert_eq!((status, counter, tag), (Status::Ok, 80_000 + i, i ^ 0x33));
+        }
+        for worker in 0..2u64 {
+            for round in 0..8u64 {
+                serial += 1;
+                let key = SlotKey::new(1, 30_000 + worker * 100 + round);
+                let (_, status, counter, tag) = read_atomic(&mut session, key, serial);
+                assert_eq!(
+                    (status, counter, tag),
+                    (Status::Ok, 90_000 + worker * 100 + round, worker)
+                );
+            }
+        }
+    }
+}
