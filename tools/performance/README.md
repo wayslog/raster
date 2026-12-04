@@ -740,5 +740,33 @@ Logical F2 migration write amplification remained unchanged (`data_bytes` ratio 
 
 Across all 18 fixed resident workloads (`fixed_run.py memory`), the default build shows **zero hot-path instruction regression**: every single case executes `3.0–11.0` fewer user instructions per operation than `8626f63`, beats C++ throughput by `1.459×–3.086×` (`18/18`), and beats C++ P99 (`0.562×–0.856×`) on `17/18` cases (`upsert/shared-hot/4` remains record-only per `docs/08`). `15/18` cases pass the strict `>= 0.98×` baseline gate (`cycles_ratio = 0.940–1.019`); the three hot-upsert cases (`upsert/worker-hot/1`, `upsert/worker-hot/4`, `upsert/shared-hot/1`) sit at `0.966–0.969×` base despite `-10.9` fewer instructions/op, within the previously documented Skylake 32-byte JCC alignment sensitivity band.
 
+## Post-hardening Linux x86-64 `O_DIRECT` + `io_uring` verification (`fa87833`, 2026-12-04)
+
+Following completion of the production-readiness series (`#36`–`#46`: CRC32C persistence verification, direct I/O & `io_uring` resilience, lock-free overflow bucket reclamation, `max_sessions` scaling, built-in `SpanByte*` & 64-byte alignment, runtime-agnostic `Future`s, `--features tracing`, `raster-inspect`, and `SIGKILL` crash fault injection), commit `fa87833` was verified on a 64-CPU Linux x86-64 host:
+
+- **Host & storage hardware**: Linux `5.15.0` x86-64 (Ubuntu 24.04), dual-socket Intel Xeon Silver 4216 (64 CPUs, 2 NUMA nodes; benchmark commands pinned via `numactl --membind=0 --physcpubind=4-9` onto distinct physical cores 4–9 on NUMA 0), Rust `1.98.1`, `RLIMIT_NOFILE = 655350`, `RLIMIT_MEMLOCK = unlimited`. Working directory on `/dev/sda4`: `1.1T HW-SAS3508` hardware SAS RAID (`ROTA=1`, 512 B logical/physical sector size, `mq-deadline`).
+- **NVMe SSD hardware disclosure**: **No physical NVMe PCI/block device is attached on this Linux test host** (`lsblk` reports `ROTA=1` `HW-SAS3508` drives only). The numbers below validate full Linux `io_uring` + `O_DIRECT` correctness, `RASTERH2` offline CRC verification, and zero hot-path regression after `#36`–`#46`, but do **not** measure physical NVMe sub-100µs random-read P99 tail latency. Once a physical NVMe SSD host (`ROTA=0`) is provisioned, run the exact paired acceptance commands in the previous section (`fixed_run.py`, `f2_run.py`, `checkpoint_run.py` with `RASTER_BENCH_DIRECT=1 RASTER_BENCH_IO_BACKEND=io_uring --rust-io-threads 1 --pin`).
+- **Full Linux regression (`100% pass`)**:
+  - `cargo test --locked --all-features` — all unit (`157/157`), integration (including `crash_fault_injection` `SIGKILL` recovery, `async_and_observability`, `types_and_alignment`, `scalability_diagnostics`, `stats`), and doc tests passed.
+  - `cargo test --locked --features io_uring` — all `IoUringDevice` (`O_DIRECT` + `io_uring`) unit and integration suites passed.
+- **Real-block-device `O_DIRECT` + `io_uring` release measurements** (`--release --locked --features io_uring`, `RASTER_BENCH_DIRECT=1 RASTER_BENCH_IO_BACKEND=io_uring RASTER_BENCH_IO_THREADS=1`):
+
+| Suite / Workload | Threads | Metric | Measured (`fa87833`) | Verification |
+|---|---:|---|---:|---|
+| `checkpoint` (4M keys, 40M ops) | 4 | Whole-run throughput / `checkpoint_ns` / `recover_ns` | `21.49 Mops/s` (`1.862 s`) / `340.50 ms` / `850.19 ms` | `sum == expected` (`8796107005184`), `raster-inspect` `RASTERH2` 8-part CRC `[VALID]` |
+| `f2_bench` `migrate` | 1 | `migration_ns` / `checkpoint_ns` / `recover_ns` | `129.13 ms` / `87.16 ms` / `351.93 ms` | `data_bytes = 67,108,288`, `index_bytes = 4,439,040` |
+| `f2_bench` `resident` (1M reqs) | 1 | Elapsed / P99 | `136.86 ms` / `220 ns` | `pending = 0`, `checksum = 2048378656` |
+| `f2_bench` `index` (8,192 reqs) | 1 | Elapsed / P99 | `431.77 ms` / `144.60 µs` | `pending = 8192`, `checksum = 16781312` |
+| `f2_bench` `both` (8,192 reqs) | 1 | Elapsed / P99 | `920.71 ms` / `262.21 µs` | `pending = 8192`, `checksum = 16781312` |
+| `f2_bench` `rmw` (8,192 reqs) | 1 | Elapsed / P99 | `918.57 ms` / `255.92 µs` | `pending = 8192`, `checksum = 33566720` |
+| `f2_bench` `resident` (1M reqs) | 4 | Elapsed / P99 | `34.35 ms` (`29.12 Mops/s`) / `279 ns` | `pending = 0`, `checksum = 2048378656` |
+| `f2_bench` `index` (8,192 reqs) | 4 | Elapsed / P99 | `192.51 ms` / `193.44 µs` | `pending = 8192`, `checksum = 16781312` |
+| `f2_bench` `both` (8,192 reqs) | 4 | Elapsed / P99 | `327.62 ms` / `353.93 µs` | `pending = 8192`, `checksum = 16781312` |
+| `f2_bench` `rmw` (8,192 reqs) | 4 | Elapsed / P99 | `327.77 ms` / `305.86 µs` | `pending = 8192`, `checksum = 33566720` |
+| `disk` `read` (16M keys, `rc=0`) | 1 | Elapsed / P99 (`16,384` ops) | `81.18 ms` / `2.53 ms` | `pending = 8,252`, `digest = 140737479966720` |
+| `disk` `read` (16M keys, `rc=0`) | 4 | Elapsed / P99 (`16,384` ops) | `798.13 ms` / `143.69 ms` | `pending = 8,197`, `digest = 140737479966720` |
+| `disk` `hotread` (16M keys, `rc=256M`) | 4 | Elapsed / P99 (`16,384` ops) | `1,208.87 ms` / `184.64 ms` | `pending = 15,323`, `digest = 140737479966720` |
+
+
 
 
