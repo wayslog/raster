@@ -711,7 +711,9 @@ impl<K: Key, V: Value> MigrationRecord<K, V> {
                         .as_ptr()
                         .cast::<u8>()
                 } else {
-                    UnsafeCell::raw_get(rc[0].0.as_ptr()).cast::<u8>()
+                    // Derive from the full `&[AlignedCellBlock]` slice (not `rc[0]`)
+                    // so `SharedReadWrite` provenance spans all `rc.len() * 64` bytes.
+                    rc.as_ptr().cast::<u8>().cast_mut()
                 }
             }
         }
@@ -781,5 +783,75 @@ unsafe impl<K: Key, V: Value> UpsertContext<K, V> for MigrationRecord<K, V> {
 
     fn on_complete(&mut self, status: Status) {
         self.status.set(Some(status));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::bytes::{AtomicSpanByte, BytesUpsert, SpanByteKey};
+    use crate::core::record::RecordInfo;
+
+    #[test]
+    fn migration_words_owned_over_64_bytes_preserves_full_provenance() {
+        let key_bytes = vec![b'k'; 96];
+        let val_bytes = vec![b'v'; 128];
+        let mut up = BytesUpsert::<AtomicSpanByte>::new(key_bytes.clone(), val_bytes.clone())
+            .with_min_capacity(144);
+        let key_size = up.key_size();
+        let val_size = up.value_size();
+        let total_size = Layout::<SpanByteKey, AtomicSpanByte>::size(key_size, val_size) as usize;
+        assert!(total_size > 192);
+
+        let blocks = total_size.div_ceil(64);
+        let mut src_buf: Vec<AlignedCellBlock> = (0..blocks)
+            .map(|_| AlignedCellBlock(std::array::from_fn(|_| UnsafeCell::new(0))))
+            .collect();
+        let src_ptr = src_buf.as_mut_ptr().cast::<u8>();
+        // SAFETY: `src_buf` is 64-byte aligned and holds `total_size` writable bytes.
+        let src_record = unsafe { Record::<SpanByteKey, AtomicSpanByte>::from_ptr(src_ptr) };
+        // SAFETY: fresh exclusive buffer; initializes key, value, and header.
+        unsafe {
+            let slot = src_record.initialize_key(&up, val_size);
+            up.put(slot);
+            src_record.publish(RecordInfo::new(Address::INVALID, 1, false));
+        }
+
+        // Transition from `Borrowed` to `Owned(Rc<[AlignedCellBlock]>)` via `Clone`.
+        let borrowed = MigrationRecord::<SpanByteKey, AtomicSpanByte> {
+            words: MigrationWords::Borrowed(src_ptr.cast::<u64>(), total_size / 8),
+            status: Rc::new(Cell::new(None)),
+            types: PhantomData,
+        };
+        let mut owned = borrowed.clone();
+        drop(borrowed);
+        drop(src_buf);
+
+        // Exercise every KeyContext & UpsertContext method beyond byte 64 under Miri.
+        assert_eq!(owned.key_size(), key_size);
+        assert_eq!(owned.key_hash(), up.key_hash());
+        assert_eq!(owned.value_size(), val_size);
+        // SAFETY: `owned` holds a complete aligned key.
+        assert!(unsafe { up.key_equals_ptr(owned.record().key_ptr()) });
+        // SAFETY: `owned` holds a complete aligned key.
+        assert!(unsafe { owned.key_equals_ptr(owned.record().key_ptr()) });
+
+        let mut dst_buf: Vec<AlignedCellBlock> = (0..blocks)
+            .map(|_| AlignedCellBlock(std::array::from_fn(|_| UnsafeCell::new(0))))
+            .collect();
+        let dst_ptr = dst_buf.as_mut_ptr().cast::<u8>();
+        // SAFETY: `dst_buf` is 64-byte aligned and holds `total_size` writable bytes.
+        let dst_record = unsafe { Record::<SpanByteKey, AtomicSpanByte>::from_ptr(dst_ptr) };
+        // SAFETY: fresh exclusive destination buffer.
+        unsafe {
+            let dst_slot = dst_record.initialize_key(&owned, owned.value_size());
+            owned.put(dst_slot);
+            dst_record.publish(RecordInfo::new(Address::INVALID, 1, false));
+            assert_eq!(SpanByteKey::as_bytes_ptr(dst_record.key_ptr()), key_bytes);
+            assert_eq!(
+                AtomicSpanByte::snapshot_ptr(dst_record.value_ptr()),
+                val_bytes
+            );
+        }
     }
 }

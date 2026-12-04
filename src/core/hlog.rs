@@ -365,8 +365,9 @@ impl HybridLog {
     /// Reserves `size` bytes (a multiple of `record_align`) at the tail.
     #[inline]
     pub(crate) fn allocate(&self, size: u64) -> Allocation {
+        debug_assert!(self.record_align.is_power_of_two());
         assert!(
-            size.is_multiple_of(self.record_align) && size <= self.page_size,
+            (size & (self.record_align - 1)) == 0 && size <= self.page_size,
             "record exceeds log page size or is unaligned"
         );
         let mut word = self.tail.0.load(Ordering::Acquire);
@@ -395,7 +396,9 @@ impl HybridLog {
         }
     }
 
-    /// Reserves for the engine's bounded set of epoch participants.
+    /// Reserves for the engine's bounded set of epoch participants using a
+    /// compile-time-constant `align` (`Layout::<K, V>::RECORD_ALIGN as u64`)
+    /// so alignment checks and `MAX_PAGE` limits constant-fold on the hot path.
     ///
     /// # Safety
     /// The caller must own a slot from this log's epoch and make at most one
@@ -403,8 +406,8 @@ impl HybridLog {
     /// method returns. Rejected reservations are cancelled before returning,
     /// so unwinding or slot reuse cannot accumulate offsets on a closed page.
     /// Public callers without bounded slots must use the CAS in `allocate`.
-    #[inline]
-    pub(crate) unsafe fn reserve_for_session(&self, size: u64) -> Allocation {
+    #[inline(always)]
+    pub(crate) unsafe fn reserve_for_session_aligned(&self, size: u64, align: u64) -> Allocation {
         const {
             // Each of the bounded epoch slots (up to `MAX_CONFIGURABLE_SLOTS + HELPER_SLOTS`)
             // owns at most one outstanding reservation. Include the initial page and one
@@ -417,14 +420,19 @@ impl HybridLog {
                     < (1 << TAIL_OFFSET_BITS)
             );
         }
+        debug_assert_eq!(self.record_align, align);
         assert!(
-            size > 0 && size.is_multiple_of(self.record_align) && size <= self.page_size,
+            size > 0 && (size & (align - 1)) == 0 && size <= self.page_size,
             "record exceeds log page size or is unaligned"
         );
         let word = self.tail.0.fetch_add(size, Ordering::AcqRel);
         let page = word >> TAIL_OFFSET_BITS;
         let offset = word & ((1 << TAIL_OFFSET_BITS) - 1);
-        let limit = self.page_limit(page);
+        let limit = if page >= Address::MAX_PAGE {
+            self.page_size - align
+        } else {
+            self.page_size
+        };
         if offset + size <= limit {
             Allocation::Ok(Address::new(page, offset))
         } else if offset <= limit {
@@ -433,6 +441,13 @@ impl HybridLog {
             self.cancel_rejected_reservation(page, size);
             Allocation::Retry(page)
         }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) unsafe fn reserve_for_session(&self, size: u64) -> Allocation {
+        // SAFETY: forwarded to `reserve_for_session_aligned` with `self.record_align`.
+        unsafe { self.reserve_for_session_aligned(size, self.record_align) }
     }
 
     #[cold]
@@ -614,7 +629,7 @@ impl HybridLog {
 
     /// Checks page geometry and alignment, without inspecting record contents.
     pub(crate) fn valid_record_boundary(&self, address: Address) -> bool {
-        self.valid_address(address) && address.offset().is_multiple_of(self.record_align)
+        self.valid_address(address) && (address.offset() & (self.record_align - 1)) == 0
     }
 
     /// Copies recovered bytes into exclusively owned page storage. Only the

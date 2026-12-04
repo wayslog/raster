@@ -451,3 +451,23 @@ fn u128_and_align64_sound_under_miri() {
     let until = store.safe_head_address();
     assert!(s.compact(until, true, 1, false).is_ok());
 }
+
+#[test]
+fn atomic_span_byte_disk_and_compaction_sound_under_miri() {
+    let dev = Arc::new(InMemDevice::default());
+    let store = FasterKv::<SpanByteKey, AtomicSpanByte>::with_device(store_config(), dev);
+    let mut s = store.start_session_with_guid(Guid(20));
+    for i in 0..80u32 {
+        let k = format!("ak{i:03}").into_bytes();
+        let v = vec![b'z'; 180];
+        let mut up = BytesUpsert::<AtomicSpanByte>::new(k, v).with_min_capacity(200);
+        assert_eq!(s.upsert(&mut up, (i + 1) as u64), Status::Ok);
+    }
+    s.refresh();
+    assert!(store.head_address() > store.begin_address());
+    let until = store.safe_head_address();
+    assert!(s.compact(until, true, 1, false).is_ok());
+    let mut rd = BytesRead::<AtomicSpanByte>::new(b"ak000");
+    assert_eq!(s.read(&mut rd, 200), Status::Ok);
+    assert_eq!(rd.bytes(), Some(vec![b'z'; 180].as_slice()));
+}

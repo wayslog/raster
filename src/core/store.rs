@@ -840,7 +840,10 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             // SAFETY: the session retains its reserved epoch slot throughout
             // this synchronous call and cannot reserve concurrently with it.
             // Waiting for the closed page also avoids repeated rejected work.
-            match unsafe { self.hlog.reserve_for_session(size) } {
+            match unsafe {
+                self.hlog
+                    .reserve_for_session_aligned(size, Layout::<K, V>::RECORD_ALIGN as u64)
+            } {
                 Allocation::Ok(address) => return Ok((address, refreshed)),
                 Allocation::PageFull(page) | Allocation::Retry(page) => loop {
                     match self.hlog.new_page(page) {

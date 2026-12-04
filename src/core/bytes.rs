@@ -475,6 +475,10 @@ impl AtomicSpanByte {
                 )
                 .is_ok()
             {
+                // Boehm (2012) seqlock writer barrier: order the LOCKED publication
+                // strictly before subsequent Relaxed payload byte stores against a
+                // concurrent reader's `fence(SeqCst)` + closing `generation` load.
+                fence(Ordering::SeqCst);
                 return Some(UnlockGuard {
                     generation,
                     base: current,

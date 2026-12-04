@@ -148,7 +148,7 @@ impl LogBuffering {
     }
 }
 
-/// Owned 8-byte (or 4 KiB) aligned buffer for copied/read log pages.
+/// Owned 64-byte (or 4 KiB) aligned buffer for copied/read log pages.
 ///
 /// Exposes raw `*mut u8` provenance without creating `&[u64]` or `&mut [u64]`
 /// slices over the allocation, keeping interior-mutable `Value` types (such as
@@ -208,7 +208,7 @@ impl AlignedPageBuf {
             unsafe { std::alloc::dealloc(self.ptr, layout) };
             self.ptr = std::ptr::null_mut();
             self.cap = 0;
-            self.align = 8;
+            self.align = 64;
         }
     }
 }
@@ -228,10 +228,10 @@ enum DecodeStep<'p, K, V> {
 /// Decodes the next record at `*offset` from an 8-byte aligned page buffer.
 ///
 /// # Safety
-/// `ptr` must be 8-byte aligned with `SharedReadWrite` provenance over at least
-/// `valid_bytes` initialized bytes that remain valid and unmutated (except
-/// through interior mutability on yielded values) for `'p`. `*offset` must be a
-/// multiple of 8 and `<= valid_bytes`.
+/// `ptr` must be aligned to `Layout::<K, V>::RECORD_ALIGN` with `SharedReadWrite`
+/// provenance over at least `valid_bytes` initialized bytes that remain valid
+/// and unmutated (except through interior mutability on yielded values) for `'p`.
+/// `*offset` must be a multiple of `Layout::<K, V>::RECORD_ALIGN` and `<= valid_bytes`.
 unsafe fn decode_next_record<'p, K: Key, V: Value>(
     ptr: *mut u8,
     base: Address,

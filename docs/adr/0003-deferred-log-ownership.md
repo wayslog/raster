@@ -50,6 +50,6 @@ GC 与恢复共用页几何及 8 字节对齐校验。恢复从索引开始加�
 
 ## 2026-12-05 64 字节对齐与裸指针溯源（Issue #44）
 
-`valid_record_boundary`、`DiskRecord`、`ScanPage`、压缩拷贝缓冲与 F2 冷读缓冲统一支持 `Layout::<K, V>::RECORD_ALIGN <= 64`。
+`valid_record_boundary`、`DiskRecord`、`ScanPage`、压缩拷贝与 F2 冷读缓冲统一支持最高 64 字节对齐。
 
-`ScannedRecord` 新增 `key_bytes()`、`value_bytes()` 与 `value_snapshot()`，直接基于内部原始指针读取内联变长载荷，通过 Miri 严格溯源验证。
+`ScannedRecord` 新增 `key_bytes()`、`value_bytes()` 与 `value_snapshot()`，直接通过内部原始指针读取变长载荷并满足 Miri 校验。

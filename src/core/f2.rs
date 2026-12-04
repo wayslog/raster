@@ -1184,7 +1184,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
         let _cut = self.hot_cut.read().unwrap_or_else(|e| e.into_inner());
         self.with_hot(|hot| {
             // SAFETY: A successful cold read copied a complete `V` into
-            // 8-byte-aligned mutable storage (`as_mut_ptr()` preserves
+            // 64-byte-aligned mutable storage (`as_mut_ptr()` preserves
             // interior-mutability provenance for `V` with `UnsafeCell`) that
             // stays live for this call.
             unsafe {

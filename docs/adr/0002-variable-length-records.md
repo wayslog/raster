@@ -54,14 +54,14 @@ PREPARE 请求取得 old-side 锁后，重新读取当前索引并复核最新�
 
 ## 2026-12-05 可配置槽位与 MAX_PAGE 收敛
 
-`LightEpoch` 支持 `max_sessions` 配置至 `4096`，并预留 `64` 个独立 helper 槽。编译期断言更新为 `(4096 + 64 + 2) << 25 < 1 << 41`。
+`LightEpoch` 支持将 `max_sessions` 调至 `4096`，并预留 `64` 个独立 helper 槽。编译期断言更新为 `(4096 + 64 + 2) << 25 < 1 << 41`。
 
-主日志触及 `Address::MAX_PAGE` 时保留末 `record_align` 字节哨兵，返回 `Status::OutOfMemory` 而不 panic。`ReadCache` 触及上界时静默跳过缓存写入。
+主日志触及 `Address::MAX_PAGE` 时保留末 `record_align` 字节哨兵，返回 `OutOfMemory` 而不 panic。`ReadCache` 触及上界时静默跳过。
 
 ## 2026-12-05 内置变长字节类型与 64 字节对齐泛化（Issue #44）
 
-新增安全变长内联类型 `SpanByteKey`、`SpanByte`、`AtomicSpanByte` 与 `Bytes*` 上下文，覆盖全系列整数与 `[u8; N]` 键值实现，普通调用零 `unsafe`。
+新增安全内联类型 `SpanByteKey`、`SpanByte`、`AtomicSpanByte` 与 `Bytes*` 上下文。同时补齐常用整数与 `[u8; N]` 实现，普通调用零 `unsafe`。
 
-`Layout::<K, V>::RECORD_ALIGN` 泛化为 `max(8, align_of::<K>(), align_of::<V>())`，上限扩展至 `FIRST_VALID_OFFSET = 64`，原生支持 `u128`/`i128` 及 32/64 字节对齐结构。
+`Layout::<K, V>::RECORD_ALIGN` 泛化为 `max(8, align_of::<K>(), align_of::<V>())`，上限 64 字节，原生支持 `u128`、`i128` 与 32/64 字节对齐结构。
 
-标准 `<= 8` 字节类型常量折叠为 8，热路径零回退。所有中间记录/值缓冲均按 64 字节对齐，并新增裸指针 trait 钩子满足 Miri 溯源检查。
+`reserve_for_session_aligned` 按编译期常量对齐展开，标准 `<= 8` 字节类型热路径零回退。中间记录与冷读缓冲均按 64 字节对齐，并通过 Miri 溯源验证。

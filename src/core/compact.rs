@@ -40,7 +40,8 @@ pub(crate) struct CopyRequest<'a, K, V> {
 impl<K, V> CopyRequest<'_, K, V> {
     #[inline(always)]
     fn key_ptr(&self) -> *const K {
-        // SAFETY: `words` is 64-byte aligned and holds a complete scanned record.
+        // SAFETY: `words` is aligned to `Layout::<K, V>::RECORD_ALIGN` and
+        // holds a complete scanned record.
         unsafe {
             self.words
                 .as_ptr()

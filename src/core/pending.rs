@@ -56,7 +56,7 @@ impl DiskBuffer {
         debug_assert!(align.is_power_of_two() && (8..=64).contains(&align));
         let padded = bytes.len().next_multiple_of(align);
         bytes.resize(padded, 0);
-        if bytes.as_ptr().align_offset(align) != 0 {
+        if padded > 0 && bytes.as_ptr().align_offset(align) != 0 {
             // Reserve enough initialized space to align within the same allocation.
             bytes.resize(padded + align - 1, 0);
             let offset = bytes.as_ptr().align_offset(align);
@@ -403,18 +403,20 @@ impl<
                     )
                 }
             }
-            Lookup::Missing => unsafe {
+            Lookup::Missing => {
                 // SAFETY: `None` carries no pointer.
-                store.rmw_from_disk::<CREATE, ABORT, C>(
-                    slot,
-                    &mut self.ctx,
-                    mode,
-                    self.observed,
-                    None,
-                    #[cfg(feature = "stats")]
-                    invalidations,
-                )
-            },
+                unsafe {
+                    store.rmw_from_disk::<CREATE, ABORT, C>(
+                        slot,
+                        &mut self.ctx,
+                        mode,
+                        self.observed,
+                        None,
+                        #[cfg(feature = "stats")]
+                        invalidations,
+                    )
+                }
+            }
             Lookup::Previous(address) => {
                 return Step::Read {
                     address,
@@ -538,18 +540,20 @@ impl<K: Key, V: Value, C: RmwContext<K, V>, F: FnMut(u64, Address, Address, &mut
                     )
                 }
             }
-            Lookup::Missing => unsafe {
+            Lookup::Missing => {
                 // SAFETY: `None` carries no pointer.
-                store.rmw_from_disk::<false, true, C>(
-                    slot,
-                    &mut self.ctx,
-                    mode,
-                    self.observed,
-                    None,
-                    #[cfg(feature = "stats")]
-                    invalidations,
-                )
-            },
+                unsafe {
+                    store.rmw_from_disk::<false, true, C>(
+                        slot,
+                        &mut self.ctx,
+                        mode,
+                        self.observed,
+                        None,
+                        #[cfg(feature = "stats")]
+                        invalidations,
+                    )
+                }
+            }
             Lookup::Previous(address) => {
                 return Step::Read {
                     address,
