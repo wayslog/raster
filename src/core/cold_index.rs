@@ -190,6 +190,8 @@ impl ColdIndex {
         Some(ColdIndexSession {
             session: self.store.try_start_session()?,
             mask: self.store.index.buckets() - 1,
+            #[cfg(feature = "stats")]
+            stats: self.cold_stats().clone(),
         })
     }
 
@@ -199,9 +201,57 @@ impl ColdIndex {
             ColdIndexSession {
                 session,
                 mask: self.store.index.buckets() - 1,
+                #[cfg(feature = "stats")]
+                stats: self.cold_stats().clone(),
             },
             serial,
         ))
+    }
+
+    #[cfg(feature = "stats")]
+    fn cold_stats(&self) -> &std::sync::Arc<super::stats::ColdIndexStatsCounters> {
+        self.store
+            .inner
+            .cold_index_stats
+            .get_or_init(Default::default)
+    }
+
+    #[cfg(feature = "stats")]
+    pub fn enable_stats_collection(&self) {
+        self.cold_stats().set_enabled(true);
+        self.store.enable_stats_collection();
+    }
+
+    #[cfg(feature = "stats")]
+    pub fn disable_stats_collection(&self) {
+        self.cold_stats().set_enabled(false);
+        self.store.disable_stats_collection();
+    }
+
+    #[cfg(feature = "stats")]
+    pub fn stats_collection_enabled(&self) -> bool {
+        self.cold_stats().enabled()
+    }
+
+    #[cfg(feature = "stats")]
+    pub fn stats(&self) -> super::stats::ColdIndexOpStats {
+        self.cold_stats().snapshot(self.store.stats())
+    }
+
+    #[cfg(feature = "stats")]
+    pub fn reset_stats(&self) {
+        self.cold_stats().reset();
+        self.store.reset_stats();
+    }
+
+    #[cfg(feature = "stats")]
+    pub fn print_stats(&self) {
+        let _ = self.write_stats(&mut std::io::stderr().lock());
+    }
+
+    #[cfg(feature = "stats")]
+    pub fn write_stats(&self, w: &mut (impl std::io::Write + ?Sized)) -> std::io::Result<()> {
+        write!(w, "{}", self.stats())
     }
 
     pub fn checkpoint(
@@ -242,6 +292,8 @@ impl ColdIndex {
 pub struct ColdIndexSession<'a> {
     session: Session<'a, ChunkKey, Chunk>,
     mask: u64,
+    #[cfg(feature = "stats")]
+    stats: std::sync::Arc<super::stats::ColdIndexStatsCounters>,
 }
 
 impl<'a> ColdIndexSession<'a> {
@@ -316,13 +368,44 @@ impl<'a> ColdIndexSession<'a> {
     where
         F: FnOnce(ColdIndexResult) + Clone + 'static,
     {
+        #[cfg(feature = "stats")]
+        let tracker = self.stats.enabled().then(|| self.stats.clone());
+        #[cfg(feature = "stats")]
+        if let Some(ref s) = tracker {
+            s.record_find_call();
+        }
+        #[cfg(feature = "stats")]
+        let complete = {
+            let tracker = tracker.clone();
+            move |res: ColdIndexResult| {
+                if let Some(ref s) = tracker
+                    && matches!(
+                        res,
+                        Ok(ColdIndexOutcome::Entry(ColdIndexEntry::Published(_)))
+                    )
+                {
+                    s.record_find_success();
+                }
+                complete(res);
+            }
+        };
         let mut request = Request::new(hash, self.mask, Change::Read, complete);
         let status = self.session.read_configured::<false, true, _, _>(
             &mut request,
             serial,
             ReadContext::on_complete,
         );
-        request.result(status)
+        let res = request.result(status);
+        #[cfg(feature = "stats")]
+        if let Some(ref s) = tracker
+            && matches!(
+                res,
+                Ok(ColdIndexOutcome::Entry(ColdIndexEntry::Published(_)))
+            )
+        {
+            s.record_find_success();
+        }
+        res
     }
 
     /// Uses the same completion contract as lookup. A CAS conflict returns
@@ -337,6 +420,8 @@ impl<'a> ColdIndexSession<'a> {
     where
         F: FnOnce(ColdIndexResult) + Clone + 'static,
     {
+        #[cfg(feature = "stats")]
+        let tracker = self.stats.enabled().then(|| self.stats.clone());
         let change = match update {
             ColdIndexUpdate::Reserve => Change::Reserve,
             ColdIndexUpdate::CompareExchange { expected, address } => Change::CompareExchange {
@@ -346,6 +431,30 @@ impl<'a> ColdIndexSession<'a> {
             ColdIndexUpdate::Set(Address::INVALID) => Change::Set(Address::INVALID.control()),
             ColdIndexUpdate::Set(address) => {
                 Change::Set(ColdIndexEntry::Published(address).word()?)
+            }
+        };
+        #[cfg(feature = "stats")]
+        let is_cas = matches!(change, Change::CompareExchange { .. });
+        #[cfg(feature = "stats")]
+        if let Some(ref s) = tracker {
+            match change {
+                Change::Reserve => s.record_find_or_create(),
+                Change::CompareExchange { .. } => s.record_try_update_call(),
+                Change::Set(_) => s.record_update(),
+                Change::Read => unreachable!(),
+            }
+        }
+        #[cfg(feature = "stats")]
+        let complete = {
+            let tracker = tracker.clone();
+            move |res: ColdIndexResult| {
+                if is_cas
+                    && let Some(ref s) = tracker
+                    && matches!(res, Ok(ColdIndexOutcome::Entry(_)))
+                {
+                    s.record_try_update_success();
+                }
+                complete(res);
             }
         };
         let create_if_not_exists =
@@ -358,7 +467,15 @@ impl<'a> ColdIndexSession<'a> {
                 create_if_not_exists,
             },
         );
-        request.result(status)
+        let res = request.result(status);
+        #[cfg(feature = "stats")]
+        if is_cas
+            && let Some(ref s) = tracker
+            && matches!(res, Ok(ColdIndexOutcome::Entry(_)))
+        {
+            s.record_try_update_success();
+        }
+        res
     }
 }
 

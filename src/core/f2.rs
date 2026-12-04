@@ -356,6 +356,47 @@ impl<K: Key, V: Value> F2Kv<K, V> {
         self.inner.hot.index_stats()
     }
 
+    #[cfg(feature = "stats")]
+    pub fn enable_stats_collection(&self) {
+        self.inner.hot.enable_stats_collection();
+        self.inner.cold.enable_stats_collection();
+    }
+
+    #[cfg(feature = "stats")]
+    pub fn disable_stats_collection(&self) {
+        self.inner.hot.disable_stats_collection();
+        self.inner.cold.disable_stats_collection();
+    }
+
+    #[cfg(feature = "stats")]
+    pub fn stats_collection_enabled(&self) -> bool {
+        self.inner.hot.stats_collection_enabled()
+    }
+
+    #[cfg(feature = "stats")]
+    pub fn stats(&self) -> super::stats::F2Stats {
+        super::stats::F2Stats {
+            hot: self.inner.hot.stats(),
+            cold: self.inner.cold.stats(),
+        }
+    }
+
+    #[cfg(feature = "stats")]
+    pub fn reset_stats(&self) {
+        self.inner.hot.reset_stats();
+        self.inner.cold.reset_stats();
+    }
+
+    #[cfg(feature = "stats")]
+    pub fn print_stats(&self) {
+        let _ = self.write_stats(&mut std::io::stderr().lock());
+    }
+
+    #[cfg(feature = "stats")]
+    pub fn write_stats(&self, w: &mut (impl std::io::Write + ?Sized)) -> std::io::Result<()> {
+        write!(w, "{}", self.stats())
+    }
+
     /// True if either the hot or cold layer has a configured size budget (`> 0`)
     /// and its current log size has reached or exceeded it.
     pub fn hlog_max_size_reached(&self) -> bool {
@@ -966,27 +1007,57 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
     where
         C: RmwContext<K, V> + Clone + 'static,
     {
+        #[cfg(feature = "stats")]
+        let collect = self.hot().store().stats.enabled();
+        #[cfg(feature = "stats")]
+        let mut invalidations = 0u32;
         let prev_serial = self.hot().serial();
         loop {
             let ready = self.ready.clone();
             let (begin, head, status) = self.with_hot(|hot| {
-                hot.rmw_routed(ctx, serial, move |entry_id, begin, head, ctx, status| {
-                    let mut pending = ctx.clone();
-                    let expected = HotSnapshot { begin, head };
-                    ready.borrow_mut().push(Box::new(move |session| {
-                        session.continue_routed_rmw_after_hot(
-                            entry_id,
-                            &mut pending,
-                            serial,
-                            expected,
-                            status,
-                        );
-                    }));
-                })
+                hot.rmw_routed(
+                    ctx,
+                    serial,
+                    #[cfg(feature = "stats")]
+                    collect,
+                    #[cfg(feature = "stats")]
+                    &mut invalidations,
+                    move |entry_id, begin, head, ctx, status| {
+                        let mut pending = ctx.clone();
+                        let expected = HotSnapshot { begin, head };
+                        ready.borrow_mut().push(Box::new(move |session| {
+                            session.continue_routed_rmw_after_hot(
+                                entry_id,
+                                &mut pending,
+                                serial,
+                                expected,
+                                status,
+                            );
+                        }));
+                    },
+                )
             });
             let expected = HotSnapshot { begin, head };
-            match self.finish_hot_rmw_sync(ctx, serial, prev_serial, expected, status) {
+            match self.finish_hot_rmw_sync(
+                ctx,
+                serial,
+                prev_serial,
+                expected,
+                status,
+                #[cfg(feature = "stats")]
+                collect,
+                #[cfg(feature = "stats")]
+                &mut invalidations,
+            ) {
                 ControlFlow::Break(status) => {
+                    #[cfg(feature = "stats")]
+                    if collect && status != Status::Pending {
+                        self.hot().store().stats.record_sync(
+                            super::stats::StatsOpKind::Rmw,
+                            0,
+                            invalidations,
+                        );
+                    }
                     self.unpin_if_idle();
                     return status;
                 }
@@ -997,6 +1068,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finish_hot_rmw_sync<C>(
         &mut self,
         ctx: &mut C,
@@ -1004,6 +1076,8 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
         prev_serial: u64,
         expected: HotSnapshot,
         status: Status,
+        #[cfg(feature = "stats")] collect: bool,
+        #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> ControlFlow<Status>
     where
         C: RmwContext<K, V> + Clone + 'static,
@@ -1019,6 +1093,10 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
                     expected,
                     None,
                     &mut old_lock,
+                    #[cfg(feature = "stats")]
+                    collect,
+                    #[cfg(feature = "stats")]
+                    invalidations,
                 );
             }
             Status::NotFound => {}
@@ -1064,7 +1142,14 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
         match cold_status {
             Status::Pending => {
                 let marked = old_lock.disarm();
-                let id = self.with_hot(|hot| hot.park_external(hash, marked));
+                let id = self.with_hot(|hot| {
+                    hot.park_external(
+                        hash,
+                        marked,
+                        #[cfg(feature = "stats")]
+                        collect.then_some((super::stats::StatsOpKind::Rmw, *invalidations)),
+                    )
+                });
                 entry_id_cell.set(Some(id));
                 ControlFlow::Break(Status::Pending)
             }
@@ -1075,14 +1160,28 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
                 expected,
                 Some(read.words),
                 &mut old_lock,
+                #[cfg(feature = "stats")]
+                collect,
+                #[cfg(feature = "stats")]
+                invalidations,
             ),
-            Status::NotFound => {
-                self.try_publish_rmw_sync(ctx, serial, prev_serial, expected, None, &mut old_lock)
-            }
+            Status::NotFound => self.try_publish_rmw_sync(
+                ctx,
+                serial,
+                prev_serial,
+                expected,
+                None,
+                &mut old_lock,
+                #[cfg(feature = "stats")]
+                collect,
+                #[cfg(feature = "stats")]
+                invalidations,
+            ),
             other => ControlFlow::Break(other),
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn try_publish_rmw_sync<C>(
         &mut self,
         ctx: &mut C,
@@ -1091,6 +1190,8 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
         expected: HotSnapshot,
         mut words: Option<Vec<MaybeUninit<u64>>>,
         old_lock: &mut OldLockGuard<'_, K, V>,
+        #[cfg(feature = "stats")] collect: bool,
+        #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> ControlFlow<Status>
     where
         C: RmwContext<K, V> + Clone + 'static,
@@ -1114,7 +1215,14 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
                     // provenance for `V` with `UnsafeCell`) that lives through the append.
                     unsafe { &*w.as_mut_ptr().cast::<V>() }
                 });
-                hot.insert_rmw_if_head(ctx, mode, expected.head, source)
+                hot.insert_rmw_if_head(
+                    ctx,
+                    mode,
+                    expected.head,
+                    source,
+                    #[cfg(feature = "stats")]
+                    invalidations,
+                )
             })
         };
         // `_cut` is released before any shift, suspension, or retry.
@@ -1132,7 +1240,14 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
             Outcome::RetryLater { marked } => {
                 let hash = ctx.key_hash();
                 let marked = old_lock.disarm() || marked;
-                let id = self.with_hot(|hot| hot.park_external(hash, marked));
+                let id = self.with_hot(|hot| {
+                    hot.park_external(
+                        hash,
+                        marked,
+                        #[cfg(feature = "stats")]
+                        collect.then_some((super::stats::StatsOpKind::Rmw, *invalidations)),
+                    )
+                });
                 self.schedule_publish_retry(id, ctx.clone(), serial, expected, words, marked);
                 ControlFlow::Break(Status::Pending)
             }
@@ -1242,7 +1357,21 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
                     // provenance for `V` with `UnsafeCell`) that lives through the append.
                     unsafe { &*w.as_mut_ptr().cast::<V>() }
                 });
-                hot.insert_rmw_if_head(ctx, mode, expected.head, source)
+                #[cfg(feature = "stats")]
+                let mut inv = 0u32;
+                let outcome = hot.insert_rmw_if_head(
+                    ctx,
+                    mode,
+                    expected.head,
+                    source,
+                    #[cfg(feature = "stats")]
+                    &mut inv,
+                );
+                #[cfg(feature = "stats")]
+                if inv != 0 {
+                    hot.add_entry_invalidations(entry_id, inv);
+                }
+                outcome
             })
         };
         // `_cut` is released before any retry, shift, or hot restart.

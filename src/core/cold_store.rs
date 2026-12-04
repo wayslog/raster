@@ -185,6 +185,47 @@ impl<K: Key, V: Value> ColdStore<K, V> {
         self.index.wait_for_flushes()
     }
 
+    #[cfg(feature = "stats")]
+    pub fn enable_stats_collection(&self) {
+        self.index.enable_stats_collection();
+        self.data.enable_stats_collection();
+    }
+
+    #[cfg(feature = "stats")]
+    pub fn disable_stats_collection(&self) {
+        self.index.disable_stats_collection();
+        self.data.disable_stats_collection();
+    }
+
+    #[cfg(feature = "stats")]
+    pub fn stats_collection_enabled(&self) -> bool {
+        self.data.stats_collection_enabled()
+    }
+
+    #[cfg(feature = "stats")]
+    pub fn stats(&self) -> super::stats::ColdStoreStats {
+        super::stats::ColdStoreStats {
+            cold_index: self.index.stats(),
+            data: self.data.stats(),
+        }
+    }
+
+    #[cfg(feature = "stats")]
+    pub fn reset_stats(&self) {
+        self.index.reset_stats();
+        self.data.reset_stats();
+    }
+
+    #[cfg(feature = "stats")]
+    pub fn print_stats(&self) {
+        let _ = self.write_stats(&mut std::io::stderr().lock());
+    }
+
+    #[cfg(feature = "stats")]
+    pub fn write_stats(&self, w: &mut (impl std::io::Write + ?Sized)) -> std::io::Result<()> {
+        write!(w, "{}", self.stats())
+    }
+
     /// Starts a cold store session; panics if unrecovered, not in REST, or slots exhausted.
     pub fn start_session(&self) -> ColdStoreSession<'_, K, V> {
         self.try_start_session()
@@ -560,6 +601,59 @@ impl<K: Key, V: Value, C: KeyContext<K>, F: FnMut(&mut C, Vec<MaybeUninit<u64>>,
     }
 }
 
+#[cfg(feature = "stats")]
+#[derive(Clone)]
+struct ColdReadCallback<C, F> {
+    ctx: Option<C>,
+    complete: F,
+}
+
+// SAFETY: The owned context supplies the complete key or all shallow-key
+// operations, and its clone retains the key for deferred completion.
+#[cfg(feature = "stats")]
+unsafe impl<K: Key, C: KeyContext<K>, F> KeyContext<K> for ColdReadCallback<C, F> {
+    fn key(&self) -> &K {
+        self.ctx.as_ref().expect("live cold read").key()
+    }
+    fn key_hash(&self) -> u64 {
+        self.ctx.as_ref().expect("live cold read").key_hash()
+    }
+    fn key_size(&self) -> u32 {
+        self.ctx.as_ref().expect("live cold read").key_size()
+    }
+    fn key_equals(&self, key: &K) -> bool {
+        self.ctx.as_ref().expect("live cold read").key_equals(key)
+    }
+    unsafe fn write_key(&self, dst: *mut K) {
+        // SAFETY: The caller supplies the unpublished key allocation.
+        unsafe { self.ctx.as_ref().expect("live cold read").write_key(dst) };
+    }
+}
+
+#[cfg(feature = "stats")]
+impl<K: Key, V: Value, C: ReadContext<K, V>, F: FnMut(C, Status)> ReadContext<K, V>
+    for ColdReadCallback<C, F>
+{
+    fn get(&mut self, value: &V) {
+        self.ctx.as_mut().expect("live cold read").get(value);
+    }
+
+    unsafe fn get_from_log(&mut self, value: *const V, atomic: bool) {
+        // SAFETY: The caller protects the complete initialized value.
+        unsafe {
+            self.ctx
+                .as_mut()
+                .expect("live cold read")
+                .get_from_log(value, atomic);
+        }
+    }
+
+    fn on_complete(&mut self, status: Status) {
+        let ctx = self.ctx.take().expect("cold read completed once");
+        (self.complete)(ctx, status);
+    }
+}
+
 type Continuation<K, V> = Box<dyn FnOnce(&mut ColdStoreSession<'_, K, V>)>;
 type PendingIndexOp<K, V> = Box<dyn FnOnce(&mut ColdStoreSession<'_, K, V>, ColdIndexResult)>;
 
@@ -603,6 +697,36 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
     where
         C: ReadContext<K, V> + Clone + 'static,
     {
+        #[cfg(feature = "stats")]
+        let tracker = self.data.store().stats.enabled().then(|| {
+            Rc::new(super::stats::ColdOpTracker::new(
+                super::stats::StatsOpKind::Read,
+            ))
+        });
+        let status = self.read_inner(
+            ctx,
+            serial,
+            #[cfg(feature = "stats")]
+            tracker.clone(),
+        );
+        #[cfg(feature = "stats")]
+        if status != Status::Pending
+            && let Some(ref tracker) = tracker
+        {
+            tracker.finish(&self.data.store().stats, false);
+        }
+        status
+    }
+
+    fn read_inner<C>(
+        &mut self,
+        ctx: &mut C,
+        serial: u64,
+        #[cfg(feature = "stats")] tracker: Option<Rc<super::stats::ColdOpTracker>>,
+    ) -> Status
+    where
+        C: ReadContext<K, V> + Clone + 'static,
+    {
         loop {
             // Snapshot `begin` before `index.lookup` so that even if compaction
             // advances `begin` before `read_cold`, `read_from_entry` enters the
@@ -612,29 +736,53 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
             let retry_flag = needs_retry.clone();
             let ready = self.ready.clone();
             let mut pending = ctx.clone();
+            #[cfg(feature = "stats")]
+            let cb_tracker = tracker.clone();
             let result = self.with_index(|index| {
                 index.lookup(ctx.key_hash(), serial, move |result| {
                     ready.borrow_mut().push(Box::new(move |session| {
                         let status = if retry_flag.get() {
-                            session.read(&mut pending, serial)
+                            session.read_inner(
+                                &mut pending,
+                                serial,
+                                #[cfg(feature = "stats")]
+                                cb_tracker.clone(),
+                            )
                         } else {
                             match Self::read_index_result(
                                 &mut session.data,
                                 &mut pending,
                                 result,
                                 begin_before,
+                                #[cfg(feature = "stats")]
+                                &session.ready,
+                                #[cfg(feature = "stats")]
+                                cb_tracker.clone(),
                             ) {
                                 ControlFlow::Break(status) => status,
-                                ControlFlow::Continue(()) => session.read(&mut pending, serial),
+                                ControlFlow::Continue(()) => session.read_inner(
+                                    &mut pending,
+                                    serial,
+                                    #[cfg(feature = "stats")]
+                                    cb_tracker.clone(),
+                                ),
                             }
                         };
                         if status != Status::Pending {
+                            #[cfg(feature = "stats")]
+                            if let Some(ref tracker) = cb_tracker {
+                                tracker.finish(&session.data.store().stats, false);
+                            }
                             pending.on_complete(status);
                         }
                     }));
                 })
             });
             if result == Err(Status::Pending) {
+                #[cfg(feature = "stats")]
+                if let Some(ref tracker) = tracker {
+                    tracker.mark_pending(&self.data.store().stats);
+                }
                 if let Some(pin) = self.cold_data_pin {
                     let (b_data, freshly_pinned) = super::f2::pin_log(pin, &self.data.store().hlog);
                     if freshly_pinned
@@ -645,7 +793,16 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
                 }
                 return Status::Pending;
             }
-            match Self::read_index_result(&mut self.data, ctx, result, begin_before) {
+            match Self::read_index_result(
+                &mut self.data,
+                ctx,
+                result,
+                begin_before,
+                #[cfg(feature = "stats")]
+                &self.ready,
+                #[cfg(feature = "stats")]
+                tracker.clone(),
+            ) {
                 ControlFlow::Break(status) => return status,
                 ControlFlow::Continue(()) => continue,
             }
@@ -657,6 +814,8 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
         ctx: &mut C,
         result: ColdIndexResult,
         begin: Address,
+        #[cfg(feature = "stats")] ready: &Rc<RefCell<Vec<Continuation<K, V>>>>,
+        #[cfg(feature = "stats")] tracker: Option<Rc<super::stats::ColdOpTracker>>,
     ) -> ControlFlow<Status>
     where
         C: ReadContext<K, V> + Clone + 'static,
@@ -664,7 +823,34 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
         match result {
             Ok(ColdIndexOutcome::Entry(ColdIndexEntry::Published(entry))) => {
                 let _guard = data.epoch_scope();
-                data.read_cold(ctx, entry, begin)
+                #[cfg(feature = "stats")]
+                {
+                    if let Some(tracker) = tracker {
+                        let ready = ready.clone();
+                        let cb_tracker = tracker.clone();
+                        let mut probe = ColdReadCallback {
+                            ctx: Some(ctx.clone()),
+                            complete: move |mut pending: C, status| {
+                                let cb_tracker = cb_tracker.clone();
+                                ready.borrow_mut().push(Box::new(move |session| {
+                                    cb_tracker.finish(&session.data.store().stats, false);
+                                    pending.on_complete(status);
+                                }));
+                            },
+                        };
+                        let flow = data.read_cold(&mut probe, entry, begin, Some(tracker));
+                        if !matches!(flow, ControlFlow::Break(Status::Pending)) {
+                            *ctx = probe.ctx.take().expect("synchronous cold read");
+                        }
+                        flow
+                    } else {
+                        data.read_cold(ctx, entry, begin, None)
+                    }
+                }
+                #[cfg(not(feature = "stats"))]
+                {
+                    data.read_cold(ctx, entry, begin)
+                }
             }
             Ok(ColdIndexOutcome::Entry(ColdIndexEntry::Empty | ColdIndexEntry::Reserved)) => {
                 ControlFlow::Break(Status::NotFound)
@@ -679,7 +865,26 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
     where
         C: UpsertContext<K, V> + Clone + 'static,
     {
-        self.mutate(ctx, serial, Mutation::Upsert)
+        #[cfg(feature = "stats")]
+        let tracker = self.data.store().stats.enabled().then(|| {
+            Rc::new(super::stats::ColdOpTracker::new(
+                super::stats::StatsOpKind::Upsert,
+            ))
+        });
+        let status = self.mutate_inner(
+            ctx,
+            serial,
+            Mutation::Upsert,
+            #[cfg(feature = "stats")]
+            tracker.clone(),
+        );
+        #[cfg(feature = "stats")]
+        if status != Status::Pending
+            && let Some(ref tracker) = tracker
+        {
+            tracker.finish(&self.data.store().stats, false);
+        }
+        status
     }
 
     /// Reads the current value (if any), appends the modified value, and publishes
@@ -696,9 +901,43 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
     where
         C: RmwContext<K, V> + Clone + 'static,
     {
+        #[cfg(feature = "stats")]
+        let tracker = self.data.store().stats.enabled().then(|| {
+            Rc::new(super::stats::ColdOpTracker::new(
+                super::stats::StatsOpKind::Rmw,
+            ))
+        });
+        let status = self.rmw_with_options_inner(
+            ctx,
+            serial,
+            options,
+            #[cfg(feature = "stats")]
+            tracker.clone(),
+        );
+        #[cfg(feature = "stats")]
+        if status != Status::Pending
+            && let Some(ref tracker) = tracker
+        {
+            tracker.finish(&self.data.store().stats, false);
+        }
+        status
+    }
+
+    fn rmw_with_options_inner<C>(
+        &mut self,
+        ctx: &mut C,
+        serial: u64,
+        options: RmwOptions,
+        #[cfg(feature = "stats")] tracker: Option<Rc<super::stats::ColdOpTracker>>,
+    ) -> Status
+    where
+        C: RmwContext<K, V> + Clone + 'static,
+    {
         let begin_before = self.data.store().hlog.begin.load();
         let ready = self.ready.clone();
         let mut pending = ctx.clone();
+        #[cfg(feature = "stats")]
+        let cb_tracker = tracker.clone();
         let result = self.with_index(|index| {
             index.lookup(ctx.key_hash(), serial, move |result| {
                 ready.borrow_mut().push(Box::new(move |session| {
@@ -708,14 +947,28 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
                         options,
                         begin_before,
                         result,
+                        #[cfg(feature = "stats")]
+                        cb_tracker.clone(),
                     );
                     if status != Status::Pending {
+                        #[cfg(feature = "stats")]
+                        if let Some(ref tracker) = cb_tracker {
+                            tracker.finish(&session.data.store().stats, false);
+                        }
                         pending.on_complete(status);
                     }
                 }));
             })
         });
-        self.rmw_after_index(ctx, serial, options, begin_before, result)
+        self.rmw_after_index(
+            ctx,
+            serial,
+            options,
+            begin_before,
+            result,
+            #[cfg(feature = "stats")]
+            tracker,
+        )
     }
 
     fn rmw_after_index<C>(
@@ -725,6 +978,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
         options: RmwOptions,
         mut begin_before: Address,
         mut result: ColdIndexResult,
+        #[cfg(feature = "stats")] tracker: Option<Rc<super::stats::ColdOpTracker>>,
     ) -> Status
     where
         C: RmwContext<K, V> + Clone + 'static,
@@ -732,6 +986,13 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
         loop {
             let expected = match result {
                 Ok(ColdIndexOutcome::Entry(entry) | ColdIndexOutcome::Conflict(entry)) => entry,
+                Err(Status::Pending) => {
+                    #[cfg(feature = "stats")]
+                    if let Some(ref tracker) = tracker {
+                        tracker.mark_pending(&self.data.store().stats);
+                    }
+                    return Status::Pending;
+                }
                 Err(status) => return status,
             };
             match expected {
@@ -739,7 +1000,15 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
                     if !options.create_if_not_exists {
                         return Status::NotFound;
                     }
-                    match self.publish_rmw_record(ctx, expected, None, serial, options) {
+                    match self.publish_rmw_record(
+                        ctx,
+                        expected,
+                        None,
+                        serial,
+                        options,
+                        #[cfg(feature = "stats")]
+                        tracker.clone(),
+                    ) {
                         ControlFlow::Continue(observed) => {
                             begin_before = self.data.store().hlog.begin.load();
                             result = Ok(ColdIndexOutcome::Conflict(observed));
@@ -749,11 +1018,15 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
                 }
                 ColdIndexEntry::Published(head) => {
                     let ready = self.ready.clone();
+                    #[cfg(feature = "stats")]
+                    let cb_tracker = tracker.clone();
                     let mut read = ColdRmwRead {
                         ctx: ctx.clone(),
                         words: Vec::new(),
                         complete: move |ctx: &mut C, mut words: Vec<MaybeUninit<u64>>, status| {
                             let mut pending = ctx.clone();
+                            #[cfg(feature = "stats")]
+                            let cb_tracker = cb_tracker.clone();
                             ready.borrow_mut().push(Box::new(move |session| {
                                 let status = session.rmw_after_read(
                                     &mut pending,
@@ -762,18 +1035,37 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
                                     options,
                                     status,
                                     &mut words,
+                                    #[cfg(feature = "stats")]
+                                    cb_tracker.clone(),
                                 );
                                 if status != Status::Pending {
+                                    #[cfg(feature = "stats")]
+                                    if let Some(ref tracker) = cb_tracker {
+                                        tracker.finish(&session.data.store().stats, false);
+                                    }
                                     pending.on_complete(status);
                                 }
                             }));
                         },
                     };
-                    let read_flow =
-                        self.with_data(|data| data.read_cold(&mut read, head, begin_before));
+                    let read_flow = self.with_data(|data| {
+                        data.read_cold(
+                            &mut read,
+                            head,
+                            begin_before,
+                            #[cfg(feature = "stats")]
+                            tracker.clone(),
+                        )
+                    });
                     match read_flow {
                         ControlFlow::Continue(()) => {
-                            return self.rmw_with_options(ctx, serial, options);
+                            return self.rmw_with_options_inner(
+                                ctx,
+                                serial,
+                                options,
+                                #[cfg(feature = "stats")]
+                                tracker,
+                            );
                         }
                         ControlFlow::Break(Status::Pending) => return Status::Pending,
                         ControlFlow::Break(status) => {
@@ -784,6 +1076,8 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
                                 options,
                                 status,
                                 &mut read.words,
+                                #[cfg(feature = "stats")]
+                                tracker.clone(),
                             ) {
                                 ControlFlow::Continue(observed) => {
                                     begin_before = self.data.store().hlog.begin.load();
@@ -798,6 +1092,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn rmw_after_read<C>(
         &mut self,
         ctx: &mut C,
@@ -806,11 +1101,21 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
         options: RmwOptions,
         status: Status,
         words: &mut [MaybeUninit<u64>],
+        #[cfg(feature = "stats")] tracker: Option<Rc<super::stats::ColdOpTracker>>,
     ) -> Status
     where
         C: RmwContext<K, V> + Clone + 'static,
     {
-        match self.rmw_finish_read(ctx, expected, serial, options, status, words) {
+        match self.rmw_finish_read(
+            ctx,
+            expected,
+            serial,
+            options,
+            status,
+            words,
+            #[cfg(feature = "stats")]
+            tracker.clone(),
+        ) {
             ControlFlow::Break(status) => status,
             ControlFlow::Continue(observed) => {
                 let begin = self.data.store().hlog.begin.load();
@@ -820,11 +1125,14 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
                     options,
                     begin,
                     Ok(ColdIndexOutcome::Conflict(observed)),
+                    #[cfg(feature = "stats")]
+                    tracker,
                 )
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn rmw_finish_read<C>(
         &mut self,
         ctx: &mut C,
@@ -833,6 +1141,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
         options: RmwOptions,
         status: Status,
         words: &mut [MaybeUninit<u64>],
+        #[cfg(feature = "stats")] tracker: Option<Rc<super::stats::ColdOpTracker>>,
     ) -> ControlFlow<Status, ColdIndexEntry>
     where
         C: RmwContext<K, V> + Clone + 'static,
@@ -843,13 +1152,29 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
                 // 8-byte-aligned mutable storage (`as_mut_ptr()` preserves
                 // provenance for `V` with `UnsafeCell`) that lives through the append.
                 let value = unsafe { &*words.as_mut_ptr().cast::<V>() };
-                self.publish_rmw_record(ctx, expected, Some(value), serial, options)
+                self.publish_rmw_record(
+                    ctx,
+                    expected,
+                    Some(value),
+                    serial,
+                    options,
+                    #[cfg(feature = "stats")]
+                    tracker,
+                )
             }
             Status::NotFound => {
                 if !options.create_if_not_exists {
                     ControlFlow::Break(Status::NotFound)
                 } else {
-                    self.publish_rmw_record(ctx, expected, None, serial, options)
+                    self.publish_rmw_record(
+                        ctx,
+                        expected,
+                        None,
+                        serial,
+                        options,
+                        #[cfg(feature = "stats")]
+                        tracker,
+                    )
                 }
             }
             other => ControlFlow::Break(other),
@@ -863,6 +1188,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
         source: Option<&V>,
         serial: u64,
         options: RmwOptions,
+        #[cfg(feature = "stats")] tracker: Option<Rc<super::stats::ColdOpTracker>>,
     ) -> ControlFlow<Status, ColdIndexEntry>
     where
         C: RmwContext<K, V> + Clone + 'static,
@@ -874,6 +1200,8 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
         let address = self.with_data(|data| data.append_cold_rmw_record(ctx, previous, source));
         let ready = self.ready.clone();
         let mut pending = ctx.clone();
+        #[cfg(feature = "stats")]
+        let cb_tracker = tracker.clone();
         let result = self.with_index(|index| {
             index.update(
                 ctx.key_hash(),
@@ -881,7 +1209,12 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
                 serial,
                 move |result| {
                     ready.borrow_mut().push(Box::new(move |session| {
-                        let status = match session.finish_publication(address, result) {
+                        let status = match session.finish_publication(
+                            address,
+                            result,
+                            #[cfg(feature = "stats")]
+                            cb_tracker.as_deref(),
+                        ) {
                             ControlFlow::Continue(observed) => {
                                 let begin = session.data.store().hlog.begin.load();
                                 session.rmw_after_index(
@@ -890,31 +1223,64 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
                                     options,
                                     begin,
                                     Ok(ColdIndexOutcome::Conflict(observed)),
+                                    #[cfg(feature = "stats")]
+                                    cb_tracker.clone(),
                                 )
                             }
                             ControlFlow::Break(status) => status,
                         };
                         if status != Status::Pending {
+                            #[cfg(feature = "stats")]
+                            if let Some(ref tracker) = cb_tracker {
+                                tracker.finish(&session.data.store().stats, false);
+                            }
                             pending.on_complete(status);
                         }
                     }));
                 },
             )
         });
-        self.finish_publication(address, result)
+        if result == Err(Status::Pending) {
+            #[cfg(feature = "stats")]
+            if let Some(ref tracker) = tracker {
+                tracker.mark_pending(&self.data.store().stats);
+            }
+            return ControlFlow::Break(Status::Pending);
+        }
+        self.finish_publication(
+            address,
+            result,
+            #[cfg(feature = "stats")]
+            tracker.as_deref(),
+        )
     }
 
     pub fn delete<C>(&mut self, ctx: &C, serial: u64, options: DeleteOptions) -> Status
     where
         C: DeleteContext<K> + Clone + 'static,
     {
-        self.mutate(
+        #[cfg(feature = "stats")]
+        let tracker = self.data.store().stats.enabled().then(|| {
+            Rc::new(super::stats::ColdOpTracker::new(
+                super::stats::StatsOpKind::Delete,
+            ))
+        });
+        let status = self.mutate_inner(
             &mut Tombstone(ctx.clone()),
             serial,
             Mutation::Delete {
                 force: options.force_tombstone,
             },
-        )
+            #[cfg(feature = "stats")]
+            tracker.clone(),
+        );
+        #[cfg(feature = "stats")]
+        if status != Status::Pending
+            && let Some(ref tracker) = tracker
+        {
+            tracker.finish(&self.data.store().stats, false);
+        }
+        status
     }
 
     /// Observes the slot used by conditional_insert. The returned head may
@@ -950,7 +1316,13 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
     where
         C: UpsertContext<K, V> + Clone + 'static,
     {
-        self.apply_mutation(
+        #[cfg(feature = "stats")]
+        let tracker = self.data.store().stats.enabled().then(|| {
+            Rc::new(super::stats::ColdOpTracker::new(
+                super::stats::StatsOpKind::ConditionalInsert,
+            ))
+        });
+        let status = self.apply_mutation(
             ctx,
             Mutation::Conditional {
                 expected,
@@ -958,7 +1330,16 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
             },
             serial,
             Ok(ColdIndexOutcome::Entry(expected)),
-        )
+            #[cfg(feature = "stats")]
+            tracker.clone(),
+        );
+        #[cfg(feature = "stats")]
+        if status != Status::Pending
+            && let Some(ref tracker) = tracker
+        {
+            tracker.finish(&self.data.store().stats, status == Status::Ok);
+        }
+        status
     }
 
     pub(crate) fn data_session(&self) -> &Session<'_, K, V> {
@@ -982,26 +1363,54 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
         (op_id, callback)
     }
 
-    fn mutate<C>(&mut self, ctx: &mut C, serial: u64, mutation: Mutation) -> Status
+    fn mutate_inner<C>(
+        &mut self,
+        ctx: &mut C,
+        serial: u64,
+        mutation: Mutation,
+        #[cfg(feature = "stats")] tracker: Option<Rc<super::stats::ColdOpTracker>>,
+    ) -> Status
     where
         C: UpsertContext<K, V> + Clone + 'static,
     {
         let (op_id, callback) = self.index_op_callback();
         let result = self.with_index(|index| index.lookup(ctx.key_hash(), serial, callback));
         if result == Err(Status::Pending) {
+            #[cfg(feature = "stats")]
+            if let Some(ref tracker) = tracker {
+                tracker.mark_pending(&self.data.store().stats);
+            }
             let mut pending = ctx.clone();
             self.pending_index_ops.borrow_mut().insert(
                 op_id,
                 Box::new(move |session, result| {
-                    let status = session.apply_mutation(&mut pending, mutation, serial, result);
+                    let status = session.apply_mutation(
+                        &mut pending,
+                        mutation,
+                        serial,
+                        result,
+                        #[cfg(feature = "stats")]
+                        tracker.clone(),
+                    );
                     if status != Status::Pending {
+                        #[cfg(feature = "stats")]
+                        if let Some(ref tracker) = tracker {
+                            tracker.finish(&session.data.store().stats, false);
+                        }
                         pending.on_complete(status);
                     }
                 }),
             );
             return Status::Pending;
         }
-        self.apply_mutation(ctx, mutation, serial, result)
+        self.apply_mutation(
+            ctx,
+            mutation,
+            serial,
+            result,
+            #[cfg(feature = "stats")]
+            tracker,
+        )
     }
 
     fn apply_mutation<C>(
@@ -1010,6 +1419,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
         mutation: Mutation,
         serial: u64,
         mut result: ColdIndexResult,
+        #[cfg(feature = "stats")] tracker: Option<Rc<super::stats::ColdOpTracker>>,
     ) -> Status
     where
         C: UpsertContext<K, V> + Clone + 'static,
@@ -1024,19 +1434,38 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
                 return Status::Aborted;
             }
             if let Mutation::Delete { force: false } = mutation {
-                let status = self.check_delete_target(ctx, expected, serial);
+                let status = self.check_delete_target(
+                    ctx,
+                    expected,
+                    serial,
+                    #[cfg(feature = "stats")]
+                    tracker.clone(),
+                );
                 if status != Status::Ok {
                     return status;
                 }
             }
-            result = match self.publish_record(ctx, mutation, expected, serial) {
+            result = match self.publish_record(
+                ctx,
+                mutation,
+                expected,
+                serial,
+                #[cfg(feature = "stats")]
+                tracker.clone(),
+            ) {
                 ControlFlow::Continue(observed) => Ok(ColdIndexOutcome::Conflict(observed)),
                 ControlFlow::Break(status) => return status,
             };
         }
     }
 
-    fn check_delete_target<C>(&mut self, ctx: &C, expected: ColdIndexEntry, serial: u64) -> Status
+    fn check_delete_target<C>(
+        &mut self,
+        ctx: &C,
+        expected: ColdIndexEntry,
+        serial: u64,
+        #[cfg(feature = "stats")] tracker: Option<Rc<super::stats::ColdOpTracker>>,
+    ) -> Status
     where
         C: UpsertContext<K, V> + Clone + 'static,
     {
@@ -1044,19 +1473,32 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
             return Status::NotFound;
         };
         let ready = self.ready.clone();
+        #[cfg(feature = "stats")]
+        let cb_tracker = tracker.clone();
         let mut probe = Presence {
             ctx: ctx.clone(),
             complete: move |ctx: &mut C, status| {
                 let mut pending = ctx.clone();
+                #[cfg(feature = "stats")]
+                let cb_tracker = cb_tracker.clone();
                 ready.borrow_mut().push(Box::new(move |session| {
                     let status = if status == Status::Ok {
                         let mutation = Mutation::Delete { force: false };
-                        match session.publish_record(&mut pending, mutation, expected, serial) {
+                        match session.publish_record(
+                            &mut pending,
+                            mutation,
+                            expected,
+                            serial,
+                            #[cfg(feature = "stats")]
+                            cb_tracker.clone(),
+                        ) {
                             ControlFlow::Continue(entry) => session.apply_mutation(
                                 &mut pending,
                                 mutation,
                                 serial,
                                 Ok(ColdIndexOutcome::Conflict(entry)),
+                                #[cfg(feature = "stats")]
+                                cb_tracker.clone(),
                             ),
                             ControlFlow::Break(status) => status,
                         }
@@ -1064,6 +1506,10 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
                         status
                     };
                     if status != Status::Pending {
+                        #[cfg(feature = "stats")]
+                        if let Some(ref tracker) = cb_tracker {
+                            tracker.finish(&session.data.store().stats, false);
+                        }
                         pending.on_complete(status);
                     }
                 }));
@@ -1071,7 +1517,13 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
         };
         self.with_data(|data| {
             let begin = data.store().hlog.begin.load();
-            match data.read_cold(&mut probe, address, begin) {
+            match data.read_cold(
+                &mut probe,
+                address,
+                begin,
+                #[cfg(feature = "stats")]
+                tracker,
+            ) {
                 ControlFlow::Break(status) => status,
                 ControlFlow::Continue(()) => {
                     unreachable!("check_delete_target is not used with F2 disk pins")
@@ -1086,6 +1538,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
         mutation: Mutation,
         expected: ColdIndexEntry,
         serial: u64,
+        #[cfg(feature = "stats")] tracker: Option<Rc<super::stats::ColdOpTracker>>,
     ) -> ControlFlow<Status, ColdIndexEntry>
     where
         C: UpsertContext<K, V> + Clone + 'static,
@@ -1113,43 +1566,74 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
             )
         });
         if result == Err(Status::Pending) {
+            #[cfg(feature = "stats")]
+            if let Some(ref tracker) = tracker {
+                tracker.mark_pending(&self.data.store().stats);
+            }
             let mut pending = ctx.clone();
             self.pending_index_ops.borrow_mut().insert(
                 op_id,
                 Box::new(move |session, result| {
-                    let status = match session.finish_publication(address, result) {
+                    let status = match session.finish_publication(
+                        address,
+                        result,
+                        #[cfg(feature = "stats")]
+                        tracker.as_deref(),
+                    ) {
                         ControlFlow::Continue(observed) => session.apply_mutation(
                             &mut pending,
                             mutation,
                             serial,
                             Ok(ColdIndexOutcome::Conflict(observed)),
+                            #[cfg(feature = "stats")]
+                            tracker.clone(),
                         ),
                         ControlFlow::Break(status) => status,
                     };
                     if status != Status::Pending {
+                        #[cfg(feature = "stats")]
+                        if let Some(ref tracker) = tracker {
+                            let copied = matches!(mutation, Mutation::Conditional { .. })
+                                && status == Status::Ok;
+                            tracker.finish(&session.data.store().stats, copied);
+                        }
                         pending.on_complete(status);
                     }
                 }),
             );
             return ControlFlow::Break(Status::Pending);
         }
-        self.finish_publication(address, result)
+        self.finish_publication(
+            address,
+            result,
+            #[cfg(feature = "stats")]
+            tracker.as_deref(),
+        )
     }
 
     fn finish_publication(
         &mut self,
         address: Address,
         result: ColdIndexResult,
+        #[cfg(feature = "stats")] tracker: Option<&super::stats::ColdOpTracker>,
     ) -> ControlFlow<Status, ColdIndexEntry> {
         match result {
             Ok(ColdIndexOutcome::Entry(_)) => ControlFlow::Break(Status::Ok),
             Err(Status::Pending) => ControlFlow::Break(Status::Pending),
             Ok(ColdIndexOutcome::Conflict(entry)) => {
                 self.with_data(|data| data.invalidate_cold_append(address));
+                #[cfg(feature = "stats")]
+                if let Some(tracker) = tracker {
+                    tracker.record_invalidation();
+                }
                 ControlFlow::Continue(entry)
             }
             Err(status) => {
                 self.with_data(|data| data.invalidate_cold_append(address));
+                #[cfg(feature = "stats")]
+                if let Some(tracker) = tracker {
+                    tracker.record_invalidation();
+                }
                 ControlFlow::Break(status)
             }
         }
