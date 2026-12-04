@@ -139,8 +139,10 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             return None;
         }
         let start_tail = self.hlog.tail();
-        self.cpr_prepare_tail
-            .store(start_tail.max(self.hlog.head.load()));
+        if action != Action::CheckpointIndex {
+            self.cpr_start_tail
+                .store(start_tail.max(self.hlog.head.load()));
+        }
         self.epoch.reset_phase_finished();
         {
             let mut run = self.cpr.lock().unwrap();

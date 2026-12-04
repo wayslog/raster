@@ -115,10 +115,10 @@ pub struct FasterKvCore<K: Key, V: Value> {
     pub(crate) pending_ios: Arc<std::sync::atomic::AtomicUsize>,
     /// Maximum allowed concurrent pending async reads (`0` disables throttling).
     pub(crate) max_pending_ios: usize,
-    /// Log tail captured when the active CPR checkpoint started (`Rest(v)`).
+    /// Log tail captured when the active CPR log checkpoint started (`Rest(v)`).
     /// Records below this address are guaranteed `<= v`; records at or above it
     /// can only carry version `v` or `v + 1`.
-    pub(crate) cpr_prepare_tail: AtomicAddress,
+    pub(crate) cpr_start_tail: AtomicAddress,
     #[cfg(feature = "stats")]
     pub(crate) stats: Box<super::stats::StoreStatsCounters>,
     _types: PhantomData<Types<K, V>>,
@@ -366,7 +366,7 @@ impl<K: Key, V: Value> FasterKv<K, V> {
             auto_compaction_budget: std::sync::atomic::AtomicU64::new(auto_budget),
             pending_ios: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             max_pending_ios: config.max_pending_ios,
-            cpr_prepare_tail: AtomicAddress::new(Address::new(0, super::hlog::FIRST_VALID_OFFSET)),
+            cpr_start_tail: AtomicAddress::new(Address::new(0, super::hlog::FIRST_VALID_OFFSET)),
             #[cfg(feature = "stats")]
             stats: Box::default(),
             _types: PhantomData,
@@ -649,15 +649,41 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     }
 
     /// Version classification of the newest record at `entry` relative to the
-    /// active CPR checkpoint's `cpr_prepare_tail`.
+    /// active CPR checkpoint's `cpr_start_tail`.
     #[inline(always)]
     pub(crate) fn latest_version(&self, entry: Address, head: Address) -> EntryVersion {
-        if entry < self.cpr_prepare_tail.load() {
+        if entry < self.cpr_start_tail.load() {
             EntryVersion::Prior
         } else if entry >= head {
             EntryVersion::Resident(self.record(entry).info().version())
         } else {
             EntryVersion::Evicted
+        }
+    }
+
+    /// Re-reads the current index slot's version under a held checkpoint lock.
+    #[inline(always)]
+    pub(crate) fn locked_latest_version(&self, hash: u64) -> EntryVersion {
+        self.index.find(hash).map_or(EntryVersion::Prior, |slot| {
+            let entry = self.skip_read_cache(slot.entry.address());
+            self.latest_version(entry, self.hlog.head.load())
+        })
+    }
+
+    /// True if a `Phase::Prepare` session at version `v` observing `latest`
+    /// must shift to `v + 1`.
+    ///
+    /// For `EntryVersion::Evicted`, checks the global state phase after the
+    /// index `Acquire` load: if global state is still in `Phase::Prepare`, no
+    /// `v + 1` writer exists yet so the evicted record cannot be `v + 1` (and
+    /// shifting would deadlock on the `Prepare` barrier). If global state has
+    /// already moved to `InProgress` or later, shifting advances immediately.
+    #[inline(always)]
+    pub(crate) fn entry_requires_shift(&self, latest: EntryVersion, session_version: u32) -> bool {
+        match latest {
+            EntryVersion::Prior => false,
+            EntryVersion::Resident(record) => is_next_record_version(record, session_version),
+            EntryVersion::Evicted => self.state.load().phase != Phase::Prepare,
         }
     }
 
@@ -685,11 +711,10 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 // A new-version writer can publish and release its lock after
                 // our index snapshot but before we acquire the old side.
                 // Recheck while holding the lock before admitting a v request.
-                let locked_latest = self.index.find(hash).map_or(EntryVersion::Prior, |slot| {
-                    let entry = self.skip_read_cache(slot.entry.address());
-                    self.latest_version(entry, self.hlog.head.load())
-                });
-                if latest.is_newer_than(mode.version) || locked_latest.is_newer_than(mode.version) {
+                let locked_latest = self.locked_latest_version(hash);
+                if self.entry_requires_shift(latest, mode.version)
+                    || self.entry_requires_shift(locked_latest, mode.version)
+                {
                     (Gate::Shift, guard)
                 } else {
                     (Gate::Normal, guard)
@@ -798,7 +823,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         if CHECKPOINT
             && mode.phase == Phase::Prepare
             && !mode.holds_old
-            && self.latest_version(entry, head).is_newer_than(mode.version)
+            && self.entry_requires_shift(self.latest_version(entry, head), mode.version)
         {
             return Outcome::Shift;
         }
@@ -1541,25 +1566,15 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
 /// Version status of an index entry relative to the active CPR checkpoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EntryVersion {
-    /// Absent (`Address::INVALID`) or allocated before `cpr_prepare_tail` (`<= v`).
+    /// Absent (`Address::INVALID`) or allocated before `cpr_start_tail` (`<= v`).
     Prior,
-    /// Allocated at/after `cpr_prepare_tail` and resident in memory (`v` or `v + 1`).
+    /// Allocated at/after `cpr_start_tail` and resident in memory (`v` or `v + 1`).
     Resident(u32),
-    /// Allocated at/after `cpr_prepare_tail` and already evicted below `head`.
+    /// Allocated at/after `cpr_start_tail` and already evicted below `head`.
     Evicted,
 }
 
 impl EntryVersion {
-    /// True if a `Phase::Prepare` session at version `v` must shift to `v + 1`.
-    #[inline(always)]
-    pub(crate) fn is_newer_than(self, session_version: u32) -> bool {
-        match self {
-            Self::Prior => false,
-            Self::Resident(record) => is_next_record_version(record, session_version),
-            Self::Evicted => true,
-        }
-    }
-
     /// True if a `v + 1` session (`InProgress`..=`PersistenceCallback`) must
     /// treat the entry as belonging to `<= v` (forcing RCU and lock checks).
     #[inline(always)]
@@ -1889,15 +1904,15 @@ mod tests {
         ));
         let old_addr = store.index.find(old_hash).unwrap().entry.address();
 
-        // Advance `cpr_prepare_tail` past the old record, simulating a later checkpoint start.
+        // Advance `cpr_start_tail` past the old record, simulating a later checkpoint start.
         let prepare_tail = store.hlog.tail();
-        store.cpr_prepare_tail.store(prepare_tail);
+        store.cpr_start_tail.store(prepare_tail);
 
         let locks = Box::into_raw(Box::new(CheckpointLocks::new(64)));
         store.checkpoint_locks.store(locks, Ordering::Release);
 
         let missing_hash = Increment(99).key_hash();
-        for v in [4096u32, 4097, 4098, 8191, 8192, u32::MAX] {
+        for v in [4095u32, 4096, 4097, 4098, 8191, 8192, 8193, u32::MAX] {
             let v_next = v.wrapping_add(1);
             let prepare = OpMode {
                 phase: Phase::Prepare,
@@ -1919,8 +1934,8 @@ mod tests {
             };
 
             // Both the absent key (`Address::INVALID`) and the ancient v1 resident key
-            // must classify as `PreCheckpoint`, never trigger spurious `Shift` in PREPARE,
-            // and always enforce `CheckpointLocks` + `ForceRcu` in IN_PROGRESS / WAIT_PENDING.
+            // must classify as `EntryVersion::Prior`, never trigger spurious `Shift` in
+            // PREPARE, and always enforce `CheckpointLocks` + `ForceRcu` in IN_PROGRESS / WAIT_PENDING.
             for (hash, entry) in [(missing_hash, Address::INVALID), (old_hash, old_addr)] {
                 let latest = store.latest_version(entry, store.hlog.head.load());
                 assert_eq!(latest, EntryVersion::Prior, "v={v}");
@@ -1959,15 +1974,30 @@ mod tests {
                 );
             }
 
-            // Evicted in-checkpoint entry conservatively shifts in PREPARE and forces RCU in IN_PROGRESS.
-            assert!(EntryVersion::Evicted.is_newer_than(v));
+            // Evicted in-checkpoint entry does NOT shift while global state is still in
+            // PREPARE (no v+1 writer can exist yet), and shifts once global state reaches IN_PROGRESS.
+            store.state.store(SystemState {
+                action: crate::core::state::Action::CheckpointFull,
+                phase: Phase::Prepare,
+                version: v,
+                generation: 1,
+            });
+            assert!(!store.entry_requires_shift(EntryVersion::Evicted, v));
+            store.state.store(SystemState {
+                action: crate::core::state::Action::CheckpointFull,
+                phase: Phase::InProgress,
+                version: v_next,
+                generation: 1,
+            });
+            assert!(store.entry_requires_shift(EntryVersion::Evicted, v));
             assert!(EntryVersion::Evicted.is_older_than(v_next));
             // In-checkpoint entry stamped with v vs v+1 matches exact dual-version semantics.
-            assert!(!EntryVersion::Resident(v & 0x1FFF).is_newer_than(v));
-            assert!(EntryVersion::Resident(v_next & 0x1FFF).is_newer_than(v));
+            assert!(!store.entry_requires_shift(EntryVersion::Resident(v & 0x1FFF), v));
+            assert!(store.entry_requires_shift(EntryVersion::Resident(v_next & 0x1FFF), v));
             assert!(EntryVersion::Resident(v & 0x1FFF).is_older_than(v_next));
             assert!(!EntryVersion::Resident(v_next & 0x1FFF).is_older_than(v_next));
         }
+        store.state.store(SystemState::rest(1));
 
         store
             .checkpoint_locks

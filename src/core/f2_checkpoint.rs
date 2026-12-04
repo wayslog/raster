@@ -2438,4 +2438,161 @@ mod tests {
         drop(eager);
         let _ = fs::remove_dir_all(&eager_root);
     }
+
+    #[test]
+    fn concurrent_f2_routed_rmw_and_checkpoint_across_4096_and_8191() {
+        use crate::core::kv::{KeyContext, ReadContext, RmwContext, UpsertContext, ValueSlot};
+        use crate::core::state::SystemState;
+        use std::cell::Cell;
+        use std::rc::Rc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        #[derive(Clone)]
+        struct Counter {
+            key: u64,
+            delta: u64,
+            out: Rc<Cell<Option<(Status, u64)>>>,
+        }
+        // SAFETY: fixed-size u64 key.
+        unsafe impl KeyContext<u64> for Counter {
+            fn key(&self) -> &u64 {
+                &self.key
+            }
+        }
+        impl ReadContext<u64, AtomicU64> for Counter {
+            fn get(&mut self, value: &AtomicU64) {
+                self.delta = value.load(Ordering::Relaxed);
+            }
+            fn on_complete(&mut self, status: Status) {
+                self.out.set(Some((status, self.delta)));
+            }
+        }
+        // SAFETY: fixed-size AtomicU64 value.
+        unsafe impl UpsertContext<u64, AtomicU64> for Counter {
+            fn put(&mut self, slot: ValueSlot<'_, AtomicU64>) {
+                slot.write(AtomicU64::new(self.delta));
+            }
+            fn put_atomic(&mut self, value: &AtomicU64) -> bool {
+                value.store(self.delta, Ordering::Relaxed);
+                true
+            }
+        }
+        // SAFETY: fixed-size AtomicU64 value with atomic fetch_add.
+        unsafe impl RmwContext<u64, AtomicU64> for Counter {
+            fn rmw_initial(&mut self, slot: ValueSlot<'_, AtomicU64>) {
+                slot.write(AtomicU64::new(self.delta));
+            }
+            fn rmw_copy(&mut self, old: &AtomicU64, slot: ValueSlot<'_, AtomicU64>) {
+                slot.write(AtomicU64::new(old.load(Ordering::Relaxed) + self.delta));
+            }
+            fn rmw_atomic(&mut self, value: &AtomicU64) -> bool {
+                value.fetch_add(self.delta, Ordering::Relaxed);
+                true
+            }
+            fn on_complete(&mut self, status: Status) {
+                self.out.set(Some((status, self.delta)));
+            }
+        }
+
+        let log = LogConfig {
+            page_bits: 12,
+            memory_pages: 4,
+            mutable_fraction: 0.5,
+        };
+        for base_version in [4096u32, 8191u32] {
+            let root =
+                std::env::temp_dir().join(format!("raster-f2-wrap-{base_version}-{}", Guid::new()));
+            let cfg = || F2Config {
+                hot_index_buckets: 64,
+                cold_index_buckets: 64,
+                hot_log: log,
+                cold_log: log,
+                cold_index_log: log,
+                ..F2Config::new(&root)
+            };
+            let store = F2Kv::<u64, AtomicU64>::open(cfg()).unwrap();
+            // Populate enough records to spill to cold store via compact_hot.
+            {
+                let mut s = store.start_session();
+                for k in 1..=1200u64 {
+                    let mut op = Counter {
+                        key: k,
+                        delta: 10,
+                        out: Rc::default(),
+                    };
+                    assert_eq!(s.upsert(&mut op, k), Status::Ok);
+                    if k % 64 == 0 {
+                        s.refresh();
+                    }
+                }
+                s.complete_pending(true);
+            }
+            store.wait_for_flushes().unwrap();
+            let limit = store.hot_compaction_limit();
+            assert!(limit > Address::new(0, crate::core::hlog::FIRST_VALID_OFFSET));
+            let compacted = store.compact_hot(limit, 1).unwrap();
+            assert_eq!(compacted.begin_address, limit);
+
+            // Jump hot store version past 4096 / 8191 and run concurrent routed F2 RMWs
+            // against cold-resident keys across two consecutive concurrent checkpoints.
+            store.hot.state.store(SystemState::rest(base_version));
+            let mut token = Guid(0);
+            for step in 0..2u32 {
+                let mut s = store.start_session();
+                token = store.checkpoint_async(false, None).unwrap();
+                for k in 1..=32u64 {
+                    let mut op = Counter {
+                        key: k,
+                        delta: 1,
+                        out: Rc::default(),
+                    };
+                    let st = s.rmw(&mut op, (step as u64) * 100 + k);
+                    assert!(matches!(st, Status::Ok | Status::Pending));
+                    s.complete_pending(false);
+                }
+                while store.checkpoint_phase() != F2CheckpointPhase::Rest {
+                    s.complete_pending(false);
+                    std::thread::yield_now();
+                }
+                s.complete_pending(true);
+                assert_eq!(
+                    store.hot.system_state().version,
+                    base_version.wrapping_add(step + 1)
+                );
+            }
+            drop(store);
+
+            let mut reopened = F2Kv::<u64, AtomicU64>::open(cfg()).unwrap();
+            let _sessions = reopened.recover(token).unwrap();
+            assert_eq!(
+                reopened.hot.system_state().version,
+                base_version.wrapping_add(2)
+            );
+            let mut s = reopened.start_session();
+            for k in 1..=32u64 {
+                let mut op = Counter {
+                    key: k,
+                    delta: 0,
+                    out: Rc::default(),
+                };
+                let st = s.read(&mut op, k);
+                let val = if st == Status::Pending {
+                    assert!(s.complete_pending(true));
+                    let (cst, v) = op.out.get().unwrap();
+                    assert_eq!(cst, Status::Ok);
+                    v
+                } else {
+                    assert_eq!(st, Status::Ok);
+                    op.delta
+                };
+                assert!(
+                    (11..=12).contains(&val),
+                    "base={base_version} key={k} unexpected recovered value {val}"
+                );
+            }
+            drop(s);
+            drop(reopened);
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
 }

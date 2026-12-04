@@ -843,16 +843,8 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         if !locks.try_lock_old(hash) {
             return Err(());
         }
-        let locked_latest =
-            self.store
-                .index
-                .find(hash)
-                .map_or(super::store::EntryVersion::Prior, |slot| {
-                    let entry = self.store.skip_read_cache(slot.entry.address());
-                    self.store
-                        .latest_version(entry, self.store.hlog.head.load())
-                });
-        if locked_latest.is_newer_than(self.version) {
+        let locked_latest = self.store.locked_latest_version(hash);
+        if self.store.entry_requires_shift(locked_latest, self.version) {
             locks.unlock_old(hash);
             return Err(());
         }

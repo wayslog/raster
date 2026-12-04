@@ -157,7 +157,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             }
         }
         self.restore_hybrid_log(index_meta.log_begin_address, end)?;
-        self.cpr_prepare_tail.store(end);
+        self.cpr_start_tail.store(end);
         *self.continue_tokens.lock().unwrap() = tokens;
         Ok(RecoveryInfo {
             version: log_meta.version,
@@ -610,7 +610,7 @@ mod tests {
             }
         }
 
-        for start_version in [4096u32, 4097, 8191, 8192, u32::MAX] {
+        for start_version in [4095u32, 4096, 4097, 4098, 8191, 8192, 8193, u32::MAX] {
             let root = std::env::temp_dir().join(format!(
                 "raster-recover-wrap-{start_version}-{}",
                 Guid::new()
@@ -654,19 +654,12 @@ mod tests {
                 assert_eq!(s1.upsert(&mut op_v, 1), Status::Ok);
 
                 let token = store.checkpoint(None, None).unwrap();
-                // Drive s1 past Prepare -> InProgress (v+1) while s2 stays in Prepare (v).
-                while store.system_state().phase != crate::core::state::Phase::Prepare {
-                    s1.refresh();
-                    s2.refresh();
-                }
-                // s1 updates key 2 in Prepare, then shifts to v+1 when writing key 3.
-                s1.refresh();
-                s2.refresh();
+                // Drive the checkpoint from IndexCheckpoint through Prepare into InProgress.
                 while store.system_state().phase != crate::core::state::Phase::InProgress {
                     s1.refresh();
                     s2.refresh();
                 }
-                // Advance s1 itself into InProgress (v+1) while s2 holds the phase barrier.
+                // Advance s1 itself into InProgress (v+1) while s2 keeps the barrier open.
                 s1.refresh();
                 // Write a v+1 record for key 2 (must NOT survive recovery of `start_version`).
                 let mut op_v_next = PutGet {
@@ -720,6 +713,191 @@ mod tests {
                     "start_version={start_version} key={k} must keep pre-checkpoint value"
                 );
             }
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn disk_pending_rmw_and_multi_checkpoint_across_4095_4098_and_8191_8194() {
+        use crate::core::kv::{KeyContext, ReadContext, RmwContext, UpsertContext, ValueSlot};
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        #[derive(Clone)]
+        struct RmwOp {
+            key: u64,
+            delta: u64,
+            out: Rc<Cell<Option<(Status, u64)>>>,
+        }
+        // SAFETY: fixed-size u64 key.
+        unsafe impl KeyContext<u64> for RmwOp {
+            fn key(&self) -> &u64 {
+                &self.key
+            }
+        }
+        impl ReadContext<u64, AtomicU64> for RmwOp {
+            fn get(&mut self, value: &AtomicU64) {
+                self.delta = value.load(Ordering::Relaxed);
+            }
+            fn on_complete(&mut self, status: Status) {
+                self.out.set(Some((status, self.delta)));
+            }
+        }
+        // SAFETY: fixed-size AtomicU64 value.
+        unsafe impl UpsertContext<u64, AtomicU64> for RmwOp {
+            fn put(&mut self, slot: ValueSlot<'_, AtomicU64>) {
+                slot.write(AtomicU64::new(self.delta));
+            }
+            fn put_atomic(&mut self, value: &AtomicU64) -> bool {
+                value.store(self.delta, Ordering::Relaxed);
+                true
+            }
+        }
+        // SAFETY: fixed-size AtomicU64 value with atomic fetch_add.
+        unsafe impl RmwContext<u64, AtomicU64> for RmwOp {
+            fn rmw_initial(&mut self, slot: ValueSlot<'_, AtomicU64>) {
+                slot.write(AtomicU64::new(self.delta));
+            }
+            fn rmw_copy(&mut self, old: &AtomicU64, slot: ValueSlot<'_, AtomicU64>) {
+                slot.write(AtomicU64::new(old.load(Ordering::Relaxed) + self.delta));
+            }
+            fn rmw_atomic(&mut self, value: &AtomicU64) -> bool {
+                value.fetch_add(self.delta, Ordering::Relaxed);
+                true
+            }
+            fn on_complete(&mut self, status: Status) {
+                self.out.set(Some((status, self.delta)));
+            }
+        }
+
+        for base_version in [4095u32, 8191u32] {
+            let root = std::env::temp_dir().join(format!(
+                "raster-disk-rmw-wrap-{base_version}-{}",
+                Guid::new()
+            ));
+            let log_dir = root.join("log");
+            let ckpt_dir = root.join("checkpoints");
+            let cfg = || StoreConfig {
+                index_buckets: 128,
+                filepath: Some(log_dir.clone()),
+                checkpoint_dir: Some(ckpt_dir.clone()),
+                log: LogConfig {
+                    page_bits: 12,
+                    memory_pages: 4,
+                    mutable_fraction: 0.5,
+                },
+                ..StoreConfig::default()
+            };
+
+            let store = FasterKv::<u64, AtomicU64>::open(cfg()).unwrap();
+            // Insert enough keys to page early keys (e.g. key 1..=8) onto disk.
+            {
+                let mut s = store.start_session();
+                for k in 1..=1000u64 {
+                    let mut op = RmwOp {
+                        key: k,
+                        delta: 10,
+                        out: Rc::default(),
+                    };
+                    assert_eq!(s.upsert(&mut op, k), Status::Ok);
+                    if k % 64 == 0 {
+                        s.refresh();
+                    }
+                }
+                s.complete_pending(true);
+            }
+            assert!(
+                store.hlog.head.load() > Address::new(0, crate::core::hlog::FIRST_VALID_OFFSET),
+                "early keys must be paged to disk"
+            );
+
+            // Jump to `base_version` and execute 3 consecutive checkpoints:
+            // 4095 -> 4096 -> 4097 -> 4098 and 8191 -> 8192 -> 8193 -> 8194.
+            store.state.store(SystemState::rest(base_version));
+            let mut expected_vals = [10u64; 4];
+            let mut last_token = Guid(0);
+            for step in 0..3u32 {
+                let target_key = (step + 1) as u64;
+                // Ensure `target_key` is on disk before starting this checkpoint.
+                let mut s_old = store.start_session();
+                let mut s_new = store.start_session();
+                let token = store.checkpoint(None, None).unwrap();
+                while store.system_state().phase != crate::core::state::Phase::Prepare {
+                    s_old.refresh();
+                    s_new.refresh();
+                }
+                // Issue a disk-backed RMW in Prepare (v) so it acquires old_lock and goes Pending.
+                let mut op_old = RmwOp {
+                    key: target_key,
+                    delta: 5,
+                    out: Rc::default(),
+                };
+                let st_old = s_old.rmw(&mut op_old, 1);
+                assert!(
+                    matches!(st_old, Status::Ok | Status::Pending),
+                    "unexpected status {st_old:?}"
+                );
+                // Advance s_old and s_new to InProgress (v+1); s_new races RMW on the SAME key.
+                while store.system_state().phase != crate::core::state::Phase::InProgress {
+                    s_old.refresh();
+                    s_new.refresh();
+                }
+                s_new.refresh();
+                let mut op_new = RmwOp {
+                    key: target_key,
+                    delta: 100,
+                    out: Rc::default(),
+                };
+                let st_new = s_new.rmw(&mut op_new, 1);
+                assert!(
+                    matches!(st_new, Status::Ok | Status::Pending),
+                    "unexpected v+1 status {st_new:?}"
+                );
+                while store.system_state().phase != crate::core::state::Phase::Rest {
+                    s_old.complete_pending(false);
+                    s_new.complete_pending(false);
+                }
+                s_old.complete_pending(true);
+                s_new.complete_pending(true);
+                drop(s_old);
+                drop(s_new);
+
+                assert_eq!(
+                    store.system_state().version,
+                    base_version.wrapping_add(step + 1)
+                );
+                // Recover `token` in a fresh store and verify `op_old` (+5) survived while
+                // `op_new` (+100, v+1) was rolled back.
+                let mut recovered = FasterKv::<u64, AtomicU64>::open(cfg()).unwrap();
+                let info = recovered.recover(token, token).unwrap();
+                assert_eq!(info.version, base_version.wrapping_add(step));
+                let mut rs = recovered.start_session();
+                let mut r = RmwOp {
+                    key: target_key,
+                    delta: 0,
+                    out: Rc::default(),
+                };
+                let st = rs.read(&mut r, 1);
+                let got = if st == Status::Pending {
+                    assert!(rs.complete_pending(true));
+                    let (cst, val) = r.out.get().unwrap();
+                    assert_eq!(cst, Status::Ok);
+                    val
+                } else {
+                    assert_eq!(st, Status::Ok);
+                    r.delta
+                };
+                assert_eq!(
+                    got,
+                    expected_vals[step as usize] + 5,
+                    "base={base_version} step={step}: v RMW must survive and v+1 RMW must not"
+                );
+                // Both +5 and +100 are present in the live store for subsequent checkpoints.
+                expected_vals[step as usize] += 105;
+                last_token = token;
+            }
+            assert_ne!(last_token, Guid(0));
+            drop(store);
             std::fs::remove_dir_all(root).unwrap();
         }
     }

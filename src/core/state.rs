@@ -196,8 +196,8 @@ pub fn is_next_record_version(record: u32, version: u32) -> bool {
 /// Half-window modular comparison over 13-bit record versions.
 ///
 /// Prefer [`is_next_record_version`] and [`record_matches_version`] together
-/// with address-boundary partitioning (`cpr_prepare_tail` / `checkpoint_start_address`)
-/// so records older than 4,096 checkpoints cannot flip polarity.
+/// with checkpoint address boundaries so records older than 4,096 checkpoints
+/// cannot flip polarity.
 #[inline(always)]
 pub fn record_newer(record: u32, version: u32) -> bool {
     let delta = record.wrapping_sub(version) & RECORD_VERSION_MASK;
