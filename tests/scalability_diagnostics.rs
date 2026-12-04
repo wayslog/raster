@@ -146,6 +146,73 @@ table_size = 1024
         .is_err()
     );
 
+    let base_f2_toml = r#"
+[f2]
+filepath = "/tmp/f2_sessions_toml"
+[f2.hot]
+filepath = "hot"
+[f2.hot.hlog]
+in_mem_size_mb = 128
+[f2.hot.index]
+table_size = 1024
+[f2.cold]
+filepath = "cold"
+[f2.cold.hlog]
+in_mem_size_mb = 128
+[f2.cold.index]
+table_size = 1024
+in_mem_size_mb = 128
+"#;
+    let default_f2_toml = F2Config::from_toml_str(base_f2_toml).unwrap();
+    assert_eq!(default_f2_toml.max_sessions, MAX_SESSIONS);
+    let custom_f2_toml =
+        F2Config::from_toml_str(&base_f2_toml.replace("[f2]\n", "[f2]\nmax_sessions = 256\n"))
+            .unwrap();
+    assert_eq!(custom_f2_toml.max_sessions, 256);
+    assert!(
+        F2Config::from_toml_str(&base_f2_toml.replace(
+            "[f2]\n",
+            &format!("[f2]\nmax_sessions = {}\n", MAX_CONFIGURABLE_SLOTS + 1)
+        ))
+        .is_err()
+    );
+
+    // `max_sessions = 0` resolves to default MAX_SESSIONS (128).
+    let zero_store = FasterKv::<u64, AtomicU64>::open(StoreConfig {
+        index_buckets: 64,
+        max_sessions: 0,
+        log: small_log(),
+        ..StoreConfig::default()
+    })
+    .unwrap();
+    assert_eq!(
+        zero_store.epoch_diagnostics(0).user_slot_capacity,
+        MAX_SESSIONS
+    );
+    drop(zero_store);
+
+    // `max_completed_sessions = 0` scales to at least `max_sessions` (> 1024).
+    let scale_dir = TempDir::new("f2_scale_completed");
+    let mut scale_cfg = small_f2_config(scale_dir.path(), 1100);
+    scale_cfg.max_completed_sessions = 0;
+    let mut scale_f2 = F2Kv::<u64, AtomicU64>::open(scale_cfg).unwrap();
+    for i in 0..1080u64 {
+        let mut s = scale_f2.try_start_session().unwrap();
+        let mut op = KvOp::new(i + 1, i);
+        assert_eq!(s.upsert(&mut op, i + 1), Status::Ok);
+    }
+    assert_eq!(
+        scale_f2.session_history_evictions(),
+        0,
+        "max_completed_sessions = 0 must scale to at least max_sessions (1100)"
+    );
+    let tok_scale = scale_f2.checkpoint().unwrap();
+    drop(scale_f2);
+    let mut scale_reopen =
+        F2Kv::<u64, AtomicU64>::open(small_f2_config(scale_dir.path(), 1100)).unwrap();
+    assert_eq!(scale_reopen.recover(tok_scale).unwrap().len(), 1080);
+    drop(scale_reopen);
+
     let bad_dir = TempDir::new("bad_max_sessions");
     let bad_res =
         F2Kv::<u64, AtomicU64>::open(small_f2_config(bad_dir.path(), MAX_CONFIGURABLE_SLOTS + 1));

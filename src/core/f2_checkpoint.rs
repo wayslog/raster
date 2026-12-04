@@ -876,6 +876,7 @@ impl<K: Key, V: Value> F2Kv<K, V> {
                     .unwrap_or_else(|e| e.into_inner());
                 rt.joint_token = joint_token;
                 rt.callback = callback;
+                rt.hot_driver_guid = None;
                 rt.hot_checkpoint_ceiling = None;
                 rt.cold_status = StoreCheckpointStatus::Idle;
                 rt.joint_result = Status::Ok;

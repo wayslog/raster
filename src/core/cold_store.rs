@@ -317,7 +317,7 @@ impl<K: Key, V: Value> ColdStore<K, V> {
         if !self.ready {
             return Err(super::session::AdmitErr::Permanent(Status::Aborted));
         }
-        let index = self.index.try_start_session_result()?;
+        let index = self.index.try_start_session_with_guid_result(guid)?;
         index.park_epoch();
         let data = Session::try_new_result(&self.data.inner, guid, 0)?;
         data.park_epoch();

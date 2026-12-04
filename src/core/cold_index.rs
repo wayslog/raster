@@ -211,10 +211,11 @@ impl ColdIndex {
         self.store.pending_phase_sessions()
     }
 
-    pub(crate) fn try_start_session_result(
+    pub(crate) fn try_start_session_with_guid_result(
         &self,
+        guid: Guid,
     ) -> Result<ColdIndexSession<'_>, super::session::AdmitErr> {
-        let session = super::session::Session::try_new_result(&self.store.inner, Guid::new(), 0)?;
+        let session = super::session::Session::try_new_result(&self.store.inner, guid, 0)?;
         Ok(ColdIndexSession {
             session,
             mask: self.store.inner.index.buckets() - 1,

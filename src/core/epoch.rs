@@ -194,10 +194,11 @@ impl LightEpoch {
     #[inline]
     fn write_slot_guid(slot: &Slot, guid: Guid) {
         let s = slot.guid_seq.load(Ordering::Relaxed);
-        slot.guid_seq.store(s.wrapping_add(1), Ordering::SeqCst);
-        slot.guid_lo.store(guid.0 as u64, Ordering::Relaxed);
-        slot.guid_hi.store((guid.0 >> 64) as u64, Ordering::Relaxed);
-        slot.guid_seq.store(s.wrapping_add(2), Ordering::SeqCst);
+        slot.guid_seq.store(s.wrapping_add(1), Ordering::Release);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        slot.guid_lo.store(guid.0 as u64, Ordering::Release);
+        slot.guid_hi.store((guid.0 >> 64) as u64, Ordering::Release);
+        slot.guid_seq.store(s.wrapping_add(2), Ordering::Release);
     }
 
     fn read_slot_guid(slot: &Slot) -> Option<Guid> {
@@ -207,9 +208,9 @@ impl LightEpoch {
                 std::hint::spin_loop();
                 continue;
             }
-            let lo = slot.guid_lo.load(Ordering::Relaxed) as u128;
-            let hi = slot.guid_hi.load(Ordering::Relaxed) as u128;
-            std::sync::atomic::fence(Ordering::Acquire);
+            let lo = slot.guid_lo.load(Ordering::Acquire) as u128;
+            let hi = slot.guid_hi.load(Ordering::Acquire) as u128;
+            std::sync::atomic::fence(Ordering::SeqCst);
             let s2 = slot.guid_seq.load(Ordering::Acquire);
             if s1 == s2 {
                 return Some(Guid(lo | (hi << 64)));
@@ -438,7 +439,13 @@ impl LightEpoch {
             max_epoch_lag = max_epoch_lag.max(epoch_lag);
             if epoch_lag >= min_lag {
                 let guid = if is_session {
-                    Self::read_slot_guid(slot).unwrap_or(Guid(0))
+                    let Some(g) = Self::read_slot_guid(slot) else {
+                        continue;
+                    };
+                    if !slot.used.load(Ordering::Acquire) || !slot.session.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    g
                 } else {
                     Guid(0)
                 };

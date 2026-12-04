@@ -54,6 +54,6 @@ PREPARE 请求取得 old-side 锁后，重新读取当前索引并复核最新�
 
 ## 2026-12-05 可配置槽位与 MAX_PAGE 收敛
 
-`LightEpoch` 支持 `max_sessions` 配置至 `4096`，并独立预留 `64` 个内部 helper 槽。编译期断言更新为 `(4096 + 64 + 2) << 25 < 1 << 41`，仍远低于 41 位偏移上界。
+`LightEpoch` 支持 `max_sessions` 配置至 `4096`，并预留 `64` 个独立 helper 槽。编译期断言更新为 `(4096 + 64 + 2) << 25 < 1 << 41`。
 
-主日志触及 `Address::MAX_PAGE` 时预留最后 8 字节哨兵，返回 `Status::OutOfMemory` 而不 panic；`ReadCache` 触及上界时静默跳过缓存写入并回退主日志读取。
+主日志触及 `Address::MAX_PAGE` 时保留末 8 字节哨兵，返回 `Status::OutOfMemory` 而不 panic。`ReadCache` 触及上界时静默跳过缓存写入。
