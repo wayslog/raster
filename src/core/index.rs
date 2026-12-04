@@ -123,6 +123,8 @@ pub struct IndexStats {
 pub struct Slot<'a> {
     atomic: NonNull<AtomicU64>,
     pub entry: Entry,
+    #[cfg(feature = "stats")]
+    stats: Option<&'a super::stats::HashIndexStatsCounters>,
     _table: PhantomData<&'a Table>,
 }
 
@@ -132,8 +134,17 @@ impl<'a> Slot<'a> {
         Self {
             atomic: NonNull::from(atomic),
             entry,
+            #[cfg(feature = "stats")]
+            stats: None,
             _table: PhantomData,
         }
+    }
+
+    #[cfg(feature = "stats")]
+    #[inline(always)]
+    fn with_stats(mut self, stats: &'a super::stats::HashIndexStatsCounters) -> Self {
+        self.stats = Some(stats);
+        self
     }
 
     #[inline(always)]
@@ -148,6 +159,10 @@ impl<'a> Slot<'a> {
     pub fn store(&self, address: Address) {
         let entry = Entry::new(address, self.entry.tag(), false);
         self.atomic().store(entry.0, Ordering::Release);
+        #[cfg(feature = "stats")]
+        if let Some(stats) = self.stats {
+            stats.record_update();
+        }
     }
 
     /// The slot with its current entry.
@@ -156,6 +171,8 @@ impl<'a> Slot<'a> {
         Self {
             atomic: self.atomic,
             entry: Entry(self.atomic().load(Ordering::Acquire)),
+            #[cfg(feature = "stats")]
+            stats: self.stats,
             _table: PhantomData,
         }
     }
@@ -164,17 +181,29 @@ impl<'a> Slot<'a> {
     #[inline(always)]
     pub fn try_update(&self, address: Address) -> bool {
         let desired = Entry::new(address, self.entry.tag(), false);
-        self.atomic()
+        let ok = self
+            .atomic()
             .compare_exchange(self.entry.0, desired.0, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
+            .is_ok();
+        #[cfg(feature = "stats")]
+        if let Some(stats) = self.stats {
+            stats.record_try_update(ok);
+        }
+        ok
     }
 
     /// Clears the slot to unused if it still holds the observed entry.
     #[inline(always)]
     pub fn try_clear(&self) -> bool {
-        self.atomic()
+        let ok = self
+            .atomic()
             .compare_exchange(self.entry.0, 0, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
+            .is_ok();
+        #[cfg(feature = "stats")]
+        if let Some(stats) = self.stats {
+            stats.record_try_update(ok);
+        }
+        ok
     }
 }
 
@@ -1665,6 +1694,8 @@ pub struct HashIndex {
     table: std::sync::atomic::AtomicPtr<Table>,
     pending_reclaim_overflow_buckets: Arc<AtomicU64>,
     reclaimed_overflow_buckets: Arc<AtomicU64>,
+    #[cfg(feature = "stats")]
+    op_stats: Box<super::stats::HashIndexStatsCounters>,
 }
 
 impl HashIndex {
@@ -1673,6 +1704,8 @@ impl HashIndex {
             table: std::sync::atomic::AtomicPtr::new(Box::into_raw(Box::new(Table::new(buckets)))),
             pending_reclaim_overflow_buckets: Arc::new(AtomicU64::new(0)),
             reclaimed_overflow_buckets: Arc::new(AtomicU64::new(0)),
+            #[cfg(feature = "stats")]
+            op_stats: Box::default(),
         }
     }
 
@@ -1685,11 +1718,24 @@ impl HashIndex {
 
     #[inline(always)]
     pub fn find(&self, hash: u64) -> Option<Slot<'_>> {
-        self.table().find(hash)
+        let slot = self.table().find(hash);
+        #[cfg(feature = "stats")]
+        {
+            self.op_stats.record_find(slot.is_some());
+            slot.map(|s| s.with_stats(&self.op_stats))
+        }
+        #[cfg(not(feature = "stats"))]
+        slot
     }
 
     #[inline(always)]
     pub fn find_or_create(&self, hash: u64) -> Slot<'_> {
+        #[cfg(feature = "stats")]
+        {
+            self.op_stats.record_find_or_create();
+            self.table().find_or_create(hash).with_stats(&self.op_stats)
+        }
+        #[cfg(not(feature = "stats"))]
         self.table().find_or_create(hash)
     }
 
@@ -1720,18 +1766,24 @@ impl HashIndex {
     }
 
     #[cfg(feature = "stats")]
-    pub fn enable_stats_collection(&self) {}
-
-    #[cfg(feature = "stats")]
-    pub fn disable_stats_collection(&self) {}
-
-    #[cfg(feature = "stats")]
-    pub fn op_stats(&self) -> super::stats::HashIndexOpStats {
-        super::stats::HashIndexOpStats::default()
+    pub fn enable_stats_collection(&self) {
+        self.op_stats.set_enabled(true);
     }
 
     #[cfg(feature = "stats")]
-    pub fn reset_op_stats(&self) {}
+    pub fn disable_stats_collection(&self) {
+        self.op_stats.set_enabled(false);
+    }
+
+    #[cfg(feature = "stats")]
+    pub fn op_stats(&self) -> super::stats::HashIndexOpStats {
+        self.op_stats.snapshot()
+    }
+
+    #[cfg(feature = "stats")]
+    pub fn reset_op_stats(&self) {
+        self.op_stats.reset();
+    }
 
     pub(crate) fn garbage_collect_chunk(
         &self,
@@ -1823,6 +1875,12 @@ impl Drop for HashIndex {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[cfg(all(test, not(feature = "stats")))]
+    const _: () = {
+        assert!(std::mem::size_of::<Bucket>() == 64);
+        assert!(std::mem::size_of::<Slot<'_>>() == 16);
+    };
 
     #[test]
     fn bucket_is_one_cache_line() {
@@ -2200,6 +2258,57 @@ mod tests {
         // 10 entries in lower (1 overflow) + 10 entries in upper (1 overflow) = 2 overflow buckets.
         assert_eq!(grown.overflow_bucket_count(), 2);
         assert_eq!(count_linked_overflow_buckets(&grown), 2);
+    }
+
+    #[cfg(feature = "stats")]
+    #[test]
+    fn op_stats_track_find_create_update_clear_reload_and_store() {
+        let index = HashIndex::new(4);
+        assert_eq!(
+            index.op_stats(),
+            super::super::stats::HashIndexOpStats::default()
+        );
+
+        let h1 = 1u64 << TAG_SHIFT;
+        let h2 = 2u64 << TAG_SHIFT | 1;
+        assert!(index.find(h1).is_none());
+
+        let s1 = index.find_or_create(h1);
+        assert!(s1.try_update(Address::new(1, 64)));
+        // Stale update fails and counts as a failed try_update call.
+        assert!(!s1.try_update(Address::new(1, 128)));
+
+        // Reload preserves stats tracking.
+        let reloaded = s1.reload();
+        assert_eq!(reloaded.entry.address(), Address::new(1, 64));
+        assert!(reloaded.try_update(Address::new(1, 192)));
+        let found = index.find(h1).unwrap();
+        assert!(found.try_clear());
+
+        // Recovery store increments update_entry_calls.
+        let s2 = index.find_or_create(h2);
+        s2.store(Address::new(2, 64));
+
+        let stats = index.op_stats();
+        assert_eq!(stats.find_entry_calls, 2);
+        assert_eq!(stats.find_entry_success_count, 1);
+        assert_eq!(stats.find_or_create_entry_calls, 2);
+        assert_eq!(stats.try_update_entry_calls, 4);
+        assert_eq!(stats.try_update_entry_success_count, 3);
+        assert_eq!(stats.update_entry_calls, 1);
+
+        index.disable_stats_collection();
+        let _ = index.find(h2);
+        let _ = index.find_or_create(3u64 << TAG_SHIFT);
+        s2.store(Address::new(2, 128));
+        assert_eq!(index.op_stats(), stats);
+
+        index.enable_stats_collection();
+        index.reset_op_stats();
+        assert_eq!(
+            index.op_stats(),
+            super::super::stats::HashIndexOpStats::default()
+        );
     }
 }
 

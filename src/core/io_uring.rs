@@ -500,6 +500,8 @@ struct RingInner {
     closing: AtomicBool,
     reaper_tid: OnceLock<ThreadId>,
     pool: Arc<AlignedBufferPool>,
+    #[cfg(feature = "stats")]
+    io_stats: super::stats::IoStatsCounters,
     // Declared last so `ptrs`, `sq`, `sq_submit`, and `cq` drop before `mappings`
     // unmaps rings and closes `fd`.
     mappings: RingMappings,
@@ -852,6 +854,15 @@ impl RingInner {
             self.submit_piece(op, guard, same_segment);
         } else {
             guard.release_now();
+            #[cfg(feature = "stats")]
+            match &op.kind {
+                OpKind::Read { total_len, .. } => {
+                    self.io_stats.record_read(*total_len as u64);
+                }
+                OpKind::Write { total_len, .. } => {
+                    self.io_stats.record_write(*total_len as u64);
+                }
+            }
             op.finish_ok();
         }
     }
@@ -992,6 +1003,8 @@ impl IoUringDevice {
             closing: AtomicBool::new(false),
             reaper_tid: OnceLock::new(),
             pool: AlignedBufferPool::new(),
+            #[cfg(feature = "stats")]
+            io_stats: super::stats::IoStatsCounters::default(),
             mappings,
         });
 
@@ -1005,6 +1018,18 @@ impl IoUringDevice {
             inner,
             reaper: Some(handle),
         })
+    }
+
+    /// Returns cumulative I/O transfer statistics for this device.
+    #[cfg(feature = "stats")]
+    pub fn io_stats(&self) -> super::stats::IoStats {
+        self.inner.io_stats.snapshot()
+    }
+
+    /// Resets cumulative I/O transfer statistics for this device.
+    #[cfg(feature = "stats")]
+    pub fn reset_io_stats(&self) {
+        self.inner.io_stats.reset();
     }
 }
 
@@ -1109,6 +1134,16 @@ impl Device for IoUringDevice {
 
     fn is_direct(&self) -> bool {
         self.inner.direct
+    }
+
+    #[cfg(feature = "stats")]
+    fn io_stats(&self) -> Option<super::stats::IoStats> {
+        Some(self.inner.io_stats.snapshot())
+    }
+
+    #[cfg(feature = "stats")]
+    fn reset_io_stats(&self) {
+        self.inner.io_stats.reset();
     }
 }
 

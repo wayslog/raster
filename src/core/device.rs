@@ -96,6 +96,8 @@ struct FileInner {
     segment_bits: u32,
     segments: Mutex<HashMap<u64, Arc<File>>>,
     pool: Arc<AlignedBufferPool>,
+    #[cfg(feature = "stats")]
+    io_stats: super::stats::IoStatsCounters,
 }
 
 struct SendPtr(*const u8);
@@ -263,6 +265,8 @@ impl FileInner {
             self.for_each_piece(offset, len, |file, at, from, piece| {
                 file.read_exact_at(&mut buffer[from..from + piece], at)
             })?;
+            #[cfg(feature = "stats")]
+            self.io_stats.record_read(len as u64);
             return Ok(buffer);
         }
         let start = offset & !(SECTOR - 1);
@@ -277,6 +281,8 @@ impl FileInner {
         self.for_each_piece(start, total, |file, at, from, piece| {
             file.read_exact_at(&mut aligned.as_mut_slice()[from..from + piece], at)
         })?;
+        #[cfg(feature = "stats")]
+        self.io_stats.record_read(total as u64);
         let skip = (offset - start) as usize;
         Ok(aligned.as_slice()[skip..skip + len].to_vec())
     }
@@ -372,10 +378,24 @@ impl FileDevice {
                 segment_bits,
                 segments: Mutex::new(HashMap::new()),
                 pool: AlignedBufferPool::new(),
+                #[cfg(feature = "stats")]
+                io_stats: super::stats::IoStatsCounters::default(),
             }),
             queue,
             workers,
         })
+    }
+
+    /// Returns cumulative I/O transfer statistics for this device.
+    #[cfg(feature = "stats")]
+    pub fn io_stats(&self) -> super::stats::IoStats {
+        self.inner.io_stats.snapshot()
+    }
+
+    /// Resets cumulative I/O transfer statistics for this device.
+    #[cfg(feature = "stats")]
+    pub fn reset_io_stats(&self) {
+        self.inner.io_stats.reset();
     }
 
     fn submit(&self, job: Job) {
@@ -394,21 +414,30 @@ impl Device for FileDevice {
             // caller instead of waking another thread.
             // SAFETY: the caller keeps the buffer valid until `done` runs.
             let bytes = unsafe { std::slice::from_raw_parts(data, len) };
-            return done(
-                self.inner
-                    .for_each_piece(offset, len, |file, at, from, piece| {
-                        file.write_all_at(&bytes[from..from + piece], at)
-                    }),
-            );
+            let result = self
+                .inner
+                .for_each_piece(offset, len, |file, at, from, piece| {
+                    file.write_all_at(&bytes[from..from + piece], at)
+                });
+            #[cfg(feature = "stats")]
+            if result.is_ok() {
+                self.inner.io_stats.record_write(len as u64);
+            }
+            return done(result);
         }
         let inner = self.inner.clone();
         let data = SendPtr(data);
         self.submit(Box::new(move || {
             // SAFETY: the caller keeps the buffer valid until `done` runs.
             let bytes = unsafe { std::slice::from_raw_parts(data.get(), len) };
-            done(inner.for_each_piece(offset, len, |file, at, from, piece| {
+            let result = inner.for_each_piece(offset, len, |file, at, from, piece| {
                 file.write_all_at(&bytes[from..from + piece], at)
-            }));
+            });
+            #[cfg(feature = "stats")]
+            if result.is_ok() {
+                inner.io_stats.record_write(len as u64);
+            }
+            done(result);
         }));
     }
 
@@ -445,6 +474,16 @@ impl Device for FileDevice {
 
     fn is_direct(&self) -> bool {
         self.inner.direct
+    }
+
+    #[cfg(feature = "stats")]
+    fn io_stats(&self) -> Option<super::stats::IoStats> {
+        Some(self.inner.io_stats.snapshot())
+    }
+
+    #[cfg(feature = "stats")]
+    fn reset_io_stats(&self) {
+        self.inner.io_stats.reset();
     }
 }
 
@@ -499,5 +538,77 @@ mod tests {
     #[test]
     fn direct_round_trip_across_segments() {
         round_trip(true);
+    }
+
+    #[cfg(feature = "stats")]
+    #[test]
+    fn io_stats_track_successful_transfers_before_callback() {
+        let dir = std::env::temp_dir().join(format!("raster-device-stats-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let device = Arc::new(FileDevice::open_with(&dir, 13, 2, false).unwrap());
+        assert_eq!(device.io_stats(), super::super::stats::IoStats::default());
+        assert!(Device::io_stats(device.as_ref()).is_some());
+        assert!(NullDevice.io_stats().is_none());
+
+        let data = vec![42u8; 4096];
+        let (tx, rx) = mpsc::channel();
+        let dev_cb = device.clone();
+        // SAFETY: `data` outlives the wait below.
+        unsafe {
+            device.write_async(
+                0,
+                data.as_ptr(),
+                data.len(),
+                Box::new(move |r| {
+                    let observed = dev_cb.io_stats();
+                    tx.send((r, observed)).unwrap();
+                }),
+            );
+        }
+        let (res, observed_in_cb) = rx.recv().unwrap();
+        res.unwrap();
+        assert_eq!(observed_in_cb.write_count, 1);
+        assert_eq!(observed_in_cb.bytes_written, 4096);
+
+        // Zero-length transfers do not increment counters.
+        let (tx, rx) = mpsc::channel();
+        // SAFETY: zero-length write never dereferences `data`.
+        unsafe {
+            device.write_async(0, data.as_ptr(), 0, Box::new(move |r| tx.send(r).unwrap()));
+        }
+        rx.recv().unwrap().unwrap();
+        let (tx, rx) = mpsc::channel();
+        device.read_async(0, 0, Box::new(move |r| tx.send(r).unwrap()));
+        assert!(rx.recv().unwrap().unwrap().is_empty());
+        assert_eq!(device.io_stats().write_count, 1);
+        assert_eq!(device.io_stats().read_count, 0);
+
+        // Successful read increments counters before callback; failed read does not.
+        let (tx, rx) = mpsc::channel();
+        let dev_cb = device.clone();
+        device.read_async(
+            128,
+            256,
+            Box::new(move |r| {
+                let observed = dev_cb.io_stats();
+                tx.send((r, observed)).unwrap();
+            }),
+        );
+        let (res, observed_in_cb) = rx.recv().unwrap();
+        assert_eq!(res.unwrap().len(), 256);
+        assert_eq!(observed_in_cb.read_count, 1);
+        assert_eq!(observed_in_cb.bytes_read, 256);
+
+        let (tx, rx) = mpsc::channel();
+        device.read_async(10_000, 128, Box::new(move |r| tx.send(r).unwrap()));
+        assert!(rx.recv().unwrap().is_err());
+        assert_eq!(device.io_stats().read_count, 1);
+        assert_eq!(device.io_stats().bytes_read, 256);
+
+        Device::reset_io_stats(device.as_ref());
+        assert_eq!(device.io_stats(), super::super::stats::IoStats::default());
+
+        drop(device);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
