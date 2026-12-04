@@ -28,6 +28,8 @@ pub mod recovery;
 pub mod scan;
 pub mod session;
 pub mod state;
+#[cfg(feature = "stats")]
+pub mod stats;
 pub mod store;
 
 pub use address::Address;
@@ -67,4 +69,9 @@ pub use scan::{
 };
 pub use session::Session;
 pub use state::{Action, Phase, SystemState};
+#[cfg(feature = "stats")]
+pub use stats::{
+    ColdIndexOpStats, ColdStoreStats, ConditionalInsertStats, F2Stats, HashIndexOpStats, IoStats,
+    OpStats, PER_REQ_BUCKETS, ReadCacheStats, StoreStats,
+};
 pub use store::{FasterKv, Status, StoreConfig};

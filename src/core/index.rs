@@ -1719,6 +1719,20 @@ impl HashIndex {
         }
     }
 
+    #[cfg(feature = "stats")]
+    pub fn enable_stats_collection(&self) {}
+
+    #[cfg(feature = "stats")]
+    pub fn disable_stats_collection(&self) {}
+
+    #[cfg(feature = "stats")]
+    pub fn op_stats(&self) -> super::stats::HashIndexOpStats {
+        super::stats::HashIndexOpStats::default()
+    }
+
+    #[cfg(feature = "stats")]
+    pub fn reset_op_stats(&self) {}
+
     pub(crate) fn garbage_collect_chunk(
         &self,
         chunk: u64,

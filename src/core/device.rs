@@ -49,6 +49,16 @@ pub trait Device: Send + Sync + 'static {
     fn is_direct(&self) -> bool {
         false
     }
+
+    /// Returns cumulative I/O transfer statistics for this device when supported.
+    #[cfg(feature = "stats")]
+    fn io_stats(&self) -> Option<super::stats::IoStats> {
+        None
+    }
+
+    /// Resets cumulative I/O transfer statistics for this device.
+    #[cfg(feature = "stats")]
+    fn reset_io_stats(&self) {}
 }
 
 /// Discards writes; reads complete with an error because nothing was stored.

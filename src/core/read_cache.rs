@@ -62,6 +62,20 @@ impl ReadCache {
             evicted_to: Mutex::new(start),
         }
     }
+
+    #[cfg(feature = "stats")]
+    pub(crate) fn enable_stats_collection(&self) {}
+
+    #[cfg(feature = "stats")]
+    pub(crate) fn disable_stats_collection(&self) {}
+
+    #[cfg(feature = "stats")]
+    pub(crate) fn stats(&self) -> super::stats::ReadCacheStats {
+        super::stats::ReadCacheStats::default()
+    }
+
+    #[cfg(feature = "stats")]
+    pub(crate) fn reset_stats(&self) {}
 }
 
 impl<K: Key, V: Value> FasterKvCore<K, V> {
