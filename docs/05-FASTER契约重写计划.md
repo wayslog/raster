@@ -161,7 +161,7 @@ GrowIndex、ShiftBeginAddress、Compact（含 ConditionalInsert/lookup 版本）
 
 - 已实现 `ColdIndex`（嵌套 `FasterKv`，32 槽索引块与前缀压缩）、`ColdStore`、`F2Kv` / `F2Session`（热冷路由、热墓碑遮蔽、跨层 RMW、冷读命中缓存至 `hot.read_cache` `in_cold_hlog`）、热到冷迁移与冷层压缩、基于 `ReclaimTracker` 的未检查点段安全截断、后台自动压缩、`F2Config` TOML 配置，以及基于 `&mut self` 静默边界与两代原子目录 `f2-checkpoints` 的联合检查点、淘汰目录回收、有界会话历史（单周期上限 1024）与恢复（见 [ADR 0004](adr/0004-f2-quiescent-checkpoints.md)）。
 - 2026-11-27 Linux x86-64（`8626f63`，buffered `/dev/shm`，单工作线程绑核 CPU 4）五项 F2 基准全部通过（详见 [tools/performance/README.md](../tools/performance/README.md)）：resident/index/both/rmw 吞吐为 C++ 的 `1.348–1.905x`，P99 为 `0.564–0.634x`；热到冷迁移 `0.834x`、联合检查点 `0.262x`、联合恢复 `0.324x`。
-- 多工作线程 F2 基准驱动（`tools/performance/f2.cc`、`examples/f2_bench.rs`、`tools/performance/f2_run.py`）与多工作线程集成测试（`tests/f2.rs`、`tests/f2_recovery.rs`）已补齐，待在 Linux 基准机完成多工作线程双端实测。
+- 多工作线程 F2 基准驱动（`tools/performance/f2.cc`、`examples/f2_bench.rs`、`tools/performance/f2_run.py`）与多工作线程集成测试（`tests/f2.rs`、`tests/f2_recovery.rs`）已补齐，并在 Linux 真盘 SAS RAID 上完成 1T/4T `O_DIRECT` + `io_uring` 双端实测归档（详见 [tools/performance/README.md](../tools/performance/README.md)）。
 
 ## 6. 后续事项
 
