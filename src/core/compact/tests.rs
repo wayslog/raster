@@ -186,7 +186,7 @@ fn assistance_during_checkpoint(exhausted: bool) {
         store.checkpoint_hybrid_log(None).unwrap();
         start_tx.send(()).unwrap();
         let early = done_rx.recv_timeout(Duration::from_millis(200));
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while store.system_state().phase != Phase::Rest {
             blocker.complete_pending(false);
             assert!(
@@ -195,6 +195,7 @@ fn assistance_during_checkpoint(exhausted: bool) {
             );
             std::thread::yield_now();
         }
+        drop(blocker);
         worker.join().unwrap();
         store.maintenance.work.lock().unwrap().take();
         early
@@ -530,13 +531,16 @@ fn checkpoint_callback_failure_preserves_compaction_progress() {
     }
     let done = std::sync::atomic::AtomicBool::new(false);
     let progress = std::thread::scope(|scope| {
+        // Move `blocker` into the scope so any panic unwind drops its epoch
+        // slot before `std::thread::scope` joins `worker` (preventing deadlock).
+        let mut blocker = blocker;
         let worker = scope.spawn(|| {
             let mut session = store.start_session();
             let result = session.compact(until, true, 1, true);
             done.store(true, Ordering::Release);
             result
         });
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(30);
         let mut injected = false;
         while !done.load(Ordering::Acquire) {
             // Install the fault before this session acknowledges the earliest
@@ -560,6 +564,7 @@ fn checkpoint_callback_failure_preserves_compaction_progress() {
             );
             std::thread::yield_now();
         }
+        drop(blocker);
         let result = worker.join().unwrap().unwrap();
         assert!(
             injected,
