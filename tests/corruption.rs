@@ -511,9 +511,8 @@ fn cyclic_previous_pointer_on_disk_returns_corruption_for_read_rmw_compact_and_r
 
     // Corrupt the `previous` field of the second record on page 0 (offset 64 + 24 = 88)
     // so it points to itself (`previous == Address::new(0, 88)`), forming a cycle on disk.
-    // Page 0 is below `start_page` in `restore_hybrid_log` (because `memory_pages = 4`
-    // and `end_page >= 5`), OR wait: with `memory_pages = 4`, `frames - 4 = 0 -> max(1) = 1`,
-    // so only the last page is loaded into memory and page 0 stays on disk!
+    // With `memory_pages = 4` (`frames - 4 = 0`, clamped to 1 resident page), only the last
+    // page is loaded into memory during recovery, leaving page 0 on disk for runtime reads.
     let corrupt_page0_cycle = |root: &Path| {
         let seg0 = root.join("log").join("log.0");
         let mut bytes = std::fs::read(&seg0).unwrap();
@@ -595,6 +594,144 @@ fn cyclic_previous_pointer_on_disk_returns_corruption_for_read_rmw_compact_and_r
         assert_eq!(store.recover(token, token).unwrap_err(), Status::Corruption);
         std::fs::remove_dir_all(&copy).unwrap();
     }
+
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+#[test]
+fn recover_page_rejects_corrupt_previous_on_v_and_v_plus_one_records() {
+    let base = std::env::temp_dir().join(format!("raster-corrupt-replay-prev-{}", Guid::new()));
+    let cfg = |root: &Path| store_config(root, 32);
+
+    // Produce a checkpoint with BOTH a `v` record and a `v+1` rollback record
+    // inside `[checkpoint_start_address, final_address)`.
+    let (token, v_offset, v_next_offset) = {
+        let store = FasterKv::<u64, AtomicU64>::open(cfg(&base)).unwrap();
+        let mut s1 = store.start_session();
+        let mut s2 = store.start_session();
+        let mut seed = U64Op::new(1, 10);
+        assert_eq!(s1.upsert(&mut seed, 1), Status::Ok);
+
+        let token = store.checkpoint(None, None).unwrap();
+        while store.system_state().phase != raster::core::state::Phase::Prepare {
+            s1.refresh();
+            s2.refresh();
+        }
+        // Write a `v` record while in Prepare.
+        let v_off = store.hlog.tail().offset() as usize;
+        let mut op_v = U64Op::new(2, 20);
+        assert_eq!(s1.upsert(&mut op_v, 2), Status::Ok);
+
+        // Advance to InProgress so `s1` shifts to `v+1` while `s2` keeps the barrier open.
+        while store.system_state().phase != raster::core::state::Phase::InProgress {
+            s1.refresh();
+            s2.refresh();
+        }
+        s1.refresh();
+        let v_next_off = store.hlog.tail().offset() as usize;
+        let mut op_v_next = U64Op::new(1, 999);
+        assert_eq!(s1.upsert(&mut op_v_next, 3), Status::Ok);
+
+        while store.system_state().phase != raster::core::state::Phase::Rest {
+            s1.complete_pending(false);
+            s2.complete_pending(false);
+        }
+        (token, v_off, v_next_off)
+    };
+
+    for (label, target_offset) in [
+        ("v_record", v_offset),
+        ("v_plus_one_rollback", v_next_offset),
+    ] {
+        let copy =
+            std::env::temp_dir().join(format!("raster-corrupt-replay-{label}-{}", Guid::new()));
+        copy_dir_all(&base, &copy);
+        let seg0 = copy.join("log").join("log.0");
+        let mut bytes = std::fs::read(&seg0).unwrap();
+        let orig = u64::from_le_bytes(bytes[target_offset..target_offset + 8].try_into().unwrap());
+        // Patch `previous` to point forward (`target_offset + 24 > target_offset`).
+        let forward_addr = Address::new(0, (target_offset + 24) as u64).control();
+        let patched = (orig & !((1u64 << 48) - 1)) | forward_addr;
+        bytes[target_offset..target_offset + 8].copy_from_slice(&patched.to_le_bytes());
+        std::fs::write(&seg0, bytes).unwrap();
+        let mut store = FasterKv::<u64, AtomicU64>::open(cfg(&copy)).unwrap();
+        assert_eq!(
+            store.recover(token, token).unwrap_err(),
+            Status::Corruption,
+            "recover_page must reject corrupt previous on {label}"
+        );
+        std::fs::remove_dir_all(&copy).unwrap();
+    }
+
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+#[test]
+fn mid_page_zero_sector_on_disk_rejected_by_scanner_and_compaction() {
+    let base = std::env::temp_dir().join(format!("raster-corrupt-scan-zero-{}", Guid::new()));
+    let cfg = |root: &Path| store_config(root, 32);
+
+    // Fill multiple pages so page 0 is flushed to disk below `start_page` on recovery.
+    let token = {
+        let store = FasterKv::<u64, AtomicU64>::open(cfg(&base)).unwrap();
+        let mut s = store.start_session();
+        for k in 1..=800u64 {
+            let mut op = U64Op::new(k, k * 7);
+            assert_eq!(s.upsert(&mut op, k), Status::Ok);
+        }
+        let token = store.checkpoint(None, None).unwrap();
+        while store.system_state().phase != raster::core::state::Phase::Rest {
+            s.complete_pending(false);
+        }
+        token
+    };
+
+    // Zero out a record header in the middle of page 0 (leaving later records non-zero).
+    let seg0 = base.join("log").join("log.0");
+    let mut bytes = std::fs::read(&seg0).unwrap();
+    bytes[64 + 24..64 + 32].fill(0);
+    std::fs::write(&seg0, bytes).unwrap();
+
+    // Recovery succeeds (page 0 is outside the resident window), then scanning and
+    // compaction must detect the torn zeroed header as Corruption rather than
+    // silently truncating the rest of page 0.
+    let mut store = FasterKv::<u64, AtomicU64>::open(cfg(&base)).unwrap();
+    store.recover(token, token).unwrap();
+
+    // 1. LogRecordIterator must return Err(Status::Corruption).
+    let mut iter = store.scan_records(
+        Address::new(0, 64),
+        Address::new(1, 0),
+        raster::core::scan::LogBuffering::SinglePage,
+    );
+    let mut saw_corruption = false;
+    loop {
+        match iter.next_record() {
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(status) => {
+                assert_eq!(status, Status::Corruption);
+                saw_corruption = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_corruption,
+        "LogRecordIterator must detect mid-page zeroed header"
+    );
+    drop(iter);
+
+    // 2. Session::compact must fail with Err(Status::Corruption) and NOT shift begin.
+    let begin_before = store.hlog.begin.load();
+    let mut session = store.start_session();
+    assert_eq!(
+        session
+            .compact(Address::new(1, 0), true, 1, false)
+            .unwrap_err(),
+        Status::Corruption
+    );
+    assert_eq!(store.hlog.begin.load(), begin_before);
 
     std::fs::remove_dir_all(&base).unwrap();
 }

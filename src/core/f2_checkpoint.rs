@@ -1668,6 +1668,27 @@ mod tests {
     use std::cell::Cell;
     use std::rc::Rc;
 
+    #[test]
+    fn forged_huge_session_count_in_catalog_returns_corruption_without_oom() {
+        let dir = std::env::temp_dir().join(format!("raster-f2-forged-count-{}", Guid::new()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("f2-checkpoints");
+        let comp = Component {
+            token: Guid::new(),
+            version: 1,
+            page_bits: 12,
+            begin: Address::new(0, 64),
+            end: Address::new(0, 64),
+        };
+        let output = Encoder::new(MAGIC).u64(FORMAT).u64(1).u128(Guid::new().0);
+        let output = comp.encode(output);
+        let output = comp.encode(output);
+        let output = comp.encode(output).u64(u64::MAX / 24);
+        write_durable(&path, &output.into_checked_bytes()).unwrap();
+        assert_eq!(Catalog::read(&path).err(), Some(Status::Corruption));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     type Store = F2Kv<u64, u64>;
 
     struct Fixture {

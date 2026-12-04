@@ -334,6 +334,11 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
     where
         C: ReadContext<K, V> + Clone + 'static,
     {
+        if entry != Address::INVALID
+            && (!self.store.hlog.valid_record_boundary(entry) || entry >= self.store.hlog.tail())
+        {
+            return ControlFlow::Break(Status::Corruption);
+        }
         if self.phase != Phase::Rest {
             self.heavy_enter();
         }

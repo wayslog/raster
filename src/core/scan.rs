@@ -198,17 +198,11 @@ unsafe fn decode_next_record<'p, K: Key, V: Value>(
     let min_size = Layout::<K, V>::min_io_size();
     let cur = *offset;
     if cur + min_size > valid_bytes {
-        if cur + 8 <= valid_bytes {
-            // SAFETY: a full 8-byte aligned header word remains in `0..valid_bytes`.
-            if unsafe { ptr.add(cur).cast::<u64>().read() } != 0 {
+        if cur < valid_bytes {
+            // SAFETY: `cur..valid_bytes` lies within initialized, immutable scan bytes.
+            let tail = unsafe { std::slice::from_raw_parts(ptr.add(cur), valid_bytes - cur) };
+            if tail.iter().any(|&b| b != 0) {
                 return DecodeStep::Corruption;
-            }
-        } else if cur < valid_bytes {
-            for i in cur..valid_bytes {
-                // SAFETY: `i < valid_bytes` lies inside the initialized buffer.
-                if unsafe { ptr.add(i).read() } != 0 {
-                    return DecodeStep::Corruption;
-                }
             }
         }
         return DecodeStep::EndOfPage;
@@ -217,6 +211,11 @@ unsafe fn decode_next_record<'p, K: Key, V: Value>(
     let record = unsafe { Record::<K, V>::from_ptr(ptr.add(cur)) };
     let info = record.info();
     if info.is_null() {
+        // SAFETY: `(cur + 8)..valid_bytes` lies within initialized, immutable scan bytes.
+        let tail = unsafe { std::slice::from_raw_parts(ptr.add(cur + 8), valid_bytes - cur - 8) };
+        if tail.iter().any(|&b| b != 0) {
+            return DecodeStep::Corruption;
+        }
         return DecodeStep::EndOfPage;
     }
     let remaining = valid_bytes - cur;
@@ -230,7 +229,7 @@ unsafe fn decode_next_record<'p, K: Key, V: Value>(
     }
     // SAFETY: key and value headers were validated by `required_bytes`.
     let size = unsafe { record.size() } as usize;
-    if size == 0 || cur + size > valid_bytes {
+    if size < 8 || !size.is_multiple_of(8) || cur + size > valid_bytes {
         return DecodeStep::Corruption;
     }
     let address = base.add(cur as u64);

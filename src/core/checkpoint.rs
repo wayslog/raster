@@ -216,12 +216,19 @@ impl IndexMetadata {
         let bytes = fs::read(dir.join("info.dat"))?;
         let mut d = Decoder::new_checked(&bytes)?;
         d.magic(INDEX_MAGIC)?;
+        let decode_addr = |d: &mut Decoder<'_>| -> io::Result<Address> {
+            let raw = d.u64()?;
+            if raw > Address::MAX.control() {
+                return Err(invalid("address exceeds 48-bit range"));
+            }
+            Ok(Address::from_control(raw))
+        };
         let meta = Self {
             version: d.u32_from_u64()?,
             table_size: d.u64()?,
             ofb_count: d.u64()?,
-            log_begin_address: Address::from_control(d.u64()?),
-            checkpoint_start_address: Address::from_control(d.u64()?),
+            log_begin_address: decode_addr(&mut d)?,
+            checkpoint_start_address: decode_addr(&mut d)?,
             ht_crc: d.u32_from_u64()?,
             ofb_crc: d.u32_from_u64()?,
         };
@@ -247,10 +254,17 @@ impl LogMetadata {
         let bytes = fs::read(dir.join("info.dat"))?;
         let mut d = Decoder::new_checked(&bytes)?;
         d.magic(LOG_MAGIC)?;
+        let decode_addr = |d: &mut Decoder<'_>| -> io::Result<Address> {
+            let raw = d.u64()?;
+            if raw > Address::MAX.control() {
+                return Err(invalid("address exceeds 48-bit range"));
+            }
+            Ok(Address::from_control(raw))
+        };
         let use_snapshot_file = d.u64()? != 0;
         let version = d.u32_from_u64()?;
-        let flushed_address = Address::from_control(d.u64()?);
-        let final_address = Address::from_control(d.u64()?);
+        let flushed_address = decode_addr(&mut d)?;
+        let final_address = decode_addr(&mut d)?;
         let count = d.u64()?;
         if count > (d.remaining() / 16) as u64 {
             return Err(invalid("session count exceeds checkpoint file length"));

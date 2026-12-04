@@ -36,13 +36,14 @@
 
 ### 4. 日志链单调性与页恢复加固
 
+- 遵循 [ADR 0001](0001-adopt-faster-cpp-contract.md) / [ADR 0002](0002-variable-length-records.md) 的 8 字节 `RecordInfo` 布局，不在每条记录头中引入额外字段。
 - `RecordInfo::new` 置位 `FINAL`（bit 63），确保主日志有效记录头永不为 0。
-- `recover_page` 与 `restore_hybrid_log` 扫描至 `header == 0` 后，若页内仍有非零字节则返回 `Corruption`。
+- `recover_page`、`restore_hybrid_log` 与 `scan.rs` 扫描至 `header == 0` 后，若页内仍有非零字节则返回 `Corruption`。
 - `restore_hybrid_log` 加载驻留页前校验所有记录长度与 `previous` 指针合法性。
-- 磁盘追溯（`pending.rs`、`compact.rs`、`f2_compact.rs`）与内存追溯强制 `previous < current`，杜绝环路死循环。
+- 磁盘追溯（`pending.rs`、`compact.rs`、`f2_compact.rs`）与内存追溯（`store.rs`、`grow.rs`）强制 `previous < current`，杜绝环路死循环。
 
 ## 后果
 
 - 索引与混合日志 `Phase::Rest` 驻留热路径零额外开销。
 - 元数据、索引与日志链的比特翻转或截断均可被确定性拒绝为 `Status::Corruption`。
-- 本变更更新 [ADR 0005](0005-extended-storage-and-checkpoint-format-scope.md) 中列出的 `RASTER*` 元数据魔数版本。
+- 本变更更新 [ADR 0004](0004-f2-quiescent-checkpoints.md)（`f2-checkpoints` 升至 `FORMAT=2`，`cold-index-token` 升至 `RASTERC2`）与 [ADR 0005](0005-extended-storage-and-checkpoint-format-scope.md) 中的 `RASTER*` 元数据魔数版本。

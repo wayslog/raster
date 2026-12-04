@@ -139,9 +139,15 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         {
             return Err(Status::Corruption);
         }
+        let artifact_err = |err: std::io::Error| match err.kind() {
+            std::io::ErrorKind::InvalidData
+            | std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::NotFound => Status::Corruption,
+            _ => Status::IoError,
+        };
         let mut tokens = std::collections::HashMap::new();
         for &guid in &log_meta.sessions {
-            let record = SessionRecord::read(&log_dir, guid).map_err(|_| Status::Corruption)?;
+            let record = SessionRecord::read(&log_dir, guid).map_err(artifact_err)?;
             tokens.insert(guid, record.serial);
         }
         if tokens.len() != log_meta.sessions.len() {
@@ -164,7 +170,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                     &index_dir.join("ofb.dat"),
                     &verify,
                 )
-                .map_err(|_| Status::Corruption)?;
+                .map_err(artifact_err)?;
         }
         // An empty replay interval has no records to read, even when its
         // address has a nonzero offset in a page that was never written.
@@ -321,22 +327,23 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
 
     /// Validates every record header, payload length, `previous` pointer, and
     /// trailing zero padding in a resident page slice before loading it into
-    /// the hybrid log.
+    /// the hybrid log. Takes `&mut [u8]` to preserve mutable provenance for
+    /// interior-mutable `Value` types (e.g. `AtomicU64`) under Stacked Borrows.
     fn validate_page_bytes(
         &self,
         page: u64,
         start_offset: usize,
-        input: &[u8],
+        input: &mut [u8],
     ) -> Result<(), Status> {
         let mut aligned = None;
-        let bytes: &[u8] = if input.as_ptr().cast::<u64>().is_aligned() {
+        let bytes: &mut [u8] = if input.as_ptr().cast::<u64>().is_aligned() {
             input
         } else {
             let buffer = aligned.insert(AlignedBuffer::new(
                 input.len().next_multiple_of(super::device::SECTOR as usize),
             ));
             buffer.as_mut()[..input.len()].copy_from_slice(input);
-            &buffer.as_mut()[..input.len()]
+            &mut buffer.as_mut()[..input.len()]
         };
         let mut offset = start_offset;
         while offset + 8 <= bytes.len() {
@@ -347,8 +354,8 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 }
                 return Ok(());
             }
-            // SAFETY: aligned page slice with a complete header at `offset`.
-            let record = unsafe { Record::<K, V>::from_ptr(bytes.as_ptr().add(offset).cast_mut()) };
+            // SAFETY: aligned mutable page slice with a complete header at `offset`.
+            let record = unsafe { Record::<K, V>::from_ptr(bytes.as_mut_ptr().add(offset)) };
             // SAFETY: required_bytes checks each header before inspecting it.
             let required =
                 unsafe { record.required_bytes(bytes.len() - offset, bytes.len() - offset) }
@@ -390,7 +397,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             .saturating_sub(self.hlog.frames().saturating_sub(4).max(1))
             .max(begin.page());
         for page in start_page..end_page {
-            let bytes = self.read_page_prefix(page, tail)?;
+            let mut bytes = self.read_page_prefix(page, tail)?;
             let page_floor = if page == 0 {
                 super::hlog::FIRST_VALID_OFFSET
             } else {
@@ -401,7 +408,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             } else {
                 page_floor as usize
             };
-            self.validate_page_bytes(page, start_offset, &bytes)?;
+            self.validate_page_bytes(page, start_offset, &mut bytes)?;
             self.hlog.load_page(page, &bytes);
         }
         let head = if start_page == 0 {

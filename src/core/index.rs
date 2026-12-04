@@ -1319,8 +1319,11 @@ impl Table {
     }
 
     fn part_range(&self, part: usize, parts: usize) -> std::ops::Range<usize> {
-        let len = self.buckets.len();
-        len * part / parts..len * (part + 1) / parts
+        let len = self.buckets.len() as u128;
+        let parts = parts as u128;
+        let start = (len * part as u128 / parts) as usize;
+        let end = (len * (part as u128 + 1) / parts) as usize;
+        start..end
     }
 
     fn overflow_path(ofb: &Path, part: usize) -> std::path::PathBuf {
@@ -1503,7 +1506,8 @@ impl Table {
         if word(&header, 1) != self.buckets() {
             return Err(invalid("index checkpoint has a different bucket count"));
         }
-        let parts = word(&header, 2) as usize;
+        let parts = usize::try_from(word(&header, 2))
+            .map_err(|_| invalid("invalid index checkpoint part count"))?;
         if parts == 0 || parts > self.buckets.len() {
             return Err(invalid("invalid index checkpoint part count"));
         }

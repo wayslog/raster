@@ -21,7 +21,7 @@ impl RecordInfo {
     #[inline(always)]
     pub fn new(previous: Address, version: u32, tombstone: bool) -> Self {
         // Set `FINAL` so a published main-log record never encodes to `0`
-        // (the unused-page-tail sentinel), even when `previous == INVALID` and
+        // (the unused-page-tail sentinel), even if `previous` were 0 and
         // `version % 8192 == 0`.
         let mut word = Self::FINAL
             | previous.control()
