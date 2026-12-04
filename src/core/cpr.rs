@@ -149,6 +149,8 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         if dirs.create_for(token, need_index, need_log).is_err() {
             dirs.remove_for(token, need_index, need_log);
             self.state.store(rest);
+            drop(_dir_gate);
+            self.notify_admission_waiters();
             return None;
         }
         let start_tail = self.hlog.tail();
@@ -222,6 +224,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 Action::Gc => {
                     let callback = self.take_gc_complete_callback();
                     self.state.store(next);
+                    self.notify_admission_waiters();
                     if let Some(callback) = callback {
                         callback();
                     }
@@ -229,6 +232,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 Action::GrowIndex => {
                     let (buckets, callback) = self.grow_retire_and_take_callback();
                     self.state.store(next);
+                    self.notify_admission_waiters();
                     if let Some(callback) = callback {
                         callback(buckets);
                     }
@@ -254,6 +258,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                         dirs.remove_for(token, true, false);
                     }
                     self.state.store(next);
+                    self.notify_admission_waiters();
                     if let Some(callback) = index_callback {
                         callback(status);
                     }
@@ -294,6 +299,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                         dirs.remove_for(token, current.action == Action::CheckpointFull, true);
                     }
                     self.state.store(next);
+                    self.notify_admission_waiters();
                     if let Some(on_rest) = on_rest {
                         on_rest(status);
                     }

@@ -422,7 +422,19 @@ fn session_capacity_is_reported_without_panicking() {
         .map(|_| store.start_session())
         .collect();
     assert!(store.try_start_session().is_none());
+    // Dedicated helper slots keep diagnostics working even when all user slots are full.
+    assert!(store.index_distribution().is_ok());
+
+    // Exhausting the dedicated helper partition reports OutOfMemory cleanly.
+    let mut helpers = Vec::new();
+    while let Some(slot) = store.inner.epoch.reserve_helper() {
+        helpers.push(slot);
+    }
     assert_eq!(store.index_distribution(), Err(Status::OutOfMemory));
+    for slot in helpers {
+        store.inner.epoch.release(slot);
+    }
+    assert!(store.index_distribution().is_ok());
 }
 
 #[test]
@@ -435,20 +447,29 @@ fn compaction_falls_back_to_coordinator_when_sessions_are_full() {
     while store.inner.hlog.safe_read_only() < until {
         coordinator.refresh();
     }
-    let mut others: Vec<_> = (1..crate::core::epoch::MAX_SLOTS)
+    let _others: Vec<_> = (1..crate::core::epoch::MAX_SLOTS)
         .map(|_| store.start_session())
         .collect();
+    // Exhaust dedicated helper slots so external scanners hit OutOfMemory while
+    // compaction still falls back cleanly to the coordinator session.
+    let mut helpers = Vec::new();
+    while let Some(slot) = store.inner.epoch.reserve_helper() {
+        helpers.push(slot);
+    }
     let mut scan = store.scan(store.inner.hlog.begin.load(), until);
     assert!(matches!(scan.next_page(), Err(Status::OutOfMemory)));
     assert_eq!(
         coordinator.compact(until, false, 4, false).unwrap().until,
         until
     );
-    drop(others.pop());
+    store.inner.epoch.release(helpers.pop().unwrap());
     assert!(
         scan.next_page().unwrap().is_some(),
-        "scanner can retry after a slot is released"
+        "scanner can retry after a helper slot is released"
     );
+    for slot in helpers {
+        store.inner.epoch.release(slot);
+    }
 }
 
 #[derive(Default)]

@@ -220,7 +220,9 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             let address = match cache.log.allocate(size as u64) {
                 Allocation::Ok(address) => address,
                 Allocation::PageFull(page) | Allocation::Retry(page) => {
-                    cache
+                    // Best-effort cache page rollover; `NewPageResult::Exhausted`
+                    // (at `Address::MAX_PAGE`) cleanly skips cache insertion.
+                    let _ = cache
                         .log
                         .new_page_with(page, |from, to| self.evict_cached(from, to));
                     return false;
@@ -300,7 +302,9 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             let address = match cache.log.allocate(size as u64) {
                 Allocation::Ok(address) => address,
                 Allocation::PageFull(page) | Allocation::Retry(page) => {
-                    cache
+                    // Best-effort cache page rollover; `NewPageResult::Exhausted`
+                    // (at `Address::MAX_PAGE`) cleanly skips cache insertion.
+                    let _ = cache
                         .log
                         .new_page_with(page, |from, to| self.evict_cached(from, to));
                     return false;
@@ -1096,5 +1100,142 @@ mod tests {
                 .is_none_or(|slot| !slot.entry.address().in_read_cache()),
             "evict_cached must skip over skip record and unlink subsequent live cache entries"
         );
+    }
+
+    #[test]
+    fn read_cache_max_page_exhaustion_skips_insertion_without_panicking() {
+        use crate::core::device::{Device, ReadCallback, WriteCallback};
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        #[derive(Default)]
+        struct MemDevice(Mutex<Vec<u8>>);
+        impl Device for MemDevice {
+            unsafe fn write_async(
+                &self,
+                offset: u64,
+                data: *const u8,
+                len: usize,
+                done: WriteCallback,
+            ) {
+                // SAFETY: caller guarantees `data..data + len` is valid until `done` runs.
+                let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+                let mut buf = self.0.lock().unwrap();
+                let end = offset as usize + len;
+                if buf.len() < end {
+                    buf.resize(end, 0);
+                }
+                buf[offset as usize..end].copy_from_slice(bytes);
+                done(Ok(()));
+            }
+
+            fn read_async(&self, offset: u64, len: usize, done: ReadCallback) {
+                let buf = self.0.lock().unwrap();
+                let start = offset as usize;
+                let mut out = vec![0u8; len];
+                if start < buf.len() {
+                    let avail = (buf.len() - start).min(len);
+                    out[..avail].copy_from_slice(&buf[start..start + avail]);
+                }
+                done(Ok(out));
+            }
+        }
+
+        #[derive(Clone)]
+        struct Op {
+            key: u64,
+            value: u64,
+            done: Rc<Cell<Option<(Status, u64)>>>,
+        }
+        impl Op {
+            fn new(key: u64, value: u64) -> Self {
+                Self {
+                    key,
+                    value,
+                    done: Rc::default(),
+                }
+            }
+        }
+        // SAFETY: fixed-size u64 key.
+        unsafe impl KeyContext<u64> for Op {
+            fn key(&self) -> &u64 {
+                &self.key
+            }
+        }
+        impl ReadContext<u64, u64> for Op {
+            fn get(&mut self, value: &u64) {
+                self.value = *value;
+            }
+            fn on_complete(&mut self, status: Status) {
+                self.done.set(Some((status, self.value)));
+            }
+        }
+        // SAFETY: writes a complete u64 value.
+        unsafe impl UpsertContext<u64, u64> for Op {
+            fn put(&mut self, slot: ValueSlot<'_, u64>) {
+                slot.write(self.value);
+            }
+            fn put_atomic(&mut self, _: &u64) -> bool {
+                false
+            }
+        }
+
+        let store = FasterKv::<u64, u64>::with_read_cache(
+            StoreConfig {
+                index_buckets: 256,
+                log: LogConfig {
+                    page_bits: 12,
+                    memory_pages: 4,
+                    mutable_fraction: 0.5,
+                },
+                ..Default::default()
+            },
+            Arc::new(MemDevice::default()),
+            ReadCacheConfig {
+                log: LogConfig {
+                    page_bits: 12,
+                    memory_pages: 4,
+                    mutable_fraction: 0.5,
+                },
+                pre_allocate: false,
+            },
+        );
+        // Position the read-cache log right on `Address::MAX_PAGE`.
+        store
+            .inner
+            .cache()
+            .log
+            .set_tail_page_for_test(Address::MAX_PAGE);
+
+        let mut session = store.start_session();
+        // Write 300 keys to main log so early pages flush & evict to MemoryDevice.
+        for k in 1..=300u64 {
+            let mut op = Op::new(k, k * 7);
+            assert_eq!(session.upsert(&mut op, k), Status::Ok);
+        }
+        session.complete_pending(true);
+
+        // Read all 300 keys: early disk-resident keys trigger `insert_cached` until
+        // `Address::MAX_PAGE` fills, after which insertion must skip cleanly without panicking.
+        for k in 1..=300u64 {
+            let mut op = Op::new(k, 0);
+            let status = session.read(&mut op, 1000 + k);
+            let got = match status {
+                Status::Ok => op.value,
+                Status::Pending => {
+                    assert!(session.complete_pending(true));
+                    let (st, val) = op.done.take().expect("pending read completed");
+                    assert_eq!(st, Status::Ok);
+                    val
+                }
+                other => panic!("unexpected read status for key {k}: {other:?}"),
+            };
+            assert_eq!(got, k * 7);
+        }
+        // Cache tail stays strictly within Address::MAX with bit 47 clear.
+        let cache_tail = store.inner.cache().log.tail();
+        assert_eq!(cache_tail.page(), Address::MAX_PAGE);
+        assert!(!cache_tail.in_read_cache());
+        assert!(cache_tail <= Address::MAX);
     }
 }

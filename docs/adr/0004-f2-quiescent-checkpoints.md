@@ -29,6 +29,8 @@ FASTER C++ 在 `f2.h` 中通过 `HotColdCheckpointState` 和后台状态线程�
    - 并发检查点发布后仅清理 `seq < snapshot_seq` 的已完成会话，保留检查点期间结束的记录。
    - 未重连的已恢复会话随后续静默或并发检查点结转，按活跃 > 最新完成 > 未重连顺序受 `max_completed_sessions`（默认 `1024`）约束。
    - 淘汰数由 `F2Kv::session_history_evictions()` 与 `F2Stats` 暴露，且不受 `reset_stats()` 清零。
+   - 新增 `try_start_session_timeout`（经叶子条件变量等待检查点或槽位释放，无锁反转）与 `F2Session::pause()` / `PausedF2Session`。
+   - `pause()` 先完成在途屏障并将 `(guid, serial)` 写入 `SessionHistory` 后释放槽位，避免连接池空闲会话卡死后续 `checkpoint_async`。
 7. **压缩与检查点结果分离**：`compact_hot_with_checkpoint` / `compact_cold_with_checkpoint` 沿用单层 `CompactionResult` 语义；检查点失败（如目录写入 `IoError`）通过 `result.checkpoint = Some(Err(status))` 单独报告，不回滚已完成的迁移或压缩。
 
 ## 与 C++ `HotColdCheckpointState` 的差异

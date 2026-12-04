@@ -3,7 +3,6 @@
 use super::address::{Address, AtomicAddress};
 use super::auto_compact::{AutoCompaction, AutoCompactionConfig};
 use super::cold_store::{ColdStore, ColdStoreSession};
-use super::epoch::MAX_SLOTS;
 use super::guid::Guid;
 use super::hlog::{FIRST_VALID_OFFSET, HybridLog};
 use super::state::Phase;
@@ -36,6 +35,66 @@ pub use compaction::F2CompactionOptions;
 pub struct F2IndexDistribution {
     pub hot: BTreeMap<usize, usize>,
     pub cold: BTreeMap<usize, usize>,
+}
+
+/// Epoch diagnostics across all three underlying `F2Kv` stores.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct F2EpochDiagnostics {
+    pub hot: super::epoch::EpochDiagnostics,
+    pub cold_data: super::epoch::EpochDiagnostics,
+    pub cold_index: super::epoch::EpochDiagnostics,
+}
+
+/// A paused F2 user session detached from hot/cold epoch tables, `ReclaimTracker`,
+/// and joint-checkpoint barriers.
+///
+/// While paused, this handle consumes zero slots and cannot stall `checkpoint_async`
+/// or log reclamation. Its `(guid, serial)` was already recorded into `SessionHistory`
+/// upon [`F2Session::pause`], so dropping a `PausedF2Session` without resuming
+/// loses no session history and never overwrites a newer session of the same `Guid`.
+pub struct PausedF2Session<'a, K: Key, V: Value> {
+    store: &'a F2KvCore<K, V>,
+    guid: Guid,
+    serial: u64,
+}
+
+impl<K: Key, V: Value> std::fmt::Debug for PausedF2Session<'_, K, V> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PausedF2Session")
+            .field("guid", &self.guid)
+            .field("serial", &self.serial)
+            .finish()
+    }
+}
+
+impl<'a, K: Key, V: Value> PausedF2Session<'a, K, V> {
+    pub fn guid(&self) -> Guid {
+        self.guid
+    }
+
+    pub fn serial(&self) -> u64 {
+        self.serial
+    }
+
+    /// Attempts to resume immediately without waiting.
+    pub fn resume(self) -> Result<F2Session<'a, K, V>, (Self, Status)> {
+        self.resume_timeout(std::time::Duration::ZERO)
+    }
+
+    /// Attempts to resume, waiting up to `timeout` for any in-flight F2
+    /// checkpoint or full session slots to clear.
+    pub fn resume_timeout(
+        self,
+        timeout: std::time::Duration,
+    ) -> Result<F2Session<'a, K, V>, (Self, Status)> {
+        match self
+            .store
+            .start_session_timeout(self.guid, self.serial, timeout)
+        {
+            Ok(session) => Ok(session),
+            Err(status) => Err((self, status)),
+        }
+    }
 }
 
 /// Per-log slow-path pin handle pairing a log's pin address with its slot's
@@ -112,10 +171,10 @@ pub(super) struct ReclaimTracker {
 }
 
 impl ReclaimTracker {
-    fn new() -> Self {
+    fn new(capacity: usize) -> Self {
         let start = Address::new(0, FIRST_VALID_OFFSET);
         Self {
-            slots: (0..MAX_SLOTS).map(|_| PinSlot::new()).collect(),
+            slots: (0..capacity.max(1)).map(|_| PinSlot::new()).collect(),
             deferred_truncate: AtomicBool::new(false),
             truncate_state: Mutex::new([start; 3]),
         }
@@ -225,13 +284,19 @@ impl<K: Key, V: Value> F2Kv<K, V> {
     pub fn new(hot: FasterKv<K, V>, cold: ColdStore<K, V>) -> Self {
         hot.stop_background_compaction();
         let hot_budget = hot.inner.maintenance.budget;
+        let slot_capacity = hot
+            .inner
+            .epoch
+            .user_slot_capacity()
+            .min(cold.data_store().inner.epoch.user_slot_capacity())
+            .min(cold.cold_index().epoch_user_capacity());
         Self {
             inner: Arc::new(F2KvCore {
                 hot,
                 cold,
                 maintenance: Mutex::new(()),
                 hot_cut: RwLock::new(()),
-                reclaim: ReclaimTracker::new(),
+                reclaim: ReclaimTracker::new(slot_capacity),
                 persistent: None,
                 checkpoint: checkpoint::F2CheckpointState::default(),
                 session_gate: RwLock::new(()),
@@ -480,6 +545,43 @@ impl<K: Key, V: Value> F2Kv<K, V> {
         self.inner.start_session_inner(guid, 0, true)
     }
 
+    /// Non-panicking F2 user session admission waiting up to `timeout` for any
+    /// in-flight `checkpoint_async` (including lazy compaction window) or full
+    /// session slots to clear.
+    pub fn try_start_session_timeout(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<F2Session<'_, K, V>, Status> {
+        self.inner.start_session_timeout(Guid::new(), 0, timeout)
+    }
+
+    /// Non-panicking F2 user session admission for an explicit `guid`, waiting up
+    /// to `timeout` for transient checkpoints or full slots. Immediately returns
+    /// `Err(Status::Aborted)` if the store is unrecovered or `guid` is already active.
+    pub fn try_start_session_with_guid_timeout(
+        &self,
+        guid: Guid,
+        timeout: std::time::Duration,
+    ) -> Result<F2Session<'_, K, V>, Status> {
+        self.inner.start_session_timeout(guid, 0, timeout)
+    }
+
+    /// Captures read-only epoch diagnostics across hot, cold data, and cold index stores.
+    pub fn epoch_diagnostics(&self, min_lag: u64) -> F2EpochDiagnostics {
+        F2EpochDiagnostics {
+            hot: self.inner.hot.epoch_diagnostics(min_lag),
+            cold_data: self.inner.cold.data_store().epoch_diagnostics(min_lag),
+            cold_index: self.inner.cold.cold_index().epoch_diagnostics(min_lag),
+        }
+    }
+
+    /// Returns user session GUIDs currently stalling an in-flight `checkpoint_async`
+    /// (covering hot CPR barriers, cold CPR barriers, and pending `LogCallback`
+    /// delivery). Returns empty when `checkpoint_phase() == F2CheckpointPhase::Rest`.
+    pub fn checkpoint_pending_sessions(&self) -> Vec<Guid> {
+        self.inner.checkpoint_pending_sessions()
+    }
+
     /// Resumes a user session from the recovered checkpoint prefix.
     pub fn continue_session(&self, guid: Guid) -> Option<(F2Session<'_, K, V>, u64)> {
         self.inner.continue_session(guid)
@@ -546,17 +648,68 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
         serial: u64,
         user: bool,
     ) -> Option<F2Session<'_, K, V>> {
+        self.start_session_result(guid, serial, user).ok()
+    }
+
+    pub(super) fn start_session_timeout(
+        &self,
+        guid: Guid,
+        serial: u64,
+        timeout: std::time::Duration,
+    ) -> Result<F2Session<'_, K, V>, Status> {
+        let deadline = std::time::Instant::now().checked_add(timeout);
+        loop {
+            let seq = self.checkpoint.admission_seq();
+            let err = match self.start_session_result(guid, serial, true) {
+                Ok(session) => return Ok(session),
+                Err(super::session::AdmitErr::Permanent(status)) => return Err(status),
+                Err(super::session::AdmitErr::Busy) => Status::Aborted,
+                Err(super::session::AdmitErr::SlotsFull) => Status::OutOfMemory,
+            };
+            let wait = match deadline {
+                Some(dl) => {
+                    let Some(rem) = dl.checked_duration_since(std::time::Instant::now()) else {
+                        return Err(err);
+                    };
+                    if rem.is_zero() {
+                        return Err(err);
+                    }
+                    rem.min(std::time::Duration::from_millis(5))
+                }
+                None => std::time::Duration::from_millis(5),
+            };
+            self.checkpoint.wait_admission_change(seq, wait);
+        }
+    }
+
+    fn start_session_result(
+        &self,
+        guid: Guid,
+        serial: u64,
+        user: bool,
+    ) -> Result<F2Session<'_, K, V>, super::session::AdmitErr> {
         if user {
             let _gate = self.session_gate.read().unwrap_or_else(|e| e.into_inner());
-            if !self.ready || self.checkpoint.phase() != F2CheckpointPhase::Rest {
-                return None;
+            if !self.ready {
+                return Err(super::session::AdmitErr::Permanent(Status::Aborted));
             }
-            self.start_session_unlocked(guid, serial, true)
+            if self.checkpoint.phase() != F2CheckpointPhase::Rest {
+                return Err(super::session::AdmitErr::Busy);
+            }
+            if self
+                .active_user_guids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&guid)
+            {
+                return Err(super::session::AdmitErr::Permanent(Status::Aborted));
+            }
+            self.start_session_unlocked_result(guid, serial, true)
         } else {
             if !self.ready {
-                return None;
+                return Err(super::session::AdmitErr::Permanent(Status::Aborted));
             }
-            self.start_session_unlocked(guid, serial, false)
+            self.start_session_unlocked_result(guid, serial, false)
         }
     }
 
@@ -566,23 +719,41 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
         serial: u64,
         user: bool,
     ) -> Option<F2Session<'_, K, V>> {
+        self.start_session_unlocked_result(guid, serial, user).ok()
+    }
+
+    fn start_session_unlocked_result(
+        &self,
+        guid: Guid,
+        serial: u64,
+        user: bool,
+    ) -> Result<F2Session<'_, K, V>, super::session::AdmitErr> {
         let pin_slot = if user {
-            Some(self.reclaim.reserve()?)
+            let Some(idx) = self.reclaim.reserve() else {
+                return Err(super::session::AdmitErr::SlotsFull);
+            };
+            Some(idx)
         } else {
             None
         };
-        let Some(mut hot) = Session::try_new(&self.hot.inner, guid, serial) else {
-            if let Some(idx) = pin_slot {
-                self.reclaim.release(idx);
+        let mut hot = match Session::try_new_result(&self.hot.inner, guid, serial) {
+            Ok(session) => session,
+            Err(err) => {
+                if let Some(idx) = pin_slot {
+                    self.reclaim.release(idx);
+                }
+                return Err(err);
             }
-            return None;
         };
         hot.park_epoch();
-        let Some(mut cold) = self.cold.try_start_session_with_guid(guid) else {
-            if let Some(idx) = pin_slot {
-                self.reclaim.release(idx);
+        let mut cold = match self.cold.try_start_session_with_guid_result(guid) {
+            Ok(session) => session,
+            Err(err) => {
+                if let Some(idx) = pin_slot {
+                    self.reclaim.release(idx);
+                }
+                return Err(err);
             }
-            return None;
         };
         if let Some(idx) = pin_slot {
             let slot = self.reclaim.slot(idx);
@@ -595,7 +766,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(guid);
         }
-        Some(F2Session {
+        Ok(F2Session {
             store: self,
             guid,
             user,
@@ -1660,6 +1831,30 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
             std::thread::yield_now();
         }
     }
+
+    /// Detaches an idle user `F2Session` from hot/cold epoch slots,
+    /// `ReclaimTracker`, and checkpoint barriers so it cannot wedge future
+    /// `checkpoint_async` runs while idle in a connection pool.
+    ///
+    /// Returns `Err((self, Status::Pending))` if pending operations remain
+    /// (call `complete_pending(true)` first). If a checkpoint is already active,
+    /// completes participation and records `(guid, serial)` into `SessionHistory`
+    /// before detaching.
+    #[allow(clippy::result_large_err)]
+    pub fn pause(self) -> Result<PausedF2Session<'a, K, V>, (Self, Status)> {
+        if self.has_pending() {
+            return Err((self, Status::Pending));
+        }
+        let store = self.store;
+        let guid = self.guid;
+        let serial = self.serial();
+        drop(self);
+        Ok(PausedF2Session {
+            store,
+            guid,
+            serial,
+        })
+    }
 }
 
 impl<K: Key, V: Value> Drop for F2Session<'_, K, V> {
@@ -1707,6 +1902,7 @@ impl<K: Key, V: Value> Drop for F2Session<'_, K, V> {
                 {
                     self.session.store.try_truncate_logs();
                 }
+                self.session.store.checkpoint.notify_admission_waiters();
             }
         }
         let mut guard = CleanupGuard {

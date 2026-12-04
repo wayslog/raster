@@ -182,8 +182,11 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         if start < end {
             let mut page = start.page();
             let mut invalidated = false;
-            while Address::new(page, 0) < end {
+            while page <= end.page() && Address::new(page, 0) < end {
                 invalidated |= self.recover_page(page, start, end, log_meta.version, replay)?;
+                if page == Address::MAX_PAGE {
+                    break;
+                }
                 page += 1;
             }
             if invalidated {
@@ -1111,7 +1114,10 @@ mod tests {
                 store.inner.hlog.allocate(remaining),
                 Allocation::Ok(_)
             ));
-            assert!(store.inner.hlog.new_page(current_page));
+            assert_eq!(
+                store.inner.hlog.new_page(current_page),
+                crate::core::hlog::NewPageResult::Opened
+            );
             assert_eq!(store.tail_address(), Address::new(current_page + 1, 0));
 
             let token = store.checkpoint(None, None).unwrap();

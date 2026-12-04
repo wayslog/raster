@@ -72,6 +72,8 @@ struct F2Tables {
     max_open_segments: usize,
     #[serde(default = "default_max_completed_sessions")]
     max_completed_sessions: usize,
+    #[serde(default = "default_max_sessions")]
+    max_sessions: usize,
     hot: HotTable,
     cold: ColdTable,
 }
@@ -122,6 +124,8 @@ struct ConfigFile {
     max_pending_ios: usize,
     #[serde(default = "default_max_open_segments")]
     max_open_segments: usize,
+    #[serde(default = "default_max_sessions")]
+    max_sessions: usize,
     hlog: Hlog,
     index: Index,
     read_cache: Option<Cache>,
@@ -203,6 +207,9 @@ fn default_max_open_segments() -> usize {
 }
 fn default_max_completed_sessions() -> usize {
     super::f2::DEFAULT_MAX_COMPLETED_SESSIONS
+}
+fn default_max_sessions() -> usize {
+    super::epoch::MAX_SLOTS
 }
 fn validate_device(segment_bits: u32, io_threads: usize) -> Result<(), ConfigError> {
     if !(MIN_SEGMENT_BITS..=MAX_SEGMENT_BITS).contains(&segment_bits) {
@@ -322,6 +329,9 @@ impl StoreConfig {
 
     fn from_parsed(parsed: ConfigFile) -> Result<Self, ConfigError> {
         validate_device(parsed.segment_bits, parsed.io_threads)?;
+        if parsed.max_sessions > super::epoch::MAX_CONFIGURABLE_SLOTS {
+            return Err(invalid("max_sessions exceeds MAX_CONFIGURABLE_SLOTS"));
+        }
         let buckets = index_buckets(parsed.index.table_size)?;
         let log = log_config(parsed.hlog.in_mem_size_mb, parsed.hlog.mutable_fraction)?;
         let read_cache = match parsed.read_cache {
@@ -347,6 +357,7 @@ impl StoreConfig {
             io_backend: parsed.io_backend.into(),
             max_pending_ios: parsed.max_pending_ios,
             max_open_segments: parsed.max_open_segments,
+            max_sessions: parsed.max_sessions,
             checkpoint_dir: parsed.checkpoint_dir,
             read_cache,
             auto_compaction,
@@ -372,6 +383,7 @@ impl F2Config {
             max_pending_ios,
             max_open_segments,
             max_completed_sessions,
+            max_sessions,
             hot,
             cold,
         } = file.f2;
@@ -379,6 +391,9 @@ impl F2Config {
             return Err(invalid("f2.filepath must identify the storage root"));
         }
         validate_device(segment_bits, io_threads)?;
+        if max_sessions > super::epoch::MAX_CONFIGURABLE_SLOTS {
+            return Err(invalid("max_sessions exceeds MAX_CONFIGURABLE_SLOTS"));
+        }
         if hot.checkpoint_dir.is_some() {
             return Err(invalid(
                 "F2 places hot checkpoints beneath the hot directory",
@@ -393,6 +408,7 @@ impl F2Config {
             io_backend,
             max_pending_ios,
             max_open_segments,
+            max_sessions,
             hlog: hot.hlog,
             index: hot.index,
             read_cache: hot.read_cache,
@@ -421,6 +437,7 @@ impl F2Config {
             max_pending_ios,
             max_open_segments,
             max_completed_sessions,
+            max_sessions,
             hot_read_cache: hot.read_cache,
             hot_compaction: hot.auto_compaction,
             cold_compaction: compaction_config(cold_log, cold.hlog.compaction)?,

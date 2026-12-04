@@ -70,6 +70,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             Err(_) => {
                 // Current table size changed across a rare generation wrap; roll back cleanly.
                 self.state.store(rest);
+                self.notify_admission_waiters();
                 return false;
             }
         };

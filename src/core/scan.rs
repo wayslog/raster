@@ -1073,7 +1073,7 @@ impl<'a, K: Key, V: Value> ConcurrentLogPageIterator<'a, K, V> {
             notify_condvar: Condvar::new(),
             _types: PhantomData,
         });
-        let scan_epoch = Arc::new(LightEpoch::new());
+        let scan_epoch = Arc::new(LightEpoch::with_slots(0, Self::MAX_RING_PAGES));
         if begin < until && initial_error.is_none() {
             let _ = prefetch_next_pages(store, &state);
         }
@@ -1829,9 +1829,15 @@ mod tests {
             store.inner.hlog.allocate(4096 - 64),
             Allocation::Ok(_)
         ));
-        assert!(store.inner.hlog.new_page(0));
+        assert_eq!(
+            store.inner.hlog.new_page(0),
+            crate::core::hlog::NewPageResult::Opened
+        );
         assert!(matches!(store.inner.hlog.allocate(4096), Allocation::Ok(_)));
-        assert!(store.inner.hlog.new_page(1));
+        assert_eq!(
+            store.inner.hlog.new_page(1),
+            crate::core::hlog::NewPageResult::Opened
+        );
         assert!(matches!(store.inner.hlog.allocate(24), Allocation::Ok(_)));
         let end = store.tail_address();
         store.shift_read_only_to(end);

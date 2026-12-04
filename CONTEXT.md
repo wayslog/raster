@@ -12,7 +12,7 @@ RasterKV is a Rust implementation of FASTER that follows the FASTER C++ contract
 
 **Status:** The result of an operation: `Ok`, `Pending`, `NotFound`, `Aborted`, `OutOfMemory`, `IoError`, `Corruption`, or `InvalidArgument`. `Pending` means the operation context was copied into the session and completes later through `complete_pending`.
 
-**Epoch protection:** The light-epoch mechanism that defers reclamation (page eviction, index growth, buffer reuse) until every protected session has moved past the epoch in which the resource was retired.
+**Epoch protection:** The light-epoch mechanism (`LightEpoch`) that defers reclamation (page eviction, index growth, buffer reuse) until every protected session has moved past the epoch in which the resource was retired. Supports configurable user session slots (`max_sessions`, default `MAX_SESSIONS = 128`, up to `MAX_CONFIGURABLE_SLOTS = 4096`), 64 dedicated internal helper slots (`HELPER_SLOTS`) disjoint from user slots, tear-free seqlock GUIDs for `epoch_diagnostics` / `pending_phase_sessions`, non-panicking bounded-wait admission (`try_start_session_timeout`), and RAII `PausedSession` / `PausedF2Session` (`pause()` / `resume()`) to detach idle pooled sessions.
 
 **Log address:** A 48-bit location in the hybrid-log address space, composed of a page number and an offset within the page. It is not a memory pointer.
 

@@ -51,10 +51,13 @@ pub use device::{
     DEFAULT_MAX_OPEN_SEGMENTS, DEFAULT_MAX_PENDING_IOS, Device, DeviceOptions, FileDevice,
     IoBackend, NullDevice,
 };
-pub use epoch::MAX_SLOTS as MAX_SESSIONS;
+pub use epoch::{
+    EpochDiagnostics, LaggingSession, MAX_CONFIGURABLE_SLOTS, MAX_SLOTS as MAX_SESSIONS,
+};
 pub use f2::{
     DEFAULT_LAZY_COMPACTION_WAIT, DEFAULT_MAX_COMPLETED_SESSIONS, F2CheckpointPhase,
-    F2CompactionOptions, F2Config, F2IndexDistribution, F2Kv, F2Session,
+    F2CompactionOptions, F2Config, F2EpochDiagnostics, F2IndexDistribution, F2Kv, F2Session,
+    PausedF2Session,
 };
 pub use gc::{GcCompleteCallback, TruncateCallback};
 pub use grow::GrowCallback;
@@ -75,7 +78,7 @@ pub use scan::{
     ConcurrentLogPage, ConcurrentLogPageIterator, ConcurrentLogWorker, LogBuffering,
     LogRecordIterator, LogScanner, ScanPage, ScannedRecord,
 };
-pub use session::Session;
+pub use session::{PausedSession, Session};
 pub use state::{Action, Phase, SystemState};
 #[cfg(feature = "stats")]
 pub use stats::{

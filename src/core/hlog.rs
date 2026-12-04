@@ -80,6 +80,17 @@ impl LogConfig {
     }
 }
 
+/// Result of attempting to open the next page after `old_page`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NewPageResult {
+    /// Page `old_page + 1` is open (or was already opened concurrently).
+    Opened,
+    /// Target frame is still in use (`safe_head` must advance before opening).
+    Wait,
+    /// Reached [`Address::MAX_PAGE`]; no further pages can be allocated.
+    Exhausted,
+}
+
 pub(crate) enum Allocation {
     Ok(Address),
     /// The tail page is full; this caller must open `page + 1`.
@@ -305,12 +316,15 @@ impl HybridLog {
 
     #[inline]
     /// Current tail. A full tail page reads as the start of the next page, so
-    /// every position has a single representation.
+    /// every position has a single representation; on [`Address::MAX_PAGE`] the
+    /// usable limit is `page_size - 8` so `tail()` never overflows `Address::MAX`.
     pub(crate) fn tail(&self) -> Address {
         let word = self.tail.0.load(Ordering::Acquire);
         let page = word >> TAIL_OFFSET_BITS;
         let offset = word & ((1 << TAIL_OFFSET_BITS) - 1);
-        if offset >= self.page_size {
+        if page >= Address::MAX_PAGE {
+            Address::new(Address::MAX_PAGE, offset.min(self.page_size - 8))
+        } else if offset >= self.page_size {
             Address::new(page + 1, 0)
         } else {
             Address::new(page, offset)
@@ -328,10 +342,11 @@ impl HybridLog {
         loop {
             let page = word >> TAIL_OFFSET_BITS;
             let offset = word & ((1 << TAIL_OFFSET_BITS) - 1);
-            if offset > self.page_size {
+            let limit = self.page_size - (((page >= Address::MAX_PAGE) as u64) << 3);
+            if offset > limit {
                 return Allocation::Retry(page);
             }
-            // Only the boundary-crossing reservation may exceed page_size.
+            // Only the boundary-crossing reservation may exceed `limit`.
             // A failed frame wait never increments the packed offset again.
             let end = offset + size;
             match self.tail.0.compare_exchange_weak(
@@ -340,7 +355,7 @@ impl HybridLog {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) if end <= self.page_size => {
+                Ok(_) if end <= limit => {
                     return Allocation::Ok(Address::new(page, offset));
                 }
                 Ok(_) => return Allocation::PageFull(page),
@@ -360,11 +375,14 @@ impl HybridLog {
     #[inline]
     pub(crate) unsafe fn reserve_for_session(&self, size: u64) -> Allocation {
         const {
-            // Each of the 128 epoch slots owns at most one outstanding reservation.
-            // Include the initial page and one boundary-crossing public CAS:
-            // (128 + 2) * 32 MiB = 4,362,076,160 bytes, below the 41-bit offset.
+            // Each of the bounded epoch slots (up to `MAX_CONFIGURABLE_SLOTS + HELPER_SLOTS`)
+            // owns at most one outstanding reservation. Include the initial page and one
+            // boundary-crossing public CAS: (4096 + 64 + 2) * 32 MiB << 2 TiB (41-bit offset).
             assert!(
-                ((super::epoch::MAX_SLOTS as u64 + 2) << Address::OFFSET_BITS)
+                ((super::epoch::MAX_CONFIGURABLE_SLOTS as u64
+                    + super::epoch::HELPER_SLOTS as u64
+                    + 2)
+                    << Address::OFFSET_BITS)
                     < (1 << TAIL_OFFSET_BITS)
             );
         }
@@ -375,9 +393,10 @@ impl HybridLog {
         let word = self.tail.0.fetch_add(size, Ordering::AcqRel);
         let page = word >> TAIL_OFFSET_BITS;
         let offset = word & ((1 << TAIL_OFFSET_BITS) - 1);
-        if offset + size <= self.page_size {
+        let limit = self.page_size - (((page >= Address::MAX_PAGE) as u64) << 3);
+        if offset + size <= limit {
             Allocation::Ok(Address::new(page, offset))
-        } else if offset <= self.page_size {
+        } else if offset <= limit {
             Allocation::PageFull(page)
         } else {
             self.cancel_rejected_reservation(page, size);
@@ -405,9 +424,10 @@ impl HybridLog {
         }
     }
 
-    /// Opens `old_page + 1` once its frame is free. Returns false if the
-    /// caller must refresh its epoch and try again.
-    pub(crate) fn new_page(&self, old_page: u64) -> bool {
+    /// Opens `old_page + 1` once its frame is free. Returns [`NewPageResult::Wait`]
+    /// if the caller must refresh its epoch and try again, or
+    /// [`NewPageResult::Exhausted`] when [`Address::MAX_PAGE`] has been reached.
+    pub(crate) fn new_page(&self, old_page: u64) -> NewPageResult {
         self.new_page_with(old_page, |_, _| {})
     }
 
@@ -418,18 +438,20 @@ impl HybridLog {
         &self,
         old_page: u64,
         before_evict: impl Fn(Address, Address),
-    ) -> bool {
-        let new_page = old_page
+    ) -> NewPageResult {
+        let Some(new_page) = old_page
             .checked_add(1)
             .filter(|&page| page <= Address::MAX_PAGE)
-            .expect("hybrid log address space exhausted");
-        if new_page >= self.safe_head().page() + self.frames() {
+        else {
+            return NewPageResult::Exhausted;
+        };
+        if new_page >= self.safe_head().page().saturating_add(self.frames()) {
             self.shift_boundaries(old_page, &before_evict);
-            return false;
+            return NewPageResult::Wait;
         }
         let mut current = self.tail.0.load(Ordering::Acquire);
         if current >> TAIL_OFFSET_BITS != old_page {
-            return true;
+            return NewPageResult::Opened;
         }
         // Guarantee `old_page + 1` is backed before publishing `tail = new_page`.
         self.storage.ensure_frame(new_page);
@@ -453,7 +475,28 @@ impl HybridLog {
                 Err(observed) => current = observed,
             }
         }
-        true
+        NewPageResult::Opened
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_tail_page_for_test(&self, page: u64) {
+        assert!(page <= Address::MAX_PAGE);
+        let addr = Address::new(page, 0);
+        self.storage.ensure_frame(page);
+        let frame = self.storage.frame_slot(page).load(Ordering::Acquire);
+        assert!(!frame.is_null());
+        // SAFETY: test-only setup on an idle log; zero frame cleanly.
+        unsafe { frame.write_bytes(0, self.page_size as usize) };
+        self.begin.store(addr);
+        self.head.store(addr);
+        self.storage.safe_head.store(addr);
+        self.read_only.store(addr);
+        self.storage.safe_read_only.store(addr);
+        self.storage.flushed_until.store(addr);
+        self.tail.0.store(
+            (addr.page() << TAIL_OFFSET_BITS) | addr.offset(),
+            Ordering::Release,
+        );
     }
 
     fn shift_boundaries(&self, tail_page: u64, before_evict: &impl Fn(Address, Address)) {
@@ -727,12 +770,10 @@ impl HybridLogStorage {
     fn flush_range(self: &Arc<Self>, device: &dyn Device, from: Address, to: Address) {
         let mut start = from;
         while start < to {
-            let page_end = Address::new(start.page() + 1, 0);
-            let end = to.min(page_end);
-            let end_offset = if end == page_end {
-                self.page_size
+            let (end, end_offset) = if start.page() == to.page() {
+                (to, to.offset())
             } else {
-                end.offset()
+                (Address::new(start.page() + 1, 0), self.page_size)
             };
             let aligned_start = start.offset() & !(SECTOR - 1);
             let aligned_end = end_offset & !(SECTOR - 1);
@@ -1062,7 +1103,7 @@ mod tests {
                         break;
                     }
                     Allocation::PageFull(page) => {
-                        while !log.new_page(page) {
+                        while log.new_page(page) != NewPageResult::Opened {
                             epoch.protect_and_drain(&slot);
                         }
                     }
@@ -1176,7 +1217,7 @@ mod tests {
             Arc::new(crate::core::device::NullDevice),
         );
         let occupied: Vec<_> = (0..MAX_SLOTS - 1)
-            .map(|_| store.inner.epoch.reserve_helper().unwrap())
+            .map(|_| store.inner.epoch.reserve().unwrap())
             .collect();
         let slot = store.inner.epoch.reserve().unwrap();
         store.inner.epoch.protect(&slot);
@@ -1238,7 +1279,7 @@ mod tests {
                 Allocation::Ok(_)
             ));
             if page < 3 {
-                assert!(store.inner.hlog.new_page(page));
+                assert_eq!(store.inner.hlog.new_page(page), NewPageResult::Opened);
             }
         }
         let ready = std::sync::Barrier::new(WRITERS + 1);
@@ -1401,7 +1442,7 @@ mod flush_tests {
                 match log.allocate(24) {
                     Allocation::Ok(address) => break address,
                     Allocation::PageFull(page) => {
-                        while !log.new_page(page) {
+                        while log.new_page(page) != NewPageResult::Opened {
                             epoch.protect_and_drain(&slot);
                         }
                     }
@@ -1557,7 +1598,7 @@ mod flush_tests {
         let device = Arc::new(DeferredWrites::default());
         let log = HybridLog::new(small_log_config(), epoch.clone(), device.clone());
         let _ = log.allocate(4096 - 64);
-        assert!(log.new_page(0));
+        assert_eq!(log.new_page(0), NewPageResult::Opened);
         let _ = log.allocate(512);
         let tail = log.tail();
         assert_eq!(tail, Address::new(1, 512));
@@ -1624,7 +1665,7 @@ mod flush_tests {
             match log.allocate(64) {
                 Allocation::PageFull(full) => {
                     assert_eq!(full, page);
-                    while !log.new_page(full) {
+                    while log.new_page(full) != NewPageResult::Opened {
                         epoch.protect_and_drain(&slot);
                     }
                 }
@@ -1765,5 +1806,123 @@ mod flush_tests {
 
         epoch.release(slot);
         drop(log);
+    }
+
+    #[test]
+    fn max_page_exhaustion_returns_out_of_memory_without_panicking_or_corrupting_tail() {
+        use super::super::kv::{
+            DeleteContext, KeyContext, ReadContext, RmwContext, UpsertContext, ValueSlot,
+        };
+        use super::super::store::{FasterKv, Status, StoreConfig};
+
+        #[derive(Clone)]
+        struct Op {
+            key: u64,
+            value: u64,
+            out: Option<u64>,
+        }
+        // SAFETY: fixed-size u64 key.
+        unsafe impl KeyContext<u64> for Op {
+            fn key(&self) -> &u64 {
+                &self.key
+            }
+        }
+        impl ReadContext<u64, u64> for Op {
+            fn get(&mut self, v: &u64) {
+                self.out = Some(*v);
+            }
+        }
+        // SAFETY: writes a complete u64 value.
+        unsafe impl UpsertContext<u64, u64> for Op {
+            fn put(&mut self, slot: ValueSlot<'_, u64>) {
+                slot.write(self.value);
+            }
+            fn put_atomic(&mut self, _: &u64) -> bool {
+                false
+            }
+        }
+        // SAFETY: writes a complete u64 value.
+        unsafe impl RmwContext<u64, u64> for Op {
+            fn rmw_initial(&mut self, slot: ValueSlot<'_, u64>) {
+                slot.write(self.value);
+            }
+            fn rmw_copy(&mut self, old: &u64, slot: ValueSlot<'_, u64>) {
+                slot.write(old + self.value);
+            }
+            fn rmw_atomic(&mut self, _: &u64) -> bool {
+                false
+            }
+        }
+        // SAFETY: fixed-size u64 key.
+        unsafe impl DeleteContext<u64> for Op {}
+
+        let store = FasterKv::<u64, u64>::new(StoreConfig {
+            index_buckets: 256,
+            log: LogConfig {
+                page_bits: 12,
+                memory_pages: 4,
+                mutable_fraction: 0.5,
+            },
+            ..Default::default()
+        });
+        store.inner.hlog.set_tail_page_for_test(Address::MAX_PAGE);
+
+        let mut session = store.start_session();
+        let mut saw_oom = false;
+        let mut last_ok = 0u64;
+        for k in 1..=500u64 {
+            let mut op = Op {
+                key: k,
+                value: k * 10,
+                out: None,
+            };
+            match session.upsert(&mut op, k) {
+                Status::Ok => last_ok = k,
+                Status::OutOfMemory => {
+                    saw_oom = true;
+                    break;
+                }
+                other => panic!("unexpected status at key {k}: {other:?}"),
+            }
+        }
+        assert!(saw_oom, "expected OutOfMemory once Address::MAX_PAGE fills");
+        assert!(last_ok > 0);
+
+        // `tail()` must stay valid <= Address::MAX with bit 47 clear (`!in_read_cache`).
+        let tail = store.tail_address();
+        assert_eq!(tail.page(), Address::MAX_PAGE);
+        assert!(!tail.in_read_cache());
+        assert!(tail <= Address::MAX);
+        assert_eq!(tail.offset(), store.inner.hlog.page_size() - 8);
+
+        // Subsequent RMW and tombstone delete return OutOfMemory cleanly (no panic).
+        let mut rmw_op = Op {
+            key: 99_999,
+            value: 1,
+            out: None,
+        };
+        assert_eq!(session.rmw(&mut rmw_op, 1000), Status::OutOfMemory);
+
+        // Flushing up to `tail` on `Address::MAX_PAGE` must not panic or overflow.
+        store.shift_read_only_to(tail);
+        session.refresh();
+        assert!(store.inner.hlog.flushed_until() >= tail);
+
+        // Deleting an existing read-only key requires a tombstone -> OutOfMemory cleanly.
+        let del_op = Op {
+            key: 1,
+            value: 0,
+            out: None,
+        };
+        assert_eq!(session.delete(&del_op, 1001), Status::OutOfMemory);
+
+        // Previously written resident keys remain readable!
+        let mut read_op = Op {
+            key: last_ok,
+            value: 0,
+            out: None,
+        };
+        assert_eq!(session.read(&mut read_op, 1002), Status::Ok);
+        assert_eq!(read_op.out, Some(last_ok * 10));
     }
 }

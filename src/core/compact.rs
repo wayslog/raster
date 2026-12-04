@@ -472,11 +472,13 @@ impl<'a, K: Key, V: Value> super::session::Session<'a, K, V> {
         if until.offset() == 0 || until == store.hlog.begin.load() {
             return Ok(());
         }
-        let mut scanner = super::scan::LogScanner::for_session(
-            store,
-            Address::new(until.page(), 0),
-            Address::new(until.page() + 1, 0),
-        );
+        let scan_end = if until.page() < Address::MAX_PAGE {
+            Address::new(until.page() + 1, 0)
+        } else {
+            store.hlog.tail()
+        };
+        let mut scanner =
+            super::scan::LogScanner::for_session(store, Address::new(until.page(), 0), scan_end);
         let Some(mut page) = self.copy_scan_page(&mut scanner)? else {
             return Err(Status::InvalidArgument);
         };
