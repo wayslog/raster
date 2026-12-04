@@ -8,16 +8,24 @@ use super::address::Address;
 use super::index::{Growth, Route};
 use super::kv::{Key, Value};
 use super::record::Record;
-use super::state::{Action, Phase};
+use super::state::{Action, Phase, SystemState};
 use super::store::{FasterKv, FasterKvCore};
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// Receives the new number of buckets.
 pub type GrowCallback = Box<dyn FnOnce(u64) + Send>;
 
 #[derive(Default)]
+pub(crate) struct GrowTask {
+    next_chunk: AtomicU64,
+    active_workers: AtomicUsize,
+}
+
+#[derive(Default)]
 pub(crate) struct GrowRun {
     pub growth: Option<Growth>,
+    pub task: Option<Arc<GrowTask>>,
     pub callback: Option<GrowCallback>,
 }
 
@@ -53,11 +61,14 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             return false;
         }
         self.epoch.reset_phase_finished();
-        *self.grow.lock().unwrap() = GrowRun {
+        *self.grow.lock().unwrap_or_else(|e| e.into_inner()) = GrowRun {
             growth: Some(self.index.begin_growth()),
+            task: Some(Arc::new(GrowTask {
+                next_chunk: AtomicU64::new(0),
+                active_workers: AtomicUsize::new(0),
+            })),
             callback,
         };
-        self.grow_next_chunk.store(0, Ordering::Release);
         self.state.store(started.next());
         true
     }
@@ -65,24 +76,54 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     /// Global work on entering GROW_IN_PROGRESS: no session uses the index
     /// until growth ends, so the new table can become current right away.
     pub(crate) fn grow_install(&self) {
-        let run = self.grow.lock().unwrap();
-        self.index
-            .install(run.growth.as_ref().expect("growth in progress"));
+        let run = self.grow.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(growth) = run.growth.as_ref() {
+            self.index.install(growth);
+        }
     }
 
     /// Splits chunks until none are left.
     pub(crate) fn grow_split_all(&self) {
-        let run = self.grow.lock().unwrap();
-        let growth = run.growth.as_ref().expect("growth in progress");
-        let (old, new) = (growth.old() as *const _, growth.grown() as *const _);
-        drop(run);
-        // SAFETY: both tables live until the transition to REST, which needs
-        // this session to finish GROW_IN_PROGRESS first.
-        let (old, new): (&super::index::Table, &super::index::Table) = unsafe { (&*old, &*new) };
+        self.grow_split_all_for(None);
+    }
+
+    /// Generation-checked variant used by demoted unwind helpers so they never
+    /// race with `Rest` or steal chunks from a subsequent growth generation.
+    pub(crate) fn grow_split_all_for(&self, expected: Option<SystemState>) {
+        let (task, old, new) = {
+            let run = self.grow.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(exp) = expected
+                && self.state.load() != exp
+            {
+                return;
+            }
+            let Some(task) = run.task.clone() else {
+                return;
+            };
+            let Some(growth) = run.growth.as_ref() else {
+                return;
+            };
+            task.active_workers.fetch_add(1, Ordering::AcqRel);
+            (
+                task,
+                growth.old() as *const super::index::Table,
+                growth.grown() as *const super::index::Table,
+            )
+        };
+        struct WorkerGuard<'a>(&'a AtomicUsize);
+        impl Drop for WorkerGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        let _worker = WorkerGuard(&task.active_workers);
+        // SAFETY: `grow_retire_and_take_callback` waits for `task.active_workers == 0`
+        // before taking `run.growth`, retiring `old`, or publishing `Phase::Rest`.
+        let (old, new) = unsafe { (&*old, &*new) };
         let old_len = old.buckets();
         let route = |address: Address| self.grow_route(address, old_len);
         loop {
-            let chunk = self.grow_next_chunk.fetch_add(1, Ordering::AcqRel);
+            let chunk = task.next_chunk.fetch_add(1, Ordering::AcqRel);
             if chunk >= old.chunks() {
                 return;
             }
@@ -125,10 +166,22 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         Route::Side { upper, other }
     }
 
-    /// Global work on returning to REST: retire the old table and extract the callback.
+    /// Global work on returning to REST: wait for any active split workers,
+    /// retire the old table, and extract the callback.
     pub(crate) fn grow_retire_and_take_callback(&self) -> (u64, Option<GrowCallback>) {
+        let task = self
+            .grow
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .task
+            .take();
+        if let Some(task) = task {
+            while task.active_workers.load(Ordering::Acquire) != 0 {
+                std::thread::yield_now();
+            }
+        }
         let (growth, callback) = {
-            let mut run = self.grow.lock().unwrap();
+            let mut run = self.grow.lock().unwrap_or_else(|e| e.into_inner());
             (run.growth.take(), run.callback.take())
         };
         let buckets = self.index.buckets();

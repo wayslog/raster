@@ -187,7 +187,10 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         }
         self.restore_hybrid_log(index_meta.log_begin_address, end)?;
         self.cpr_start_tail.store(end);
-        *self.continue_tokens.lock().unwrap() = tokens;
+        *self
+            .continue_tokens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = tokens;
         Ok(RecoveryInfo {
             version: log_meta.version,
             sessions: log_meta.sessions,
@@ -253,6 +256,15 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 }
                 break;
             }
+            let info = RecordInfo::from_word(header);
+            if info.is_skip() {
+                let skip = info.skip_size();
+                if skip < 8 || !skip.is_multiple_of(8) || offset + skip > bytes.len() {
+                    return Err(Status::Corruption);
+                }
+                offset += skip;
+                continue;
+            }
             // SAFETY: aligned page storage with a complete header at offset.
             let record = unsafe { Record::<K, V>::from_ptr(bytes.as_mut_ptr().add(offset)) };
             // SAFETY: required_bytes checks each header before inspecting it.
@@ -267,7 +279,6 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             if size < 8 || !size.is_multiple_of(8) || offset + size > bytes.len() {
                 return Err(Status::Corruption);
             }
-            let info = RecordInfo::from_word(header);
             let address = Address::new(page, offset as u64);
             if !self.valid_previous(info.previous(), address) {
                 return Err(Status::Corruption);
@@ -354,6 +365,15 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 }
                 return Ok(());
             }
+            let info = RecordInfo::from_word(header);
+            if info.is_skip() {
+                let skip = info.skip_size();
+                if skip < 8 || !skip.is_multiple_of(8) || offset + skip > bytes.len() {
+                    return Err(Status::Corruption);
+                }
+                offset += skip;
+                continue;
+            }
             // SAFETY: aligned mutable page slice with a complete header at `offset`.
             let record = unsafe { Record::<K, V>::from_ptr(bytes.as_mut_ptr().add(offset)) };
             // SAFETY: required_bytes checks each header before inspecting it.
@@ -368,7 +388,6 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             if size < 8 || !size.is_multiple_of(8) || offset + size > bytes.len() {
                 return Err(Status::Corruption);
             }
-            let info = RecordInfo::from_word(header);
             let address = Address::new(page, offset as u64);
             if !self.valid_previous(info.previous(), address) {
                 return Err(Status::Corruption);
@@ -423,7 +442,10 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     /// Resumes a recovered session and returns it with its persisted serial
     /// number: every operation up to that serial survived the checkpoint.
     pub(crate) fn continue_session(&self, guid: Guid) -> Option<(Session<'_, K, V>, u64)> {
-        let mut tokens = self.continue_tokens.lock().unwrap();
+        let mut tokens = self
+            .continue_tokens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let serial = *tokens.get(&guid)?;
         let session = Session::try_new(self, guid, serial)?;
         tokens.remove(&guid);

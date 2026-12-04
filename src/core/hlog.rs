@@ -431,7 +431,7 @@ impl HybridLog {
             self.epoch.bump_with_action(move || {
                 // Clear the frames before publishing safe_head: `new_page`
                 // reuses a frame as soon as safe_head passes its old page.
-                let _order = log.head_order.lock().unwrap();
+                let _order = log.head_order.lock().unwrap_or_else(|e| e.into_inner());
                 let previous = log.safe_head.load();
                 for page in previous.page()..head.page() {
                     let frame = log.frame_slot(page).load(Ordering::Acquire);
@@ -624,7 +624,7 @@ impl HybridLog {
             let log = self.storage.clone();
             let device = self.device.clone();
             self.epoch.bump_with_action(move || {
-                let _order = log.flush_order.lock().unwrap();
+                let _order = log.flush_order.lock().unwrap_or_else(|e| e.into_inner());
                 let previous = log.safe_read_only.fetch_max(address);
                 if previous < address {
                     log.flush_range(device.as_ref(), previous, address);
@@ -658,7 +658,7 @@ impl HybridLogStorage {
     #[cold]
     #[inline(never)]
     fn allocate_frame_slow(&self, slot: &AtomicPtr<u8>) -> *mut u8 {
-        let _guard = self.alloc_order.lock().unwrap();
+        let _guard = self.alloc_order.lock().unwrap_or_else(|e| e.into_inner());
         let existing = slot.load(Ordering::Acquire);
         if !existing.is_null() {
             return existing;
@@ -751,8 +751,24 @@ impl HybridLogStorage {
         len: usize,
         buffer: Option<PooledAlignedBuffer>,
     ) {
+        struct PendingFlushGuard {
+            log: Arc<HybridLogStorage>,
+            completed: bool,
+        }
+        impl Drop for PendingFlushGuard {
+            fn drop(&mut self) {
+                if !self.completed {
+                    self.log.flush_failed.store(true, Ordering::Release);
+                }
+                self.log.pending_flushes.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+
         self.pending_flushes.fetch_add(1, Ordering::AcqRel);
-        let log = self.clone();
+        let mut flush_guard = PendingFlushGuard {
+            log: self.clone(),
+            completed: false,
+        };
         // A zero-padded partial sector must land before any later write of the
         // same sector, so wait for it; full-sector writes never overlap.
         let wait = buffer.is_some();
@@ -760,11 +776,12 @@ impl HybridLogStorage {
         let done = Box::new(move |result: std::io::Result<()>| {
             drop(buffer);
             match result {
-                Ok(()) => log.complete_flush(range.start, range.end),
+                Ok(()) => flush_guard.log.complete_flush(range.start, range.end),
                 // Leave the range unflushed; waiters observe `flush_failed`.
-                Err(_) => log.flush_failed.store(true, Ordering::Release),
+                Err(_) => flush_guard.log.flush_failed.store(true, Ordering::Release),
             }
-            log.pending_flushes.fetch_sub(1, Ordering::AcqRel);
+            flush_guard.completed = true;
+            drop(flush_guard);
             let _ = sent.send(());
         });
         // SAFETY: `data` is either stable frame memory (see `flush_range`) or
@@ -778,7 +795,10 @@ impl HybridLogStorage {
     /// Records `[start, end)` as durable and advances `flushed_until` over
     /// every contiguous completed range.
     fn complete_flush(&self, start: Address, end: Address) {
-        let mut completed = self.completed_flushes.lock().unwrap();
+        let mut completed = self
+            .completed_flushes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         completed.insert(start.control(), end.control());
         let mut flushed = self.flushed_until.load();
         while let Some(end) = completed.remove(&flushed.control()) {

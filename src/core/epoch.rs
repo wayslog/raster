@@ -108,9 +108,7 @@ impl LightEpoch {
     pub fn num_active_sessions(&self) -> usize {
         self.slots
             .iter()
-            .filter(|slot| {
-                slot.used.load(Ordering::Acquire) && slot.session.load(Ordering::Acquire)
-            })
+            .filter(|slot| slot.used.load(Ordering::Acquire) && slot.session.load(Ordering::SeqCst))
             .count()
     }
 
@@ -124,6 +122,18 @@ impl LightEpoch {
         // state check so no state-machine barrier can miss an admitted session.
         self.slots[index].session.store(session, Ordering::SeqCst);
         Some(SlotId(index))
+    }
+
+    /// Demotes a reserved session slot to an internal helper slot without
+    /// releasing it. Immediately excludes the slot from state-machine phase
+    /// barriers while keeping it available for transient epoch protection during
+    /// unwind teardown.
+    pub fn demote_to_helper(&self, id: &SlotId) {
+        self.unprotect(id);
+        self.slots[id.0]
+            .phase_finished
+            .store(NO_PHASE, Ordering::Release);
+        self.slots[id.0].session.store(false, Ordering::SeqCst);
     }
 
     pub fn release(&self, id: SlotId) {

@@ -59,7 +59,10 @@ impl CompactionWork {
         (start < self.until).then_some(start)
     }
     pub fn fail(&self, status: Status) {
-        self.failure.lock().unwrap().get_or_insert(status);
+        self.failure
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert(status);
     }
 }
 

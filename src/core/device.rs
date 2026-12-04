@@ -212,7 +212,7 @@ pub(crate) fn validate_device_params(segment_bits: u32, io_threads: usize) -> io
 
 impl FileInner {
     fn segment(&self, index: u64) -> io::Result<Arc<File>> {
-        let mut segments = self.segments.lock().unwrap();
+        let mut segments = self.segments.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(file) = segments.get(&index) {
             return Ok(file.clone());
         }
@@ -400,7 +400,8 @@ impl FileDevice {
                     std::thread::spawn(move || {
                         loop {
                             let job = {
-                                let mut guard = queue.jobs.lock().unwrap();
+                                let mut guard =
+                                    queue.jobs.lock().unwrap_or_else(|e| e.into_inner());
                                 loop {
                                     if let Some(job) = guard.0.pop() {
                                         break job;
@@ -408,10 +409,11 @@ impl FileDevice {
                                     if guard.1 {
                                         return;
                                     }
-                                    guard = queue.ready.wait(guard).unwrap();
+                                    guard =
+                                        queue.ready.wait(guard).unwrap_or_else(|e| e.into_inner());
                                 }
                             };
-                            job();
+                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
                         }
                     })
                 })
@@ -458,7 +460,12 @@ impl FileDevice {
     }
 
     fn submit(&self, job: Job) {
-        self.queue.jobs.lock().unwrap().0.push(job);
+        self.queue
+            .jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+            .push(job);
         self.queue.ready.notify_one();
     }
 }
@@ -515,7 +522,7 @@ impl Device for FileDevice {
             .inner
             .segments
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .values()
             .cloned()
             .collect();
@@ -532,7 +539,11 @@ impl Device for FileDevice {
             return;
         }
         let first_kept = offset >> self.inner.segment_bits;
-        let mut segments = self.inner.segments.lock().unwrap();
+        let mut segments = self
+            .inner
+            .segments
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut index = 0;
         while index < first_kept {
             segments.remove(&index);
@@ -584,7 +595,7 @@ impl Device for FileDevice {
 
 impl Drop for FileDevice {
     fn drop(&mut self) {
-        self.queue.jobs.lock().unwrap().1 = true;
+        self.queue.jobs.lock().unwrap_or_else(|e| e.into_inner()).1 = true;
         self.queue.ready.notify_all();
         for worker in self.workers.drain(..) {
             let _ = worker.join();
@@ -905,5 +916,33 @@ mod tests {
         go_tx.send(()).unwrap();
         assert_eq!(rx.recv().unwrap().unwrap().len(), 4096);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn worker_thread_survives_panicking_job() {
+        if cfg!(windows) {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("raster-worker-panic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dev = FileDevice::open(&dir, 20, 1).unwrap();
+        let (tx1, rx1) = mpsc::channel();
+        dev.submit(Box::new(move || {
+            let _ = tx1.send(());
+            panic!("intentional worker job panic");
+        }));
+        rx1.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("first job executed");
+        let (tx2, rx2) = mpsc::channel();
+        dev.submit(Box::new(move || {
+            let _ = tx2.send(42u64);
+        }));
+        assert_eq!(
+            rx2.recv_timeout(std::time::Duration::from_secs(5))
+                .expect("worker thread survived prior panic"),
+            42
+        );
+        drop(dev);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

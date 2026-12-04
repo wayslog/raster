@@ -204,7 +204,12 @@ impl<K: Key, V: Value> Drop for F2Kv<K, V> {
     fn drop(&mut self) {
         self.stop_background_compaction();
         self.inner.checkpoint.abort_lazy_for_drop();
-        if let Some(handle) = self.checkpoint_worker.lock().unwrap().take() {
+        if let Some(handle) = self
+            .checkpoint_worker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
             let _ = handle.join();
         }
     }
@@ -248,7 +253,7 @@ impl<K: Key, V: Value> F2Kv<K, V> {
         if hot.is_none() && cold.is_none() {
             return;
         }
-        let mut guard = self.background.lock().unwrap();
+        let mut guard = self.background.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_some() {
             return;
         }
@@ -285,7 +290,11 @@ impl<K: Key, V: Value> F2Kv<K, V> {
     /// Stops and joins any store-owned background compaction worker, dropping
     /// the mutex guard before blocking on `join()`.
     pub(super) fn stop_background_compaction(&self) -> bool {
-        let worker = self.background.lock().unwrap().take();
+        let worker = self
+            .background
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         let was_running = worker.is_some();
         drop(worker);
         was_running
@@ -296,7 +305,12 @@ impl<K: Key, V: Value> F2Kv<K, V> {
         // Let any acknowledged concurrent checkpoint finish cleanly without
         // waiting out the remaining lazy compaction window.
         self.inner.checkpoint.wake_lazy_for_core_mut();
-        if let Some(handle) = self.checkpoint_worker.lock().unwrap().take() {
+        if let Some(handle) = self
+            .checkpoint_worker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
             let _ = handle.join();
         }
         self.inner.checkpoint.clear_core_mut_wake();
@@ -517,7 +531,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
         user: bool,
     ) -> Option<F2Session<'_, K, V>> {
         if user {
-            let _gate = self.session_gate.read().unwrap();
+            let _gate = self.session_gate.read().unwrap_or_else(|e| e.into_inner());
             if !self.ready || self.checkpoint.phase() != F2CheckpointPhase::Rest {
                 return None;
             }
@@ -560,7 +574,10 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             cold.set_disk_pins(slot.cold_data_pin(), slot.cold_index_pin());
         }
         if user {
-            self.active_user_guids.lock().unwrap().insert(guid);
+            self.active_user_guids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(guid);
         }
         Some(F2Session {
             store: self,
@@ -581,7 +598,11 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
     }
 
     pub(super) fn try_truncate_logs(&self) {
-        let mut last_truncated = self.reclaim.truncate_state.lock().unwrap();
+        let mut last_truncated = self
+            .reclaim
+            .truncate_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         self.reclaim
             .deferred_truncate
             .store(true, Ordering::Release);
@@ -614,11 +635,16 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
     }
 
     pub(super) fn continue_session(&self, guid: Guid) -> Option<(F2Session<'_, K, V>, u64)> {
-        let _gate = self.session_gate.read().unwrap();
+        let _gate = self.session_gate.read().unwrap_or_else(|e| e.into_inner());
         if !self.ready || self.checkpoint.phase() != F2CheckpointPhase::Rest {
             return None;
         }
-        let mut history = self.persistent.as_ref()?.sessions.lock().unwrap();
+        let mut history = self
+            .persistent
+            .as_ref()?
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let serial = *history.resumable.get(&guid)?;
         let session = self.start_session_unlocked(guid, serial, true)?;
         history.resumable.remove(&guid);
@@ -819,11 +845,9 @@ impl<'a, K: Key, V: Value> OldLockGuard<'a, K, V> {
 
 impl<K: Key, V: Value> Drop for OldLockGuard<'_, K, V> {
     fn drop(&mut self) {
-        if self.armed {
-            let locks = self
-                .store
-                .locks()
-                .expect("marked requests outlive the checkpoint");
+        if self.armed
+            && let Some(locks) = self.store.locks()
+        {
             locks.unlock_old(self.hash);
         }
     }
@@ -951,7 +975,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
         if self.hot().growing() {
             return;
         }
-        let _cut = self.hot_cut.read().unwrap();
+        let _cut = self.hot_cut.read().unwrap_or_else(|e| e.into_inner());
         self.with_hot(|hot| {
             // SAFETY: A successful cold read copied a complete `V` into
             // 8-byte-aligned mutable storage (`as_mut_ptr()` preserves
@@ -1131,7 +1155,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
         let cold_status = self.cold_mut().read(&mut read, serial);
         match cold_status {
             Status::Pending => {
-                let marked = old_lock.disarm();
+                let marked = old_lock.is_armed();
                 let id = self.with_hot(|hot| {
                     hot.park_external(
                         hash,
@@ -1140,6 +1164,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
                         collect.then_some((super::stats::StatsOpKind::Rmw, *invalidations)),
                     )
                 });
+                old_lock.disarm();
                 entry_id_cell.set(Some(id));
                 ControlFlow::Break(Status::Pending)
             }
@@ -1194,7 +1219,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
             ..self.hot().mode()
         };
         let outcome = {
-            let _cut = self.hot_cut.read().unwrap();
+            let _cut = self.hot_cut.read().unwrap_or_else(|e| e.into_inner());
             self.with_hot(|hot| {
                 if hot.store().hlog.begin.load() != expected.begin {
                     return Outcome::Done(Status::Aborted);
@@ -1229,7 +1254,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
             }
             Outcome::RetryLater { marked } => {
                 let hash = ctx.key_hash();
-                let marked = old_lock.disarm() || marked;
+                let marked = old_lock.is_armed() || marked;
                 let id = self.with_hot(|hot| {
                     hot.park_external(
                         hash,
@@ -1238,6 +1263,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
                         collect.then_some((super::stats::StatsOpKind::Rmw, *invalidations)),
                     )
                 });
+                old_lock.disarm();
                 self.schedule_publish_retry(id, ctx.clone(), serial, expected, words, marked);
                 ControlFlow::Break(Status::Pending)
             }
@@ -1334,9 +1360,31 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
             self.schedule_publish_retry(entry_id, ctx.clone(), serial, expected, words, false);
             return;
         }
+        struct FinishEntryOnUnwind<'s, 'a, K: Key, V: Value> {
+            session: &'s mut F2Session<'a, K, V>,
+            entry_id: u64,
+            armed: bool,
+        }
+        impl<K: Key, V: Value> Drop for FinishEntryOnUnwind<'_, '_, K, V> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.session
+                        .with_hot(|hot| hot.finish_pending_entry(self.entry_id));
+                }
+            }
+        }
         let outcome = {
-            let _cut = self.hot_cut.read().unwrap();
-            self.with_hot(|hot| {
+            let mut guard = FinishEntryOnUnwind {
+                session: self,
+                entry_id,
+                armed: true,
+            };
+            let _cut = guard
+                .session
+                .hot_cut
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let outcome = guard.session.with_hot(|hot| {
                 if hot.store().hlog.begin.load() != expected.begin {
                     return Outcome::Done(Status::Aborted);
                 }
@@ -1362,7 +1410,9 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
                     hot.add_entry_invalidations(entry_id, inv);
                 }
                 outcome
-            })
+            });
+            guard.armed = false;
+            outcome
         };
         // `_cut` is released before any retry, shift, or hot restart.
         match outcome {
@@ -1477,8 +1527,25 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
     fn drain_ready(&mut self) -> bool {
         let ready = std::mem::take(&mut *self.ready.borrow_mut());
         let progressed = !ready.is_empty();
-        for resume in ready {
-            resume(self);
+        if progressed {
+            struct RestoreReady<K: Key, V: Value> {
+                queue: Rc<RefCell<Vec<Continuation<K, V>>>>,
+                remaining: std::vec::IntoIter<Continuation<K, V>>,
+            }
+            impl<K: Key, V: Value> Drop for RestoreReady<K, V> {
+                fn drop(&mut self) {
+                    if self.remaining.len() > 0 {
+                        self.queue.borrow_mut().extend(&mut self.remaining);
+                    }
+                }
+            }
+            let mut cursor = RestoreReady {
+                queue: self.ready.clone(),
+                remaining: ready.into_iter(),
+            };
+            for resume in cursor.remaining.by_ref() {
+                resume(self);
+            }
         }
         progressed
     }
@@ -1514,26 +1581,33 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
 
     pub fn complete_pending(&mut self, wait: bool) -> bool {
         const MAX_SPIN_ITERS: u32 = 32;
+        struct CompletePendingGuard<'s, 'a, K: Key, V: Value>(&'s mut F2Session<'a, K, V>);
+        impl<K: Key, V: Value> Drop for CompletePendingGuard<'_, '_, K, V> {
+            fn drop(&mut self) {
+                self.0.in_complete_pending = false;
+            }
+        }
         self.in_complete_pending = true;
+        let guard = CompletePendingGuard(self);
         let mut spins = 0u32;
         let done = loop {
             // Drain hot disk responses and hand off any parked routed RMWs to
             // `cold.read` BEFORE `hot.refresh_and_retry()` so `WaitPending`
             // never observes a transiently empty `hot.pending`.
-            let hot_drained = self.with_hot(|hot| hot.drain_responses());
-            let ready1 = self.drain_ready();
-            let hot_pending_before = self.hot().pending_count();
-            let hot_done = self.with_hot(|hot| hot.refresh_and_retry());
-            let ready2 = self.drain_ready();
-            let cold_pending_before = self.cold().has_pending();
-            let cold_done = self.cold_mut().complete_pending(false);
-            let ready3 = self.drain_ready();
-            self.heavy_enter();
+            let hot_drained = guard.0.with_hot(|hot| hot.drain_responses());
+            let ready1 = guard.0.drain_ready();
+            let hot_pending_before = guard.0.hot().pending_count();
+            let hot_done = guard.0.with_hot(|hot| hot.refresh_and_retry());
+            let ready2 = guard.0.drain_ready();
+            let cold_pending_before = guard.0.cold().has_pending();
+            let cold_done = guard.0.cold_mut().complete_pending(false);
+            let ready3 = guard.0.drain_ready();
+            guard.0.heavy_enter();
             if hot_done
-                && self.hot().pending_count() == 0
+                && guard.0.hot().pending_count() == 0
                 && cold_done
-                && self.ready.borrow().is_empty()
-                && (!self.user || !self.store.checkpoint.is_pending_for(self.guid))
+                && guard.0.ready.borrow().is_empty()
+                && (!guard.0.user || !guard.0.store.checkpoint.is_pending_for(guard.0.guid))
             {
                 break true;
             }
@@ -1544,8 +1618,8 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
                 || ready1
                 || ready2
                 || ready3
-                || self.hot().pending_count() != hot_pending_before
-                || self.cold().has_pending() != cold_pending_before;
+                || guard.0.hot().pending_count() != hot_pending_before
+                || guard.0.cold().has_pending() != cold_pending_before;
             if progressed {
                 spins = 0;
             }
@@ -1556,7 +1630,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
                 std::thread::yield_now();
             }
         };
-        self.in_complete_pending = false;
+        drop(guard);
         if done {
             self.unpin_if_idle();
         }
@@ -1580,21 +1654,37 @@ impl<K: Key, V: Value> Drop for F2Session<'_, K, V> {
         }
         impl<K: Key, V: Value> Drop for CleanupGuard<'_, '_, K, V> {
             fn drop(&mut self) {
-                if self.session.user && !self.finished {
-                    // Mark this session abandoned before dropping `hot`/`cold` so
-                    // any `PersistenceCallback` executed during `Session::drop`
-                    // skips re-adding `guid` to `pending_callbacks`.
-                    self.session
-                        .store
-                        .checkpoint
-                        .cancel_dropped_session_callback(self.session.guid);
+                if !self.finished {
+                    self.session.ready.borrow_mut().clear();
                 }
-                self.session.hot.take();
-                self.session.cold.take();
-                if self.session.user
-                    && let Ok(mut guids) = self.session.store.active_user_guids.lock()
                 {
-                    guids.remove(&self.session.guid);
+                    let _gate = self.session.user.then(|| {
+                        self.session
+                            .store
+                            .session_gate
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner())
+                    });
+                    if self.session.user {
+                        self.session
+                            .store
+                            .active_user_guids
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&self.session.guid);
+                        if !self.finished {
+                            // Mark this session abandoned under `session_gate.read()`
+                            // before dropping `hot`/`cold` so no concurrent
+                            // `checkpoint_async` can observe `guid` as active or
+                            // re-add it to `pending_callbacks`.
+                            self.session
+                                .store
+                                .checkpoint
+                                .cancel_dropped_session_callback(self.session.guid);
+                        }
+                    }
+                    self.session.hot.take();
+                    self.session.cold.take();
                 }
                 if let Some(idx) = self.session.pin_slot.take()
                     && self.session.store.reclaim.release(idx)
@@ -1607,6 +1697,11 @@ impl<K: Key, V: Value> Drop for F2Session<'_, K, V> {
             session: self,
             finished: false,
         };
+        if std::thread::panicking() {
+            // Abandon remaining user continuations and detach cleanly via
+            // `CleanupGuard` without risking double-panic `SIGABRT` or deadlock.
+            return;
+        }
         if !guard.session.user {
             guard.session.complete_pending(true);
             guard.session.unpin_if_idle();
@@ -1618,7 +1713,12 @@ impl<K: Key, V: Value> Drop for F2Session<'_, K, V> {
         loop {
             guard.session.complete_pending(false);
             guard.session.refresh();
-            let _gate = guard.session.store.session_gate.read().unwrap();
+            let _gate = guard
+                .session
+                .store
+                .session_gate
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
             let phase = guard.session.store.checkpoint.phase();
             let ready_to_exit = !guard.session.has_pending()
                 && !guard.session.hot().in_checkpoint()
@@ -1638,11 +1738,18 @@ impl<K: Key, V: Value> Drop for F2Session<'_, K, V> {
                 guard.session.hot.take();
                 guard.session.cold.take();
                 if let Some(history) = guard.session.history {
-                    history.lock().unwrap().record(guid, serial);
+                    history
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .record(guid, serial);
                 }
-                if let Ok(mut guids) = guard.session.store.active_user_guids.lock() {
-                    guids.remove(&guid);
-                }
+                guard
+                    .session
+                    .store
+                    .active_user_guids
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&guid);
                 guard.finished = true;
                 break;
             }

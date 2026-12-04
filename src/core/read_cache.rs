@@ -12,7 +12,7 @@ use super::epoch::LightEpoch;
 use super::hlog::{Allocation, HybridLog, LogConfig};
 use super::index::Slot;
 use super::kv::{Key, KeyContext, ReadContext, Value};
-use super::record::{Layout, Record, RecordInfo};
+use super::record::{Layout, Record, RecordInfo, ReservationGuard};
 #[cfg(test)]
 use super::store::FasterKv;
 use super::store::{FasterKvCore, Status};
@@ -213,11 +213,11 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 previous = Address::INVALID;
             }
             // SAFETY: the source is complete and immutable.
-            let size = unsafe { source.size() } as u64;
-            if size > cache.log.page_size() {
+            let size = unsafe { source.size() };
+            if size as u64 > cache.log.page_size() {
                 return false;
             }
-            let address = match cache.log.allocate(size) {
+            let address = match cache.log.allocate(size as u64) {
                 Allocation::Ok(address) => address,
                 Allocation::PageFull(page) | Allocation::Retry(page) => {
                     cache
@@ -229,9 +229,12 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             // SAFETY: the frame of a freshly allocated address is live.
             let record = unsafe { Record::<K, V>::from_ptr(cache.log.get(address)) };
             // SAFETY: freshly allocated and not yet linked.
+            let guard = unsafe { ReservationGuard::new(record, size) };
+            // SAFETY: freshly allocated and not yet linked.
             unsafe {
                 record.initialize_copy(RecordInfo::new_cached(previous, in_cold_hlog), source)
             };
+            guard.disarm();
             if slot.try_update(address.to_read_cache()) {
                 true
             } else {
@@ -290,11 +293,11 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             }
             // SAFETY: `value` points to a complete, initialized `V` per contract.
             let value_size = unsafe { (*value).size() };
-            let size = Layout::<K, V>::size(ctx.key_size(), value_size) as u64;
-            if size > cache.log.page_size() {
+            let size = Layout::<K, V>::size(ctx.key_size(), value_size);
+            if size as u64 > cache.log.page_size() {
                 return false;
             }
-            let address = match cache.log.allocate(size) {
+            let address = match cache.log.allocate(size as u64) {
                 Allocation::Ok(address) => address,
                 Allocation::PageFull(page) | Allocation::Retry(page) => {
                     cache
@@ -305,6 +308,8 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             };
             // SAFETY: the frame of a freshly allocated address is live.
             let record = unsafe { Record::<K, V>::from_ptr(cache.log.get(address)) };
+            // SAFETY: freshly allocated and unpublished.
+            let guard = unsafe { ReservationGuard::new(record, size) };
             // SAFETY: freshly allocated and unpublished; `ctx` writes a complete
             // key and `value` holds `value_size` initialized bytes in a disjoint buffer.
             unsafe {
@@ -316,6 +321,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 );
                 record.publish(RecordInfo::new_cached(previous, true));
             }
+            guard.disarm();
             let slot = if expected == Address::INVALID {
                 self.index.find_or_create(hash)
             } else {
@@ -345,13 +351,13 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     #[cold]
     fn evict_cached(&self, from: Address, to: Address) {
         let cache = self.cache();
-        let mut evicted = cache.evicted_to.lock().unwrap();
+        let mut evicted = cache.evicted_to.lock().unwrap_or_else(|e| e.into_inner());
         debug_assert!(*evicted >= from);
         let min_size = Layout::<K, V>::min_io_size() as u64;
         let page_size = cache.log.page_size();
         let mut address = *evicted;
         while address < to {
-            if address.offset() + min_size > page_size {
+            if address.offset() + 8 > page_size {
                 address = Address::new(address.page() + 1, 0);
                 continue;
             }
@@ -360,6 +366,19 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             let info = record.info();
             if info.is_null() {
                 // Unused space at the end of the page.
+                address = Address::new(address.page() + 1, 0);
+                continue;
+            }
+            if info.is_skip() {
+                let skip = info.skip_size() as u64;
+                if skip < 8 || !skip.is_multiple_of(8) || address.offset() + skip > page_size {
+                    address = Address::new(address.page() + 1, 0);
+                } else {
+                    address = address.add(skip);
+                }
+                continue;
+            }
+            if address.offset() + min_size > page_size {
                 address = Address::new(address.page() + 1, 0);
                 continue;
             }
@@ -443,7 +462,7 @@ mod tests {
                 pre_allocate: true,
             },
         );
-        let mut session = store.start_session();
+        let mut session = store.start_session_with_guid(super::super::guid::Guid(1));
         assert_eq!(session.upsert(&mut Put(0), 0), Status::Ok);
         let address = store.inner.index.find(0u64.hash()).unwrap().entry.address();
         let record = store.inner.record(address);
@@ -495,7 +514,7 @@ mod tests {
                 pre_allocate: true,
             },
         );
-        let mut session = store.start_session();
+        let mut session = store.start_session_with_guid(super::super::guid::Guid(1));
         let safe_ro = store.inner.hlog.safe_read_only();
         // Reject when begin > orig_safe_read_only.
         let val = 99u64;
@@ -646,7 +665,7 @@ mod tests {
                 pre_allocate: true,
             },
         );
-        let mut session = store.start_session();
+        let mut session = store.start_session_with_guid(super::super::guid::Guid(1));
         // Upsert hot key 2.
         let mut hot_op = CollidingOp {
             key: CollidingKey(2),
@@ -776,7 +795,7 @@ mod tests {
                 pre_allocate: true,
             },
         );
-        let mut session = store.start_session();
+        let mut session = store.start_session_with_guid(super::super::guid::Guid(1));
         let expected = OddValue([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
         // Mirror ColdCacheRead::get_from_log: 2 u64 words with 3 uninitialized tail bytes.
         let mut words = [std::mem::MaybeUninit::<u64>::uninit(); 2];
@@ -867,7 +886,7 @@ mod tests {
                 pre_allocate: true,
             },
         );
-        let mut session = store.start_session();
+        let mut session = store.start_session_with_guid(super::super::guid::Guid(1));
         let safe_ro = store.inner.hlog.safe_read_only();
         let val = 99u64;
 
@@ -962,5 +981,120 @@ mod tests {
             super::super::stats::ReadCacheStats::default()
         );
         store.inner.cache().enable_stats_collection();
+    }
+
+    #[test]
+    fn evict_cached_skips_unwind_skip_record_and_unlinks_following_entries() {
+        struct PanicKeyCtx {
+            key: u64,
+            panic_write: bool,
+        }
+        // SAFETY: `key` is a complete fixed-size `u64` when not unwinding.
+        unsafe impl KeyContext<u64> for PanicKeyCtx {
+            fn key(&self) -> &u64 {
+                &self.key
+            }
+            unsafe fn write_key(&self, dst: *mut u64) {
+                if self.panic_write {
+                    panic!("intentional read-cache write_key panic");
+                }
+                // SAFETY: `dst` points to an aligned, exclusive `u64` slot.
+                unsafe { dst.write(self.key) };
+            }
+        }
+
+        let store = FasterKv::<u64, u64>::new(StoreConfig {
+            index_buckets: 64,
+            log: LogConfig {
+                page_bits: 12,
+                memory_pages: 4,
+                mutable_fraction: 0.5,
+            },
+            read_cache: Some(ReadCacheConfig {
+                pre_allocate: false,
+                log: LogConfig {
+                    page_bits: 12,
+                    memory_pages: 4,
+                    mutable_fraction: 0.5,
+                },
+            }),
+            ..StoreConfig::default()
+        });
+        let mut session = store.start_session_with_guid(super::super::guid::Guid(1));
+        let safe_ro = store.safe_read_only_address();
+
+        // 1. Insert a skip record at the very beginning of cache page 0 via unwind.
+        let v0 = 100u64;
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: `v0` is initialized and `session` protects the epoch.
+            unsafe {
+                store.inner.insert_cold_cached(
+                    &PanicKeyCtx {
+                        key: 1,
+                        panic_write: true,
+                    },
+                    &v0,
+                    Address::INVALID,
+                    safe_ro,
+                )
+            }
+        }));
+        assert!(res.is_err());
+
+        // 2. Insert a live cached record (key 2) immediately AFTER the skip record on page 0.
+        let v2 = 200u64;
+        // SAFETY: `v2` is initialized and `session` protects the epoch.
+        assert!(unsafe {
+            store.inner.insert_cold_cached(
+                &PanicKeyCtx {
+                    key: 2,
+                    panic_write: false,
+                },
+                &v2,
+                Address::INVALID,
+                safe_ro,
+            )
+        });
+        assert!(
+            store
+                .inner
+                .index
+                .find(2u64.hash())
+                .unwrap()
+                .entry
+                .address()
+                .in_read_cache()
+        );
+
+        // 3. Fill the read cache until `head` advances past page 0, forcing `evict_cached`
+        // to walk past the skip record and unlink key 2.
+        let mut next_key = 10u64;
+        while store.inner.cache().log.head.load() < Address::new(1, 0) {
+            let v = next_key;
+            // SAFETY: `v` is initialized and `session` protects the epoch.
+            let _ = unsafe {
+                store.inner.insert_cold_cached(
+                    &PanicKeyCtx {
+                        key: next_key,
+                        panic_write: false,
+                    },
+                    &v,
+                    Address::INVALID,
+                    safe_ro,
+                )
+            };
+            session.refresh();
+            next_key += 1;
+        }
+        assert!(store.inner.cache().log.head.load() >= Address::new(1, 0));
+        // Key 2 lived AFTER the skip record on page 0 and MUST have been unlinked!
+        assert!(
+            store
+                .inner
+                .index
+                .find(2u64.hash())
+                .is_none_or(|slot| !slot.entry.address().in_read_cache()),
+            "evict_cached must skip over skip record and unlink subsequent live cache entries"
+        );
     }
 }

@@ -295,7 +295,7 @@ struct WindowsIocpInner {
 
 impl WindowsIocpInner {
     fn segment(&self, index: u64) -> io::Result<Arc<File>> {
-        let mut segments = self.segments.lock().unwrap();
+        let mut segments = self.segments.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(file) = segments.get(&index) {
             return Ok(file.clone());
         }
@@ -592,12 +592,16 @@ impl WindowsIocpInner {
                     break;
                 }
                 processed += 1;
-                self.handle_completion(overlapped, bytes, Some(err));
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.handle_completion(overlapped, bytes, Some(err));
+                }));
             } else if key == SHUTDOWN_KEY || overlapped.is_null() {
                 break;
             } else {
                 processed += 1;
-                self.handle_completion(overlapped, bytes, None);
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.handle_completion(overlapped, bytes, None);
+                }));
             }
         }
         processed > 0
@@ -633,7 +637,9 @@ impl WindowsIocpInner {
                 if key == SHUTDOWN_KEY {
                     break;
                 }
-                self.handle_completion(overlapped, bytes, Some(err));
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.handle_completion(overlapped, bytes, Some(err));
+                }));
             } else if key == SHUTDOWN_KEY {
                 break;
             } else if overlapped.is_null() {
@@ -641,7 +647,9 @@ impl WindowsIocpInner {
                     break;
                 }
             } else {
-                self.handle_completion(overlapped, bytes, None);
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.handle_completion(overlapped, bytes, None);
+                }));
             }
 
             if self.closing.load(Ordering::Acquire) {
@@ -815,7 +823,7 @@ impl WindowsIocpDevice {
             .inner
             .segments
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .values()
             .cloned()
             .collect();
@@ -827,7 +835,11 @@ impl WindowsIocpDevice {
 
     pub(crate) fn truncate(&self, offset: u64, done: Box<dyn FnOnce(u64) + Send>) {
         let first_kept = offset >> self.inner.segment_bits;
-        let mut segments = self.inner.segments.lock().unwrap();
+        let mut segments = self
+            .inner
+            .segments
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut index = 0;
         while index < first_kept {
             segments.remove(&index);

@@ -76,6 +76,29 @@ impl RecordInfo {
     pub fn is_null(self) -> bool {
         self.0 == 0
     }
+    /// Header written on unwind over an unpublished log allocation so scanners,
+    /// recovery, and read-cache eviction skip the exact byte span without
+    /// treating it as an unused zero page tail or reading uninitialized payload.
+    ///
+    /// Encoding: `FINAL = 0`, `TOMBSTONE = 1`, `INVALID = 1`, `bits 32..61 = 0`,
+    /// `bits 0..32 = size`. Disjoint from all normal main-log records (`FINAL = 1`),
+    /// the zero tail sentinel (`0`), and all read-cache records (`TOMBSTONE = 0`).
+    #[inline(always)]
+    pub fn new_skip(size: u32) -> Self {
+        debug_assert!(size >= 8 && size.is_multiple_of(8));
+        Self(Self::INVALID | Self::TOMBSTONE | (size as u64))
+    }
+    /// Whether this header is an unwind-inserted skip record.
+    #[inline(always)]
+    pub fn is_skip(self) -> bool {
+        (self.0 & !(u32::MAX as u64)) == (Self::INVALID | Self::TOMBSTONE)
+    }
+    /// Byte length spanned by a skip record (`self.is_skip()` must be true).
+    #[inline(always)]
+    pub fn skip_size(self) -> usize {
+        debug_assert!(self.is_skip());
+        (self.0 as u32) as usize
+    }
 }
 
 /// Inline record layout; fixed-size trait methods constant-fold at call sites.
@@ -325,6 +348,53 @@ impl<K: Key, V: Value> Record<K, V> {
     }
 }
 
+/// Zero-cost unwind guard for an unpublished log or read-cache allocation.
+///
+/// Disarming via [`Self::disarm`] immediately after [`Record::publish`] compiles
+/// to nothing on the normal path (`std::mem::forget`). If user code (`write_key`,
+/// `put`, `rmw_initial`, `rmw_copy`, `initialize_empty`, etc.) panics before
+/// publication, [`Drop`] zeroes the payload bytes `8..size` and publishes a
+/// [`RecordInfo::new_skip`] header so scanners, compaction, recovery, and
+/// read-cache eviction skip the exact allocation instead of stopping at a `0`
+/// header hole.
+pub(crate) struct ReservationGuard<K: Key, V: Value> {
+    record: Record<K, V>,
+    size: u32,
+}
+
+impl<K: Key, V: Value> ReservationGuard<K, V> {
+    /// # Safety
+    /// `record` must point to an exclusively owned, unpublished allocation of
+    /// `size` bytes (`size >= 8`, 8-byte aligned) that remains live until either
+    /// [`Self::disarm`] or `Drop` runs.
+    #[inline(always)]
+    pub(crate) unsafe fn new(record: Record<K, V>, size: u32) -> Self {
+        debug_assert!(size >= 8 && size.is_multiple_of(8));
+        Self { record, size }
+    }
+
+    #[inline(always)]
+    pub(crate) fn disarm(self) {
+        std::mem::forget(self);
+    }
+}
+
+impl<K: Key, V: Value> Drop for ReservationGuard<K, V> {
+    #[cold]
+    #[inline(never)]
+    fn drop(&mut self) {
+        let len = self.size as usize;
+        // SAFETY: `ReservationGuard::new` guarantees exclusive ownership of
+        // `len` bytes at `self.record.ptr` with `len >= 8`.
+        unsafe {
+            if len > 8 {
+                std::ptr::write_bytes(self.record.ptr.add(8), 0, len - 8);
+            }
+            self.record.publish(RecordInfo::new_skip(self.size));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -382,5 +452,35 @@ mod tests {
         // SAFETY: initialized above.
         assert_eq!(unsafe { (*record.key(), *record.value()) }, (7, 42));
         assert!(record.info().invalid());
+    }
+
+    #[test]
+    fn skip_header_is_disjoint_and_guard_writes_skip_on_drop() {
+        let skip = RecordInfo::new_skip(24);
+        assert!(skip.is_skip());
+        assert!(!skip.is_null());
+        assert!(!skip.is_final());
+        assert!(skip.invalid() && skip.tombstone());
+        assert_eq!(skip.skip_size(), 24);
+
+        // Disjoint from normal main-log records (even with INVALID + TOMBSTONE)
+        // and from read-cache records (which never set TOMBSTONE).
+        assert!(!RecordInfo::new(Address::new(0, 64), 0, true).is_skip());
+        assert!(!RecordInfo::new_cached(Address::INVALID, false).is_skip());
+        assert!(!RecordInfo::new_cached(Address::new(1, 24), true).is_skip());
+        assert!(!RecordInfo::from_word(0).is_skip());
+
+        let mut page = [0xAAu64; 3];
+        page[0] = 0;
+        // SAFETY: local aligned buffer of 24 bytes, single thread.
+        let record = unsafe { Record::<u64, u64>::from_ptr(page.as_mut_ptr().cast()) };
+        {
+            // SAFETY: exclusive unpublished 24-byte slot.
+            let _guard = unsafe { ReservationGuard::new(record, 24) };
+        }
+        assert!(record.info().is_skip());
+        assert_eq!(record.info().skip_size(), 24);
+        assert_eq!(page[1], 0);
+        assert_eq!(page[2], 0);
     }
 }
