@@ -130,6 +130,7 @@ impl ColdIndex {
                 io_threads: options.io_threads,
                 io_backend: options.io_backend,
                 max_pending_ios: options.max_pending_ios,
+                max_open_segments: options.max_open_segments,
                 log,
                 ..StoreConfig::default()
             })?,

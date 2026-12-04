@@ -8,7 +8,8 @@ use crate::core::checkpoint::{
 use crate::core::cold_store::ColdStore;
 use crate::core::cpr::LogCallback;
 use crate::core::device::{
-    DEFAULT_MAX_PENDING_IOS, DeviceOptions, IoBackend, validate_device_params,
+    DEFAULT_MAX_OPEN_SEGMENTS, DEFAULT_MAX_PENDING_IOS, DeviceOptions, IoBackend,
+    validate_device_params,
 };
 use crate::core::hlog::{HybridLog, LogConfig};
 use crate::core::{FasterKv, ReadCacheConfig, StoreConfig};
@@ -278,6 +279,8 @@ pub struct F2Config {
     pub io_backend: IoBackend,
     /// Maximum concurrent in-flight async reads per underlying store (`0` disables throttling).
     pub max_pending_ios: usize,
+    /// Maximum number of segment file descriptors kept open per `FileDevice` (`0` uses [`DEFAULT_MAX_OPEN_SEGMENTS`]).
+    pub max_open_segments: usize,
     pub hot_read_cache: Option<ReadCacheConfig>,
     pub hot_compaction: Option<AutoCompactionConfig>,
     pub cold_compaction: Option<AutoCompactionConfig>,
@@ -302,6 +305,7 @@ impl F2Config {
             io_threads: 8,
             io_backend: IoBackend::ThreadPool,
             max_pending_ios: DEFAULT_MAX_PENDING_IOS,
+            max_open_segments: DEFAULT_MAX_OPEN_SEGMENTS,
             hot_read_cache: None,
             hot_compaction: None,
             cold_compaction: None,
@@ -480,14 +484,28 @@ impl<K: Key, V: Value> F2Kv<K, V> {
     /// fresh/memory-hot stores, or after `recover()` succeeds) and stops cleanly
     /// on `Drop`.
     pub fn open(config: F2Config) -> io::Result<Self> {
+        validate_device_params(config.segment_bits, config.io_threads)?;
         if !config.hot_index_buckets.is_power_of_two() || config.hot_index_buckets > i32::MAX as u64
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "invalid hot index bucket count",
+                "hot_index_buckets must be a power of two in 1..=i32::MAX",
             ));
         }
-        validate_device_params(config.segment_bits, config.io_threads)?;
+        if !config.cold_index_buckets.is_power_of_two()
+            || config.cold_index_buckets > i32::MAX as u64
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cold_index_buckets must be a power of two below 2^31",
+            ));
+        }
+        config.hot_log.validate()?;
+        config.cold_log.validate()?;
+        config.cold_index_log.validate()?;
+        if let Some(rc) = config.hot_read_cache {
+            rc.log.validate()?;
+        }
         if let Some(compaction) = config.hot_compaction {
             compaction.validate()?;
         }
@@ -515,6 +533,7 @@ impl<K: Key, V: Value> F2Kv<K, V> {
                     io_threads: config.io_threads,
                     io_backend: config.io_backend,
                     max_pending_ios: config.max_pending_ios,
+                    max_open_segments: config.max_open_segments,
                     log: config.hot_log,
                     read_cache: config.hot_read_cache,
                     ..StoreConfig::default()
@@ -532,6 +551,7 @@ impl<K: Key, V: Value> F2Kv<K, V> {
                     io_threads: config.io_threads,
                     io_backend: config.io_backend,
                     max_pending_ios: config.max_pending_ios,
+                    max_open_segments: config.max_open_segments,
                     log: config.hot_log,
                     read_cache: config.hot_read_cache,
                     ..StoreConfig::default()
@@ -552,6 +572,7 @@ impl<K: Key, V: Value> F2Kv<K, V> {
                 io_threads: config.io_threads,
                 io_backend: config.io_backend,
                 max_pending_ios: config.max_pending_ios,
+                max_open_segments: config.max_open_segments,
             },
             config.cold_log,
             DeviceOptions {
@@ -561,6 +582,7 @@ impl<K: Key, V: Value> F2Kv<K, V> {
                 io_threads: config.io_threads,
                 io_backend: config.io_backend,
                 max_pending_ios: config.max_pending_ios,
+                max_open_segments: config.max_open_segments,
             },
         )?;
         let mut store = Self::new(hot, cold);

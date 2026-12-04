@@ -242,12 +242,26 @@ impl Table {
         histogram
     }
     pub fn new(buckets: u64) -> Self {
-        let len = buckets.max(1).next_power_of_two();
-        Self {
-            buckets: (0..len).map(|_| Bucket::default()).collect(),
+        Self::try_new(buckets).expect("hash index table allocation failed")
+    }
+
+    /// Fallibly allocates a hash table of `buckets.max(1).next_power_of_two()`
+    /// buckets, returning `None` if the bucket count exceeds `i32::MAX` or the
+    /// backing vector reservation fails.
+    pub(crate) fn try_new(buckets: u64) -> Option<Self> {
+        let len = buckets.max(1).checked_next_power_of_two()?;
+        if len > i32::MAX as u64 {
+            return None;
+        }
+        let count = usize::try_from(len).ok()?;
+        let mut storage = Vec::new();
+        storage.try_reserve_exact(count).ok()?;
+        storage.resize_with(count, Bucket::default);
+        Some(Self {
+            buckets: storage.into_boxed_slice(),
             mask: len - 1,
             overflow_buckets: AtomicU64::new(0),
-        }
+        })
     }
 
     /// Number of overflow buckets currently linked into this table.
@@ -1844,20 +1858,45 @@ impl Growth {
 }
 
 impl HashIndex {
-    /// Allocates a table twice the current size for a growth.
-    pub(crate) fn begin_growth(&self) -> Growth {
-        let old = self.table.load(Ordering::Acquire);
-        // SAFETY: the current table is live.
-        let buckets = unsafe { (*old).buckets() } * 2;
-        Growth {
-            old,
-            new: Box::into_raw(Box::new(Table::new(buckets))),
+    /// Allocates a new 2x table without dereferencing `self.table` (safe to call
+    /// before claiming `Action::GrowIndex` or entering epoch protection).
+    pub(crate) fn try_allocate_grown_table(&self) -> Option<Box<Table>> {
+        let cur = self.buckets.load(Ordering::Acquire);
+        let next = cur.checked_mul(2)?;
+        if next > i32::MAX as u64 {
+            return None;
         }
+        Table::try_new(next).map(Box::new)
+    }
+
+    /// Attaches a pre-allocated `new_table` to the current table after the caller
+    /// has exclusively claimed `Action::GrowIndex`. Returns `Err(new_table)` if
+    /// the current table's bucket count changed before the claim (ABA guard).
+    pub(crate) fn attach_growth(&self, new_table: Box<Table>) -> Result<Growth, Box<Table>> {
+        let old = self.table.load(Ordering::Acquire);
+        // SAFETY: caller exclusively owns `Action::GrowIndex`, so `old` cannot
+        // be replaced or retired until this growth finishes.
+        let old_buckets = unsafe { (*old).buckets() };
+        if old_buckets.checked_mul(2) != Some(new_table.buckets()) {
+            return Err(new_table);
+        }
+        Ok(Growth {
+            old,
+            new: Box::into_raw(new_table),
+        })
     }
 
     /// Makes the new table current; the index now owns it.
     pub(crate) fn install(&self, growth: &Growth) {
+        // SAFETY: `growth.new` is freshly allocated and exclusively owned here.
+        let new_buckets = unsafe { (*growth.new).buckets() };
         self.table.store(growth.new, Ordering::Release);
+        self.buckets.store(new_buckets, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_buckets_for_test(&self, buckets: u64) {
+        self.buckets.store(buckets, Ordering::Release);
     }
 }
 
@@ -1866,6 +1905,7 @@ impl HashIndex {
 /// under epoch protection stays valid until the session next refreshes.
 pub struct HashIndex {
     table: std::sync::atomic::AtomicPtr<Table>,
+    buckets: AtomicU64,
     pending_reclaim_overflow_buckets: Arc<AtomicU64>,
     reclaimed_overflow_buckets: Arc<AtomicU64>,
     #[cfg(feature = "stats")]
@@ -1874,8 +1914,11 @@ pub struct HashIndex {
 
 impl HashIndex {
     pub fn new(buckets: u64) -> Self {
+        let table = Table::new(buckets);
+        let actual_buckets = table.buckets();
         Self {
-            table: std::sync::atomic::AtomicPtr::new(Box::into_raw(Box::new(Table::new(buckets)))),
+            table: std::sync::atomic::AtomicPtr::new(Box::into_raw(Box::new(table))),
+            buckets: AtomicU64::new(actual_buckets),
             pending_reclaim_overflow_buckets: Arc::new(AtomicU64::new(0)),
             reclaimed_overflow_buckets: Arc::new(AtomicU64::new(0)),
             #[cfg(feature = "stats")]
@@ -1914,7 +1957,7 @@ impl HashIndex {
     }
 
     pub fn buckets(&self) -> u64 {
-        self.table().buckets()
+        self.buckets.load(Ordering::Acquire)
     }
 
     pub fn chunks(&self) -> u64 {
@@ -2087,8 +2130,11 @@ impl HashIndex {
         }
         drop(file);
         if buckets != self.buckets() {
-            let fresh = Box::into_raw(Box::new(Table::new(buckets)));
+            let table = Table::new(buckets);
+            let actual = table.buckets();
+            let fresh = Box::into_raw(Box::new(table));
             let old = self.table.swap(fresh, Ordering::AcqRel);
+            self.buckets.store(actual, Ordering::Release);
             // SAFETY: recovery runs before any session, so nothing else
             // references the old table.
             drop(unsafe { Box::from_raw(old) });

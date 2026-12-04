@@ -4,15 +4,18 @@
 //! `mmap` buffers with zero external crate dependencies so offline `--locked`
 //! builds stay self-contained.
 use super::buffer_pool::{AlignedBufferPool, PooledAlignedBuffer};
-use super::device::{Device, ReadCallback, SECTOR, WriteCallback, validate_device_params};
-use std::collections::{HashMap, VecDeque};
+use super::device::{
+    DEFAULT_MAX_OPEN_SEGMENTS, Device, ReadCallback, SECTOR, WriteCallback, validate_device_params,
+};
+use super::file_io::{CachedSegment, SegmentCache};
+use std::collections::VecDeque;
 use std::ffi::{c_int, c_long, c_ulong, c_void};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{JoinHandle, ThreadId};
 
 const SYS_IO_URING_SETUP: c_long = 425;
@@ -374,7 +377,7 @@ struct OpState {
     bytes_done: usize,
     piece_len: usize,
     /// Keeps the active segment descriptor open until the kernel CQE returns.
-    current_file: Option<Arc<File>>,
+    current_file: Option<Arc<CachedSegment>>,
     kind: OpKind,
 }
 
@@ -487,10 +490,9 @@ impl Drop for InFlightGuard<'_> {
 }
 
 struct RingInner {
-    directory: PathBuf,
     direct: bool,
     segment_bits: u32,
-    segments: RwLock<HashMap<u64, Arc<File>>>,
+    segments: SegmentCache,
     ptrs: RingPtrs,
     sq: Mutex<SqState>,
     sq_submit: Mutex<()>,
@@ -508,21 +510,13 @@ struct RingInner {
 }
 
 impl RingInner {
-    fn segment(&self, index: u64) -> io::Result<Arc<File>> {
-        if let Some(file) = self
-            .segments
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&index)
-        {
-            return Ok(file.clone());
-        }
-        let mut segments = self.segments.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(file) = segments.get(&index) {
-            return Ok(file.clone());
-        }
+    fn open_segment_file(&self, path: &Path, create: bool) -> io::Result<File> {
         let mut options = OpenOptions::new();
-        options.read(true).write(true).create(true).truncate(false);
+        options
+            .read(true)
+            .write(true)
+            .create(create)
+            .truncate(false);
         if self.direct {
             use std::os::unix::fs::OpenOptionsExt;
             #[cfg(target_arch = "aarch64")]
@@ -531,9 +525,12 @@ impl RingInner {
             const O_DIRECT: i32 = 0o40000;
             options.custom_flags(O_DIRECT);
         }
-        let file = Arc::new(options.open(self.directory.join(format!("log.{index}")))?);
-        segments.insert(index, file.clone());
-        Ok(file)
+        options.open(path)
+    }
+
+    fn segment(&self, index: u64) -> io::Result<Arc<CachedSegment>> {
+        self.segments
+            .get_or_open(index, |path| self.open_segment_file(path, true))
     }
 
     fn backoff_while_submitting(&self) {
@@ -686,19 +683,19 @@ impl RingInner {
             .min(remaining)
             .min(MAX_RW_COUNT);
 
-        let raw_fd = if reuse_file && let Some(file) = op.current_file.as_ref() {
-            file.as_raw_fd()
+        let raw_fd = if reuse_file && let Some(seg) = op.current_file.as_ref() {
+            seg.file.as_raw_fd()
         } else {
-            let file = match self.segment(seg_idx) {
-                Ok(file) => file,
+            let seg = match self.segment(seg_idx) {
+                Ok(seg) => seg,
                 Err(err) => {
                     guard.release_now();
                     op.finish_err(err);
                     return;
                 }
             };
-            let fd = file.as_raw_fd();
-            op.current_file = Some(file);
+            let fd = seg.file.as_raw_fd();
+            op.current_file = Some(seg);
             fd
         };
 
@@ -857,10 +854,26 @@ impl RingInner {
             let next_seg = (op.base_offset + op.bytes_done as u64) >> self.segment_bits;
             let same_segment = prev_seg == next_seg;
             if !same_segment {
+                if !op.is_read()
+                    && let Some(seg) = op.current_file.as_ref()
+                    && let Err(err) = seg.finish_write()
+                {
+                    guard.release_now();
+                    op.finish_err(err);
+                    return;
+                }
                 op.current_file = None;
             }
             self.submit_piece(op, guard, same_segment);
         } else {
+            if !op.is_read()
+                && let Some(seg) = op.current_file.as_ref()
+                && let Err(err) = seg.finish_write()
+            {
+                guard.release_now();
+                op.finish_err(err);
+                return;
+            }
             guard.release_now();
             #[cfg(feature = "stats")]
             match &op.kind {
@@ -900,7 +913,7 @@ pub struct IoUringDevice {
 impl std::fmt::Debug for IoUringDevice {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("IoUringDevice")
-            .field("directory", &self.inner.directory)
+            .field("directory", &self.inner.segments.directory())
             .field("direct", &self.inner.direct)
             .field("segment_bits", &self.inner.segment_bits)
             .finish()
@@ -918,6 +931,17 @@ impl IoUringDevice {
         directory: impl Into<PathBuf>,
         segment_bits: u32,
         direct: bool,
+    ) -> io::Result<Self> {
+        Self::open_with_options(directory, segment_bits, direct, DEFAULT_MAX_OPEN_SEGMENTS)
+    }
+
+    /// Opens an `io_uring` device with an explicit LRU cap on open segment file
+    /// descriptors (`0` uses [`DEFAULT_MAX_OPEN_SEGMENTS`]).
+    pub fn open_with_options(
+        directory: impl Into<PathBuf>,
+        segment_bits: u32,
+        direct: bool,
+        max_open_segments: usize,
     ) -> io::Result<Self> {
         validate_device_params(segment_bits, 1)?;
         let directory = directory.into();
@@ -998,10 +1022,9 @@ impl IoUringDevice {
         };
 
         let inner = Arc::new(RingInner {
-            directory,
             direct,
             segment_bits,
-            segments: RwLock::new(HashMap::new()),
+            segments: SegmentCache::new(directory, max_open_segments),
             ptrs,
             sq: Mutex::new(sq_state),
             sq_submit: Mutex::new(()),
@@ -1026,6 +1049,11 @@ impl IoUringDevice {
             inner,
             reaper: Some(handle),
         })
+    }
+
+    /// Number of segment file descriptors currently retained in this device's LRU cache.
+    pub fn cached_segments(&self) -> usize {
+        self.inner.segments.cached_len()
     }
 
     /// Returns cumulative I/O transfer statistics for this device.
@@ -1109,34 +1137,14 @@ impl Device for IoUringDevice {
     }
 
     fn sync(&self) -> io::Result<()> {
-        let files: Vec<Arc<File>> = self
-            .inner
+        self.inner
             .segments
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .cloned()
-            .collect();
-        for segment in files {
-            segment.sync_all()?;
-        }
-        super::file_io::sync_dir(&self.inner.directory)
+            .sync(|path| self.inner.open_segment_file(path, false))
     }
 
     fn truncate(&self, offset: u64, done: Box<dyn FnOnce(u64) + Send>) {
         let first_kept = offset >> self.inner.segment_bits;
-        let mut segments = self
-            .inner
-            .segments
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        let mut index = 0;
-        while index < first_kept {
-            segments.remove(&index);
-            let _ = std::fs::remove_file(self.inner.directory.join(format!("log.{index}")));
-            index += 1;
-        }
-        drop(segments);
+        self.inner.segments.truncate(first_kept);
         done(first_kept << self.inner.segment_bits);
     }
 
@@ -1501,6 +1509,71 @@ mod tests {
         assert!(rx.recv().unwrap().unwrap().is_empty());
 
         drop(device);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn io_uring_caps_open_segments_and_truncates_incrementally() {
+        if !io_uring_available() {
+            return;
+        }
+        let dir =
+            std::env::temp_dir().join(format!("raster-uring-cap-trunc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let seg_bits = 12; // 4 KiB segments
+        let seg_size = 1u64 << seg_bits;
+        let max_open = 4usize;
+
+        {
+            let dev = IoUringDevice::open_with_options(&dir, seg_bits, false, max_open).unwrap();
+            let mut buf = AlignedBuffer::new(512);
+            for seg in 0..16u64 {
+                buf.as_mut()[..8].copy_from_slice(&seg.to_le_bytes());
+                let (tx, rx) = mpsc::channel();
+                // SAFETY: `buf` stays alive and unmodified until `rx.recv()` completes.
+                unsafe {
+                    dev.write_async(
+                        seg * seg_size,
+                        buf.as_ptr(),
+                        512,
+                        Box::new(move |r| tx.send(r).unwrap()),
+                    );
+                }
+                rx.recv().unwrap().unwrap();
+                assert!(dev.cached_segments() <= max_open);
+            }
+            dev.sync().unwrap();
+            assert!(dev.cached_segments() <= max_open);
+
+            // High sparse truncate completes incrementally.
+            let start = std::time::Instant::now();
+            let (tx, rx) = mpsc::channel();
+            dev.truncate(
+                1_000_000 * seg_size,
+                Box::new(move |off| {
+                    let _ = tx.send(off);
+                }),
+            );
+            assert_eq!(rx.recv().unwrap(), 1_000_000 * seg_size);
+            assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        }
+
+        // Reopen and verify all segments above were unlinked and new high ones truncate.
+        std::fs::write(dir.join("log.1000000"), vec![0u8; 512]).unwrap();
+        std::fs::write(dir.join("log.1000001"), vec![0u8; 512]).unwrap();
+        let dev = IoUringDevice::open_with_options(&dir, seg_bits, false, max_open).unwrap();
+        let (tx, rx) = mpsc::channel();
+        dev.truncate(
+            1_000_001 * seg_size,
+            Box::new(move |off| {
+                let _ = tx.send(off);
+            }),
+        );
+        assert_eq!(rx.recv().unwrap(), 1_000_001 * seg_size);
+        assert!(!dir.join("log.1000000").exists());
+        assert!(dir.join("log.1000001").exists());
+
+        drop(dev);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

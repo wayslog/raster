@@ -43,3 +43,7 @@ GC 与恢复共用页几何及 8 字节对齐校验。恢复从索引开始加�
 ## 2026-10-29 第二次性能修复
 
 用户追加授权后，`a6a3d2b` 在命中读取时先用内联 read_only 判定可变尾部，仅在边界前读取共享 safe_read_only。safe_read_only 不会超过 read_only，因此尾部读取仍调用 get_atomic；过渡区仍等待 epoch 安全后才调用 get。原子边界的所有权和异步生命周期保持不变。新增回归覆盖三种区域及新尾部，原生验证通过；Read 六项性能复测通过，检查点全程吞吐 H5 仍失败，尚未通过合入验收。
+
+## 2026-12-04 刷盘失败前台错误传播细化（Issue #41）
+
+当后台刷盘失败（`flush_failed` 置位）且页帧环已满、无法开启下一页时，`FasterKvCore::block_allocate_tracked` 不再通过 `assert!` 终止进程，而是返回 `Err(Status::IoError)`。所有前台写路径（`upsert`、`rmw`、`delete`、`compact`、冷存储追加）干净释放 CPR 锁并返回 `Status::IoError`，不产生未发布孔洞。

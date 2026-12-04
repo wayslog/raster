@@ -493,7 +493,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         ctx: &mut C,
         previous: Address,
         tombstone: bool,
-    ) -> Address {
+    ) -> Result<Address, Status> {
         self.store
             .append_upsert_record(self.slot(), ctx, previous, self.version, tombstone)
     }
@@ -503,7 +503,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         ctx: &mut C,
         previous: Address,
         source: Option<&V>,
-    ) -> Address {
+    ) -> Result<Address, Status> {
         self.store
             .append_rmw_record(self.slot(), ctx, previous, self.version, source)
     }

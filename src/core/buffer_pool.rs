@@ -7,6 +7,7 @@
 use super::device::SECTOR;
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Minimum heap alignment for pooled buffers (satisfies both 512e and 4Kn unbuffered I/O).
@@ -20,6 +21,8 @@ const BUFFER_ALIGN: usize = if (SECTOR as usize) > 4096 {
 pub const LEVELS: usize = 32;
 /// Maximum cached buffers retained per size class (matches `kMaxSegmentsPerLevel`).
 pub const MAX_BUFFERS_PER_LEVEL: usize = 256;
+/// Default total byte budget retained across all size classes in a pool (64 MiB).
+pub const DEFAULT_MAX_POOL_BYTES: usize = 64 * 1024 * 1024;
 
 #[repr(align(128))]
 struct Padded<T>(T);
@@ -31,23 +34,41 @@ struct BufferPtr(NonNull<u8>);
 unsafe impl Send for BufferPtr {}
 
 /// Thread-safe pool of sector-aligned heap buffers partitioned by power-of-two
-/// size classes.
+/// size classes with a bounded total byte budget.
 pub struct AlignedBufferPool {
     buckets: [Padded<Mutex<Vec<BufferPtr>>>; LEVELS],
+    cached_bytes: AtomicUsize,
+    max_bytes: usize,
 }
 
 impl Default for AlignedBufferPool {
     fn default() -> Self {
-        Self {
-            buckets: std::array::from_fn(|_| Padded(Mutex::new(Vec::new()))),
-        }
+        Self::new_inner(DEFAULT_MAX_POOL_BYTES)
     }
 }
 
 impl AlignedBufferPool {
-    /// Creates a new empty buffer pool wrapped in an `Arc`.
+    fn new_inner(max_bytes: usize) -> Self {
+        Self {
+            buckets: std::array::from_fn(|_| Padded(Mutex::new(Vec::new()))),
+            cached_bytes: AtomicUsize::new(0),
+            max_bytes,
+        }
+    }
+
+    /// Creates a new empty buffer pool with [`DEFAULT_MAX_POOL_BYTES`] retention budget.
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    /// Creates a new empty buffer pool retaining at most `max_bytes` across all levels.
+    pub fn with_max_bytes(max_bytes: usize) -> Arc<Self> {
+        Arc::new(Self::new_inner(max_bytes))
+    }
+
+    /// Total bytes currently retained in idle pooled buffers across all levels.
+    pub fn cached_bytes(&self) -> usize {
+        self.cached_bytes.load(Ordering::Acquire)
     }
 
     /// Acquires a sector-aligned buffer with usable length `min_bytes.max(1)`.
@@ -69,7 +90,13 @@ impl AlignedBufferPool {
             && let Ok(layout) = Layout::from_size_align(cap, BUFFER_ALIGN)
         {
             let reused = match self.buckets[level].0.lock() {
-                Ok(mut bucket) => bucket.pop(),
+                Ok(mut bucket) => {
+                    let popped = bucket.pop();
+                    if popped.is_some() {
+                        self.cached_bytes.fetch_sub(cap, Ordering::AcqRel);
+                    }
+                    popped
+                }
                 Err(_) => None,
             };
             let ptr = match reused {
@@ -106,13 +133,43 @@ impl AlignedBufferPool {
         // SAFETY: `layout.size()` is a non-zero multiple of `SECTOR`, and its
         // alignment (`BUFFER_ALIGN`) is a power of two validated by `Layout::from_size_align`.
         let raw = unsafe { alloc_zeroed(layout) };
-        NonNull::new(raw).expect("aligned buffer allocation failed")
+        match NonNull::new(raw) {
+            Some(ptr) => ptr,
+            None => std::alloc::handle_alloc_error(layout),
+        }
+    }
+
+    fn try_reserve_bytes(&self, bytes: usize) -> bool {
+        if bytes > self.max_bytes {
+            return false;
+        }
+        let mut cur = self.cached_bytes.load(Ordering::Relaxed);
+        loop {
+            let Some(next) = cur
+                .checked_add(bytes)
+                .filter(|&next| next <= self.max_bytes)
+            else {
+                return false;
+            };
+            match self.cached_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
     fn return_buffer(&self, level: usize, ptr: NonNull<u8>, layout: Layout) {
-        if level < LEVELS {
+        if level < LEVELS && layout.size() <= self.max_bytes {
             match self.buckets[level].0.lock() {
-                Ok(mut bucket) if bucket.len() < MAX_BUFFERS_PER_LEVEL => {
+                Ok(mut bucket)
+                    if bucket.len() < MAX_BUFFERS_PER_LEVEL
+                        && self.try_reserve_bytes(layout.size()) =>
+                {
                     bucket.push(BufferPtr(ptr));
                     return;
                 }
@@ -349,5 +406,30 @@ mod tests {
         reused.zero_tail(128);
         assert!(reused.as_slice()[..128].iter().all(|&b| b == 0xFF));
         assert!(reused.as_slice()[128..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn byte_cap_bounds_large_buffer_retention() {
+        let cap = 2 * 1024 * 1024; // 2 MiB
+        let pool = AlignedBufferPool::with_max_bytes(cap);
+        let bufs: Vec<_> = (0..8).map(|_| pool.acquire(1024 * 1024)).collect();
+        assert_eq!(pool.cached_bytes(), 0);
+        drop(bufs);
+        assert_eq!(pool.cached_bytes(), cap);
+        assert_eq!(pool.total_pooled(), 2);
+
+        let one = pool.acquire(1024 * 1024);
+        assert_eq!(pool.cached_bytes(), 1024 * 1024);
+        drop(one);
+        assert_eq!(pool.cached_bytes(), cap);
+    }
+
+    #[test]
+    fn zero_byte_cap_disables_caching_without_leaking() {
+        let pool = AlignedBufferPool::with_max_bytes(0);
+        let b = pool.acquire(4096);
+        drop(b);
+        assert_eq!(pool.cached_bytes(), 0);
+        assert_eq!(pool.total_pooled(), 0);
     }
 }
