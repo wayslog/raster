@@ -2,13 +2,16 @@
 
 RasterKV implements the FASTER single-store contract in Rust with inline fixed-size and variable-size records, session-level epoch protection, Pending operations, CPR fold-over checkpoints, recovery, compaction, index growth, and an optional read cache. F2 adds a hot store, a cold data log, and a disk-backed cold index. In-place concurrency belongs to the value type. The C++ reference is commit `321d872eabda6a0345c8bd76419f89723ed864ae`.
 
-Rust **1.98.1** is required. CI runs across Linux (`ubuntu-24.04`), macOS (`macos-15`), and Windows (`windows-latest`), including native Windows IOCP `FileDevice` (`direct = true`), Linux `--features io_uring` `IoUringDevice`, and opt-in `--features stats` telemetry; C++ benchmark comparisons run on Linux. Configuration parsing uses Serde and TOML.
+Rust **1.98.1** is required (pinned in `rust-toolchain.toml` and CI until a broader MSRV is CI-tested). CI runs across Linux (`ubuntu-24.04`), macOS (`macos-15`), and Windows (`windows-latest`), including native Windows IOCP `FileDevice` (`direct = true`), Linux `--features io_uring` `IoUringDevice`, opt-in `--features stats` telemetry (with `serde::Serialize`, `LatencyHistogram`, and `MaintenanceStats`), opt-in `--features tracing` structured cold-path events, Miri safety verification, and ThreadSanitizer concurrency checks; C++ benchmark comparisons run on Linux. Configuration parsing uses Serde and TOML.
+
+Zero-`unsafe` inline variable-length records are provided via `SpanByteKey`, `SpanByte`, `AtomicSpanByte`, and `BytesRead`/`BytesUpsert`/`BytesRmw`/`BytesDelete`. Sessions provide runtime-agnostic `complete_pending_wait` and `complete_pending_future` adapters, and offline checkpoint verification is provided via `raster-inspect [--json] <path>`.
 
 ```sh
 cargo test --locked
 cargo test --locked --release
 cargo run --locked --example basic
 cargo run --locked --example variable
+cargo run --locked --bin raster-inspect -- --help
 ```
 
 The smallest operation context implements `KeyContext`, plus the operation traits it needs:
@@ -46,6 +49,7 @@ A session protects log memory until its next `refresh`. Call `refresh` periodica
 - [Implementation and acceptance plan](docs/06-变长键值与收尾计划.md)
 - [Review fixes and renewed acceptance](docs/07-审查修复与重新验收.md)
 - [Benchmark pairs and results](tools/performance/README.md)
+- [Production operations and troubleshooting runbook](docs/12-生产运维与排障手册.md)
 - [Document index](docs/README.md)
 
 ## F2
@@ -64,3 +68,7 @@ Joint checkpoints support both quiescent (`F2Kv::checkpoint(&mut self)`, requiri
 - [Paired F2 benchmark driver](examples/f2_bench.rs)
 
 F2 devices are configured through `F2Config` / `DeviceOptions`, supporting buffered `FileDevice` (`direct = false`), `O_DIRECT` (Linux) or Windows IOCP `FILE_FLAG_NO_BUFFERING` (`direct = true`), and Linux `IoBackend::IoUring` (`--features io_uring`).
+
+## License
+
+Licensed under the [MIT License](LICENSE). Portions of the algorithms, constants, and design contracts are derived from [Microsoft FASTER](https://github.com/microsoft/FASTER) (MIT License).
