@@ -573,7 +573,11 @@ fn is_live<K: Key, V: Value>(
                 if unsafe { record.key() } == key {
                     return Ok(false);
                 }
-                cursor = record.info().previous();
+                let prev = record.info().previous();
+                if !store.valid_previous(prev, cursor) {
+                    return Err(Status::Corruption);
+                }
+                cursor = prev;
             }
         }
         if cursor > origin {
@@ -597,7 +601,11 @@ fn is_live<K: Key, V: Value>(
                         if unsafe { record.key() } == key {
                             return Ok(false);
                         }
-                        cursor = record.info().previous();
+                        let prev = record.info().previous();
+                        if !store.valid_previous(prev, cursor) {
+                            return Err(Status::Corruption);
+                        }
+                        cursor = prev;
                         break;
                     }
                     Err(DiskError::NeedMore(needed)) => len = needed,

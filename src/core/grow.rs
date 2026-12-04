@@ -104,8 +104,12 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         // SAFETY: `address` is a published in-memory record.
         let record = unsafe { Record::<K, V>::from_ptr(self.hlog.get(address)) };
         let upper = upper_of(record);
+        let mut current = address;
         let mut previous = record.info().previous();
         while previous >= head {
+            if previous >= current {
+                return Route::Side { upper, other: None };
+            }
             // SAFETY: as above.
             let record = unsafe { Record::<K, V>::from_ptr(self.hlog.get(previous)) };
             if upper_of(record) != upper {
@@ -114,9 +118,10 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                     other: Some(previous),
                 };
             }
+            current = previous;
             previous = record.info().previous();
         }
-        let other = (previous >= self.hlog.begin.load()).then_some(previous);
+        let other = (previous < current && previous >= self.hlog.begin.load()).then_some(previous);
         Route::Side { upper, other }
     }
 

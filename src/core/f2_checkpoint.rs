@@ -21,7 +21,7 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 const MAGIC: u64 = 0x5241_5354_4552_4632; // "RASTERF2"
-const FORMAT: u64 = 1;
+const FORMAT: u64 = 2;
 /// Maximum number of completed sessions retained per checkpoint epoch.
 pub(crate) const MAX_COMPLETED_SESSIONS: usize = 1024;
 /// Default lazy compaction wait window between hot and cold checkpoints
@@ -1583,7 +1583,11 @@ impl Generation {
         let cold = Component::decode(input)?;
         let index = Component::decode(input)?;
         let mut sessions = BTreeMap::new();
-        for _ in 0..input.u64()? {
+        let count = input.u64()?;
+        if count > (input.remaining() / 24) as u64 {
+            return Err(corruption());
+        }
+        for _ in 0..count {
             if sessions.insert(Guid(input.u128()?), input.u64()?).is_some() {
                 return Err(corruption());
             }
@@ -1610,8 +1614,8 @@ impl Catalog {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(read_error(error)),
         };
-        let mut input = Decoder::new(&bytes);
         let decoded = (|| {
+            let mut input = Decoder::new_checked(&bytes)?;
             input.magic(MAGIC)?;
             if input.u64()? != FORMAT {
                 return Err(corruption());
@@ -1640,7 +1644,7 @@ impl Catalog {
         if let Some(previous) = &self.previous {
             output = previous.encode(output);
         }
-        write_durable(path, &output.into_bytes()).map_err(|_| Status::IoError)
+        write_durable(path, &output.into_checked_bytes()).map_err(|_| Status::IoError)
     }
 }
 
@@ -1663,6 +1667,27 @@ mod tests {
     use crate::core::{KeyContext, ReadContext, RmwContext, UpsertContext, ValueSlot};
     use std::cell::Cell;
     use std::rc::Rc;
+
+    #[test]
+    fn forged_huge_session_count_in_catalog_returns_corruption_without_oom() {
+        let dir = std::env::temp_dir().join(format!("raster-f2-forged-count-{}", Guid::new()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("f2-checkpoints");
+        let comp = Component {
+            token: Guid::new(),
+            version: 1,
+            page_bits: 12,
+            begin: Address::new(0, 64),
+            end: Address::new(0, 64),
+        };
+        let output = Encoder::new(MAGIC).u64(FORMAT).u64(1).u128(Guid::new().0);
+        let output = comp.encode(output);
+        let output = comp.encode(output);
+        let output = comp.encode(output).u64(u64::MAX / 24);
+        write_durable(&path, &output.into_checked_bytes()).unwrap();
+        assert_eq!(Catalog::read(&path).err(), Some(Status::Corruption));
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     type Store = F2Kv<u64, u64>;
 
@@ -1816,11 +1841,11 @@ mod tests {
             .unwrap()
             .unwrap();
         let cold_dir = store.cold.data_store().dirs.as_ref().unwrap();
-        fs::write(
-            cold_dir
+        crate::core::checkpoint::write_cold_index_token(
+            &cold_dir
                 .index(catalog.current.cold.token)
                 .join("cold-index-token"),
-            catalog.previous.unwrap().index.token.0.to_le_bytes(),
+            catalog.previous.unwrap().index.token,
         )
         .unwrap();
         drop(store);

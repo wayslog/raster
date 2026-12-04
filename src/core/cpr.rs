@@ -31,8 +31,8 @@ pub(crate) struct CprRun {
     pub log_callback: Option<LogCallback>,
     pub session_log_callback: Option<SessionLogCallback>,
     pub on_rest: Option<OnRestCallback>,
-    /// Outcome of the fuzzy index write (overflow bucket count).
-    pub index_result: Option<io::Result<u64>>,
+    /// Outcome of the fuzzy index write (overflow bucket count and CRCs).
+    pub index_result: Option<io::Result<super::index::IndexCheckpointSummary>>,
     /// In-flight cooperative async `O_DIRECT` + `io_uring` index checkpoint.
     #[cfg(all(target_os = "linux", feature = "io_uring", not(miri)))]
     pub async_index: Option<super::index::AsyncDirectIndexCheckpoint>,
@@ -155,6 +155,8 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                     ofb_count: 0,
                     log_begin_address: self.hlog.begin.load(),
                     checkpoint_start_address: start_tail,
+                    ht_crc: 0,
+                    ofb_crc: 0,
                 },
                 log_meta: LogMetadata {
                     version: rest.version,
@@ -382,7 +384,11 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
 
     fn finish_index_checkpoint_locked(&self, run: &mut CprRun) -> (Status, Option<IndexCallback>) {
         match run.index_result.take() {
-            Some(Ok(ofb_count)) => run.index_meta.ofb_count = ofb_count,
+            Some(Ok(summary)) => {
+                run.index_meta.ofb_count = summary.ofb_count;
+                run.index_meta.ht_crc = summary.ht_crc;
+                run.index_meta.ofb_crc = summary.ofb_crc;
+            }
             _ => run.failed = true,
         }
         if !run.failed {
@@ -416,8 +422,8 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             let resolve = |entry| self.skip_read_cache(entry);
             let resolve_opt = self.read_cache.is_some().then_some(&resolve as _);
             match async_ckpt.poll_step(self.index.table(), resolve_opt) {
-                Ok(Some(ofb_count)) => {
-                    run.index_result = Some(Ok(ofb_count));
+                Ok(Some(summary)) => {
+                    run.index_result = Some(Ok(summary));
                     return true;
                 }
                 Ok(None) => {

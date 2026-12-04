@@ -115,9 +115,15 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         index_load_started: &mut bool,
         replay: &mut Option<&mut ReplayUpdate<'_>>,
     ) -> Result<RecoveryInfo, Status> {
-        let io = |_| Status::IoError;
-        let index_meta = IndexMetadata::read(&index_dir).map_err(io)?;
-        let log_meta = LogMetadata::read(&log_dir).map_err(io)?;
+        let meta_err = |err: std::io::Error| {
+            if err.kind() == std::io::ErrorKind::InvalidData {
+                Status::Corruption
+            } else {
+                Status::IoError
+            }
+        };
+        let index_meta = IndexMetadata::read(&index_dir).map_err(meta_err)?;
+        let log_meta = LogMetadata::read(&log_dir).map_err(meta_err)?;
         if index_meta.version != log_meta.version || log_meta.use_snapshot_file {
             return Err(Status::Corruption);
         }
@@ -133,9 +139,15 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         {
             return Err(Status::Corruption);
         }
+        let artifact_err = |err: std::io::Error| match err.kind() {
+            std::io::ErrorKind::InvalidData
+            | std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::NotFound => Status::Corruption,
+            _ => Status::IoError,
+        };
         let mut tokens = std::collections::HashMap::new();
         for &guid in &log_meta.sessions {
-            let record = SessionRecord::read(&log_dir, guid).map_err(|_| Status::Corruption)?;
+            let record = SessionRecord::read(&log_dir, guid).map_err(artifact_err)?;
             tokens.insert(guid, record.serial);
         }
         if tokens.len() != log_meta.sessions.len() {
@@ -143,9 +155,22 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         }
         *index_load_started = true;
         if replay.is_none() {
+            let valid_boundary = |address| self.hlog.valid_record_boundary(address);
+            let verify = super::index::CheckpointVerify {
+                expected_table_size: index_meta.table_size,
+                expected_ofb_count: index_meta.ofb_count,
+                expected_ht_crc: index_meta.ht_crc,
+                expected_ofb_crc: index_meta.ofb_crc,
+                final_address: end,
+                valid_record_boundary: &valid_boundary,
+            };
             self.index
-                .read_checkpoint(&index_dir.join("ht.dat"), &index_dir.join("ofb.dat"))
-                .map_err(|_| Status::Corruption)?;
+                .read_checkpoint_verified(
+                    &index_dir.join("ht.dat"),
+                    &index_dir.join("ofb.dat"),
+                    &verify,
+                )
+                .map_err(artifact_err)?;
         }
         // An empty replay interval has no records to read, even when its
         // address has a nonzero offset in a page that was never written.
@@ -223,6 +248,9 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         while offset + 8 <= bytes.len() {
             let header = u64::from_le_bytes(bytes[offset..offset + 8].try_into().expect("8 bytes"));
             if header == 0 {
+                if bytes[offset + 8..].iter().any(|&b| b != 0) {
+                    return Err(Status::Corruption);
+                }
                 break;
             }
             // SAFETY: aligned page storage with a complete header at offset.
@@ -236,15 +264,18 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             }
             // SAFETY: the size headers are available and bounded above.
             let size = unsafe { record.size() } as usize;
-            if offset + size > bytes.len() {
+            if size < 8 || !size.is_multiple_of(8) || offset + size > bytes.len() {
                 return Err(Status::Corruption);
             }
             let info = RecordInfo::from_word(header);
+            let address = Address::new(page, offset as u64);
+            if !self.valid_previous(info.previous(), address) {
+                return Err(Status::Corruption);
+            }
             if !info.invalid() {
                 // SAFETY: the complete inline key is available in aligned memory.
                 let hash = unsafe { record.key() }.hash();
                 let slot = replay.is_none().then(|| self.index.find_or_create(hash));
-                let address = Address::new(page, offset as u64);
                 let update = if !is_next_record_version(info.version(), version) {
                     Some(address)
                 } else {
@@ -294,6 +325,62 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             .map_err(|_| Status::IoError)
     }
 
+    /// Validates every record header, payload length, `previous` pointer, and
+    /// trailing zero padding in a resident page slice before loading it into
+    /// the hybrid log. Takes `&mut [u8]` to preserve mutable provenance for
+    /// interior-mutable `Value` types (e.g. `AtomicU64`) under Stacked Borrows.
+    fn validate_page_bytes(
+        &self,
+        page: u64,
+        start_offset: usize,
+        input: &mut [u8],
+    ) -> Result<(), Status> {
+        let mut aligned = None;
+        let bytes: &mut [u8] = if input.as_ptr().cast::<u64>().is_aligned() {
+            input
+        } else {
+            let buffer = aligned.insert(AlignedBuffer::new(
+                input.len().next_multiple_of(super::device::SECTOR as usize),
+            ));
+            buffer.as_mut()[..input.len()].copy_from_slice(input);
+            &mut buffer.as_mut()[..input.len()]
+        };
+        let mut offset = start_offset;
+        while offset + 8 <= bytes.len() {
+            let header = u64::from_le_bytes(bytes[offset..offset + 8].try_into().expect("8 bytes"));
+            if header == 0 {
+                if bytes[offset + 8..].iter().any(|&b| b != 0) {
+                    return Err(Status::Corruption);
+                }
+                return Ok(());
+            }
+            // SAFETY: aligned mutable page slice with a complete header at `offset`.
+            let record = unsafe { Record::<K, V>::from_ptr(bytes.as_mut_ptr().add(offset)) };
+            // SAFETY: required_bytes checks each header before inspecting it.
+            let required =
+                unsafe { record.required_bytes(bytes.len() - offset, bytes.len() - offset) }
+                    .map_err(|_| Status::Corruption)?;
+            if required > bytes.len() - offset {
+                return Err(Status::Corruption);
+            }
+            // SAFETY: the size headers are available and bounded above.
+            let size = unsafe { record.size() } as usize;
+            if size < 8 || !size.is_multiple_of(8) || offset + size > bytes.len() {
+                return Err(Status::Corruption);
+            }
+            let info = RecordInfo::from_word(header);
+            let address = Address::new(page, offset as u64);
+            if !self.valid_previous(info.previous(), address) {
+                return Err(Status::Corruption);
+            }
+            offset += size;
+        }
+        if offset != bytes.len() {
+            return Err(Status::Corruption);
+        }
+        Ok(())
+    }
+
     /// Loads the last pages into memory and resets the log boundaries.
     fn restore_hybrid_log(&mut self, begin: Address, tail: Address) -> Result<(), Status> {
         if begin > tail || !self.hlog.valid_address(begin) || !self.hlog.valid_address(tail) {
@@ -310,7 +397,18 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             .saturating_sub(self.hlog.frames().saturating_sub(4).max(1))
             .max(begin.page());
         for page in start_page..end_page {
-            let bytes = self.read_page_prefix(page, tail)?;
+            let mut bytes = self.read_page_prefix(page, tail)?;
+            let page_floor = if page == 0 {
+                super::hlog::FIRST_VALID_OFFSET
+            } else {
+                0
+            };
+            let start_offset = if page == begin.page() {
+                begin.offset().max(page_floor) as usize
+            } else {
+                page_floor as usize
+            };
+            self.validate_page_bytes(page, start_offset, &mut bytes)?;
             self.hlog.load_page(page, &bytes);
         }
         let head = if start_page == 0 {
@@ -469,11 +567,12 @@ mod tests {
         let dirs = CheckpointDirs { root: root.clone() };
         let token = Guid::new();
         dirs.create(token).unwrap();
-        let ofb_count = HashIndex::new(16)
-            .write_checkpoint(
+        let summary = HashIndex::new(16)
+            .write_checkpoint_with_direct(
                 &dirs.index(token).join("ht.dat"),
                 &dirs.index(token).join("ofb.dat"),
-                &|address| address,
+                Some(&|address| address),
+                false,
             )
             .unwrap();
         let device = Arc::new(NoReads::default());
@@ -481,9 +580,11 @@ mod tests {
             IndexMetadata {
                 version: 1,
                 table_size: 16,
-                ofb_count,
+                ofb_count: summary.ofb_count,
                 log_begin_address: Address::new(0, begin),
                 checkpoint_start_address: Address::new(0, start),
+                ht_crc: summary.ht_crc,
+                ofb_crc: summary.ofb_crc,
             }
             .write(&dirs.index(token))
             .unwrap();
@@ -528,20 +629,23 @@ mod tests {
         let begin = Address::new(0, 64);
         let end = Address::new(0, 88);
         assert!(index.find_or_create(1).try_update(begin));
-        let ofb_count = index
-            .write_checkpoint(
+        let summary = index
+            .write_checkpoint_with_direct(
                 &dirs.index(token).join("ht.dat"),
                 &dirs.index(token).join("ofb.dat"),
-                &|address| address,
+                Some(&|address| address),
+                false,
             )
             .unwrap();
         for start in [begin, end] {
             IndexMetadata {
                 version: 1,
                 table_size: 16,
-                ofb_count,
+                ofb_count: summary.ofb_count,
                 log_begin_address: begin,
                 checkpoint_start_address: start,
+                ht_crc: summary.ht_crc,
+                ofb_crc: summary.ofb_crc,
             }
             .write(&dirs.index(token))
             .unwrap();

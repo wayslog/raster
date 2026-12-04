@@ -17,5 +17,6 @@ RasterKV 是 FASTER 的 Rust 实现，按 FASTER C++ 契约重写，性能目标
 | [ADR 0003](adr/0003-deferred-log-ownership.md) | 延迟日志任务的所有权、扫描借用边界与审查修复 |
 | [ADR 0004](adr/0004-f2-quiescent-checkpoints.md) | F2 静默与并发非阻塞联合检查点、两代目录与恢复设计 |
 | [ADR 0005](adr/0005-extended-storage-and-checkpoint-format-scope.md) | 扩展云存储（`StorageDevice`/Azure）、C++ 二进制检查点互通与遗留历史路径的范围裁决 |
+| [ADR 0006](adr/0006-persistence-checksums-and-corruption-hardening.md) | `RASTER*` 持久化 CRC32C 校验和、索引条目校验与日志链损坏防御边界 |
 
 01–04 首先说明当前 Rust 实现，再保留对 FASTER C++ 固定提交 `321d872eabda6a0345c8bd76419f89723ed864ae` 的历史源码调研；其中 `cc/` 路径相对于 FASTER 根目录。

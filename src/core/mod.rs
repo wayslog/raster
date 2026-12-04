@@ -3,6 +3,7 @@ pub mod auto_compact;
 pub mod buffer_pool;
 pub mod checkpoint;
 pub mod checkpoint_locks;
+pub(crate) mod checksum;
 pub mod cold_index;
 pub mod cold_store;
 mod compact;

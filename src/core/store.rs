@@ -568,6 +568,16 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         unsafe { Record::from_ptr(self.hlog.get(address)) }
     }
 
+    /// True when `previous` is either `Address::INVALID` (end of chain) or a
+    /// strictly older record-aligned address in the main hybrid log.
+    #[inline(always)]
+    pub(crate) fn valid_previous(&self, previous: Address, current: Address) -> bool {
+        previous == Address::INVALID
+            || (previous < current
+                && previous >= Address::new(0, super::hlog::FIRST_VALID_OFFSET)
+                && self.hlog.valid_record_boundary(previous))
+    }
+
     /// Follows `previous` links from `address` while it is in memory.
     #[inline(always)]
     fn trace_back<C: KeyContext<K>>(
@@ -582,7 +592,12 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             if ctx.key_equals(unsafe { record.key() }) {
                 break;
             }
-            address = record.info().previous();
+            let prev = record.info().previous();
+            if prev >= address {
+                address = Address::INVALID;
+                break;
+            }
+            address = prev;
         }
         address
     }
@@ -1401,7 +1416,12 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 }
                 break;
             }
-            address = record.info().previous();
+            let prev = record.info().previous();
+            if prev >= address {
+                address = Address::INVALID;
+                break;
+            }
+            address = prev;
         }
         if address < read_only {
             if address >= self.hlog.safe_read_only.load() {
