@@ -658,14 +658,20 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
             .append_upsert_record(self.slot(), ctx, previous, self.version, tombstone)
     }
 
-    pub(crate) fn append_cold_rmw_record<C: RmwContext<K, V>>(
+    /// # Safety
+    /// Any supplied `*const V` must be properly aligned and point to a complete,
+    /// initialized `V` that stays live for the duration of this call.
+    pub(crate) unsafe fn append_cold_rmw_record<C: RmwContext<K, V>>(
         &self,
         ctx: &mut C,
         previous: Address,
-        source: Option<&V>,
+        source: Option<*const V>,
     ) -> Result<Address, Status> {
-        self.store
-            .append_rmw_record(self.slot(), ctx, previous, self.version, source)
+        // SAFETY: caller upholds source pointer validity.
+        unsafe {
+            self.store
+                .append_rmw_record(self.slot(), ctx, previous, self.version, source)
+        }
     }
 
     pub(crate) fn invalidate_cold_append(&self, address: Address) {
@@ -871,23 +877,29 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
             })
     }
 
-    pub(crate) fn insert_rmw_if_head<C: RmwContext<K, V>>(
+    /// # Safety
+    /// Any supplied `*const V` must be properly aligned and point to a complete,
+    /// initialized `V` that stays live for the duration of this call.
+    pub(crate) unsafe fn insert_rmw_if_head<C: RmwContext<K, V>>(
         &self,
         ctx: &mut C,
         mode: OpMode,
         expected: Address,
-        source: Option<&V>,
+        source: Option<*const V>,
         #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Outcome {
-        self.store.insert_rmw_if_head(
-            self.slot(),
-            ctx,
-            mode,
-            expected,
-            source,
-            #[cfg(feature = "stats")]
-            invalidations,
-        )
+        // SAFETY: caller upholds source pointer validity.
+        unsafe {
+            self.store.insert_rmw_if_head(
+                self.slot(),
+                ctx,
+                mode,
+                expected,
+                source,
+                #[cfg(feature = "stats")]
+                invalidations,
+            )
+        }
     }
 
     /// Hot-tier RMW probe for F2 routed RMWs (`CREATE = false, ABORT = true`).
@@ -1329,7 +1341,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                         _ => Address::default(),
                     };
                     let op = super::compact::PendingCopy {
-                        words: request.words.to_vec(),
+                        words: super::record::AlignedWords::from_words(request.words),
                         types: std::marker::PhantomData,
                         batch: batch.clone(),
                         search_min: request.search_min,
@@ -1964,7 +1976,9 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
             for (id, result) in cursor.remaining.by_ref() {
                 let address = self.pending.get(&id).map(|e| e.address);
                 if let Some(address) = address {
-                    let disk = result.ok().map(|bytes| DiskRecord::new(bytes, address));
+                    let disk = result.ok().map(|bytes| {
+                        DiskRecord::new_aligned(bytes, address, Layout::<K, V>::RECORD_ALIGN)
+                    });
                     self.run_pending_entry(id, Some(disk));
                 }
             }

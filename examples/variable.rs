@@ -1,97 +1,73 @@
-//! Minimal immutable inline byte values: cargo run --example variable.
-//! Updates append a new record; no mutable payload synchronization is needed.
+//! Variable-length inline byte keys and values with zero user `unsafe`:
+//! `cargo run --example variable`
+//!
+//! Demonstrates both built-in value types:
+//! - [`SpanByte`]: append-on-update immutable byte values (zero locking).
+//! - [`AtomicSpanByte`]: concurrent in-place updatable byte values with
+//!   automatic RCU append when a value outgrows its allocated capacity.
 use raster::core::*;
 
-#[repr(C)]
-struct Bytes {
-    len: u32,
-}
-impl Bytes {
-    fn bytes(&self) -> &[u8] {
-        // SAFETY: each stored Bytes has len initialized trailing bytes.
-        unsafe {
-            std::slice::from_raw_parts((self as *const Self).add(1).cast(), self.len as usize)
-        }
-    }
-    fn initialize(mut slot: ValueSlot<'_, Self>, bytes: &[u8]) {
-        let ptr = slot.as_mut_ptr();
-        assert_eq!(slot.len() as usize, size_of::<Self>() + bytes.len());
-        // SAFETY: the exclusive slot owns the header and the complete payload.
-        unsafe {
-            ptr.write(Self {
-                len: bytes.len() as u32,
-            });
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.add(1).cast(), bytes.len());
-        }
-    }
-}
-// SAFETY: Headers use integers/atomics only; initialized inline payloads are
-// relocatable, resource-free, and retain their allocation size.
-unsafe impl Value for Bytes {
-    fn size(&self) -> u32 {
-        (size_of::<Self>() as u32).saturating_add(self.len)
-    }
-    fn initialize_empty(mut slot: ValueSlot<'_, Self>) {
-        let len = slot.len() - size_of::<Self>() as u32;
-        let ptr = slot.as_mut_ptr();
-        // SAFETY: the slot exclusively owns the header and len trailing bytes.
-        unsafe {
-            ptr.write(Self { len });
-            std::ptr::write_bytes(ptr.add(1).cast::<u8>(), 0, len as usize);
-        }
-    }
-}
-#[derive(Clone)]
-struct Request {
-    key: u64,
-    bytes: Vec<u8>,
-}
-// SAFETY: The context owns a fixed-size integer key with stable bytes;
-// default hashing, equality and copying use that complete field.
-unsafe impl KeyContext<u64> for Request {
-    fn key(&self) -> &u64 {
-        &self.key
-    }
-}
-// SAFETY: The complete header and payload are initialized to the reserved size;
-// put_atomic declines all shared mutation, so published values stay immutable.
-unsafe impl UpsertContext<u64, Bytes> for Request {
-    fn value_size(&self) -> u32 {
-        size_of::<Bytes>() as u32 + self.bytes.len() as u32
-    }
-    fn put(&mut self, slot: ValueSlot<'_, Bytes>) {
-        Bytes::initialize(slot, &self.bytes);
-    }
-    fn put_atomic(&mut self, _: &Bytes) -> bool {
-        false
-    }
-}
-impl ReadContext<u64, Bytes> for Request {
-    fn get(&mut self, value: &Bytes) {
-        self.bytes = value.bytes().to_vec();
-    }
-}
 fn main() {
-    let store = FasterKv::<u64, Bytes>::new(StoreConfig {
+    let config = StoreConfig {
         index_buckets: 64,
-        log: raster::core::LogConfig {
+        log: LogConfig {
             page_bits: 12,
             memory_pages: 8,
             mutable_fraction: 0.5,
         },
         ..Default::default()
-    });
-    let mut session = store.start_session();
-    let mut request = Request {
-        key: 7,
-        bytes: b"hello".to_vec(),
     };
-    assert_eq!(session.upsert(&mut request, 1), Status::Ok);
-    request.bytes = b"hello, variable records".to_vec();
-    assert_eq!(session.upsert(&mut request, 2), Status::Ok);
-    request.bytes.clear();
-    assert_eq!(session.read(&mut request, 3), Status::Ok);
-    assert_eq!(request.bytes, b"hello, variable records");
-    session.refresh();
-    println!("value={}", String::from_utf8(request.bytes).unwrap());
+
+    // 1. Append-only immutable byte values (`SpanByte`).
+    let store = FasterKv::<SpanByteKey, SpanByte>::new(config.clone());
+    let mut session = store.start_session();
+
+    let mut upsert = BytesUpsert::<SpanByte>::new(b"greeting", b"hello");
+    assert_eq!(session.upsert(&mut upsert, 1), Status::Ok);
+
+    let mut upsert2 = BytesUpsert::<SpanByte>::new(b"greeting", b"hello, variable records");
+    assert_eq!(session.upsert(&mut upsert2, 2), Status::Ok);
+
+    let mut read = BytesRead::<SpanByte>::new(b"greeting");
+    assert_eq!(session.read(&mut read, 3), Status::Ok);
+    assert_eq!(read.bytes(), Some(b"hello, variable records".as_slice()));
+    println!(
+        "SpanByte value={}",
+        String::from_utf8_lossy(read.bytes().unwrap())
+    );
+
+    // 2. Concurrent in-place updatable byte values (`AtomicSpanByte`).
+    let atomic_store = FasterKv::<SpanByteKey, AtomicSpanByte>::new(config);
+    let mut atomic_session = atomic_store.start_session();
+
+    // Reserve 32 bytes of payload headroom so short updates happen in place.
+    let mut put = BytesUpsert::<AtomicSpanByte>::new(b"user:1", b"v1").with_min_capacity(32);
+    assert_eq!(atomic_session.upsert(&mut put, 1), Status::Ok);
+
+    // In-place RMW appends within the 32-byte capacity.
+    let mut append = BytesRmw::<AtomicSpanByte>::new(b"user:1", b"init", |cur| {
+        let mut next = cur.to_vec();
+        next.extend_from_slice(b"->v2");
+        next
+    })
+    .with_min_capacity(32);
+    assert_eq!(atomic_session.rmw(&mut append, 2), Status::Ok);
+
+    let mut read_atomic = BytesRead::<AtomicSpanByte>::new(b"user:1");
+    assert_eq!(atomic_session.read(&mut read_atomic, 3), Status::Ok);
+    assert_eq!(read_atomic.bytes(), Some(b"v1->v2".as_slice()));
+
+    // Delete with a safe tombstone context.
+    let del = BytesDelete::new(b"user:1");
+    assert_eq!(atomic_session.delete(&del, 4), Status::Ok);
+
+    let mut after_del = BytesRead::<AtomicSpanByte>::new(b"user:1");
+    assert_eq!(atomic_session.read(&mut after_del, 5), Status::NotFound);
+    assert_eq!(after_del.bytes(), None);
+
+    atomic_session.refresh();
+    println!(
+        "AtomicSpanByte value={}",
+        String::from_utf8_lossy(read_atomic.bytes().unwrap())
+    );
 }

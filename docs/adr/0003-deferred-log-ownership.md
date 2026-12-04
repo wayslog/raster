@@ -47,3 +47,9 @@ GC 与恢复共用页几何及 8 字节对齐校验。恢复从索引开始加�
 ## 2026-12-04 刷盘失败前台错误传播细化（Issue #41）
 
 当后台刷盘失败（`flush_failed` 置位）且页帧环已满、无法开启下一页时，`FasterKvCore::block_allocate_tracked` 不再通过 `assert!` 终止进程，而是返回 `Err(Status::IoError)`。所有前台写路径（`upsert`、`rmw`、`delete`、`compact`、冷存储追加）干净释放 CPR 锁并返回 `Status::IoError`，不产生未发布孔洞。
+
+## 2026-12-05 64 字节对齐与裸指针溯源（Issue #44）
+
+`valid_record_boundary`、`DiskRecord`、`ScanPage`、压缩拷贝与 F2 冷读缓冲统一支持最高 64 字节对齐。
+
+`ScannedRecord` 新增 `key_bytes()`、`value_bytes()` 与 `value_snapshot()`，直接通过内部原始指针读取变长载荷并满足 Miri 校验。

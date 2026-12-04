@@ -1,8 +1,9 @@
 //! Safe public `FasterKv` log boundary and scan views, also exercised under Miri.
 use raster::core::device::{Device, NullDevice, ReadCallback, WriteCallback};
 use raster::core::{
-    Address, FIRST_VALID_OFFSET, FasterKv, Guid, KeyContext, LogConfig, ReadContext, Status,
-    StoreConfig, UpsertContext, ValueSlot,
+    Address, AtomicSpanByte, BytesRead, BytesRmw, BytesUpsert, FIRST_VALID_OFFSET, FasterKv, Guid,
+    KeyContext, LogConfig, ReadCacheConfig, ReadContext, SpanByte, SpanByteKey, Status,
+    StoreConfig, UpsertContext, Value, ValueSlot,
 };
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -236,4 +237,237 @@ fn read_only_accessors_and_scan_work_safely_under_miri() {
         let expected = (idx + 1) as u64;
         assert_eq!((k, v), (expected, expected * 100));
     }
+}
+
+#[derive(Default)]
+struct InMemDevice {
+    bytes: std::sync::Mutex<Vec<u8>>,
+}
+
+impl Device for InMemDevice {
+    fn read_async(&self, offset: u64, len: usize, callback: ReadCallback) {
+        let buf = self.bytes.lock().unwrap();
+        let mut out = vec![0u8; len];
+        let start = offset as usize;
+        if start < buf.len() {
+            let copy_len = (buf.len() - start).min(len);
+            out[..copy_len].copy_from_slice(&buf[start..start + copy_len]);
+        }
+        callback(Ok(out));
+    }
+
+    unsafe fn write_async(
+        &self,
+        offset: u64,
+        data: *const u8,
+        len: usize,
+        callback: WriteCallback,
+    ) {
+        // SAFETY: caller guarantees `data` is readable for `len` bytes.
+        let slice = unsafe { std::slice::from_raw_parts(data, len) };
+        let mut buf = self.bytes.lock().unwrap();
+        let start = offset as usize;
+        let end = start + len;
+        if buf.len() < end {
+            buf.resize(end, 0);
+        }
+        buf[start..end].copy_from_slice(slice);
+        callback(Ok(()));
+    }
+}
+
+#[test]
+fn span_byte_and_atomic_span_byte_sound_under_miri() {
+    let rc_cfg = ReadCacheConfig {
+        pre_allocate: false,
+        log: LogConfig {
+            page_bits: 12,
+            memory_pages: 4,
+            mutable_fraction: 0.5,
+        },
+    };
+
+    // 1. SpanByteKey + SpanByte: sync, disk pending, ReadCache, RMW, scan, compaction.
+    {
+        let dev = Arc::new(InMemDevice::default());
+        let store = FasterKv::<SpanByteKey, SpanByte>::with_read_cache(store_config(), dev, rc_cfg);
+        let mut s = store.start_session_with_guid(Guid(10));
+        for i in 0..80u32 {
+            let k = format!("k{i:03}").into_bytes();
+            let v = vec![b'a' + (i % 26) as u8; 256];
+            let mut up = BytesUpsert::<SpanByte>::new(k, v);
+            assert_eq!(s.upsert(&mut up, (i + 1) as u64), Status::Ok);
+        }
+        s.refresh();
+        assert!(store.head_address() > store.begin_address());
+
+        let mut rd0 = BytesRead::<SpanByte>::new(b"k000");
+        assert_eq!(s.read(&mut rd0, 100), Status::Pending);
+        s.complete_pending(true);
+        assert_eq!(rd0.result(), Some((Status::Ok, Some(vec![b'a'; 256]))));
+
+        let mut rd0_rc = BytesRead::<SpanByte>::new(b"k000");
+        assert_eq!(s.read(&mut rd0_rc, 101), Status::Ok);
+        assert_eq!(rd0_rc.bytes(), Some(vec![b'a'; 256].as_slice()));
+
+        let mut rmw1 = BytesRmw::<SpanByte>::new(b"k001", b"x", |cur| {
+            let mut next = cur.to_vec();
+            next.push(b'!');
+            next
+        });
+        assert_eq!(s.rmw(&mut rmw1, 102), Status::Pending);
+        s.complete_pending(true);
+        assert_eq!(rmw1.status(), Some(Status::Ok));
+
+        let mut scanner = store.scan(store.begin_address(), store.safe_read_only_address());
+        let mut seen = 0usize;
+        while let Some(mut page) = scanner.next_page().unwrap() {
+            for rec in page.records() {
+                let _ = (rec.key_bytes(), rec.value_bytes());
+                seen += 1;
+            }
+            assert!(page.error().is_none());
+        }
+        assert!(seen > 0);
+        let until = store.safe_head_address();
+        assert!(s.compact(until, true, 1, false).is_ok());
+    }
+
+    // 2. SpanByteKey + AtomicSpanByte: in-place, growth, RMW, unwind, scan.
+    {
+        let store = FasterKv::<SpanByteKey, AtomicSpanByte>::with_device(
+            store_config(),
+            Arc::new(InMemDevice::default()),
+        );
+        let mut s = store.start_session_with_guid(Guid(11));
+        let mut up = BytesUpsert::<AtomicSpanByte>::new(b"a", b"v1").with_min_capacity(16);
+        assert_eq!(s.upsert(&mut up, 1), Status::Ok);
+        let mut up2 = BytesUpsert::<AtomicSpanByte>::new(b"a", b"v2-fit");
+        assert_eq!(s.upsert(&mut up2, 2), Status::Ok);
+        let mut rmw = BytesRmw::<AtomicSpanByte>::new(b"a", b"x", |cur| {
+            let mut next = cur.to_vec();
+            next.extend_from_slice(b"+grow-beyond-16-bytes");
+            next
+        });
+        assert_eq!(s.rmw(&mut rmw, 3), Status::Ok);
+
+        let mut rd = BytesRead::<AtomicSpanByte>::new(b"a");
+        assert_eq!(s.read(&mut rd, 4), Status::Ok);
+        assert_eq!(rd.bytes(), Some(b"v2-fit+grow-beyond-16-bytes".as_slice()));
+
+        drop(s);
+        let end = store.tail_address();
+        store.shift_read_only_to(end);
+        let mut scanner = store.scan(store.begin_address(), end);
+        let mut snapshots = 0usize;
+        while let Some(mut page) = scanner.next_page().unwrap() {
+            for rec in page.records() {
+                assert_eq!(rec.key_bytes(), b"a");
+                assert!(rec.value_snapshot().is_some());
+                snapshots += 1;
+            }
+        }
+        assert_eq!(snapshots, 2);
+    }
+}
+
+#[repr(C, align(64))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct MiriAlign64([u64; 8]);
+
+// SAFETY: 64-byte aligned integer array; accepts every bit pattern.
+unsafe impl Value for MiriAlign64 {
+    fn initialize_empty(slot: ValueSlot<'_, Self>) {
+        slot.write(Self::default());
+    }
+}
+
+#[derive(Clone)]
+struct U128Align64Op {
+    key: u128,
+    val: MiriAlign64,
+}
+
+// SAFETY: owns fixed-size `u128` key inline.
+unsafe impl KeyContext<u128> for U128Align64Op {
+    fn key(&self) -> &u128 {
+        &self.key
+    }
+}
+
+impl ReadContext<u128, MiriAlign64> for U128Align64Op {
+    fn get(&mut self, value: &MiriAlign64) {
+        self.val = *value;
+    }
+}
+
+// SAFETY: `put` writes the complete 64-byte value.
+unsafe impl UpsertContext<u128, MiriAlign64> for U128Align64Op {
+    fn put(&mut self, slot: ValueSlot<'_, MiriAlign64>) {
+        slot.write(self.val);
+    }
+    fn put_atomic(&mut self, _: &MiriAlign64) -> bool {
+        false
+    }
+}
+
+#[test]
+fn u128_and_align64_sound_under_miri() {
+    let dev = Arc::new(InMemDevice::default());
+    let rc_cfg = ReadCacheConfig {
+        pre_allocate: false,
+        log: LogConfig {
+            page_bits: 12,
+            memory_pages: 4,
+            mutable_fraction: 0.5,
+        },
+    };
+    let store = FasterKv::<u128, MiriAlign64>::with_read_cache(store_config(), dev, rc_cfg);
+    let mut s = store.start_session_with_guid(Guid(12));
+    for i in 0..160u128 {
+        let mut op = U128Align64Op {
+            key: i,
+            val: MiriAlign64([i as u64; 8]),
+        };
+        assert_eq!(s.upsert(&mut op, (i + 1) as u64), Status::Ok);
+    }
+    s.refresh();
+    assert!(store.head_address() > store.begin_address());
+
+    let mut rd = U128Align64Op {
+        key: 0,
+        val: MiriAlign64::default(),
+    };
+    assert_eq!(s.read(&mut rd, 100), Status::Pending);
+    s.complete_pending(true);
+
+    let mut rd_rc = U128Align64Op {
+        key: 0,
+        val: MiriAlign64::default(),
+    };
+    assert_eq!(s.read(&mut rd_rc, 101), Status::Ok);
+    assert_eq!(rd_rc.val, MiriAlign64([0; 8]));
+
+    let until = store.safe_head_address();
+    assert!(s.compact(until, true, 1, false).is_ok());
+}
+
+#[test]
+fn atomic_span_byte_disk_and_compaction_sound_under_miri() {
+    let dev = Arc::new(InMemDevice::default());
+    let store = FasterKv::<SpanByteKey, AtomicSpanByte>::with_device(store_config(), dev);
+    let mut s = store.start_session_with_guid(Guid(20));
+    for i in 0..80u32 {
+        let k = format!("ak{i:03}").into_bytes();
+        let v = vec![b'z'; 180];
+        let mut up = BytesUpsert::<AtomicSpanByte>::new(k, v).with_min_capacity(200);
+        assert_eq!(s.upsert(&mut up, (i + 1) as u64), Status::Ok);
+    }
+    s.refresh();
+    assert!(store.head_address() > store.begin_address());
+    let until = store.safe_head_address();
+    assert!(s.compact(until, true, 1, false).is_ok());
+    let mut rd = BytesRead::<AtomicSpanByte>::new(b"ak000");
+    assert_eq!(s.read(&mut rd, 200), Status::Ok);
+    assert_eq!(rd.bytes(), Some(vec![b'z'; 180].as_slice()));
 }

@@ -5,6 +5,7 @@ use super::auto_compact::{AutoCompaction, AutoCompactionConfig};
 use super::cold_store::{ColdStore, ColdStoreSession};
 use super::guid::Guid;
 use super::hlog::{FIRST_VALID_OFFSET, HybridLog};
+use super::record::AlignedUninitBlock;
 use super::state::Phase;
 use super::store::{OpMode, Outcome};
 use super::{
@@ -13,7 +14,6 @@ use super::{
 };
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashSet};
-use std::mem::MaybeUninit;
 use std::ops::ControlFlow;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
@@ -877,7 +877,7 @@ struct HotReadSnapshot {
 #[derive(Clone)]
 struct ColdCacheRead<C, F> {
     ctx: Option<C>,
-    words: Vec<MaybeUninit<u64>>,
+    words: Vec<AlignedUninitBlock>,
     complete: F,
 }
 
@@ -903,6 +903,16 @@ unsafe impl<K: Key, C: KeyContext<K>, F> KeyContext<K> for ColdCacheRead<C, F> {
             .key_equals(stored)
     }
 
+    unsafe fn key_equals_ptr(&self, stored: *const K) -> bool {
+        // SAFETY: caller guarantees a complete, aligned, initialized key.
+        unsafe {
+            self.ctx
+                .as_ref()
+                .expect("live cold cache read")
+                .key_equals_ptr(stored)
+        }
+    }
+
     unsafe fn write_key(&self, dst: *mut K) {
         // SAFETY: The caller supplies the unpublished key allocation.
         unsafe {
@@ -914,7 +924,7 @@ unsafe impl<K: Key, C: KeyContext<K>, F> KeyContext<K> for ColdCacheRead<C, F> {
     }
 }
 
-impl<K: Key, V: Value, C: ReadContext<K, V>, F: FnMut(C, Vec<MaybeUninit<u64>>, Status)>
+impl<K: Key, V: Value, C: ReadContext<K, V>, F: FnMut(C, Vec<AlignedUninitBlock>, Status)>
     ReadContext<K, V> for ColdCacheRead<C, F>
 {
     fn get(&mut self, _: &V) {
@@ -930,16 +940,18 @@ impl<K: Key, V: Value, C: ReadContext<K, V>, F: FnMut(C, Vec<MaybeUninit<u64>>, 
                 .get_from_log(value, atomic);
         }
         // SAFETY: The caller protects the complete initialized value.
-        let len = unsafe { (*value).size() } as usize;
-        self.words.resize(len.div_ceil(8), MaybeUninit::uninit());
-        // SAFETY: The cold store only appends values. The complete immutable
-        // allocation is readable during this callback and the buffers are disjoint.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                value.cast::<u8>(),
-                self.words.as_mut_ptr().cast::<u8>(),
-                len,
-            );
+        let len = unsafe { V::size_ptr(value) } as usize;
+        self.words = AlignedUninitBlock::alloc_bytes(len);
+        if len > 0 {
+            // SAFETY: The cold store only appends values. The complete immutable
+            // allocation is readable during this callback and the buffers are disjoint.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    value.cast::<u8>(),
+                    self.words.as_mut_ptr().cast::<u8>(),
+                    len,
+                );
+            }
         }
     }
 
@@ -952,7 +964,7 @@ impl<K: Key, V: Value, C: ReadContext<K, V>, F: FnMut(C, Vec<MaybeUninit<u64>>, 
 #[derive(Clone)]
 struct ColdValueRead<C, F> {
     ctx: C,
-    words: Vec<MaybeUninit<u64>>,
+    words: Vec<AlignedUninitBlock>,
     complete: F,
 }
 
@@ -975,13 +987,18 @@ unsafe impl<K: Key, C: KeyContext<K>, F> KeyContext<K> for ColdValueRead<C, F> {
         self.ctx.key_equals(stored)
     }
 
+    unsafe fn key_equals_ptr(&self, stored: *const K) -> bool {
+        // SAFETY: caller guarantees a complete, aligned, initialized key.
+        unsafe { self.ctx.key_equals_ptr(stored) }
+    }
+
     unsafe fn write_key(&self, dst: *mut K) {
         // SAFETY: The caller supplies the unpublished key allocation.
         unsafe { self.ctx.write_key(dst) };
     }
 }
 
-impl<K: Key, V: Value, C: KeyContext<K>, F: FnMut(&mut C, Vec<MaybeUninit<u64>>, Status)>
+impl<K: Key, V: Value, C: KeyContext<K>, F: FnMut(&mut C, Vec<AlignedUninitBlock>, Status)>
     ReadContext<K, V> for ColdValueRead<C, F>
 {
     fn get(&mut self, _: &V) {
@@ -990,16 +1007,18 @@ impl<K: Key, V: Value, C: KeyContext<K>, F: FnMut(&mut C, Vec<MaybeUninit<u64>>,
 
     unsafe fn get_from_log(&mut self, value: *const V, _: bool) {
         // SAFETY: The caller protects the complete initialized value.
-        let len = unsafe { (*value).size() } as usize;
-        self.words.resize(len.div_ceil(8), MaybeUninit::uninit());
-        // SAFETY: The cold store only appends values. The complete immutable
-        // allocation is readable during this callback and the buffers are disjoint.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                value.cast::<u8>(),
-                self.words.as_mut_ptr().cast::<u8>(),
-                len,
-            );
+        let len = unsafe { V::size_ptr(value) } as usize;
+        self.words = AlignedUninitBlock::alloc_bytes(len);
+        if len > 0 {
+            // SAFETY: The cold store only appends values. The complete immutable
+            // allocation is readable during this callback and the buffers are disjoint.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    value.cast::<u8>(),
+                    self.words.as_mut_ptr().cast::<u8>(),
+                    len,
+                );
+            }
         }
     }
 
@@ -1133,7 +1152,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
         let mut read = ColdCacheRead {
             ctx: Some(ctx.clone()),
             words: Vec::new(),
-            complete: move |mut pending: C, mut words: Vec<MaybeUninit<u64>>, status| {
+            complete: move |mut pending: C, mut words: Vec<AlignedUninitBlock>, status| {
                 ready.borrow_mut().push(Box::new(move |session| {
                     if status == Status::Ok {
                         session.cache_cold_value(&pending, &mut words, snapshot);
@@ -1156,7 +1175,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
     fn cache_cold_value<C: KeyContext<K>>(
         &mut self,
         ctx: &C,
-        words: &mut [MaybeUninit<u64>],
+        words: &mut [AlignedUninitBlock],
         snapshot: HotReadSnapshot,
     ) {
         if self.hot().growing() {
@@ -1165,7 +1184,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
         let _cut = self.hot_cut.read().unwrap_or_else(|e| e.into_inner());
         self.with_hot(|hot| {
             // SAFETY: A successful cold read copied a complete `V` into
-            // 8-byte-aligned mutable storage (`as_mut_ptr()` preserves
+            // 64-byte-aligned mutable storage (`as_mut_ptr()` preserves
             // interior-mutability provenance for `V` with `UnsafeCell`) that
             // stays live for this call.
             unsafe {
@@ -1323,7 +1342,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
         let mut read = ColdValueRead {
             ctx: ctx.clone(),
             words: Vec::new(),
-            complete: move |ctx: &mut C, words: Vec<MaybeUninit<u64>>, status| {
+            complete: move |ctx: &mut C, words: Vec<AlignedUninitBlock>, status| {
                 let mut pending = ctx.clone();
                 let entry_id_cb = entry_id_cb.clone();
                 ready.borrow_mut().push(Box::new(move |session| {
@@ -1390,7 +1409,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
         serial: u64,
         prev_serial: u64,
         expected: HotSnapshot,
-        mut words: Option<Vec<MaybeUninit<u64>>>,
+        mut words: Option<Vec<AlignedUninitBlock>>,
         old_lock: &mut OldLockGuard<'_, K, V>,
         #[cfg(feature = "stats")] collect: bool,
         #[cfg(feature = "stats")] invalidations: &mut u32,
@@ -1411,20 +1430,23 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
                 if hot.store().hlog.begin.load() != expected.begin {
                     return Outcome::Done(Status::Aborted);
                 }
-                let source = words.as_mut().map(|w| {
-                    // SAFETY: A successful cold read copied a complete `V` into
-                    // 8-byte-aligned mutable storage (`as_mut_ptr()` preserves
-                    // provenance for `V` with `UnsafeCell`) that lives through the append.
-                    unsafe { &*w.as_mut_ptr().cast::<V>() }
-                });
-                hot.insert_rmw_if_head(
-                    ctx,
-                    mode,
-                    expected.head,
-                    source,
-                    #[cfg(feature = "stats")]
-                    invalidations,
-                )
+                let source = words
+                    .as_mut()
+                    .map(|w| w.as_mut_ptr().cast::<V>() as *const V);
+                // SAFETY: A successful cold read copied a complete `V` into
+                // 64-byte-aligned mutable storage (`as_mut_ptr()` preserves
+                // provenance for `V` with `UnsafeCell` and inline tails) that
+                // stays live through the append.
+                unsafe {
+                    hot.insert_rmw_if_head(
+                        ctx,
+                        mode,
+                        expected.head,
+                        source,
+                        #[cfg(feature = "stats")]
+                        invalidations,
+                    )
+                }
             })
         };
         // `_cut` is released before any shift, suspension, or retry.
@@ -1479,7 +1501,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
                 let mut read = ColdValueRead {
                     ctx: ctx.clone(),
                     words: Vec::new(),
-                    complete: move |ctx: &mut C, words: Vec<MaybeUninit<u64>>, status| {
+                    complete: move |ctx: &mut C, words: Vec<AlignedUninitBlock>, status| {
                         let mut pending = ctx.clone();
                         ready.borrow_mut().push(Box::new(move |session| {
                             session.continue_routed_rmw_after_cold(
@@ -1519,7 +1541,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
         serial: u64,
         expected: HotSnapshot,
         cold_status: Status,
-        words: Vec<MaybeUninit<u64>>,
+        words: Vec<AlignedUninitBlock>,
     ) where
         C: RmwContext<K, V> + Clone + 'static,
     {
@@ -1539,7 +1561,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
         ctx: &mut C,
         serial: u64,
         expected: HotSnapshot,
-        mut words: Option<Vec<MaybeUninit<u64>>>,
+        mut words: Option<Vec<AlignedUninitBlock>>,
     ) where
         C: RmwContext<K, V> + Clone + 'static,
     {
@@ -1576,22 +1598,25 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
                     return Outcome::Done(Status::Aborted);
                 }
                 let mode = hot.entry_mode_by_id(entry_id);
-                let source = words.as_mut().map(|w| {
-                    // SAFETY: A successful cold read copied a complete `V` into
-                    // 8-byte-aligned mutable storage (`as_mut_ptr()` preserves
-                    // provenance for `V` with `UnsafeCell`) that lives through the append.
-                    unsafe { &*w.as_mut_ptr().cast::<V>() }
-                });
+                let source = words
+                    .as_mut()
+                    .map(|w| w.as_mut_ptr().cast::<V>() as *const V);
                 #[cfg(feature = "stats")]
                 let mut inv = 0u32;
-                let outcome = hot.insert_rmw_if_head(
-                    ctx,
-                    mode,
-                    expected.head,
-                    source,
-                    #[cfg(feature = "stats")]
-                    &mut inv,
-                );
+                // SAFETY: A successful cold read copied a complete `V` into
+                // 64-byte-aligned mutable storage (`as_mut_ptr()` preserves
+                // provenance for `V` with `UnsafeCell` and inline tails) that
+                // stays live through the append.
+                let outcome = unsafe {
+                    hot.insert_rmw_if_head(
+                        ctx,
+                        mode,
+                        expected.head,
+                        source,
+                        #[cfg(feature = "stats")]
+                        &mut inv,
+                    )
+                };
                 #[cfg(feature = "stats")]
                 if inv != 0 {
                     hot.add_entry_invalidations(entry_id, inv);
@@ -1673,7 +1698,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
         ctx: C,
         serial: u64,
         expected: HotSnapshot,
-        words: Option<Vec<MaybeUninit<u64>>>,
+        words: Option<Vec<AlignedUninitBlock>>,
         marked: bool,
     ) where
         C: RmwContext<K, V> + Clone + 'static,

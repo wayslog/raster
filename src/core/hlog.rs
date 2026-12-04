@@ -114,6 +114,7 @@ pub(crate) struct HybridLog {
     pub(crate) head: AtomicAddress,
     pub(crate) read_only: AtomicAddress,
     page_bits: u32,
+    record_align: u64,
     pub(crate) storage: Arc<HybridLogStorage>,
     epoch: Arc<LightEpoch>,
     device: Arc<dyn Device>,
@@ -182,13 +183,29 @@ impl HybridLog {
     /// Creates a hybrid log, allocating all frames upfront when `pre_allocate`
     /// is true or allocating pages 0 and 1 initially and remaining frames
     /// lazily as pages open or recover.
+    #[cfg(test)]
     pub(crate) fn with_pre_allocate(
         config: LogConfig,
         pre_allocate: bool,
         epoch: Arc<LightEpoch>,
         device: Arc<dyn Device>,
     ) -> Self {
+        Self::with_alignment(config, pre_allocate, 8, epoch, device)
+    }
+
+    /// Creates a hybrid log enforcing `record_align` (a power of two in `8..=64`).
+    pub(crate) fn with_alignment(
+        config: LogConfig,
+        pre_allocate: bool,
+        record_align: u64,
+        epoch: Arc<LightEpoch>,
+        device: Arc<dyn Device>,
+    ) -> Self {
         assert!((12..=Address::OFFSET_BITS).contains(&config.page_bits));
+        assert!(
+            (8..=FIRST_VALID_OFFSET).contains(&record_align) && record_align.is_power_of_two(),
+            "record_align must be a power of two in 8..=64"
+        );
         let frames_len = config.memory_pages.max(4).next_power_of_two();
         let page_size = 1u64 << config.page_bits;
         let frames_box: Box<[AtomicPtr<u8>]> = (0..frames_len as usize)
@@ -235,6 +252,7 @@ impl HybridLog {
             head: AtomicAddress::new(start),
             read_only: AtomicAddress::new(start),
             page_bits: config.page_bits,
+            record_align,
             storage,
             epoch,
             device,
@@ -248,6 +266,15 @@ impl HybridLog {
     #[inline(always)]
     pub(crate) fn page_size(&self) -> u64 {
         self.page_size
+    }
+
+    #[inline(always)]
+    fn page_limit(&self, page: u64) -> u64 {
+        if page >= Address::MAX_PAGE {
+            self.page_size - self.record_align
+        } else {
+            self.page_size
+        }
     }
 
     #[inline(always)]
@@ -317,13 +344,17 @@ impl HybridLog {
     #[inline]
     /// Current tail. A full tail page reads as the start of the next page, so
     /// every position has a single representation; on [`Address::MAX_PAGE`] the
-    /// usable limit is `page_size - 8` so `tail()` never overflows `Address::MAX`.
+    /// usable limit is `page_size - record_align` so `tail()` never overflows
+    /// `Address::MAX`.
     pub(crate) fn tail(&self) -> Address {
         let word = self.tail.0.load(Ordering::Acquire);
         let page = word >> TAIL_OFFSET_BITS;
         let offset = word & ((1 << TAIL_OFFSET_BITS) - 1);
         if page >= Address::MAX_PAGE {
-            Address::new(Address::MAX_PAGE, offset.min(self.page_size - 8))
+            Address::new(
+                Address::MAX_PAGE,
+                offset.min(self.page_size - self.record_align),
+            )
         } else if offset >= self.page_size {
             Address::new(page + 1, 0)
         } else {
@@ -331,18 +362,19 @@ impl HybridLog {
         }
     }
 
-    /// Reserves `size` bytes (a multiple of 8) at the tail.
+    /// Reserves `size` bytes (a multiple of `record_align`) at the tail.
     #[inline]
     pub(crate) fn allocate(&self, size: u64) -> Allocation {
+        debug_assert!(self.record_align.is_power_of_two());
         assert!(
-            size.is_multiple_of(8) && size <= self.page_size,
+            (size & (self.record_align - 1)) == 0 && size <= self.page_size,
             "record exceeds log page size or is unaligned"
         );
         let mut word = self.tail.0.load(Ordering::Acquire);
         loop {
             let page = word >> TAIL_OFFSET_BITS;
             let offset = word & ((1 << TAIL_OFFSET_BITS) - 1);
-            let limit = self.page_size - (((page >= Address::MAX_PAGE) as u64) << 3);
+            let limit = self.page_limit(page);
             if offset > limit {
                 return Allocation::Retry(page);
             }
@@ -364,7 +396,9 @@ impl HybridLog {
         }
     }
 
-    /// Reserves for the engine's bounded set of epoch participants.
+    /// Reserves for the engine's bounded set of epoch participants using a
+    /// compile-time-constant `align` (`Layout::<K, V>::RECORD_ALIGN as u64`)
+    /// so alignment checks and `MAX_PAGE` limits constant-fold on the hot path.
     ///
     /// # Safety
     /// The caller must own a slot from this log's epoch and make at most one
@@ -372,8 +406,8 @@ impl HybridLog {
     /// method returns. Rejected reservations are cancelled before returning,
     /// so unwinding or slot reuse cannot accumulate offsets on a closed page.
     /// Public callers without bounded slots must use the CAS in `allocate`.
-    #[inline]
-    pub(crate) unsafe fn reserve_for_session(&self, size: u64) -> Allocation {
+    #[inline(always)]
+    pub(crate) unsafe fn reserve_for_session_aligned(&self, size: u64, align: u64) -> Allocation {
         const {
             // Each of the bounded epoch slots (up to `MAX_CONFIGURABLE_SLOTS + HELPER_SLOTS`)
             // owns at most one outstanding reservation. Include the initial page and one
@@ -386,14 +420,19 @@ impl HybridLog {
                     < (1 << TAIL_OFFSET_BITS)
             );
         }
+        debug_assert_eq!(self.record_align, align);
         assert!(
-            size > 0 && size.is_multiple_of(8) && size <= self.page_size,
+            size > 0 && (size & (align - 1)) == 0 && size <= self.page_size,
             "record exceeds log page size or is unaligned"
         );
         let word = self.tail.0.fetch_add(size, Ordering::AcqRel);
         let page = word >> TAIL_OFFSET_BITS;
         let offset = word & ((1 << TAIL_OFFSET_BITS) - 1);
-        let limit = self.page_size - (((page >= Address::MAX_PAGE) as u64) << 3);
+        let limit = if page >= Address::MAX_PAGE {
+            self.page_size - align
+        } else {
+            self.page_size
+        };
         if offset + size <= limit {
             Allocation::Ok(Address::new(page, offset))
         } else if offset <= limit {
@@ -402,6 +441,13 @@ impl HybridLog {
             self.cancel_rejected_reservation(page, size);
             Allocation::Retry(page)
         }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) unsafe fn reserve_for_session(&self, size: u64) -> Allocation {
+        // SAFETY: forwarded to `reserve_for_session_aligned` with `self.record_align`.
+        unsafe { self.reserve_for_session_aligned(size, self.record_align) }
     }
 
     #[cold]
@@ -583,7 +629,7 @@ impl HybridLog {
 
     /// Checks page geometry and alignment, without inspecting record contents.
     pub(crate) fn valid_record_boundary(&self, address: Address) -> bool {
-        self.valid_address(address) && address.offset().is_multiple_of(8)
+        self.valid_address(address) && (address.offset() & (self.record_align - 1)) == 0
     }
 
     /// Copies recovered bytes into exclusively owned page storage. Only the

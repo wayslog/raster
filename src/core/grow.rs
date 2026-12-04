@@ -154,7 +154,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         }
         let upper_of = |record: Record<K, V>| {
             // SAFETY: published, in-memory record under epoch protection.
-            unsafe { record.key() }.hash() & old_len != 0
+            unsafe { K::hash_ptr(record.key_ptr()) & old_len != 0 }
         };
         // SAFETY: `address` is a published in-memory record.
         let record = unsafe { Record::<K, V>::from_ptr(self.hlog.get(address)) };

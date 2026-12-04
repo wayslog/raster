@@ -13,6 +13,7 @@ use super::device::DeviceOptions;
 use super::f2::DiskPin;
 use super::guid::Guid;
 use super::hlog::LogConfig;
+use super::record::AlignedUninitBlock;
 use super::recovery::RecoveryInfo;
 use super::{
     DeleteContext, DeleteOptions, FasterKv, Key, KeyContext, ReadContext, RmwContext, RmwOptions,
@@ -21,7 +22,6 @@ use super::{
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io;
-use std::mem::MaybeUninit;
 use std::ops::ControlFlow;
 use std::path::Path;
 use std::rc::Rc;
@@ -680,6 +680,10 @@ unsafe impl<K: Key, C: DeleteContext<K>> KeyContext<K> for Tombstone<C> {
     fn key_equals(&self, key: &K) -> bool {
         self.0.key_equals(key)
     }
+    unsafe fn key_equals_ptr(&self, key: *const K) -> bool {
+        // SAFETY: caller guarantees a complete, aligned, initialized key.
+        unsafe { self.0.key_equals_ptr(key) }
+    }
     unsafe fn write_key(&self, dst: *mut K) {
         // SAFETY: The caller supplies the unpublished key allocation.
         unsafe { self.0.write_key(dst) };
@@ -723,6 +727,10 @@ unsafe impl<K: Key, C: KeyContext<K>, F> KeyContext<K> for Presence<C, F> {
     fn key_equals(&self, key: &K) -> bool {
         self.ctx.key_equals(key)
     }
+    unsafe fn key_equals_ptr(&self, key: *const K) -> bool {
+        // SAFETY: caller guarantees a complete, aligned, initialized key.
+        unsafe { self.ctx.key_equals_ptr(key) }
+    }
     unsafe fn write_key(&self, dst: *mut K) {
         // SAFETY: The caller supplies the unpublished key allocation.
         unsafe { self.ctx.write_key(dst) };
@@ -733,6 +741,7 @@ impl<K: Key, V: Value, C: KeyContext<K>, F: FnMut(&mut C, Status)> ReadContext<K
     for Presence<C, F>
 {
     fn get(&mut self, _: &V) {}
+    unsafe fn get_from_log(&mut self, _: *const V, _: bool) {}
     fn on_complete(&mut self, status: Status) {
         (self.complete)(&mut self.ctx, status);
     }
@@ -741,7 +750,7 @@ impl<K: Key, V: Value, C: KeyContext<K>, F: FnMut(&mut C, Status)> ReadContext<K
 #[derive(Clone)]
 struct ColdRmwRead<C, F> {
     ctx: C,
-    words: Vec<MaybeUninit<u64>>,
+    words: Vec<AlignedUninitBlock>,
     complete: F,
 }
 
@@ -760,13 +769,17 @@ unsafe impl<K: Key, C: KeyContext<K>, F> KeyContext<K> for ColdRmwRead<C, F> {
     fn key_equals(&self, key: &K) -> bool {
         self.ctx.key_equals(key)
     }
+    unsafe fn key_equals_ptr(&self, key: *const K) -> bool {
+        // SAFETY: caller guarantees a complete, aligned, initialized key.
+        unsafe { self.ctx.key_equals_ptr(key) }
+    }
     unsafe fn write_key(&self, dst: *mut K) {
         // SAFETY: The caller supplies the unpublished key allocation.
         unsafe { self.ctx.write_key(dst) };
     }
 }
 
-impl<K: Key, V: Value, C: KeyContext<K>, F: FnMut(&mut C, Vec<MaybeUninit<u64>>, Status)>
+impl<K: Key, V: Value, C: KeyContext<K>, F: FnMut(&mut C, Vec<AlignedUninitBlock>, Status)>
     ReadContext<K, V> for ColdRmwRead<C, F>
 {
     fn get(&mut self, _: &V) {
@@ -775,16 +788,18 @@ impl<K: Key, V: Value, C: KeyContext<K>, F: FnMut(&mut C, Vec<MaybeUninit<u64>>,
 
     unsafe fn get_from_log(&mut self, value: *const V, _: bool) {
         // SAFETY: The caller protects the complete initialized value.
-        let len = unsafe { (*value).size() } as usize;
-        self.words.resize(len.div_ceil(8), MaybeUninit::uninit());
-        // SAFETY: ColdStore writes are strictly append-only. The complete
-        // immutable allocation is readable during this callback and buffers are disjoint.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                value.cast::<u8>(),
-                self.words.as_mut_ptr().cast::<u8>(),
-                len,
-            );
+        let len = unsafe { V::size_ptr(value) } as usize;
+        self.words = AlignedUninitBlock::alloc_bytes(len);
+        if len > 0 {
+            // SAFETY: ColdStore writes are strictly append-only. The complete
+            // immutable allocation is readable during this callback and buffers are disjoint.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    value.cast::<u8>(),
+                    self.words.as_mut_ptr().cast::<u8>(),
+                    len,
+                );
+            }
         }
     }
 
@@ -815,6 +830,15 @@ unsafe impl<K: Key, C: KeyContext<K>, F> KeyContext<K> for ColdReadCallback<C, F
     }
     fn key_equals(&self, key: &K) -> bool {
         self.ctx.as_ref().expect("live cold read").key_equals(key)
+    }
+    unsafe fn key_equals_ptr(&self, key: *const K) -> bool {
+        // SAFETY: caller guarantees a complete, aligned, initialized key.
+        unsafe {
+            self.ctx
+                .as_ref()
+                .expect("live cold read")
+                .key_equals_ptr(key)
+        }
     }
     unsafe fn write_key(&self, dst: *mut K) {
         // SAFETY: The caller supplies the unpublished key allocation.
@@ -1192,15 +1216,18 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
                     if !options.create_if_not_exists {
                         return Status::NotFound;
                     }
-                    match self.publish_rmw_record(
-                        ctx,
-                        expected,
-                        None,
-                        serial,
-                        options,
-                        #[cfg(feature = "stats")]
-                        tracker.clone(),
-                    ) {
+                    // SAFETY: `None` carries no pointer.
+                    match unsafe {
+                        self.publish_rmw_record(
+                            ctx,
+                            expected,
+                            None,
+                            serial,
+                            options,
+                            #[cfg(feature = "stats")]
+                            tracker.clone(),
+                        )
+                    } {
                         ControlFlow::Continue(observed) => {
                             begin_before = self.data.store().hlog.begin.load();
                             result = Ok(ColdIndexOutcome::Conflict(observed));
@@ -1215,7 +1242,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
                     let mut read = ColdRmwRead {
                         ctx: ctx.clone(),
                         words: Vec::new(),
-                        complete: move |ctx: &mut C, mut words: Vec<MaybeUninit<u64>>, status| {
+                        complete: move |ctx: &mut C, mut words: Vec<AlignedUninitBlock>, status| {
                             let mut pending = ctx.clone();
                             #[cfg(feature = "stats")]
                             let cb_tracker = cb_tracker.clone();
@@ -1292,7 +1319,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
         serial: u64,
         options: RmwOptions,
         status: Status,
-        words: &mut [MaybeUninit<u64>],
+        words: &mut [AlignedUninitBlock],
         #[cfg(feature = "stats")] tracker: Option<Rc<super::stats::ColdOpTracker>>,
     ) -> Status
     where
@@ -1332,7 +1359,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
         serial: u64,
         options: RmwOptions,
         status: Status,
-        words: &mut [MaybeUninit<u64>],
+        words: &mut [AlignedUninitBlock],
         #[cfg(feature = "stats")] tracker: Option<Rc<super::stats::ColdOpTracker>>,
     ) -> ControlFlow<Status, ColdIndexEntry>
     where
@@ -1340,28 +1367,16 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
     {
         match status {
             Status::Ok => {
+                let value = words.as_mut_ptr().cast::<V>() as *const V;
                 // SAFETY: A successful cold read copied a complete `V` into
-                // 8-byte-aligned mutable storage (`as_mut_ptr()` preserves
-                // provenance for `V` with `UnsafeCell`) that lives through the append.
-                let value = unsafe { &*words.as_mut_ptr().cast::<V>() };
-                self.publish_rmw_record(
-                    ctx,
-                    expected,
-                    Some(value),
-                    serial,
-                    options,
-                    #[cfg(feature = "stats")]
-                    tracker,
-                )
-            }
-            Status::NotFound => {
-                if !options.create_if_not_exists {
-                    ControlFlow::Break(Status::NotFound)
-                } else {
+                // 64-byte-aligned mutable storage (`as_mut_ptr()` preserves
+                // provenance for `V` with `UnsafeCell` and inline tails) that
+                // lives through the append.
+                unsafe {
                     self.publish_rmw_record(
                         ctx,
                         expected,
-                        None,
+                        Some(value),
                         serial,
                         options,
                         #[cfg(feature = "stats")]
@@ -1369,15 +1384,33 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
                     )
                 }
             }
+            Status::NotFound => {
+                if !options.create_if_not_exists {
+                    ControlFlow::Break(Status::NotFound)
+                } else {
+                    // SAFETY: `None` carries no pointer.
+                    unsafe {
+                        self.publish_rmw_record(
+                            ctx,
+                            expected,
+                            None,
+                            serial,
+                            options,
+                            #[cfg(feature = "stats")]
+                            tracker,
+                        )
+                    }
+                }
+            }
             other => ControlFlow::Break(other),
         }
     }
 
-    fn publish_rmw_record<C>(
+    unsafe fn publish_rmw_record<C>(
         &mut self,
         ctx: &mut C,
         expected: ColdIndexEntry,
-        source: Option<&V>,
+        source: Option<*const V>,
         serial: u64,
         options: RmwOptions,
         #[cfg(feature = "stats")] tracker: Option<Rc<super::stats::ColdOpTracker>>,
@@ -1389,11 +1422,13 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
             ColdIndexEntry::Published(address) => address,
             ColdIndexEntry::Empty | ColdIndexEntry::Reserved => Address::INVALID,
         };
-        let address =
-            match self.with_data(|data| data.append_cold_rmw_record(ctx, previous, source)) {
-                Ok(address) => address,
-                Err(status) => return ControlFlow::Break(status),
-            };
+        // SAFETY: caller upholds `source` validity through this append.
+        let address = match self
+            .with_data(|data| unsafe { data.append_cold_rmw_record(ctx, previous, source) })
+        {
+            Ok(address) => address,
+            Err(status) => return ControlFlow::Break(status),
+        };
         let ready = self.ready.clone();
         let mut pending = ctx.clone();
         #[cfg(feature = "stats")]

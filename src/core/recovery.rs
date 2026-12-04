@@ -5,7 +5,7 @@ use super::checkpoint::{IndexMetadata, LogMetadata, SessionRecord};
 use super::device::AlignedBuffer;
 use super::guid::Guid;
 use super::kv::{Key, Value};
-use super::record::{Record, RecordInfo};
+use super::record::{Layout, Record, RecordInfo};
 use super::session::Session;
 use super::state::{Action, Phase, SystemState, is_next_record_version};
 use super::store::{FasterKv, FasterKvCore, Status};
@@ -240,8 +240,9 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         replay: &mut Option<&mut ReplayUpdate<'_>>,
     ) -> Result<bool, Status> {
         let mut input = self.read_page_prefix(page, end)?;
+        let align = Layout::<K, V>::RECORD_ALIGN;
         let mut aligned = None;
-        let bytes = if input.as_ptr().cast::<u64>().is_aligned() {
+        let bytes = if input.as_ptr().align_offset(align) == 0 {
             input.as_mut_slice()
         } else {
             let buffer = aligned.insert(AlignedBuffer::new(
@@ -255,6 +256,9 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         } else {
             0
         };
+        if !offset.is_multiple_of(align) {
+            return Err(Status::Corruption);
+        }
         let mut changed = false;
         while offset + 8 <= bytes.len() {
             let header = u64::from_le_bytes(bytes[offset..offset + 8].try_into().expect("8 bytes"));
@@ -267,7 +271,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             let info = RecordInfo::from_word(header);
             if info.is_skip() {
                 let skip = info.skip_size();
-                if skip < 8 || !skip.is_multiple_of(8) || offset + skip > bytes.len() {
+                if skip < align || !skip.is_multiple_of(align) || offset + skip > bytes.len() {
                     return Err(Status::Corruption);
                 }
                 offset += skip;
@@ -284,7 +288,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             }
             // SAFETY: the size headers are available and bounded above.
             let size = unsafe { record.size() } as usize;
-            if size < 8 || !size.is_multiple_of(8) || offset + size > bytes.len() {
+            if size < align || !size.is_multiple_of(align) || offset + size > bytes.len() {
                 return Err(Status::Corruption);
             }
             let address = Address::new(page, offset as u64);
@@ -293,7 +297,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             }
             if !info.invalid() {
                 // SAFETY: the complete inline key is available in aligned memory.
-                let hash = unsafe { record.key() }.hash();
+                let hash = unsafe { K::hash_ptr(record.key_ptr()) };
                 let slot = replay.is_none().then(|| self.index.find_or_create(hash));
                 let update = if !is_next_record_version(info.version(), version) {
                     Some(address)
@@ -354,8 +358,12 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         start_offset: usize,
         input: &mut [u8],
     ) -> Result<(), Status> {
+        let align = Layout::<K, V>::RECORD_ALIGN;
+        if !start_offset.is_multiple_of(align) {
+            return Err(Status::Corruption);
+        }
         let mut aligned = None;
-        let bytes: &mut [u8] = if input.as_ptr().cast::<u64>().is_aligned() {
+        let bytes: &mut [u8] = if input.as_ptr().align_offset(align) == 0 {
             input
         } else {
             let buffer = aligned.insert(AlignedBuffer::new(
@@ -376,7 +384,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             let info = RecordInfo::from_word(header);
             if info.is_skip() {
                 let skip = info.skip_size();
-                if skip < 8 || !skip.is_multiple_of(8) || offset + skip > bytes.len() {
+                if skip < align || !skip.is_multiple_of(align) || offset + skip > bytes.len() {
                     return Err(Status::Corruption);
                 }
                 offset += skip;
@@ -393,7 +401,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             }
             // SAFETY: the size headers are available and bounded above.
             let size = unsafe { record.size() } as usize;
-            if size < 8 || !size.is_multiple_of(8) || offset + size > bytes.len() {
+            if size < align || !size.is_multiple_of(align) || offset + size > bytes.len() {
                 return Err(Status::Corruption);
             }
             let address = Address::new(page, offset as u64);

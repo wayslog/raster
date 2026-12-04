@@ -18,7 +18,7 @@ RasterKV is a Rust implementation of FASTER that follows the FASTER C++ contract
 
 **Hybrid log:** The address-ordered record space with a mutable in-memory tail, a read-only in-memory region, and a stable on-disk region. Boundaries are the begin, head, read-only, and tail addresses.
 
-**Record:** An 8-byte `RecordInfo` header (previous address, checkpoint version, invalid, tombstone, final bits) followed by the inline key and value. Keys and values may have trailing inline payloads; their `size()` reports allocation size, including that payload. A complete record fits in one log page.
+**Record:** An 8-byte `RecordInfo` header (previous address, checkpoint version, invalid, tombstone, final bits) followed by the inline key and value, padded to `Layout::<K, V>::RECORD_ALIGN = max(8, align_of::<K>(), align_of::<V>())` (up to `FIRST_VALID_OFFSET = 64` bytes, natively supporting `u128`/`i128` and 32/64-byte aligned types). Built-in safe variable-length inline types (`SpanByteKey`, `SpanByte`, `AtomicSpanByte`) and zero-`unsafe` contexts (`BytesRead`, `BytesUpsert`, `BytesRmw`, `BytesDelete`) are provided alongside scalar and `[u8; N]` implementations. A complete record fits in one log page.
 
 **Key context:** The operation's key view. A shallow context may own external request bytes and provide hashing, equality, allocation size, and deep writing without materializing a complete inline key.
 

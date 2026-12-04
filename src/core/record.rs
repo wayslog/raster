@@ -1,8 +1,81 @@
 //! Record header and inline layout (FASTER `record.h`).
 use super::address::Address;
+use super::hlog::FIRST_VALID_OFFSET;
 use super::kv::{Key, KeyContext, Value, ValueSlot};
+use std::cell::UnsafeCell;
 use std::marker::PhantomData;
+use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Maximum supported record alignment in bytes (`align_of::<K>()` and
+/// `align_of::<V>()` must not exceed `FIRST_VALID_OFFSET = 64`).
+pub(crate) const MAX_RECORD_ALIGN: usize = FIRST_VALID_OFFSET as usize;
+
+/// 64-byte-aligned block of 8 uninitialized `u64` words.
+///
+/// Backing intermediate value buffers with `Vec<AlignedUninitBlock>` guarantees
+/// valid alignment for every supported `V` (`align_of::<V>() <= 64`), including
+/// empty `Vec::new()` buffers for aligned zero-sized types.
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+pub(crate) struct AlignedUninitBlock(pub(crate) [MaybeUninit<u64>; 8]);
+
+impl AlignedUninitBlock {
+    #[inline]
+    pub(crate) fn alloc_bytes(bytes: usize) -> Vec<Self> {
+        let blocks = bytes.div_ceil(MAX_RECORD_ALIGN);
+        let mut out = Vec::with_capacity(blocks);
+        // SAFETY: `AlignedUninitBlock` consists exclusively of `MaybeUninit<u64>`.
+        unsafe { out.set_len(blocks) };
+        out
+    }
+}
+
+/// 64-byte-aligned block of 8 `UnsafeCell<u64>` words preserving
+/// `SharedReadWrite` provenance for interior-mutable values under Miri.
+#[repr(C, align(64))]
+pub(crate) struct AlignedCellBlock(pub(crate) [UnsafeCell<u64>; 8]);
+
+/// 64-byte-aligned block of 8 `u64` words.
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+pub(crate) struct AlignedU64Block(pub(crate) [u64; 8]);
+
+/// Owned 64-byte-aligned word buffer for copied records (`PendingCopy`, etc.).
+pub(crate) struct AlignedWords {
+    blocks: Vec<AlignedU64Block>,
+    words: usize,
+}
+
+impl AlignedWords {
+    pub(crate) fn from_words(src: &[u64]) -> Self {
+        let words = src.len();
+        let blocks_len = words.div_ceil(8);
+        let mut blocks = vec![AlignedU64Block([0u64; 8]); blocks_len];
+        if words > 0 {
+            // SAFETY: `blocks` holds at least `words * 8` writable bytes and is
+            // disjoint from `src`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    src.as_ptr().cast::<u8>(),
+                    blocks.as_mut_ptr().cast::<u8>(),
+                    words * 8,
+                );
+            }
+        }
+        Self { blocks, words }
+    }
+
+    #[inline(always)]
+    pub(crate) fn as_words(&self) -> &[u64] {
+        if self.words == 0 {
+            return &[];
+        }
+        // SAFETY: `blocks` is 64-byte aligned (hence 8-byte aligned) and owns
+        // at least `self.words` initialized `u64` elements.
+        unsafe { std::slice::from_raw_parts(self.blocks.as_ptr().cast::<u64>(), self.words) }
+    }
+}
 
 /// `previous:48 | version:13 | invalid:1 | tombstone:1 | final:1`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -108,9 +181,21 @@ const fn pad(size: usize, align: usize) -> usize {
     (size + align - 1) & !(align - 1)
 }
 
+const fn max_usize(a: usize, b: usize) -> usize {
+    if a > b { a } else { b }
+}
+
 impl<K, V> Layout<K, V> {
+    /// Required byte alignment of every record in a `FasterKv<K, V>` log.
+    ///
+    /// Equals `max(8, align_of::<K>(), align_of::<V>())`. For standard types
+    /// with `align <= 8`, this constant-folds to `8` with zero overhead.
+    pub const RECORD_ALIGN: usize = max_usize(8, max_usize(align_of::<K>(), align_of::<V>()));
     pub const KEY_OFFSET: usize = pad(8, align_of::<K>());
-    pub const ALIGN_OK: () = assert!(align_of::<K>() <= 8 && align_of::<V>() <= 8);
+    pub const ALIGN_OK: () = assert!(
+        Self::RECORD_ALIGN <= MAX_RECORD_ALIGN && Self::RECORD_ALIGN.is_power_of_two(),
+        "Key and Value alignment must be a power of two <= 64 bytes"
+    );
 
     #[inline(always)]
     pub const fn value_offset(key_size: u32) -> usize {
@@ -126,7 +211,10 @@ impl<K, V> Layout<K, V> {
             value_size as usize >= size_of::<V>(),
             "value header does not fit"
         );
-        let size = pad(Self::value_offset(key_size) + value_size as usize, 8);
+        let size = pad(
+            Self::value_offset(key_size) + value_size as usize,
+            Self::RECORD_ALIGN,
+        );
         assert!(size <= u32::MAX as usize, "record size exceeds u32");
         size as u32
     }
@@ -165,11 +253,13 @@ impl<K, V> Copy for Record<K, V> {}
 
 impl<K: Key, V: Value> Record<K, V> {
     /// # Safety
-    /// `ptr` must be 8-byte aligned, point to enough bytes for every accessed header or payload of a
-    /// live log page, and stay valid for the caller's epoch protection.
+    /// `ptr` must be aligned to `Layout::<K, V>::RECORD_ALIGN`, point to enough
+    /// bytes for every accessed header or payload of a live log page, and stay
+    /// valid for the caller's epoch protection.
     #[inline(always)]
     pub unsafe fn from_ptr(ptr: *mut u8) -> Self {
         let () = Layout::<K, V>::ALIGN_OK;
+        debug_assert_eq!(ptr.align_offset(Layout::<K, V>::RECORD_ALIGN), 0);
         Self {
             ptr,
             _types: PhantomData,
@@ -196,13 +286,22 @@ impl<K: Key, V: Value> Record<K, V> {
     }
     /// # Safety
     /// The key must have been initialized before the record was published.
+    #[cfg(test)]
     #[inline(always)]
     pub unsafe fn key(&self) -> &K {
         // SAFETY: layout offsets are aligned for `K`; initialized per contract.
-        unsafe { &*(self.ptr.add(Layout::<K, V>::KEY_OFFSET) as *const K) }
+        unsafe { &*self.key_ptr() }
+    }
+    /// # Safety
+    /// The record pointer must remain live for the pointer's use.
+    #[inline(always)]
+    pub(crate) unsafe fn key_ptr(&self) -> *const K {
+        // SAFETY: layout offsets are aligned for `K`.
+        unsafe { self.ptr.add(Layout::<K, V>::KEY_OFFSET).cast::<K>() }
     }
     /// # Safety
     /// The key and value header must be initialized and the payload available.
+    #[cfg(test)]
     #[inline(always)]
     pub unsafe fn value(&self) -> &V {
         // SAFETY: the initialized value at this address is protected by the caller.
@@ -212,10 +311,11 @@ impl<K: Key, V: Value> Record<K, V> {
     /// The complete key must be initialized and the record allocation live.
     #[inline(always)]
     pub(crate) unsafe fn value_ptr(&self) -> *const V {
-        // SAFETY: the initialized key selects the aligned value offset.
+        // SAFETY: the initialized key selects the aligned value offset without
+        // retagging provenance to `size_of::<K>()`.
         unsafe {
             self.ptr
-                .add(Layout::<K, V>::value_offset(self.key().size()))
+                .add(Layout::<K, V>::value_offset(K::size_ptr(self.key_ptr())))
                 .cast::<V>()
         }
     }
@@ -224,14 +324,16 @@ impl<K: Key, V: Value> Record<K, V> {
     #[inline(always)]
     pub unsafe fn size(&self) -> u32 {
         // SAFETY: both headers are initialized by contract.
-        unsafe { Layout::<K, V>::size(self.key().size(), self.value().size()) }
+        unsafe { Layout::<K, V>::size(K::size_ptr(self.key_ptr()), V::size_ptr(self.value_ptr())) }
     }
     /// # Safety
     /// The key and value headers must be initialized.
     #[inline(always)]
     pub unsafe fn disk_size(&self) -> u32 {
         // SAFETY: both headers are initialized by contract.
-        unsafe { Layout::<K, V>::disk_size(self.key().size(), self.value().size()) }
+        unsafe {
+            Layout::<K, V>::disk_size(K::size_ptr(self.key_ptr()), V::size_ptr(self.value_ptr()))
+        }
     }
     /// Returns the next required prefix length, validating each available header.
     /// # Safety
@@ -249,8 +351,8 @@ impl<K: Key, V: Value> Record<K, V> {
         if available < key_header {
             return Ok(key_header);
         }
-        // SAFETY: the key header is available; size reads only that header.
-        let key_size = unsafe { self.key().size() };
+        // SAFETY: the key header is available; `size_ptr` reads only that header.
+        let key_size = unsafe { K::size_ptr(self.key_ptr()) };
         if (key_size as usize) < size_of::<K>() || key_size as usize > limit {
             return Err(());
         }
@@ -262,7 +364,7 @@ impl<K: Key, V: Value> Record<K, V> {
             return Ok(value_header);
         }
         // SAFETY: the full key and value header are now available.
-        let value_size = unsafe { self.value().size() };
+        let value_size = unsafe { V::size_ptr(self.value_ptr()) };
         if (value_size as usize) < size_of::<V>() || value_size as usize > limit {
             return Err(());
         }
@@ -365,11 +467,12 @@ pub(crate) struct ReservationGuard<K: Key, V: Value> {
 impl<K: Key, V: Value> ReservationGuard<K, V> {
     /// # Safety
     /// `record` must point to an exclusively owned, unpublished allocation of
-    /// `size` bytes (`size >= 8`, 8-byte aligned) that remains live until either
-    /// [`Self::disarm`] or `Drop` runs.
+    /// `size` bytes (`size >= RECORD_ALIGN`, aligned to `Layout::<K, V>::RECORD_ALIGN`)
+    /// that remains live until either [`Self::disarm`] or `Drop` runs.
     #[inline(always)]
     pub(crate) unsafe fn new(record: Record<K, V>, size: u32) -> Self {
-        debug_assert!(size >= 8 && size.is_multiple_of(8));
+        let align = Layout::<K, V>::RECORD_ALIGN as u32;
+        debug_assert!(size >= align && size.is_multiple_of(align));
         Self { record, size }
     }
 

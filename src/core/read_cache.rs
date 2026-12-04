@@ -51,10 +51,11 @@ pub(crate) struct ReadCache {
 }
 
 impl ReadCache {
-    pub(crate) fn new(config: ReadCacheConfig, epoch: Arc<LightEpoch>) -> Self {
-        let log = HybridLog::with_pre_allocate(
+    pub(crate) fn new(config: ReadCacheConfig, record_align: u64, epoch: Arc<LightEpoch>) -> Self {
+        let log = HybridLog::with_alignment(
             config.log,
             config.pre_allocate,
+            record_align,
             epoch,
             Arc::new(super::device::NullDevice),
         );
@@ -130,7 +131,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     fn invalidate_cached<C: KeyContext<K>>(&self, entry: Address, ctx: &C) -> Address {
         let record = self.cache_record(entry);
         // SAFETY: cache records are fully written before being linked.
-        if ctx.key_equals(unsafe { record.key() }) {
+        if unsafe { ctx.key_equals_ptr(record.key_ptr()) } {
             record.set_invalid();
         }
         record.info().previous()
@@ -152,7 +153,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         let info = record.info();
         let previous = info.previous();
         // SAFETY: cache records are fully written before being linked.
-        let matches = ctx.key_equals(unsafe { record.key() });
+        let matches = unsafe { ctx.key_equals_ptr(record.key_ptr()) };
         // A copy of a truncated hot record must not outlive the truncation;
         // cold-originated cache entries (`in_cold_hlog`) remain valid across
         // hot-log begin shifts and carry `Address::INVALID` when no hot chain exists.
@@ -164,8 +165,9 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             }
             return Err(previous);
         }
-        // SAFETY: as above; cache records are never updated in place.
-        ctx.get(unsafe { record.value() });
+        // SAFETY: as above; cache records are never updated in place. Use
+        // `get_from_log` to preserve full-record provenance under Stacked Borrows.
+        unsafe { ctx.get_from_log(record.value_ptr(), false) };
         #[cfg(feature = "stats")]
         if collect {
             cache.stats.record_read(true);
@@ -200,8 +202,8 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         let collect = cache.stats.enabled();
         let ok = (|| {
             // SAFETY: `source` is a complete record.
-            let key = unsafe { source.key() };
-            let Some(slot) = self.index.find(key.hash()) else {
+            let hash = unsafe { K::hash_ptr(source.key_ptr()) };
+            let Some(slot) = self.index.find(hash) else {
                 return false;
             };
             if slot.entry.address() != observed {
@@ -294,7 +296,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 previous = Address::INVALID;
             }
             // SAFETY: `value` points to a complete, initialized `V` per contract.
-            let value_size = unsafe { (*value).size() };
+            let value_size = unsafe { V::size_ptr(value) };
             let size = Layout::<K, V>::size(ctx.key_size(), value_size);
             if size as u64 > cache.log.page_size() {
                 return false;
@@ -358,10 +360,11 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         let mut evicted = cache.evicted_to.lock().unwrap_or_else(|e| e.into_inner());
         debug_assert!(*evicted >= from);
         let min_size = Layout::<K, V>::min_io_size() as u64;
+        let align = Layout::<K, V>::RECORD_ALIGN as u64;
         let page_size = cache.log.page_size();
         let mut address = *evicted;
         while address < to {
-            if address.offset() + 8 > page_size {
+            if address.offset() + align > page_size {
                 address = Address::new(address.page() + 1, 0);
                 continue;
             }
@@ -375,7 +378,10 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             }
             if info.is_skip() {
                 let skip = info.skip_size() as u64;
-                if skip < 8 || !skip.is_multiple_of(8) || address.offset() + skip > page_size {
+                if skip < align
+                    || !skip.is_multiple_of(align)
+                    || address.offset() + skip > page_size
+                {
                     address = Address::new(address.page() + 1, 0);
                 } else {
                     address = address.add(skip);
@@ -391,7 +397,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             // Invalid records may still be linked (a writer invalidates
             // before its own update), so unlink them as well.
             // SAFETY: records below the read-only boundary are complete.
-            if let Some(mut slot) = self.index.find(unsafe { record.key() }.hash()) {
+            if let Some(mut slot) = self.index.find(unsafe { K::hash_ptr(record.key_ptr()) }) {
                 let linked = address.to_read_cache();
                 while slot.entry.address() == linked {
                     let unlinked = if info.previous() == Address::INVALID {

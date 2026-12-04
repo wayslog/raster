@@ -44,29 +44,34 @@ pub(crate) fn unlock_discarded_old_lock<K: Key, V: Value>(
     }
 }
 
-/// Owned device bytes with enough initialized padding for record copies.
-struct DiskBuffer(Vec<u8>);
+/// Owned device bytes aligned to `align` (`8..=64`) with enough initialized
+/// padding for record copies.
+struct DiskBuffer {
+    bytes: Vec<u8>,
+    align: usize,
+}
 
 impl DiskBuffer {
-    fn from_bytes(mut bytes: Vec<u8>) -> Self {
-        let padded = bytes.len().next_multiple_of(8);
+    fn from_bytes(mut bytes: Vec<u8>, align: usize) -> Self {
+        debug_assert!(align.is_power_of_two() && (8..=64).contains(&align));
+        let padded = bytes.len().next_multiple_of(align);
         bytes.resize(padded, 0);
-        if !bytes.as_ptr().cast::<u64>().is_aligned() {
+        if padded > 0 && bytes.as_ptr().align_offset(align) != 0 {
             // Reserve enough initialized space to align within the same allocation.
-            bytes.resize(padded + 7, 0);
-            let offset = bytes.as_ptr().align_offset(8);
+            bytes.resize(padded + align - 1, 0);
+            let offset = bytes.as_ptr().align_offset(align);
             bytes.copy_within(..padded, offset);
         }
-        Self(bytes)
+        Self { bytes, align }
     }
 
     fn as_mut_ptr(&mut self) -> *mut u8 {
-        let ptr = self.0.as_mut_ptr();
-        ptr.wrapping_add(ptr.align_offset(8))
+        let ptr = self.bytes.as_mut_ptr();
+        ptr.wrapping_add(ptr.align_offset(self.align))
     }
 }
 
-/// A record read from the device, owned in 8-byte aligned, padded memory.
+/// A record read from the device, owned in record-aligned, padded memory.
 pub(crate) struct DiskRecord {
     buffer: DiskBuffer,
     len: usize,
@@ -74,10 +79,15 @@ pub(crate) struct DiskRecord {
 }
 
 impl DiskRecord {
+    #[cfg(test)]
     pub fn new(bytes: Vec<u8>, address: Address) -> Self {
+        Self::new_aligned(bytes, address, 8)
+    }
+
+    pub fn new_aligned(bytes: Vec<u8>, address: Address, align: usize) -> Self {
         let len = bytes.len();
         Self {
-            buffer: DiskBuffer::from_bytes(bytes),
+            buffer: DiskBuffer::from_bytes(bytes, align),
             len,
             address,
         }
@@ -87,6 +97,7 @@ impl DiskRecord {
         &mut self,
         page_size: u64,
     ) -> Result<Record<K, V>, DiskError> {
+        debug_assert!(self.buffer.align >= Layout::<K, V>::RECORD_ALIGN);
         let limit = page_size.saturating_sub(self.address.offset()) as usize;
         if self.len < 8 {
             return Err(DiskError::Corruption);
@@ -205,7 +216,7 @@ fn lookup<K: Key, V: Value, C: KeyContext<K>>(
         return Lookup::Failed(Status::Corruption);
     }
     // SAFETY: the record was fully written before its page was flushed.
-    if ctx.key_equals(unsafe { record.key() }) {
+    if unsafe { ctx.key_equals_ptr(record.key_ptr()) } {
         // SAFETY: as above; the buffer lives as long as `disk`.
         let value = unsafe { record.value_ptr() };
         return Lookup::Found(value, info.tombstone());
@@ -380,26 +391,32 @@ impl<
         let outcome = match lookup(store, &self.ctx, &mut disk, store.hlog.begin.load()) {
             Lookup::Found(value, tombstone) => {
                 // SAFETY: The disk buffer stays live through the append.
-                let value = unsafe { &*value };
-                store.rmw_from_disk::<CREATE, ABORT, C>(
-                    slot,
-                    &mut self.ctx,
-                    mode,
-                    self.observed,
-                    Some((value, tombstone)),
-                    #[cfg(feature = "stats")]
-                    invalidations,
-                )
+                unsafe {
+                    store.rmw_from_disk::<CREATE, ABORT, C>(
+                        slot,
+                        &mut self.ctx,
+                        mode,
+                        self.observed,
+                        Some((value, tombstone)),
+                        #[cfg(feature = "stats")]
+                        invalidations,
+                    )
+                }
             }
-            Lookup::Missing => store.rmw_from_disk::<CREATE, ABORT, C>(
-                slot,
-                &mut self.ctx,
-                mode,
-                self.observed,
-                None,
-                #[cfg(feature = "stats")]
-                invalidations,
-            ),
+            Lookup::Missing => {
+                // SAFETY: `None` carries no pointer.
+                unsafe {
+                    store.rmw_from_disk::<CREATE, ABORT, C>(
+                        slot,
+                        &mut self.ctx,
+                        mode,
+                        self.observed,
+                        None,
+                        #[cfg(feature = "stats")]
+                        invalidations,
+                    )
+                }
+            }
             Lookup::Previous(address) => {
                 return Step::Read {
                     address,
@@ -511,26 +528,32 @@ impl<K: Key, V: Value, C: RmwContext<K, V>, F: FnMut(u64, Address, Address, &mut
         let outcome = match lookup(store, &self.ctx, &mut disk, store.hlog.begin.load()) {
             Lookup::Found(value, tombstone) => {
                 // SAFETY: The disk buffer stays live through the append.
-                let value = unsafe { &*value };
-                store.rmw_from_disk::<false, true, C>(
-                    slot,
-                    &mut self.ctx,
-                    mode,
-                    self.observed,
-                    Some((value, tombstone)),
-                    #[cfg(feature = "stats")]
-                    invalidations,
-                )
+                unsafe {
+                    store.rmw_from_disk::<false, true, C>(
+                        slot,
+                        &mut self.ctx,
+                        mode,
+                        self.observed,
+                        Some((value, tombstone)),
+                        #[cfg(feature = "stats")]
+                        invalidations,
+                    )
+                }
             }
-            Lookup::Missing => store.rmw_from_disk::<false, true, C>(
-                slot,
-                &mut self.ctx,
-                mode,
-                self.observed,
-                None,
-                #[cfg(feature = "stats")]
-                invalidations,
-            ),
+            Lookup::Missing => {
+                // SAFETY: `None` carries no pointer.
+                unsafe {
+                    store.rmw_from_disk::<false, true, C>(
+                        slot,
+                        &mut self.ctx,
+                        mode,
+                        self.observed,
+                        None,
+                        #[cfg(feature = "stats")]
+                        invalidations,
+                    )
+                }
+            }
             Lookup::Previous(address) => {
                 return Step::Read {
                     address,

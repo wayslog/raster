@@ -1,6 +1,7 @@
 pub mod address;
 pub mod auto_compact;
 pub mod buffer_pool;
+pub mod bytes;
 pub(crate) mod checkpoint;
 pub(crate) mod checkpoint_locks;
 pub(crate) mod checksum;
@@ -39,6 +40,9 @@ pub(crate) mod windows_io;
 pub use address::Address;
 pub use auto_compact::{AutoCompaction, AutoCompactionConfig};
 pub use buffer_pool::{AlignedBufferPool, DEFAULT_MAX_POOL_BYTES, PooledAlignedBuffer};
+pub use bytes::{
+    AtomicSpanByte, BytesDelete, BytesRead, BytesRmw, BytesUpsert, SpanByte, SpanByteKey,
+};
 pub use checkpoint::{CheckpointDirs, IndexMetadata, LogMetadata, SessionRecord};
 pub use cold_index::{
     ColdIndex, ColdIndexEntry, ColdIndexOutcome, ColdIndexResult, ColdIndexSession, ColdIndexUpdate,

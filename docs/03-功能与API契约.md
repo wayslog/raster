@@ -6,9 +6,10 @@ Rust 入口为 `raster::core::*`（F2 入口位于 `raster::core::f2::*`、`rast
 
 ### 键、值和上下文
 
-- `Key: Eq + Send + Sync + 'static`：`hash()` 必需；`size()` 默认返回固定头大小。键不再要求 `Copy`。尺寸和字节在发布后不可变。
-- `Value: Send + Sync + 'static`：`size()` 默认返回固定头大小；`initialize_empty(ValueSlot)` 必需，为墓碑和放弃的分配写入合法、尺寸等于 slot 的值。常用整数、浮点数及 32/64 位原子整数有显式实现；不再提供 blanket implementation。
-- Key/Value 是可按字节搬移的日志数据，不会执行 Drop，不得持有堆资源、引用或恢复后失效的指针。size 方法只读取固定头，不能依赖尾部已到齐。当前对齐上限为 8 字节，完整记录必须不超过一页。
+- `Key: Eq + Send + Sync + 'static`：`hash()` 必需，`size()` 默认返回固定头。内置整数、`[u8; N]` 与 `SpanByteKey`。
+- `Value: Send + Sync + 'static`：需实现 `initialize_empty`。内置标量、原子、`[u8; N]` 与 `SpanByte` 系列。
+- Key/Value 按字节搬移且不 Drop，不得持有堆资源或引用。记录对齐为 `RECORD_ALIGN`（8..=64 字节），单记录不超一页。
+- 普通变长字节场景可直接使用 `BytesRead`/`BytesUpsert`/`BytesRmw`/`BytesDelete`，零 `unsafe`。
 - `KeyContext<K>` 提供 `key()`、`key_hash()`、`key_size()`、`key_equals()` 和 unsafe `write_key(dst)`。默认 deep copy 要求 key 引用后确有 key_size 字节；浅键必须覆盖 deep write、hash 和 equality。请求完成前，键、哈希和等值判断必须保持一致，包括重试和 Pending 副本。Pending 的 Clone 必须拥有全部请求数据。
 - `ValueSlot<'_,V>` 提供 `write(V)`、`len()`、`as_mut_ptr()`。原地初始化必须写入全部会被读取的字节，且初始化后的 `V::size()` 必须等于预留长度。
 
@@ -50,11 +51,15 @@ DeleteContext 不携带 V 参数，因此用 None 表达固定头默认值。变
 
 压缩 `until` 落在记录内部时，在任何复制前返回 InvalidArgument；复制或扫描失败仍不会截断。协助扫描复用现有会话的 epoch 保护；工作线程无法取得会话时由协调器接手。`try_start_session` 在状态机非 Rest 或槽满时返回 None；独立扫描无可用槽时由 `next_page` 返回 OutOfMemory，可稍后重试。自定义 Device 必须返回请求长度的字节；短读会终止为 I/O 错误，不会不断重读同一前缀。缓存页小于记录时跳过缓存插入。
 
-恢复调用方应先用 `let mut store` 创建实例，恢复成功后再共享实例、启动会话或扫描。索引开始加载前的元数据失败可以重试；从索引开始加载起，任何失败都会保留 Action::Recover，拒绝新会话和再次恢复，必须重建实例。`HybridLog` 与内部边界原子已封锁为 crate 私有，外部仅可通过 `FasterKv` 的安全只读地址访问器（`begin_address`、`head_address`、`safe_head_address`、`read_only_address`、`safe_read_only_address`、`flushed_until_address`、`tail_address`）观察日志状态。检查点的 begin/start/end 地址必须符合当前页几何、按 8 字节对齐且有序，否则在读取索引和日志页前返回 Corruption。初始空库的成功检查点可以恢复：空重放区间不读取尚未写入的日志页，恢复后仍可继续会话并写入。
+恢复须先用 `let mut store` 创建独占实例。索引开始加载前的元数据失败可重试；加载开始后的失败会保留 `Action::Recover`，必须重建实例。
+
+`HybridLog` 与内部边界原子为 crate 私有，外部仅能通过 `FasterKv` 只读访问器观察地址。
+
+检查点的 begin/start/end 必须符合页几何、按 `RECORD_ALIGN` 对齐且有序，否则返回 `Corruption`。初始空库检查点可正常恢复。
 
 扫描仍将范围夹紧到日志 begin 和 safe_read_only，`Address::MAX` 可用作上界。夹紧后的非空范围若包含超出配置页大小的偏移，`next_page` 返回 InvalidArgument，且不复制内存、不提交磁盘读取；页末必须表示为下一页偏移 0。空范围返回 None。单次读取的长度按当前页剩余空间计算，不从未校验的设备偏移相减推导。
 
-`shift_begin_address` 与恢复共用页几何和 8 字节对齐规则；无效地址返回 false，begin 保持不变。此检查不扫描记录内容，调用方仍须提供记录边界。
+`shift_begin_address` 与恢复共用页几何和 `RECORD_ALIGN` 对齐规则；无效地址返回 false，begin 不变。调用方须传记录边界。
 
 `FasterKv::shift_read_only_to` 在发布边界前检查地址：页内偏移必须小于配置页大小，不带读缓存标记，且不超过当前 tail；无效请求会 panic，日志边界不变。页末地址使用下一页偏移 0 的规范形式；若配合压缩/GC/扫描，应传入记录边界或 `tail_address()`。
 
