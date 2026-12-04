@@ -49,6 +49,8 @@ pub struct StoreConfig {
     pub max_pending_ios: usize,
     /// Maximum open segment file descriptors retained per device (`0` uses [`super::device::DEFAULT_MAX_OPEN_SEGMENTS`]).
     pub max_open_segments: usize,
+    /// Maximum concurrent user session slots (`0` uses [`super::epoch::MAX_SLOTS`], max [`super::epoch::MAX_CONFIGURABLE_SLOTS`]).
+    pub max_sessions: usize,
     pub read_cache: Option<super::read_cache::ReadCacheConfig>,
     /// Optional background compaction policy. When `Some`, background compaction
     /// starts automatically on `open` / `with_device` and stops cleanly on `Drop`.
@@ -73,6 +75,7 @@ impl Default for StoreConfig {
             io_backend: super::device::IoBackend::ThreadPool,
             max_pending_ios: super::device::DEFAULT_MAX_PENDING_IOS,
             max_open_segments: super::device::DEFAULT_MAX_OPEN_SEGMENTS,
+            max_sessions: super::epoch::MAX_SLOTS,
             read_cache: None,
             auto_compaction: None,
             log_size_budget: 0,
@@ -109,6 +112,9 @@ pub(crate) struct FasterKvCore<K: Key, V: Value> {
     pub(crate) maintenance: Box<super::maintenance::Maintenance>,
     /// Active session GUIDs; touched only on session start and drop (never hot path).
     pub(crate) active_guids: std::sync::Mutex<std::collections::HashSet<super::guid::Guid>>,
+    /// Strict leaf `(seq, Condvar)` woken when the store returns to `Phase::Rest`
+    /// or releases a session slot/GUID. Never held across any other lock.
+    pub(crate) admission_wait: (std::sync::Mutex<u64>, std::sync::Condvar),
     /// True while an automatic background compaction cycle is in progress.
     pub(crate) compaction_scheduled: std::sync::atomic::AtomicBool,
     /// Highest configured auto-compaction budget (for `hlog_max_size_reached` without
@@ -409,6 +415,16 @@ impl<K: Key, V: Value> FasterKv<K, V> {
                 "index_buckets must be a power of two in 1..=i32::MAX",
             ));
         }
+        if config.max_sessions > super::epoch::MAX_CONFIGURABLE_SLOTS {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "max_sessions ({}) exceeds maximum {}",
+                    config.max_sessions,
+                    super::epoch::MAX_CONFIGURABLE_SLOTS
+                ),
+            ));
+        }
         config.log.validate()?;
         if let Some(ref cache) = config.read_cache {
             cache.log.validate()?;
@@ -443,6 +459,48 @@ impl<K: Key, V: Value> FasterKv<K, V> {
         self.inner.prune_checkpoints_except(keep)
     }
 
+    /// Captures a read-only diagnostic snapshot of epoch lag and slot usage.
+    /// Protected slots with `current_epoch - local_epoch >= min_lag` appear in
+    /// `lagging_sessions`.
+    pub fn epoch_diagnostics(&self, min_lag: u64) -> super::epoch::EpochDiagnostics {
+        self.inner.epoch.diagnostics(min_lag)
+    }
+
+    /// Returns GUIDs of active user sessions that have not yet finished the
+    /// current non-`Rest` state-machine phase (empty when in `Phase::Rest`).
+    pub fn pending_phase_sessions(&self) -> Vec<super::guid::Guid> {
+        let state = self.inner.state.load();
+        if state.phase == Phase::Rest {
+            return Vec::new();
+        }
+        self.inner.epoch.pending_phase_guids(state.phase as u8)
+    }
+
+    /// Non-panicking session admission that waits up to `timeout` for transient
+    /// checkpoints, GC, index growth, or full user slots to clear.
+    ///
+    /// Returns `Err(Status::Aborted)` if recovery is active or a state-machine
+    /// action remains active at timeout, or `Err(Status::OutOfMemory)` if user
+    /// session slots remain full at timeout.
+    pub fn try_start_session_timeout(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<super::session::Session<'_, K, V>, Status> {
+        self.try_start_session_with_guid_timeout(super::guid::Guid::new(), timeout)
+    }
+
+    /// Non-panicking session admission for an explicit `guid`, waiting up to
+    /// `timeout` for transient checkpoints/GC/Grow or full slots. Immediately
+    /// returns `Err(Status::Aborted)` if `guid` is already active or recovery is
+    /// in progress.
+    pub fn try_start_session_with_guid_timeout(
+        &self,
+        guid: super::guid::Guid,
+        timeout: std::time::Duration,
+    ) -> Result<super::session::Session<'_, K, V>, Status> {
+        super::session::Session::try_new_timeout(&self.inner, guid, 0, timeout)
+    }
+
     pub fn new(config: StoreConfig) -> Self {
         Self::with_device(config, Arc::new(super::device::NullDevice))
     }
@@ -471,7 +529,7 @@ impl<K: Key, V: Value> FasterKv<K, V> {
                 .validate()
                 .expect("invalid auto compaction configuration");
         }
-        let epoch = Arc::new(LightEpoch::new());
+        let epoch = Arc::new(LightEpoch::with_user_slots(config.max_sessions));
         let auto_compaction_config = config.auto_compaction;
         let auto_budget = auto_compaction_config.map_or(0, |c| c.log_size_budget);
         let inner = Arc::new(FasterKvCore {
@@ -496,6 +554,7 @@ impl<K: Key, V: Value> FasterKv<K, V> {
             continue_tokens: Default::default(),
             maintenance: Box::new(super::maintenance::Maintenance::new(config.log_size_budget)),
             active_guids: Default::default(),
+            admission_wait: (std::sync::Mutex::new(0), std::sync::Condvar::new()),
             compaction_scheduled: Default::default(),
             auto_compaction_budget: std::sync::atomic::AtomicU64::new(auto_budget),
             pending_ios: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -743,13 +802,26 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             .map(|(addr, _)| addr)
     }
 
+    /// Wakes any threads blocked in `try_start_session_timeout`.
+    /// Acquires only the strict leaf `admission_wait` mutex.
+    pub(crate) fn notify_admission_waiters(&self) {
+        let mut seq = self
+            .admission_wait
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *seq = seq.wrapping_add(1);
+        self.admission_wait.1.notify_all();
+    }
+
     /// Allocates `size` bytes from the hybrid log, returning `Ok((address, refreshed))`
     /// where `refreshed` is true iff the session advanced its epoch while
     /// waiting for a log frame (in which case any previously located index
     /// `Slot` must not be dereferenced directly).
     ///
     /// Returns `Err(Status::IoError)` when an earlier log flush failed and no
-    /// frame can be freed to open the next page.
+    /// frame can be freed to open the next page, or `Err(Status::OutOfMemory)`
+    /// when [`Address::MAX_PAGE`] has been exhausted.
     pub(crate) fn block_allocate_tracked(
         &self,
         slot: &SlotId,
@@ -762,17 +834,21 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             // Waiting for the closed page also avoids repeated rejected work.
             match unsafe { self.hlog.reserve_for_session(size) } {
                 Allocation::Ok(address) => return Ok((address, refreshed)),
-                Allocation::PageFull(page) | Allocation::Retry(page) => {
-                    while !self.hlog.new_page(page) {
-                        if self.hlog.flush_failed() {
-                            return Err(Status::IoError);
+                Allocation::PageFull(page) | Allocation::Retry(page) => loop {
+                    match self.hlog.new_page(page) {
+                        super::hlog::NewPageResult::Opened => break,
+                        super::hlog::NewPageResult::Exhausted => return Err(Status::OutOfMemory),
+                        super::hlog::NewPageResult::Wait => {
+                            if self.hlog.flush_failed() {
+                                return Err(Status::IoError);
+                            }
+                            refreshed = true;
+                            self.hlog.try_complete_device();
+                            self.epoch.protect_and_drain(slot);
+                            std::thread::yield_now();
                         }
-                        refreshed = true;
-                        self.hlog.try_complete_device();
-                        self.epoch.protect_and_drain(slot);
-                        std::thread::yield_now();
                     }
-                }
+                },
             }
         }
     }

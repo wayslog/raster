@@ -31,6 +31,8 @@ use std::sync::{Arc, Condvar, Mutex};
 struct InFlightColdCheckpoint {
     index_token: Option<Guid>,
     data_token: Option<Guid>,
+    index_driver_guid: Option<Guid>,
+    data_driver_guid: Option<Guid>,
 }
 
 pub struct ColdStore<K: Key, V: Value> {
@@ -89,10 +91,36 @@ impl<K: Key, V: Value> ColdStore<K, V> {
         data_log: LogConfig,
         data_options: DeviceOptions,
     ) -> io::Result<Self> {
+        Self::open_with_sessions(
+            root,
+            index_buckets,
+            index_log,
+            index_options,
+            data_log,
+            data_options,
+            super::epoch::MAX_SLOTS,
+        )
+    }
+
+    pub(crate) fn open_with_sessions(
+        root: &Path,
+        index_buckets: u64,
+        index_log: LogConfig,
+        index_options: DeviceOptions,
+        data_log: LogConfig,
+        data_options: DeviceOptions,
+        max_sessions: usize,
+    ) -> io::Result<Self> {
         if !index_buckets.is_power_of_two() || index_buckets > i32::MAX as u64 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "cold index bucket count must be a power of two below 2^31",
+            ));
+        }
+        if max_sessions > super::epoch::MAX_CONFIGURABLE_SLOTS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "max_sessions exceeds MAX_CONFIGURABLE_SLOTS",
             ));
         }
         index_log.validate()?;
@@ -103,11 +131,12 @@ impl<K: Key, V: Value> ColdStore<K, V> {
         data_log.validate()?;
         super::device::validate_device_params(data_options.segment_bits, data_options.io_threads)?;
         Ok(Self {
-            index: ColdIndex::open_with_options(
+            index: ColdIndex::open_with_sessions(
                 &root.join("index"),
                 index_buckets,
                 index_log,
                 index_options,
+                max_sessions,
             )?,
             data: FasterKv::open(StoreConfig {
                 // The cold index owns all record-chain heads.
@@ -121,6 +150,7 @@ impl<K: Key, V: Value> ColdStore<K, V> {
                 io_backend: data_options.io_backend,
                 max_pending_ios: data_options.max_pending_ios,
                 max_open_segments: data_options.max_open_segments,
+                max_sessions,
                 log: data_log,
                 ..StoreConfig::default()
             })?,
@@ -277,14 +307,21 @@ impl<K: Key, V: Value> ColdStore<K, V> {
     /// Starts a cold store session with a caller-supplied GUID, returning `None` if
     /// unrecovered, not in REST, slots exhausted, or `guid` is already active.
     pub fn try_start_session_with_guid(&self, guid: Guid) -> Option<ColdStoreSession<'_, K, V>> {
+        self.try_start_session_with_guid_result(guid).ok()
+    }
+
+    pub(crate) fn try_start_session_with_guid_result(
+        &self,
+        guid: Guid,
+    ) -> Result<ColdStoreSession<'_, K, V>, super::session::AdmitErr> {
         if !self.ready {
-            return None;
+            return Err(super::session::AdmitErr::Permanent(Status::Aborted));
         }
-        let index = self.index.try_start_session()?;
+        let index = self.index.try_start_session_with_guid_result(guid)?;
         index.park_epoch();
-        let data = Session::try_new(&self.data.inner, guid, 0)?;
+        let data = Session::try_new_result(&self.data.inner, guid, 0)?;
         data.park_epoch();
-        Some(ColdStoreSession {
+        Ok(ColdStoreSession {
             index,
             data,
             ready: Rc::default(),
@@ -292,6 +329,24 @@ impl<K: Key, V: Value> ColdStore<K, V> {
             next_index_op: 0,
             cold_data_pin: None,
         })
+    }
+
+    pub(crate) fn pending_phase_sessions(&self) -> Vec<Guid> {
+        let (idx_drv, data_drv) = {
+            let guard = self
+                .in_flight_ckpt
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            (guard.index_driver_guid, guard.data_driver_guid)
+        };
+        let mut out = self.data.pending_phase_sessions();
+        out.retain(|g| data_drv != Some(*g));
+        for g in self.index.pending_phase_sessions() {
+            if idx_drv != Some(g) && !out.contains(&g) {
+                out.push(g);
+            }
+        }
+        out
     }
 
     /// Checkpoints the cold index and data log at a drained session boundary.
@@ -411,6 +466,8 @@ impl<K: Key, V: Value> ColdStore<K, V> {
                 let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
                 guard.index_token = None;
                 guard.data_token = None;
+                guard.index_driver_guid = None;
+                guard.data_driver_guid = None;
             }
         }
         let _in_flight_guard = InFlightGuard(&self.in_flight_ckpt);
@@ -423,6 +480,7 @@ impl<K: Key, V: Value> ColdStore<K, V> {
         let index_done = Arc::new((Mutex::new(None::<Status>), Condvar::new()));
         let index_cb = index_done.clone();
         let index_driver = self.index.try_start_session();
+        let index_driver_guid = index_driver.as_ref().map(|s| s.guid());
         let index_token = {
             let mut in_flight = self
                 .in_flight_ckpt
@@ -442,6 +500,7 @@ impl<K: Key, V: Value> ColdStore<K, V> {
                 return Err(Status::IoError);
             };
             in_flight.index_token = Some(token);
+            in_flight.index_driver_guid = index_driver_guid;
             token
         };
         let index_status = if let Some(mut driver) = index_driver {
@@ -475,6 +534,7 @@ impl<K: Key, V: Value> ColdStore<K, V> {
         let data_done = Arc::new((Mutex::new(None::<Status>), Condvar::new()));
         let data_cb = data_done.clone();
         let data_driver = self.data.try_start_session();
+        let data_driver_guid = data_driver.as_ref().map(Session::guid);
         let data_token = {
             let mut in_flight = self
                 .in_flight_ckpt
@@ -497,6 +557,7 @@ impl<K: Key, V: Value> ColdStore<K, V> {
                 return Err(Status::IoError);
             };
             in_flight.data_token = Some(token);
+            in_flight.data_driver_guid = data_driver_guid;
             token
         };
         let data_status = if let Some(mut driver) = data_driver {

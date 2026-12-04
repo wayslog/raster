@@ -113,6 +113,16 @@ impl ColdIndex {
         log: LogConfig,
         options: DeviceOptions,
     ) -> io::Result<Self> {
+        Self::open_with_sessions(root, buckets, log, options, super::epoch::MAX_SLOTS)
+    }
+
+    pub(crate) fn open_with_sessions(
+        root: &Path,
+        buckets: u64,
+        log: LogConfig,
+        options: DeviceOptions,
+        max_sessions: usize,
+    ) -> io::Result<Self> {
         if !buckets.is_power_of_two() || buckets > i32::MAX as u64 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -131,6 +141,7 @@ impl ColdIndex {
                 io_backend: options.io_backend,
                 max_pending_ios: options.max_pending_ios,
                 max_open_segments: options.max_open_segments,
+                max_sessions,
                 log,
                 ..StoreConfig::default()
             })?,
@@ -186,6 +197,31 @@ impl ColdIndex {
 
     pub(crate) fn log(&self) -> &super::hlog::HybridLog {
         &self.store.inner.hlog
+    }
+
+    pub(crate) fn epoch_user_capacity(&self) -> usize {
+        self.store.inner.epoch.user_slot_capacity()
+    }
+
+    pub(crate) fn epoch_diagnostics(&self, min_lag: u64) -> super::epoch::EpochDiagnostics {
+        self.store.epoch_diagnostics(min_lag)
+    }
+
+    pub(crate) fn pending_phase_sessions(&self) -> Vec<Guid> {
+        self.store.pending_phase_sessions()
+    }
+
+    pub(crate) fn try_start_session_with_guid_result(
+        &self,
+        guid: Guid,
+    ) -> Result<ColdIndexSession<'_>, super::session::AdmitErr> {
+        let session = super::session::Session::try_new_result(&self.store.inner, guid, 0)?;
+        Ok(ColdIndexSession {
+            session,
+            mask: self.store.inner.index.buckets() - 1,
+            #[cfg(feature = "stats")]
+            stats: self.stats.clone(),
+        })
     }
 
     /// Number of asynchronous read I/Os currently in flight on the cold index.

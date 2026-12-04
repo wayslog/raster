@@ -1086,38 +1086,21 @@ fn concurrent_iterator_no_spurious_oom_when_head_is_ready() {
     assert_eq!(page0.page_id(), 0);
     drop(page0);
 
-    // Exhaust ALL 128 store.epoch slots so `reserve_helper()` returns None!
+    // Exhaust ALL 128 user session slots; dedicated helper slots keep concurrent
+    // scanning working without spurious OutOfMemory!
     let mut sessions = Vec::new();
     while let Some(s) = store.try_start_session() {
         sessions.push(s);
     }
+    assert_eq!(sessions.len(), raster::core::MAX_SESSIONS);
 
-    // Already-prefetched page 1 MUST still succeed without spurious OutOfMemory.
-    let page1 = worker.next_page().unwrap().unwrap();
-    assert_eq!(page1.page_id(), 1);
-    drop(page1);
-
-    // Eventually we reach an unprefetched page that requires a helper slot ->
-    // returns Err(Status::OutOfMemory) cleanly without leaving scan_epoch pinned.
-    let mut saw_oom = false;
-    loop {
-        match worker.next_page() {
-            Ok(Some(_page)) => {}
-            Ok(None) => break,
-            Err(Status::OutOfMemory) => {
-                saw_oom = true;
-                break;
-            }
-            Err(other) => panic!("unexpected error {other:?}"),
-        }
-    }
-    assert!(saw_oom, "expected OutOfMemory once prefetched ring drained");
-
-    // Release one session slot -> worker resumes cleanly and finishes the scan.
-    sessions.pop();
+    // Both prefetched and unprefetched pages must complete cleanly via helper slots.
+    let mut remaining_pages = 0usize;
     while let Some(page) = worker.next_page().unwrap() {
+        remaining_pages += 1;
         for _ in page.records() {}
     }
+    assert!(remaining_pages >= 2);
     drop(sessions);
 }
 

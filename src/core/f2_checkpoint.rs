@@ -73,6 +73,7 @@ struct LazyWaitState {
 struct CheckpointRuntime {
     joint_token: Guid,
     callback: Option<LogCallback>,
+    hot_driver_guid: Option<Guid>,
     hot_checkpoint_ceiling: Option<Address>,
     cold_status: StoreCheckpointStatus,
     joint_result: Status,
@@ -87,6 +88,7 @@ impl Default for CheckpointRuntime {
         Self {
             joint_token: Guid(0),
             callback: None,
+            hot_driver_guid: None,
             hot_checkpoint_ceiling: None,
             cold_status: StoreCheckpointStatus::Idle,
             joint_result: Status::Ok,
@@ -104,6 +106,9 @@ pub(super) struct F2CheckpointState {
     lazy_cv: Condvar,
     done_cv: Condvar,
     runtime: Mutex<CheckpointRuntime>,
+    /// Strict leaf `(seq, Condvar)` woken whenever `phase` returns to `Rest`
+    /// or an `F2Session` releases its slots. Never held across any other lock.
+    admission_wait: (Mutex<u64>, Condvar),
 }
 
 impl Default for F2CheckpointState {
@@ -114,6 +119,7 @@ impl Default for F2CheckpointState {
             lazy_cv: Condvar::new(),
             done_cv: Condvar::new(),
             runtime: Mutex::default(),
+            admission_wait: (Mutex::new(0), Condvar::new()),
         }
     }
 }
@@ -122,6 +128,39 @@ impl F2CheckpointState {
     #[inline(always)]
     pub(super) fn phase(&self) -> F2CheckpointPhase {
         F2CheckpointPhase::from_u8(self.phase.load(Ordering::Acquire))
+    }
+
+    pub(super) fn admission_seq(&self) -> u64 {
+        *self
+            .admission_wait
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) fn wait_admission_change(&self, seq: u64, wait: Duration) {
+        let guard = self
+            .admission_wait
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if *guard == seq {
+            let _ = self
+                .admission_wait
+                .1
+                .wait_timeout(guard, wait)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    pub(super) fn notify_admission_waiters(&self) {
+        let mut seq = self
+            .admission_wait
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *seq = seq.wrapping_add(1);
+        self.admission_wait.1.notify_all();
     }
 
     pub(super) fn is_pending_for(&self, guid: Guid) -> bool {
@@ -191,11 +230,14 @@ impl F2CheckpointState {
             rt.callbacks_remaining = rt.callbacks_remaining.saturating_sub(1);
             if rt.callbacks_remaining == 0 {
                 rt.callback = None;
+                rt.hot_driver_guid = None;
                 rt.hot_checkpoint_ceiling = None;
                 rt.cold_status = StoreCheckpointStatus::Idle;
                 self.phase
                     .store(F2CheckpointPhase::Rest as u8, Ordering::Release);
                 self.done_cv.notify_all();
+                drop(rt);
+                self.notify_admission_waiters();
             }
         }
     }
@@ -236,12 +278,15 @@ impl F2CheckpointState {
                 rt.callbacks_remaining = rt.callbacks_remaining.saturating_sub(1);
                 if rt.callbacks_remaining == 0 {
                     rt.callback = None;
+                    rt.hot_driver_guid = None;
                     rt.hot_checkpoint_ceiling = None;
                     rt.cold_status = StoreCheckpointStatus::Idle;
                     self.0
                         .phase
                         .store(F2CheckpointPhase::Rest as u8, Ordering::Release);
                     self.0.done_cv.notify_all();
+                    drop(rt);
+                    self.0.notify_admission_waiters();
                 }
             }
         }
@@ -284,8 +329,10 @@ pub struct F2Config {
     pub max_pending_ios: usize,
     /// Maximum number of segment file descriptors kept open per `FileDevice` (`0` uses [`DEFAULT_MAX_OPEN_SEGMENTS`]).
     pub max_open_segments: usize,
-    /// Maximum number of completed/un-resumed session serials retained per checkpoint epoch (`0` uses [`DEFAULT_MAX_COMPLETED_SESSIONS`]).
+    /// Maximum number of completed/un-resumed session serials retained per checkpoint epoch (`0` uses `DEFAULT_MAX_COMPLETED_SESSIONS.max(max_sessions)`).
     pub max_completed_sessions: usize,
+    /// Maximum concurrent user session slots (`0` uses [`crate::core::MAX_SESSIONS`], max [`crate::core::MAX_CONFIGURABLE_SLOTS`]).
+    pub max_sessions: usize,
     pub hot_read_cache: Option<ReadCacheConfig>,
     pub hot_compaction: Option<AutoCompactionConfig>,
     pub cold_compaction: Option<AutoCompactionConfig>,
@@ -312,6 +359,7 @@ impl F2Config {
             max_pending_ios: DEFAULT_MAX_PENDING_IOS,
             max_open_segments: DEFAULT_MAX_OPEN_SEGMENTS,
             max_completed_sessions: DEFAULT_MAX_COMPLETED_SESSIONS,
+            max_sessions: crate::core::epoch::MAX_SLOTS,
             hot_read_cache: None,
             hot_compaction: None,
             cold_compaction: None,
@@ -614,6 +662,12 @@ impl<K: Key, V: Value> F2Kv<K, V> {
                 "cold_index_buckets must be a power of two below 2^31",
             ));
         }
+        if config.max_sessions > crate::core::epoch::MAX_CONFIGURABLE_SLOTS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "max_sessions exceeds MAX_CONFIGURABLE_SLOTS",
+            ));
+        }
         config.hot_log.validate()?;
         config.cold_log.validate()?;
         config.cold_index_log.validate()?;
@@ -626,6 +680,16 @@ impl<K: Key, V: Value> F2Kv<K, V> {
         if let Some(compaction) = config.cold_compaction {
             compaction.validate()?;
         }
+        let effective_max_sessions = if config.max_sessions == 0 {
+            crate::core::epoch::MAX_SLOTS
+        } else {
+            config.max_sessions
+        };
+        let effective_max_completed = if config.max_completed_sessions == 0 {
+            DEFAULT_MAX_COMPLETED_SESSIONS.max(effective_max_sessions)
+        } else {
+            config.max_completed_sessions
+        };
         let (root, hot_path, cold) = open_directories(&config)?;
         let hot_memory_only = hot_path.is_none();
         let (persistence, ready, hot) = match hot_path {
@@ -633,7 +697,7 @@ impl<K: Key, V: Value> F2Kv<K, V> {
                 let persistence = Persistence {
                     root,
                     sessions: Mutex::new(SessionHistory::with_max_completed(
-                        config.max_completed_sessions,
+                        effective_max_completed,
                     )),
                     floors: RwLock::default(),
                     recovering: false,
@@ -650,6 +714,7 @@ impl<K: Key, V: Value> F2Kv<K, V> {
                     io_backend: config.io_backend,
                     max_pending_ios: config.max_pending_ios,
                     max_open_segments: config.max_open_segments,
+                    max_sessions: effective_max_sessions,
                     log: config.hot_log,
                     read_cache: config.hot_read_cache,
                     ..StoreConfig::default()
@@ -668,6 +733,7 @@ impl<K: Key, V: Value> F2Kv<K, V> {
                     io_backend: config.io_backend,
                     max_pending_ios: config.max_pending_ios,
                     max_open_segments: config.max_open_segments,
+                    max_sessions: effective_max_sessions,
                     log: config.hot_log,
                     read_cache: config.hot_read_cache,
                     ..StoreConfig::default()
@@ -677,7 +743,7 @@ impl<K: Key, V: Value> F2Kv<K, V> {
                 (None, true, hot)
             }
         };
-        let cold = ColdStore::open_with_options(
+        let cold = ColdStore::open_with_sessions(
             &cold,
             config.cold_index_buckets,
             config.cold_index_log,
@@ -700,6 +766,7 @@ impl<K: Key, V: Value> F2Kv<K, V> {
                 max_pending_ios: config.max_pending_ios,
                 max_open_segments: config.max_open_segments,
             },
+            effective_max_sessions,
         )?;
         let mut store = Self::new(hot, cold);
         {
@@ -809,6 +876,7 @@ impl<K: Key, V: Value> F2Kv<K, V> {
                     .unwrap_or_else(|e| e.into_inner());
                 rt.joint_token = joint_token;
                 rt.callback = callback;
+                rt.hot_driver_guid = None;
                 rt.hot_checkpoint_ceiling = None;
                 rt.cold_status = StoreCheckpointStatus::Idle;
                 rt.joint_result = Status::Ok;
@@ -862,6 +930,7 @@ impl<K: Key, V: Value> F2Kv<K, V> {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 rt.callback = None;
+                rt.hot_driver_guid = None;
                 rt.hot_checkpoint_ceiling = None;
                 rt.cold_status = StoreCheckpointStatus::Idle;
                 rt.joint_result = Status::IoError;
@@ -874,6 +943,8 @@ impl<K: Key, V: Value> F2Kv<K, V> {
                     .phase
                     .store(F2CheckpointPhase::Rest as u8, Ordering::Release);
                 self.inner.checkpoint.done_cv.notify_all();
+                drop(rt);
+                self.inner.checkpoint.notify_admission_waiters();
                 Err(Status::IoError)
             }
         }
@@ -1136,11 +1207,14 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
         if rt.pending_callbacks.is_empty() {
             rt.callbacks_remaining = 0;
             rt.callback = None;
+            rt.hot_driver_guid = None;
             rt.cold_status = StoreCheckpointStatus::Idle;
             self.checkpoint
                 .phase
                 .store(F2CheckpointPhase::Rest as u8, Ordering::Release);
             self.checkpoint.done_cv.notify_all();
+            drop(rt);
+            self.checkpoint.notify_admission_waiters();
         } else {
             rt.callbacks_remaining = rt.pending_callbacks.len();
             if self.checkpoint.phase() == F2CheckpointPhase::HotStoreCheckpoint {
@@ -1229,6 +1303,11 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
 
         let hot_driver = self.hot.try_start_session();
         let driver_guid = hot_driver.as_ref().map(Session::guid);
+        self.checkpoint
+            .runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .hot_driver_guid = driver_guid;
         let hot_done = Arc::new((Mutex::new(None::<Status>), Condvar::new()));
         let hot_done_cb = hot_done.clone();
         let core_cb = self.clone();
@@ -1573,6 +1652,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
                 self.0
                     .phase
                     .store(F2CheckpointPhase::Rest as u8, Ordering::Release);
+                self.0.notify_admission_waiters();
             }
         }
         self.checkpoint
@@ -1613,6 +1693,51 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
         self.reclaim_retired_checkpoints(&active_catalog);
         self.try_truncate_logs();
         Ok(sessions)
+    }
+
+    pub(super) fn checkpoint_pending_sessions(&self) -> Vec<Guid> {
+        let phase = self.checkpoint.phase();
+        if phase == F2CheckpointPhase::Rest {
+            return Vec::new();
+        }
+        let (hot_driver, cold_status, pending_cbs) = {
+            let rt = self
+                .checkpoint
+                .runtime
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            (
+                rt.hot_driver_guid,
+                rt.cold_status,
+                rt.pending_callbacks.keys().copied().collect::<Vec<_>>(),
+            )
+        };
+        let mut out = Vec::new();
+        match phase {
+            F2CheckpointPhase::HotStoreCheckpoint => {
+                for g in self.hot.pending_phase_sessions() {
+                    if hot_driver != Some(g) && !out.contains(&g) {
+                        out.push(g);
+                    }
+                }
+            }
+            F2CheckpointPhase::ColdStoreCheckpoint => {
+                for g in pending_cbs {
+                    if !out.contains(&g) {
+                        out.push(g);
+                    }
+                }
+                if cold_status == StoreCheckpointStatus::Active {
+                    for g in self.cold.pending_phase_sessions() {
+                        if !out.contains(&g) {
+                            out.push(g);
+                        }
+                    }
+                }
+            }
+            F2CheckpointPhase::Recover | F2CheckpointPhase::Rest => {}
+        }
+        out
     }
 
     pub(super) fn checkpoint_floor(&self) -> [Address; 3] {

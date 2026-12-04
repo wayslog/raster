@@ -101,11 +101,14 @@ impl AutoCompactionConfig {
         let begin = store.hlog.begin.load();
         let target = store.hlog.device_offset(begin).saturating_add(amount);
         let page_bits = store.hlog.page_size().trailing_zeros();
-        let page_aligned = Address::new(target >> page_bits, 0);
+        let target_page = (target >> page_bits).min(Address::MAX_PAGE);
+        let page_aligned = Address::new(target_page, 0);
         let until = if page_aligned > begin {
             page_aligned.min(limit)
-        } else {
+        } else if begin.page() < Address::MAX_PAGE {
             Address::new(begin.page() + 1, 0).min(limit)
+        } else {
+            limit
         };
         (until > begin).then_some(until)
     }

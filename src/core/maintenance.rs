@@ -51,6 +51,9 @@ impl CompactionWork {
     }
     pub fn claim(&self) -> Option<Address> {
         let page = self.next_page.fetch_add(1, Ordering::Relaxed);
+        if page > Address::MAX_PAGE || page > self.until.page() {
+            return None;
+        }
         let start = if page == self.begin.page() {
             self.begin
         } else {
@@ -69,6 +72,18 @@ impl CompactionWork {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compaction_work_claim_terminates_cleanly_at_max_page() {
+        let begin = Address::new(Address::MAX_PAGE - 1, 64);
+        let until = Address::new(Address::MAX_PAGE, 512);
+        let work = CompactionWork::new(begin, until);
+        assert_eq!(work.claim(), Some(begin));
+        assert_eq!(work.claim(), Some(Address::new(Address::MAX_PAGE, 0)));
+        // Next claim would compute `Address::MAX_PAGE + 1` and must return None without panicking.
+        assert_eq!(work.claim(), None);
+        assert_eq!(work.claim(), None);
+    }
 
     #[test]
     fn coordinator_stays_exclusive_after_assistance_closes() {
