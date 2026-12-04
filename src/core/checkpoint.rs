@@ -56,11 +56,35 @@ impl CheckpointDirs {
     pub fn log(&self, token: Guid) -> PathBuf {
         self.root.join("cpr-checkpoints").join(token.to_string())
     }
-    /// Creates fresh, empty directories for `token`.
+    /// Creates fresh, empty directories for `token` and syncs parent entries.
     pub fn create(&self, token: Guid) -> io::Result<()> {
         for dir in [self.index(token), self.log(token)] {
             let _ = fs::remove_dir_all(&dir);
             fs::create_dir_all(&dir)?;
+        }
+        self.sync_parents()?;
+        Ok(())
+    }
+
+    /// Flushes the root, `index-checkpoints`, and `cpr-checkpoints` directory
+    /// metadata so newly created token subdirectories survive power loss.
+    pub fn sync_parents(&self) -> io::Result<()> {
+        let root = if self.root.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            self.root.as_path()
+        };
+        if let Some(parent) = root.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            super::file_io::sync_dir(parent)?;
+        }
+        super::file_io::sync_dir(root)?;
+        for sub in ["index-checkpoints", "cpr-checkpoints"] {
+            let dir = root.join(sub);
+            if dir.exists() {
+                super::file_io::sync_dir(&dir)?;
+            }
         }
         Ok(())
     }

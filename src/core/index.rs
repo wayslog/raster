@@ -889,9 +889,7 @@ impl AsyncDirectIndexCheckpoint {
                         ofb_out.write_all(&words_as_bytes(&self.overflow))?;
                         self.overflow.clear();
                     }
-                    if self.ofb_count > 0 {
-                        ofb_out.sync_all()?;
-                    }
+                    ofb_out.sync_all()?;
                 }
                 self.ofb_total += self.ofb_count;
                 self.part += 1;
@@ -1145,9 +1143,7 @@ impl Table {
             if !overflow.is_empty() {
                 ofb_out.write_all(&words_as_bytes(&overflow))?;
             }
-            if count > 0 {
-                ofb_out.sync_all()?;
-            }
+            ofb_out.sync_all()?;
             total += count;
         }
 

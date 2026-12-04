@@ -794,3 +794,319 @@ fn index_checkpoint_v1_v2_compat_and_header_validation() {
 
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[derive(Clone)]
+struct SyncOp {
+    key: u64,
+    value: u64,
+}
+impl SyncOp {
+    fn new(key: u64, value: u64) -> Self {
+        Self { key, value }
+    }
+}
+// SAFETY: fixed-size u64 key.
+unsafe impl KeyContext<u64> for SyncOp {
+    fn key(&self) -> &u64 {
+        &self.key
+    }
+}
+impl ReadContext<u64, AtomicU64> for SyncOp {
+    fn get(&mut self, value: &AtomicU64) {
+        self.value = value.load(Ordering::Relaxed);
+    }
+}
+// SAFETY: fixed-size AtomicU64 value with atomic in-place store.
+unsafe impl UpsertContext<u64, AtomicU64> for SyncOp {
+    fn put(&mut self, slot: ValueSlot<'_, AtomicU64>) {
+        slot.write(AtomicU64::new(self.value));
+    }
+    fn put_atomic(&mut self, value: &AtomicU64) -> bool {
+        value.store(self.value, Ordering::Relaxed);
+        true
+    }
+}
+
+struct SyncTrackingDevice {
+    inner: device::FileDevice,
+    writes: Arc<AtomicU64>,
+    syncs: Arc<AtomicU64>,
+    fail_sync: Arc<AtomicBool>,
+    log_info_path: Arc<Mutex<Option<std::path::PathBuf>>>,
+    session_file_path: Arc<Mutex<Option<std::path::PathBuf>>>,
+    saw_info_before_sync: Arc<AtomicBool>,
+    saw_session_during_sync: Arc<AtomicBool>,
+    writes_at_sync: Arc<AtomicU64>,
+}
+
+impl SyncTrackingDevice {
+    fn new(log_dir: std::path::PathBuf) -> Self {
+        Self {
+            inner: device::FileDevice::open(log_dir, 30, 2).unwrap(),
+            writes: Arc::new(AtomicU64::new(0)),
+            syncs: Arc::new(AtomicU64::new(0)),
+            fail_sync: Arc::new(AtomicBool::new(false)),
+            log_info_path: Arc::new(Mutex::new(None)),
+            session_file_path: Arc::new(Mutex::new(None)),
+            saw_info_before_sync: Arc::new(AtomicBool::new(false)),
+            saw_session_during_sync: Arc::new(AtomicBool::new(false)),
+            writes_at_sync: Arc::new(AtomicU64::new(0)),
+        }
+    }
+}
+
+impl Device for SyncTrackingDevice {
+    unsafe fn write_async(
+        &self,
+        offset: u64,
+        data: *const u8,
+        len: usize,
+        done: device::WriteCallback,
+    ) {
+        let writes = self.writes.clone();
+        // SAFETY: forwarded directly to `FileDevice` with identical buffer invariants.
+        unsafe {
+            self.inner.write_async(
+                offset,
+                data,
+                len,
+                Box::new(move |res| {
+                    if res.is_ok() {
+                        writes.fetch_add(len as u64, Ordering::SeqCst);
+                    }
+                    done(res);
+                }),
+            );
+        }
+    }
+
+    fn read_async(&self, offset: u64, len: usize, done: device::ReadCallback) {
+        self.inner.read_async(offset, len, done);
+    }
+
+    fn sync(&self) -> std::io::Result<()> {
+        self.writes_at_sync
+            .store(self.writes.load(Ordering::SeqCst), Ordering::SeqCst);
+        if let Some(info) = self.log_info_path.lock().unwrap().as_ref()
+            && info.exists()
+        {
+            self.saw_info_before_sync.store(true, Ordering::SeqCst);
+        }
+        if let Some(sess) = self.session_file_path.lock().unwrap().as_ref()
+            && sess.exists()
+        {
+            self.saw_session_during_sync.store(true, Ordering::SeqCst);
+        }
+        self.syncs.fetch_add(1, Ordering::SeqCst);
+        if self.fail_sync.load(Ordering::SeqCst) {
+            return Err(std::io::Error::other("injected sync failure"));
+        }
+        self.inner.sync()
+    }
+
+    fn truncate(&self, offset: u64, done: Box<dyn FnOnce(u64) + Send>) {
+        self.inner.truncate(offset, done);
+    }
+
+    fn try_complete(&self) -> bool {
+        self.inner.try_complete()
+    }
+}
+
+#[test]
+fn checkpoint_syncs_log_before_publishing_info_dat_and_rejects_sync_failure() {
+    let dir = temp_dir("sync-order");
+    let ckpt_dir = dir.join("checkpoints");
+    let dev = Arc::new(SyncTrackingDevice::new(dir.join("log")));
+    let store = Store::with_device(
+        StoreConfig {
+            index_buckets: 64,
+            checkpoint_dir: Some(ckpt_dir.clone()),
+            log: LogConfig {
+                page_bits: 12,
+                memory_pages: 4,
+                mutable_fraction: 0.5,
+            },
+            ..StoreConfig::default()
+        },
+        dev.clone(),
+    );
+    let mut session = store.start_session();
+    for k in 0..50u64 {
+        let mut op = SyncOp::new(k, k + 1);
+        assert_eq!(session.upsert(&mut op, k + 1), Status::Ok);
+    }
+
+    // 1) Successful checkpoint must flush log, persist session, call sync(), and ONLY THEN
+    //    publish `cpr-checkpoints/<token>/info.dat` before invoking `LogCallback(Status::Ok)`.
+    let cb_status = Arc::new(Mutex::new(None));
+    let cb_info_existed = Arc::new(AtomicBool::new(false));
+    let cb_syncs = Arc::new(AtomicU64::new(0));
+    let token_slot = Arc::new(Mutex::new(None::<Guid>));
+    let cb_status_c = cb_status.clone();
+    let cb_info_c = cb_info_existed.clone();
+    let cb_syncs_c = cb_syncs.clone();
+    let token_slot_c = token_slot.clone();
+    let ckpt_dir_c = ckpt_dir.clone();
+    let syncs_c = dev.syncs.clone();
+
+    let token = store
+        .checkpoint(
+            None,
+            Some(Arc::new(move |status, _| {
+                *cb_status_c.lock().unwrap() = Some(status);
+                cb_syncs_c.store(syncs_c.load(Ordering::SeqCst), Ordering::SeqCst);
+                if let Some(tok) = *token_slot_c.lock().unwrap() {
+                    let info = ckpt_dir_c
+                        .join("cpr-checkpoints")
+                        .join(tok.to_string())
+                        .join("info.dat");
+                    cb_info_c.store(info.exists(), Ordering::SeqCst);
+                }
+            })),
+        )
+        .unwrap();
+    *token_slot.lock().unwrap() = Some(token);
+    let log_dir = ckpt_dir.join("cpr-checkpoints").join(token.to_string());
+    *dev.log_info_path.lock().unwrap() = Some(log_dir.join("info.dat"));
+    *dev.session_file_path.lock().unwrap() = Some(log_dir.join(format!("{}.dat", session.guid())));
+
+    while store.system_state().phase != Phase::Rest {
+        session.complete_pending(false);
+    }
+    assert_eq!(*cb_status.lock().unwrap(), Some(Status::Ok));
+    assert!(dev.writes_at_sync.load(Ordering::SeqCst) > 0);
+    assert!(
+        !dev.saw_info_before_sync.load(Ordering::SeqCst),
+        "info.dat must not exist before device.sync() completes"
+    );
+    assert!(
+        dev.saw_session_during_sync.load(Ordering::SeqCst),
+        "session record must be persisted before commit"
+    );
+    assert!(cb_syncs.load(Ordering::SeqCst) >= 1);
+    assert!(
+        cb_info_existed.load(Ordering::SeqCst),
+        "info.dat must exist before LogCallback fires"
+    );
+
+    // 2) Injecting a sync() failure must report Status::IoError and NEVER publish info.dat.
+    dev.fail_sync.store(true, Ordering::SeqCst);
+    let fail_status = Arc::new(Mutex::new(None));
+    let fail_status_c = fail_status.clone();
+    let fail_token = store
+        .checkpoint(
+            None,
+            Some(Arc::new(move |status, _| {
+                *fail_status_c.lock().unwrap() = Some(status);
+            })),
+        )
+        .unwrap();
+    let fail_info = ckpt_dir
+        .join("cpr-checkpoints")
+        .join(fail_token.to_string())
+        .join("info.dat");
+    *dev.log_info_path.lock().unwrap() = Some(fail_info.clone());
+    while store.system_state().phase != Phase::Rest {
+        session.complete_pending(false);
+    }
+    assert_eq!(*fail_status.lock().unwrap(), Some(Status::IoError));
+    assert!(
+        !fail_info.exists(),
+        "info.dat must never be committed when device.sync() fails"
+    );
+
+    drop(session);
+    drop(store);
+
+    // 3) Reopen & recover the first checkpoint.
+    let dev2 = Arc::new(SyncTrackingDevice::new(dir.join("log")));
+    let mut reopened = Store::with_device(
+        StoreConfig {
+            index_buckets: 64,
+            checkpoint_dir: Some(ckpt_dir.clone()),
+            log: LogConfig {
+                page_bits: 12,
+                memory_pages: 4,
+                mutable_fraction: 0.5,
+            },
+            ..StoreConfig::default()
+        },
+        dev2.clone(),
+    );
+    reopened.recover(token, token).unwrap();
+    let mut rs = reopened.start_session();
+    let mut r = SyncOp::new(42, 0);
+    assert_eq!(rs.read(&mut r, 1), Status::Ok);
+    assert_eq!(r.value, 43);
+    drop(rs);
+    drop(reopened);
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn recovery_page_invalidation_syncs_device() {
+    let dir = temp_dir("recover-inval-sync");
+    let ckpt_dir = dir.join("checkpoints");
+    let log_dir = dir.join("log");
+    let token = {
+        let store = Store::open(StoreConfig {
+            index_buckets: 64,
+            filepath: Some(log_dir.clone()),
+            checkpoint_dir: Some(ckpt_dir.clone()),
+            log: LogConfig {
+                page_bits: 12,
+                memory_pages: 4,
+                mutable_fraction: 0.5,
+            },
+            ..StoreConfig::default()
+        })
+        .unwrap();
+        let mut s1 = store.start_session();
+        let mut s2 = store.start_session();
+        let mut op = SyncOp::new(1, 10);
+        assert_eq!(s1.upsert(&mut op, 1), Status::Ok);
+        let token = store.checkpoint(None, None).unwrap();
+        while store.system_state().phase != Phase::InProgress {
+            s1.refresh();
+            s2.refresh();
+        }
+        s1.refresh();
+        // Write a v+1 record inside [start, end) so recovery must invalidate it on disk.
+        let mut op_next = SyncOp::new(1, 99);
+        assert_eq!(s1.upsert(&mut op_next, 2), Status::Ok);
+        while store.system_state().phase != Phase::Rest {
+            s1.complete_pending(false);
+            s2.complete_pending(false);
+        }
+        token
+    };
+
+    let dev = Arc::new(SyncTrackingDevice::new(log_dir));
+    let mut reopened = Store::with_device(
+        StoreConfig {
+            index_buckets: 64,
+            checkpoint_dir: Some(ckpt_dir),
+            log: LogConfig {
+                page_bits: 12,
+                memory_pages: 4,
+                mutable_fraction: 0.5,
+            },
+            ..StoreConfig::default()
+        },
+        dev.clone(),
+    );
+    reopened.recover(token, token).unwrap();
+    assert!(
+        dev.syncs.load(Ordering::SeqCst) >= 1,
+        "recover_page must sync invalidated pages to the device"
+    );
+    let mut s = reopened.start_session();
+    let mut r = SyncOp::new(1, 0);
+    assert_eq!(s.read(&mut r, 1), Status::Ok);
+    assert_eq!(r.value, 10);
+    drop(s);
+    drop(reopened);
+    std::fs::remove_dir_all(dir).unwrap();
+}

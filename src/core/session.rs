@@ -1467,7 +1467,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                     store.grow_split_all();
                     finish(store);
                 }
-                Phase::PersistenceCallback if !finished => {
+                Phase::PersistenceCallback if !finished && store.log_checkpoint_committed() => {
                     store.persistence_callback(self.guid, self.checkpoint_serial);
                     finish(store);
                 }

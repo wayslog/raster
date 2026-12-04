@@ -90,9 +90,38 @@ pub(crate) fn sync_dir(path: &Path) -> io::Result<()> {
     }
     #[cfg(windows)]
     {
-        // Opening a directory with `File::open` fails with `ERROR_ACCESS_DENIED` on Windows.
-        let _ = path;
-        Ok(())
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_SHARE_READ: u32 = 1;
+        const FILE_SHARE_WRITE: u32 = 2;
+        const FILE_SHARE_DELETE: u32 = 4;
+        const ERROR_INVALID_FUNCTION: i32 = 1;
+        const ERROR_NOT_SUPPORTED: i32 = 50;
+
+        let is_unsupported = |err: &io::Error| {
+            matches!(
+                err.kind(),
+                io::ErrorKind::PermissionDenied | io::ErrorKind::Unsupported
+            ) || matches!(
+                err.raw_os_error(),
+                Some(ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED)
+            )
+        };
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .open(path)
+        {
+            Ok(dir) => match dir.sync_all() {
+                Ok(()) => Ok(()),
+                Err(err) if is_unsupported(&err) => Ok(()),
+                Err(err) => Err(err),
+            },
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied && path.is_dir() => Ok(()),
+            Err(err) => Err(err),
+        }
     }
     #[cfg(not(any(unix, windows)))]
     {

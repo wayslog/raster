@@ -88,6 +88,9 @@ impl crate::core::device::Device for BytesDevice {
             .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
         done(result);
     }
+    fn sync(&self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 #[test]
@@ -521,7 +524,10 @@ fn checkpoint_start_failure_reports_completed_compaction() {
 
 #[test]
 fn checkpoint_callback_failure_preserves_compaction_progress() {
-    let store = store("checkpoint-callback-failure");
+    let store = store_with_device(
+        "checkpoint-callback-failure",
+        Arc::new(BytesDevice::default()),
+    );
     let mut blocker = store.start_session();
     assert_eq!(blocker.upsert(&mut Put(0), 0), Status::Ok);
     let until = store.hlog.tail();

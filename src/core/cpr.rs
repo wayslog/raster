@@ -143,6 +143,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             self.cpr_start_tail
                 .store(start_tail.max(self.hlog.head.load()));
         }
+        self.cpr_log_committed.store(false, Ordering::Release);
         self.epoch.reset_phase_finished();
         {
             let mut run = self.cpr.lock().unwrap();
@@ -331,8 +332,48 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 self.hlog.shift_read_only_to(final_address);
                 run.log_meta.final_address = final_address;
                 run.log_meta.flushed_address = final_address;
-                let dir = self.dirs.as_ref().expect("checkpoint dir").log(run.token);
-                run.failed |= run.log_meta.write(&dir).is_err();
+            }
+            Phase::PersistenceCallback => {
+                let dirs = self.dirs.as_ref().expect("checkpoint dir").clone();
+                let token = run.token;
+                let failed = run.failed || self.hlog.flush_failed();
+                let log_meta = (!failed).then(|| run.log_meta.clone());
+                drop(run);
+                // Ensure a panic during `sync_device()` / metadata write still
+                // marks the checkpoint failed and unblocks waiting sessions.
+                struct CommitGuard<'a, K: Key, V: Value> {
+                    core: &'a FasterKvCore<K, V>,
+                    armed: bool,
+                }
+                impl<K: Key, V: Value> Drop for CommitGuard<'_, K, V> {
+                    fn drop(&mut self) {
+                        if self.armed {
+                            self.core
+                                .cpr
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .failed = true;
+                            self.core.cpr_log_committed.store(true, Ordering::Release);
+                        }
+                    }
+                }
+                let mut guard = CommitGuard {
+                    core: self,
+                    armed: true,
+                };
+                let commit_ok = if let Some(meta) = log_meta {
+                    self.hlog.sync_device().is_ok()
+                        && dirs.sync_parents().is_ok()
+                        && meta.write(&dirs.log(token)).is_ok()
+                } else {
+                    false
+                };
+                if !commit_ok {
+                    self.cpr.lock().unwrap_or_else(|e| e.into_inner()).failed = true;
+                }
+                guard.armed = false;
+                self.cpr_log_committed.store(true, Ordering::Release);
+                return true;
             }
             _ => {}
         }
@@ -344,14 +385,22 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             Some(Ok(ofb_count)) => run.index_meta.ofb_count = ofb_count,
             _ => run.failed = true,
         }
-        let dir = self.dirs.as_ref().expect("checkpoint dir").index(run.token);
-        run.failed |= run.index_meta.write(&dir).is_err();
+        if !run.failed {
+            let dirs = self.dirs.as_ref().expect("checkpoint dir");
+            let dir = dirs.index(run.token);
+            run.failed |= dirs.sync_parents().is_err() || run.index_meta.write(&dir).is_err();
+        }
         let status = if run.failed {
             Status::IoError
         } else {
             Status::Ok
         };
         (status, run.index_callback.take())
+    }
+
+    #[inline]
+    pub(crate) fn log_checkpoint_committed(&self) -> bool {
+        self.cpr_log_committed.load(Ordering::Acquire)
     }
 
     pub(crate) fn index_checkpoint_complete(&self) -> bool {
@@ -406,6 +455,9 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     pub(crate) fn persist_session(&self, record: SessionRecord) {
         let dir = {
             let run = self.cpr.lock().unwrap();
+            if run.failed {
+                return;
+            }
             self.dirs.as_ref().expect("checkpoint dir").log(run.token)
         };
         if record.write(&dir).is_err() {
