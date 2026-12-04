@@ -131,10 +131,9 @@ pub fn write_durable(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut file = fs::File::create(&temporary)?;
     file.write_all(bytes)?;
     file.sync_all()?;
+    drop(file);
     fs::rename(&temporary, path)?;
-    if let Some(parent) = path.parent() {
-        fs::File::open(parent)?.sync_all()?;
-    }
+    super::file_io::sync_dir(super::file_io::parent_dir(path))?;
     Ok(())
 }
 

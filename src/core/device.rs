@@ -6,7 +6,6 @@ use super::buffer_pool::AlignedBufferPool;
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -83,11 +82,14 @@ struct Queue {
     ready: Condvar,
 }
 
-/// Log stored in fixed-size segment files, served by a pool of I/O threads.
+/// Log stored in fixed-size segment files, served by a pool of I/O threads
+/// (or an IOCP backend for direct unbuffered I/O on Windows).
 pub struct FileDevice {
     inner: Arc<FileInner>,
     queue: Arc<Queue>,
     workers: Vec<JoinHandle<()>>,
+    #[cfg(all(windows, not(miri)))]
+    windows_iocp: Option<super::windows_io::WindowsIocpDevice>,
 }
 
 struct FileInner {
@@ -136,7 +138,7 @@ pub enum IoBackend {
 pub struct DeviceOptions {
     /// Allocate and zero all log frames upfront when `true`; lazily on demand when `false`.
     pub pre_allocate: bool,
-    /// Enable unbuffered direct I/O (`O_DIRECT` on Linux). Default: `false`.
+    /// Enable unbuffered direct I/O (`O_DIRECT` on Linux, `FILE_FLAG_NO_BUFFERING` on Windows). Default: `false`.
     pub direct: bool,
     /// log2 of segment file size in bytes (range `9..=62`). Default: `30` (1 GiB).
     pub segment_bits: u32,
@@ -225,6 +227,17 @@ impl FileInner {
             const O_DIRECT: i32 = 0o40000;
             options.custom_flags(O_DIRECT);
         }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_RANDOM_ACCESS: u32 = 0x1000_0000;
+            const FILE_SHARE_READ: u32 = 1;
+            const FILE_SHARE_WRITE: u32 = 2;
+            const FILE_SHARE_DELETE: u32 = 4;
+            options
+                .custom_flags(FILE_FLAG_RANDOM_ACCESS)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+        }
         let file = Arc::new(options.open(self.directory.join(format!("log.{index}")))?);
         segments.insert(index, file.clone());
         Ok(file)
@@ -263,7 +276,7 @@ impl FileInner {
         if !self.direct {
             let mut buffer = vec![0u8; len];
             self.for_each_piece(offset, len, |file, at, from, piece| {
-                file.read_exact_at(&mut buffer[from..from + piece], at)
+                super::file_io::read_exact_at(file, &mut buffer[from..from + piece], at)
             })?;
             #[cfg(feature = "stats")]
             self.io_stats.record_read(len as u64);
@@ -279,7 +292,7 @@ impl FileInner {
         let total = (end - start) as usize;
         let mut aligned = self.pool.acquire(total);
         self.for_each_piece(start, total, |file, at, from, piece| {
-            file.read_exact_at(&mut aligned.as_mut_slice()[from..from + piece], at)
+            super::file_io::read_exact_at(file, &mut aligned.as_mut_slice()[from..from + piece], at)
         })?;
         #[cfg(feature = "stats")]
         self.io_stats.record_read(total as u64);
@@ -296,9 +309,9 @@ pub(crate) struct AlignedBuffer {
 
 impl AlignedBuffer {
     pub(crate) fn new(len: usize) -> Self {
-        let layout =
-            std::alloc::Layout::from_size_align(len, SECTOR as usize).expect("buffer layout");
-        // SAFETY: `len` is a non-zero multiple of the sector size.
+        let align = (SECTOR as usize).max(4096);
+        let layout = std::alloc::Layout::from_size_align(len, align).expect("buffer layout");
+        // SAFETY: `len` is a non-zero multiple of the sector size, and `align` is a power of two.
         let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
         assert!(!ptr.is_null(), "read buffer allocation failed");
         Self { ptr, layout }
@@ -334,9 +347,10 @@ impl FileDevice {
         Self::open_with(directory, segment_bits, threads, false)
     }
 
-    /// With `direct`, bypasses the OS page cache (O_DIRECT on Linux), like
-    /// FASTER's default unbuffered files. Page writes are already sector
-    /// aligned; reads are widened to sector boundaries.
+    /// With `direct`, bypasses the OS page cache (`O_DIRECT` on Linux,
+    /// `FILE_FLAG_NO_BUFFERING` on Windows), like FASTER's default unbuffered
+    /// files. Page writes are already sector aligned; reads are widened to
+    /// sector boundaries.
     pub fn open_with(
         directory: impl Into<PathBuf>,
         segment_bits: u32,
@@ -345,36 +359,70 @@ impl FileDevice {
     ) -> io::Result<Self> {
         let directory = directory.into();
         std::fs::create_dir_all(&directory)?;
+        let requested_direct = direct && cfg!(any(target_os = "linux", all(windows, not(miri))));
         let queue = Arc::new(Queue {
             jobs: Mutex::new((Vec::new(), false)),
             ready: Condvar::new(),
         });
-        let workers = (0..threads.max(1))
-            .map(|_| {
-                let queue = queue.clone();
-                std::thread::spawn(move || {
-                    loop {
-                        let job = {
-                            let mut guard = queue.jobs.lock().unwrap();
-                            loop {
-                                if let Some(job) = guard.0.pop() {
-                                    break job;
+
+        #[cfg(all(windows, not(miri)))]
+        if requested_direct
+            && let Some(effective_sector) = super::windows_io::probe_direct(&directory)
+        {
+            let windows_iocp = super::windows_io::WindowsIocpDevice::open(
+                directory.clone(),
+                segment_bits,
+                threads,
+                effective_sector,
+            )?;
+            return Ok(Self {
+                inner: Arc::new(FileInner {
+                    directory,
+                    direct: true,
+                    segment_bits,
+                    segments: Mutex::new(HashMap::new()),
+                    pool: AlignedBufferPool::new(),
+                    #[cfg(feature = "stats")]
+                    io_stats: super::stats::IoStatsCounters::default(),
+                }),
+                queue,
+                workers: Vec::new(),
+                windows_iocp: Some(windows_iocp),
+            });
+        }
+
+        let actual_direct = requested_direct && cfg!(target_os = "linux");
+        let spawn_workers = cfg!(not(windows)) || actual_direct;
+        let workers = if spawn_workers {
+            (0..threads.max(1))
+                .map(|_| {
+                    let queue = queue.clone();
+                    std::thread::spawn(move || {
+                        loop {
+                            let job = {
+                                let mut guard = queue.jobs.lock().unwrap();
+                                loop {
+                                    if let Some(job) = guard.0.pop() {
+                                        break job;
+                                    }
+                                    if guard.1 {
+                                        return;
+                                    }
+                                    guard = queue.ready.wait(guard).unwrap();
                                 }
-                                if guard.1 {
-                                    return;
-                                }
-                                guard = queue.ready.wait(guard).unwrap();
-                            }
-                        };
-                        job();
-                    }
+                            };
+                            job();
+                        }
+                    })
                 })
-            })
-            .collect();
+                .collect()
+        } else {
+            Vec::new()
+        };
         Ok(Self {
             inner: Arc::new(FileInner {
                 directory,
-                direct: direct && cfg!(target_os = "linux"),
+                direct: actual_direct,
                 segment_bits,
                 segments: Mutex::new(HashMap::new()),
                 pool: AlignedBufferPool::new(),
@@ -383,18 +431,29 @@ impl FileDevice {
             }),
             queue,
             workers,
+            #[cfg(all(windows, not(miri)))]
+            windows_iocp: None,
         })
     }
 
     /// Returns cumulative I/O transfer statistics for this device.
     #[cfg(feature = "stats")]
     pub fn io_stats(&self) -> super::stats::IoStats {
+        #[cfg(all(windows, not(miri)))]
+        if let Some(iocp) = &self.windows_iocp {
+            return iocp.io_stats();
+        }
         self.inner.io_stats.snapshot()
     }
 
     /// Resets cumulative I/O transfer statistics for this device.
     #[cfg(feature = "stats")]
     pub fn reset_io_stats(&self) {
+        #[cfg(all(windows, not(miri)))]
+        if let Some(iocp) = &self.windows_iocp {
+            iocp.reset_io_stats();
+            return;
+        }
         self.inner.io_stats.reset();
     }
 
@@ -406,6 +465,12 @@ impl FileDevice {
 
 impl Device for FileDevice {
     unsafe fn write_async(&self, offset: u64, data: *const u8, len: usize, done: WriteCallback) {
+        #[cfg(all(windows, not(miri)))]
+        if let Some(iocp) = &self.windows_iocp {
+            // SAFETY: caller keeps `data..data + len` valid and unmodified until `done` runs.
+            unsafe { iocp.write_async(offset, data, len, done) };
+            return;
+        }
         if len == 0 {
             return done(Ok(()));
         }
@@ -417,7 +482,7 @@ impl Device for FileDevice {
             let result = self
                 .inner
                 .for_each_piece(offset, len, |file, at, from, piece| {
-                    file.write_all_at(&bytes[from..from + piece], at)
+                    super::file_io::write_all_at(file, &bytes[from..from + piece], at)
                 });
             #[cfg(feature = "stats")]
             if result.is_ok() {
@@ -431,7 +496,7 @@ impl Device for FileDevice {
             // SAFETY: the caller keeps the buffer valid until `done` runs.
             let bytes = unsafe { std::slice::from_raw_parts(data.get(), len) };
             let result = inner.for_each_piece(offset, len, |file, at, from, piece| {
-                file.write_all_at(&bytes[from..from + piece], at)
+                super::file_io::write_all_at(file, &bytes[from..from + piece], at)
             });
             #[cfg(feature = "stats")]
             if result.is_ok() {
@@ -442,13 +507,30 @@ impl Device for FileDevice {
     }
 
     fn sync(&self) -> io::Result<()> {
-        for segment in self.inner.segments.lock().unwrap().values() {
+        #[cfg(all(windows, not(miri)))]
+        if let Some(iocp) = &self.windows_iocp {
+            return iocp.sync();
+        }
+        let files: Vec<Arc<File>> = self
+            .inner
+            .segments
+            .lock()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect();
+        for segment in files {
             segment.sync_all()?;
         }
-        std::fs::File::open(&self.inner.directory)?.sync_all()
+        super::file_io::sync_dir(&self.inner.directory)
     }
 
     fn truncate(&self, offset: u64, done: Box<dyn FnOnce(u64) + Send>) {
+        #[cfg(all(windows, not(miri)))]
+        if let Some(iocp) = &self.windows_iocp {
+            iocp.truncate(offset, done);
+            return;
+        }
         let first_kept = offset >> self.inner.segment_bits;
         let mut segments = self.inner.segments.lock().unwrap();
         let mut index = 0;
@@ -462,6 +544,11 @@ impl Device for FileDevice {
     }
 
     fn read_async(&self, offset: u64, len: usize, done: ReadCallback) {
+        #[cfg(all(windows, not(miri)))]
+        if let Some(iocp) = &self.windows_iocp {
+            iocp.read_async(offset, len, done);
+            return;
+        }
         if !self.inner.direct {
             // Buffered reads are served from the page cache; like libaio on a
             // buffered file, complete them on the caller instead of handing
@@ -472,18 +559,26 @@ impl Device for FileDevice {
         self.submit(Box::new(move || done(inner.read(offset, len))));
     }
 
+    fn try_complete(&self) -> bool {
+        #[cfg(all(windows, not(miri)))]
+        if let Some(iocp) = &self.windows_iocp {
+            return iocp.try_complete();
+        }
+        false
+    }
+
     fn is_direct(&self) -> bool {
         self.inner.direct
     }
 
     #[cfg(feature = "stats")]
     fn io_stats(&self) -> Option<super::stats::IoStats> {
-        Some(self.inner.io_stats.snapshot())
+        Some(self.io_stats())
     }
 
     #[cfg(feature = "stats")]
     fn reset_io_stats(&self) {
-        self.inner.io_stats.reset();
+        FileDevice::reset_io_stats(self);
     }
 }
 
@@ -609,6 +704,206 @@ mod tests {
         assert_eq!(device.io_stats(), super::super::stats::IoStats::default());
 
         drop(device);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(all(windows, not(miri)))]
+    #[test]
+    fn windows_direct_short_mid_sector_eof_returns_unexpected_eof() {
+        let dir =
+            std::env::temp_dir().join(format!("raster-win-direct-eof-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let device = FileDevice::open_with(&dir, 13, 2, true).unwrap();
+        if !device.is_direct() {
+            drop(device);
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+
+        std::fs::write(dir.join("log.0"), vec![0xABu8; 600]).unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        device.read_async(0, 800, Box::new(move |r| tx.send(r).unwrap()));
+        let err = rx.recv().unwrap().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+        let (tx, rx) = mpsc::channel();
+        device.read_async(0, 512, Box::new(move |r| tx.send(r).unwrap()));
+        assert_eq!(rx.recv().unwrap().unwrap(), vec![0xABu8; 512]);
+
+        let (tx, rx) = mpsc::channel();
+        device.read_async(512, 512, Box::new(move |r| tx.send(r).unwrap()));
+        let err = rx.recv().unwrap().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+        let (tx, rx) = mpsc::channel();
+        device.read_async(1024, 512, Box::new(move |r| tx.send(r).unwrap()));
+        let err = rx.recv().unwrap().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+        drop(device);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(all(windows, not(miri)))]
+    #[test]
+    fn windows_direct_unaligned_write_rejected_with_invalid_input() {
+        let dir =
+            std::env::temp_dir().join(format!("raster-win-direct-align-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let device = FileDevice::open_with(&dir, 13, 2, true).unwrap();
+        if !device.is_direct() {
+            drop(device);
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+
+        let buf = AlignedBuffer::new(1024);
+        // SAFETY: `buf` owns 1024 bytes, so `add(1)` is in-bounds for 512 bytes.
+        let unaligned_ptr = unsafe { buf.as_ptr().add(1) };
+        for (offset, ptr, len) in [
+            (1u64, buf.as_ptr(), 512usize),
+            (0u64, buf.as_ptr(), 500usize),
+            (0u64, unaligned_ptr, 512usize),
+        ] {
+            let (tx, rx) = mpsc::channel();
+            // SAFETY: `buf` outlives the synchronous validation / callback below.
+            unsafe {
+                device.write_async(offset, ptr, len, Box::new(move |r| tx.send(r).unwrap()));
+            }
+            let err = rx.recv().unwrap().unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+
+        #[cfg(feature = "stats")]
+        assert_eq!(device.io_stats(), super::super::stats::IoStats::default());
+
+        drop(device);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(all(windows, not(miri)))]
+    #[test]
+    fn windows_direct_multi_segment_try_complete_sync_truncate() {
+        let dir =
+            std::env::temp_dir().join(format!("raster-win-direct-ops-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let device = Arc::new(FileDevice::open_with(&dir, 13, 2, true).unwrap());
+        if !device.is_direct() {
+            drop(device);
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+
+        let mut data = AlignedBuffer::new(12_288);
+        for (i, byte) in data.as_mut().iter_mut().enumerate() {
+            *byte = (i.wrapping_mul(7) ^ 0x5A) as u8;
+        }
+
+        let (tx, rx) = mpsc::channel();
+        // SAFETY: `data` outlives the wait below.
+        unsafe {
+            device.write_async(
+                4096,
+                data.as_ptr(),
+                data.len(),
+                Box::new(move |r| tx.send(r).unwrap()),
+            );
+        }
+        rx.recv().unwrap().unwrap();
+        device.sync().unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        device.read_async(8000, 300, Box::new(move |r| tx.send(r).unwrap()));
+        assert_eq!(rx.recv().unwrap().unwrap(), &data.as_mut()[3904..4204]);
+
+        let done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (tx, rx) = mpsc::channel();
+        for i in 0..8usize {
+            let done_cb = done.clone();
+            let tx_cb = tx.clone();
+            let off = 4096 + (i as u64) * 512;
+            device.read_async(
+                off,
+                512,
+                Box::new(move |r| {
+                    done_cb.fetch_add(1, std::sync::atomic::Ordering::Release);
+                    tx_cb.send((i, r)).unwrap();
+                }),
+            );
+        }
+        drop(tx);
+        while done.load(std::sync::atomic::Ordering::Acquire) < 8 {
+            if !device.try_complete() {
+                std::thread::yield_now();
+            }
+        }
+        for (i, res) in rx.iter() {
+            assert_eq!(res.unwrap(), &data.as_mut()[i * 512..(i + 1) * 512]);
+        }
+
+        #[cfg(feature = "stats")]
+        {
+            let stats = Device::io_stats(device.as_ref()).unwrap();
+            assert_eq!(stats.write_count, 1);
+            assert_eq!(stats.bytes_written, 12_288);
+            assert_eq!(stats.read_count, 9);
+            assert_eq!(stats.bytes_read, 1024 + 8 * 512);
+            Device::reset_io_stats(device.as_ref());
+            assert_eq!(device.io_stats(), super::super::stats::IoStats::default());
+        }
+
+        let (tx, rx) = mpsc::channel();
+        device.truncate(8192, Box::new(move |at| tx.send(at).unwrap()));
+        assert_eq!(rx.recv().unwrap(), 8192);
+        assert!(!dir.join("log.0").exists());
+        assert!(dir.join("log.1").exists());
+
+        drop(device);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(all(windows, not(miri)))]
+    #[test]
+    fn windows_direct_self_drop_in_callback_does_not_deadlock() {
+        let dir =
+            std::env::temp_dir().join(format!("raster-win-direct-selfdrop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let device = Arc::new(FileDevice::open_with(&dir, 13, 2, true).unwrap());
+        if !device.is_direct() {
+            drop(device);
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+
+        let data = AlignedBuffer::new(4096);
+        let (tx, rx) = mpsc::channel();
+        // SAFETY: `data` outlives the wait below.
+        unsafe {
+            device.write_async(
+                0,
+                data.as_ptr(),
+                data.len(),
+                Box::new(move |r| tx.send(r).unwrap()),
+            );
+        }
+        rx.recv().unwrap().unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let (go_tx, go_rx) = mpsc::channel();
+        let dev_cb = device.clone();
+        device.read_async(
+            0,
+            4096,
+            Box::new(move |r| {
+                go_rx.recv().unwrap();
+                drop(dev_cb);
+                tx.send(r).unwrap();
+            }),
+        );
+        drop(device);
+        go_tx.send(()).unwrap();
+        assert_eq!(rx.recv().unwrap().unwrap().len(), 4096);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

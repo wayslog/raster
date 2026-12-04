@@ -35,7 +35,7 @@ pub struct StoreConfig {
     /// When true, allocate and zero all log frames upfront; when false,
     /// allocate pages 0 and 1 initially and remaining frames lazily on demand.
     pub pre_allocate: bool,
-    /// Enable unbuffered direct I/O (`O_DIRECT` on Linux) when opening `FileDevice`.
+    /// Enable unbuffered direct I/O (`O_DIRECT` on Linux, `FILE_FLAG_NO_BUFFERING` on Windows) when opening `FileDevice`.
     pub direct: bool,
     /// log2 of segment file size in bytes when opening `FileDevice` (range `9..=62`).
     pub segment_bits: u32,
@@ -600,7 +600,9 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                             "hybrid log flush failed; no frame can be freed for a new page"
                         );
                         refreshed = true;
+                        self.hlog.try_complete_device();
                         self.epoch.protect_and_drain(slot);
+                        std::thread::yield_now();
                     }
                 }
             }

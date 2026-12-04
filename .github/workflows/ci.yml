@@ -15,11 +15,11 @@ jobs:
   check:
     name: Check (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
+        os: [ubuntu-24.04, macos-15, windows-latest]
     steps:
       - name: Check out source
         uses: actions/checkout@v6
@@ -33,6 +33,7 @@ jobs:
           path: target
           key: ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-${{ hashFiles('Cargo.lock') }}
       - name: Run checks
+        shell: bash
         run: |
           cargo fmt --all -- --check
           cargo clippy --locked --all-targets -- -D warnings
