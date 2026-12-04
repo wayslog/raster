@@ -2404,7 +2404,7 @@ mod tests {
             }
         }
         // Pre-seed enough expired entries in bucket 0 (with tags disjoint from
-        // churners' `10..=57` and `200..=201`) so at least one overflow bucket
+        // churners' `10..=73` and `200..=201`) so at least one overflow bucket
         // is guaranteed to exist before `gc_thread` begins reclaiming.
         for i in 0..8u64 {
             let tag = 300 + i;

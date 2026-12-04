@@ -502,7 +502,18 @@ impl LightEpoch {
             .filter(|&epoch| epoch != UNPROTECTED)
             .fold(current, u64::min);
         let safe = oldest - 1;
-        self.safe_to_reclaim.0.fetch_max(safe, Ordering::AcqRel);
+        let mut prev = self.safe_to_reclaim.0.load(Ordering::Acquire);
+        while safe > prev {
+            match self.safe_to_reclaim.0.compare_exchange_weak(
+                prev,
+                safe,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(observed) => prev = observed,
+            }
+        }
         safe
     }
 

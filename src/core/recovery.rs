@@ -358,62 +358,9 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         start_offset: usize,
         input: &mut [u8],
     ) -> Result<(), Status> {
-        let align = Layout::<K, V>::RECORD_ALIGN;
-        if !start_offset.is_multiple_of(align) {
-            return Err(Status::Corruption);
-        }
-        let mut aligned = None;
-        let bytes: &mut [u8] = if input.as_ptr().align_offset(align) == 0 {
-            input
-        } else {
-            let buffer = aligned.insert(AlignedBuffer::new(
-                input.len().next_multiple_of(super::device::SECTOR as usize),
-            ));
-            buffer.as_mut()[..input.len()].copy_from_slice(input);
-            &mut buffer.as_mut()[..input.len()]
-        };
-        let mut offset = start_offset;
-        while offset + 8 <= bytes.len() {
-            let header = u64::from_le_bytes(bytes[offset..offset + 8].try_into().expect("8 bytes"));
-            if header == 0 {
-                if bytes[offset + 8..].iter().any(|&b| b != 0) {
-                    return Err(Status::Corruption);
-                }
-                return Ok(());
-            }
-            let info = RecordInfo::from_word(header);
-            if info.is_skip() {
-                let skip = info.skip_size();
-                if skip < align || !skip.is_multiple_of(align) || offset + skip > bytes.len() {
-                    return Err(Status::Corruption);
-                }
-                offset += skip;
-                continue;
-            }
-            // SAFETY: aligned mutable page slice with a complete header at `offset`.
-            let record = unsafe { Record::<K, V>::from_ptr(bytes.as_mut_ptr().add(offset)) };
-            // SAFETY: required_bytes checks each header before inspecting it.
-            let required =
-                unsafe { record.required_bytes(bytes.len() - offset, bytes.len() - offset) }
-                    .map_err(|_| Status::Corruption)?;
-            if required > bytes.len() - offset {
-                return Err(Status::Corruption);
-            }
-            // SAFETY: the size headers are available and bounded above.
-            let size = unsafe { record.size() } as usize;
-            if size < align || !size.is_multiple_of(align) || offset + size > bytes.len() {
-                return Err(Status::Corruption);
-            }
-            let address = Address::new(page, offset as u64);
-            if !self.valid_previous(info.previous(), address) {
-                return Err(Status::Corruption);
-            }
-            offset += size;
-        }
-        if offset != bytes.len() {
-            return Err(Status::Corruption);
-        }
-        Ok(())
+        validate_page_bytes_raw::<K, V>(page, start_offset, input, |prev, addr| {
+            self.valid_previous(prev, addr)
+        })
     }
 
     /// Loads the last pages into memory and resets the log boundaries.
@@ -467,6 +414,74 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         tokens.remove(&guid);
         Some((session, serial))
     }
+}
+
+/// Stateless page validator shared by recovery and in-memory fuzzing.
+///
+/// Validates every record header, payload length, `previous` pointer, and
+/// trailing zero padding in `input`. Takes `&mut [u8]` to preserve mutable
+/// provenance for interior-mutable `Value` types under Stacked Borrows.
+pub(crate) fn validate_page_bytes_raw<K: Key, V: Value>(
+    page: u64,
+    start_offset: usize,
+    input: &mut [u8],
+    valid_previous: impl Fn(Address, Address) -> bool,
+) -> Result<(), Status> {
+    let align = Layout::<K, V>::RECORD_ALIGN;
+    if !start_offset.is_multiple_of(align) {
+        return Err(Status::Corruption);
+    }
+    let mut aligned = None;
+    let bytes: &mut [u8] = if input.as_ptr().align_offset(align) == 0 {
+        input
+    } else {
+        let buffer = aligned.insert(AlignedBuffer::new(
+            input.len().next_multiple_of(super::device::SECTOR as usize),
+        ));
+        buffer.as_mut()[..input.len()].copy_from_slice(input);
+        &mut buffer.as_mut()[..input.len()]
+    };
+    let mut offset = start_offset;
+    while offset + 8 <= bytes.len() {
+        let header = u64::from_le_bytes(bytes[offset..offset + 8].try_into().expect("8 bytes"));
+        if header == 0 {
+            if bytes[offset + 8..].iter().any(|&b| b != 0) {
+                return Err(Status::Corruption);
+            }
+            return Ok(());
+        }
+        let info = RecordInfo::from_word(header);
+        if info.is_skip() {
+            let skip = info.skip_size();
+            if skip < align || !skip.is_multiple_of(align) || skip > bytes.len() - offset {
+                return Err(Status::Corruption);
+            }
+            offset += skip;
+            continue;
+        }
+        // SAFETY: aligned mutable page slice with a complete header at `offset`.
+        let record = unsafe { Record::<K, V>::from_ptr(bytes.as_mut_ptr().add(offset)) };
+        // SAFETY: required_bytes checks each header before inspecting it.
+        let required = unsafe { record.required_bytes(bytes.len() - offset, bytes.len() - offset) }
+            .map_err(|_| Status::Corruption)?;
+        if required > bytes.len() - offset {
+            return Err(Status::Corruption);
+        }
+        // SAFETY: the size headers are available and bounded above.
+        let size = unsafe { record.size() } as usize;
+        if size < align || !size.is_multiple_of(align) || size > bytes.len() - offset {
+            return Err(Status::Corruption);
+        }
+        let address = Address::new(page, offset as u64);
+        if !valid_previous(info.previous(), address) {
+            return Err(Status::Corruption);
+        }
+        offset += size;
+    }
+    if offset != bytes.len() {
+        return Err(Status::Corruption);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

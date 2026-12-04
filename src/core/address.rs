@@ -83,8 +83,25 @@ impl AtomicAddress {
         self.fetch_max(address) < address
     }
     /// Advances to `address` if it is larger; returns the previous value.
+    ///
+    /// Uses an explicit `compare_exchange_weak` loop rather than `AtomicU64::fetch_max`
+    /// so LLVM ThreadSanitizer observes the `AcqRel` release/acquire edge (LLVM TSan
+    /// does not instrument `atomicrmw umax` on x86_64, which lowers to the same CAS loop).
+    #[inline]
     pub(crate) fn fetch_max(&self, address: Address) -> Address {
-        Address(self.0.fetch_max(address.0, Ordering::AcqRel))
+        let mut current = self.0.load(Ordering::Acquire);
+        while address.0 > current {
+            match self.0.compare_exchange_weak(
+                current,
+                address.0,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(observed) => current = observed,
+            }
+        }
+        Address(current)
     }
 }
 

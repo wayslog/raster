@@ -223,10 +223,26 @@ impl PowerLossDevice {
     fn crash_torn_sector_after(&self, min_sector: u64) -> Arc<Self> {
         let state = self.state.lock().unwrap();
         let mut durable = state.durable.clone();
-        if let Some(&(sec, mut bytes)) = state.volatile.iter().find(|&&(sec, _)| sec > min_sector) {
-            bytes[256..].fill(0xA5);
-            durable.insert(sec, bytes);
-        }
+        let &(sec, mut bytes) = state
+            .volatile
+            .iter()
+            .find(|&&(sec, _)| sec > min_sector)
+            .expect("expected at least one volatile sector strictly past min_sector");
+        bytes[256..].fill(0xA5);
+        durable.insert(sec, bytes);
+        Self::from_durable(durable)
+    }
+
+    /// Simulates power loss that truncates the durable log by dropping all
+    /// sectors at or above `keep_below_sector` (triggers `UnexpectedEof`).
+    fn crash_truncate_durable_at(&self, keep_below_sector: u64) -> Arc<Self> {
+        let state = self.state.lock().unwrap();
+        let durable = state
+            .durable
+            .iter()
+            .filter(|&(&sec, _)| sec < keep_below_sector)
+            .map(|(&sec, &bytes)| (sec, bytes))
+            .collect();
         Self::from_durable(durable)
     }
 
@@ -252,8 +268,15 @@ impl PowerLossDevice {
         let max_durable = state.durable.keys().next_back().copied();
         let max_volatile = state.volatile.iter().map(|&(s, _)| s).max();
         match (max_durable, max_volatile) {
-            (Some(a), Some(b)) => (a.max(b) + 1) * SECTOR_SIZE as u64,
-            (Some(a), None) | (None, Some(a)) => (a + 1) * SECTOR_SIZE as u64,
+            (Some(a), Some(b)) => a
+                .max(b)
+                .checked_add(1)
+                .and_then(|n| n.checked_mul(SECTOR_SIZE as u64))
+                .unwrap_or(u64::MAX),
+            (Some(a), None) | (None, Some(a)) => a
+                .checked_add(1)
+                .and_then(|n| n.checked_mul(SECTOR_SIZE as u64))
+                .unwrap_or(u64::MAX),
             (None, None) => 0,
         }
     }
@@ -266,7 +289,18 @@ impl Device for PowerLossDevice {
             done(Err(io::Error::other("injected power-loss write failure")));
             return;
         }
-        // SAFETY: Caller guarantees `data..data + len` is valid until `done` runs.
+        if len == 0 {
+            done(Ok(()));
+            return;
+        }
+        if offset.checked_add(len as u64).is_none() {
+            done(Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "write offset overflow on PowerLossDevice",
+            )));
+            return;
+        }
+        // SAFETY: `len > 0` and caller guarantees `data..data + len` is valid until `done` runs.
         let bytes = unsafe { std::slice::from_raw_parts(data, len) };
         let mut state = self.state.lock().unwrap();
         let mut pos = 0usize;
@@ -597,13 +631,13 @@ fn power_loss_intra_checkpoint_torn_sector_detected_cleanly() {
     };
     drop(store);
 
-    // Corrupt a sector inside the resident tail page recovered by `validate_page_bytes`.
+    // 1. Corrupt a sector inside the resident tail page recovered by `validate_page_bytes`.
     let max_sec = dev.durable_max_sector().expect("durable sectors");
     let target_sec = max_sec.saturating_sub(1);
     let torn = dev.crash_corrupt_durable_sector(target_sec);
     let mut recovered = FasterKv::<u64, u64>::with_device(
         StoreConfig {
-            checkpoint_dir: Some(ckpt_dir),
+            checkpoint_dir: Some(ckpt_dir.clone()),
             index_buckets: 1024,
             log: SMALL_LOG,
             ..StoreConfig::default()
@@ -614,6 +648,23 @@ fn power_loss_intra_checkpoint_torn_sector_detected_cleanly() {
     assert!(
         matches!(err, Status::Corruption | Status::IoError),
         "expected clean Corruption/IoError on torn durable sector, got {err:?}"
+    );
+
+    // 2. Truncate the durable log tail (UnexpectedEof) -> recovery fails cleanly.
+    let truncated = dev.crash_truncate_durable_at(max_sec);
+    let mut recovered_trunc = FasterKv::<u64, u64>::with_device(
+        StoreConfig {
+            checkpoint_dir: Some(ckpt_dir),
+            index_buckets: 1024,
+            log: SMALL_LOG,
+            ..StoreConfig::default()
+        },
+        truncated,
+    );
+    let trunc_err = recovered_trunc.recover(token, token).unwrap_err();
+    assert!(
+        matches!(trunc_err, Status::Corruption | Status::IoError),
+        "expected clean Corruption/IoError on truncated durable log, got {trunc_err:?}"
     );
 }
 
@@ -631,24 +682,55 @@ fn spawn_crash_worker(worker_fn: &str, dir: &Path) -> KillOnDrop {
         .env(WORKER_ENV, worker_fn)
         .env(WORKER_DIR_ENV, dir)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::inherit())
         .spawn()
         .expect("spawn crash worker");
     KillOnDrop::new(child)
 }
 
-fn wait_for_prefix(reader: &mut BufReader<impl io::Read>, prefix: &str) -> String {
-    let mut line = String::new();
-    loop {
-        line.clear();
-        let n = reader.read_line(&mut line).expect("read worker stdout");
-        assert!(
-            n > 0,
-            "crash worker exited before emitting `{prefix}` sentinel"
-        );
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix(prefix) {
-            return rest.to_string();
+struct WorkerStdout {
+    rx: std::sync::mpsc::Receiver<Option<String>>,
+}
+
+impl WorkerStdout {
+    fn from_pipe(stdout: std::process::ChildStdout) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => {
+                        let _ = tx.send(None);
+                        break;
+                    }
+                    Ok(_) => {
+                        if tx.send(Some(line.clone())).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        Self { rx }
+    }
+
+    fn wait_for_prefix(&self, prefix: &str) -> String {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let rem = deadline
+                .checked_duration_since(Instant::now())
+                .unwrap_or_else(|| panic!("timed out waiting for worker sentinel `{prefix}`"));
+            match self.rx.recv_timeout(rem) {
+                Ok(Some(line)) => {
+                    if let Some(rest) = line.trim().strip_prefix(prefix) {
+                        return rest.to_string();
+                    }
+                }
+                Ok(None) => panic!("crash worker exited before emitting `{prefix}` sentinel"),
+                Err(_) => panic!("timed out waiting for worker sentinel `{prefix}`"),
+            }
         }
     }
 }
@@ -696,9 +778,8 @@ fn sigkill_worker_faster_kv() {
 fn sigkill_faster_kv_recovery() {
     let dir = TempDir::new("sigkill-faster");
     let mut worker = spawn_crash_worker("sigkill_worker_faster_kv", dir.path());
-    let stdout = worker.child_mut().stdout.take().unwrap();
-    let mut reader = BufReader::new(stdout);
-    let payload = wait_for_prefix(&mut reader, "READY ");
+    let stdout = WorkerStdout::from_pipe(worker.child_mut().stdout.take().unwrap());
+    let payload = stdout.wait_for_prefix("READY ");
     let mut parts = payload.split_whitespace();
     let token = Guid::parse(parts.next().unwrap()).unwrap();
     let guid = Guid::parse(parts.next().unwrap()).unwrap();
@@ -763,9 +844,8 @@ fn sigkill_worker_cold_store() {
 fn sigkill_cold_store_recovery() {
     let dir = TempDir::new("sigkill-cold");
     let mut worker = spawn_crash_worker("sigkill_worker_cold_store", dir.path());
-    let stdout = worker.child_mut().stdout.take().unwrap();
-    let mut reader = BufReader::new(stdout);
-    let token = Guid::parse(&wait_for_prefix(&mut reader, "READY ")).unwrap();
+    let stdout = WorkerStdout::from_pipe(worker.child_mut().stdout.take().unwrap());
+    let token = Guid::parse(&stdout.wait_for_prefix("READY ")).unwrap();
 
     std::thread::sleep(Duration::from_millis(40));
     worker.kill_and_wait();
@@ -785,6 +865,20 @@ fn sigkill_cold_store_recovery() {
         };
         assert_eq!((st, val), (Status::Ok, k * 17));
     }
+    // Verify post-recovery writes succeed cleanly on recovered ColdStore.
+    let mut post = U64Op::new(999_999, 4242);
+    let _ = s.upsert(&mut post, 2000);
+    assert!(s.complete_pending_wait(Some(Duration::from_secs(5))));
+    let mut post_rd = U64Op::new(999_999, 0);
+    let out = post_rd.out.clone();
+    let st = s.read(&mut post_rd, 2001);
+    let (st, val) = if st == Status::Pending {
+        assert!(s.complete_pending_wait(Some(Duration::from_secs(5))));
+        out.get().unwrap()
+    } else {
+        (st, post_rd.value)
+    };
+    assert_eq!((st, val), (Status::Ok, 4242));
 }
 
 #[test]
@@ -838,9 +932,8 @@ fn sigkill_worker_f2_quiescent() {
 fn sigkill_f2_quiescent_recovery() {
     let dir = TempDir::new("sigkill-f2-q");
     let mut worker = spawn_crash_worker("sigkill_worker_f2_quiescent", dir.path());
-    let stdout = worker.child_mut().stdout.take().unwrap();
-    let mut reader = BufReader::new(stdout);
-    let payload = wait_for_prefix(&mut reader, "READY ");
+    let stdout = WorkerStdout::from_pipe(worker.child_mut().stdout.take().unwrap());
+    let payload = stdout.wait_for_prefix("READY ");
     let mut parts = payload.split_whitespace();
     let token = Guid::parse(parts.next().unwrap()).unwrap();
     let guid = Guid::parse(parts.next().unwrap()).unwrap();
@@ -859,7 +952,8 @@ fn sigkill_f2_quiescent_recovery() {
     assert_eq!(recovered.latest_checkpoint().unwrap(), token);
     let sessions = recovered.recover(token).unwrap();
     assert!(sessions.contains(&guid));
-    let (mut s, _persisted_serial) = recovered.continue_session(guid).unwrap();
+    let (mut s, persisted_serial) = recovered.continue_session(guid).unwrap();
+    assert_eq!(persisted_serial, 900);
     // Verify both cold-migrated early keys and hot tail keys survived SIGKILL.
     for k in [0u64, 5, 50, 450, 899] {
         let mut op = U64Op::new(k, 0);
@@ -950,13 +1044,12 @@ fn sigkill_worker_f2_concurrent_checkpoint() {
 fn sigkill_f2_concurrent_checkpoint_recovery() {
     let dir = TempDir::new("sigkill-f2-async");
     let mut worker = spawn_crash_worker("sigkill_worker_f2_concurrent_checkpoint", dir.path());
-    let stdout = worker.child_mut().stdout.take().unwrap();
-    let mut reader = BufReader::new(stdout);
-    let ready = wait_for_prefix(&mut reader, "READY ");
+    let stdout = WorkerStdout::from_pipe(worker.child_mut().stdout.take().unwrap());
+    let ready = stdout.wait_for_prefix("READY ");
     let mut parts = ready.split_whitespace();
     let gen1 = Guid::parse(parts.next().unwrap()).unwrap();
     let guid = Guid::parse(parts.next().unwrap()).unwrap();
-    let gen2 = Guid::parse(&wait_for_prefix(&mut reader, "STARTED ")).unwrap();
+    let gen2 = Guid::parse(&stdout.wait_for_prefix("STARTED ")).unwrap();
 
     // Kill right inside Gen 2's 200ms lazy window / concurrent execution!
     std::thread::sleep(Duration::from_millis(50));

@@ -1,13 +1,16 @@
 //! Hidden pure-in-memory fuzzing entry points used by `fuzz/` targets and
 //! deterministic corruption smoke tests.
 
+use super::address::Address;
+use super::bytes::{SpanByte, SpanByteKey};
 use super::checkpoint::{
     decode_f2_catalog_bytes, inspect_cold_token_bytes, inspect_index_metadata_bytes,
     inspect_log_metadata_bytes, inspect_session_record_bytes, verify_ht_in_memory,
 };
 use super::checksum::{checksum_word, crc32c};
 use super::f2::F2Config;
-use super::scan::{fuzz_decode_page_bytes, fuzz_decode_span_page_bytes};
+use super::recovery::validate_page_bytes_raw;
+use super::scan::fuzz_decode_page_bytes_with;
 use super::store::StoreConfig;
 
 const METADATA_MAGICS: [u64; 5] = [
@@ -60,10 +63,25 @@ pub fn fuzz_index_ht(ht_bytes: &[u8], ofb_bytes: &[u8]) {
 }
 
 /// Fuzzes variable-length (`SpanByteKey`/`SpanByte`) and fixed-size (`u64`/`u64`)
-/// log page decoding over arbitrary byte images.
+/// log page scanning and recovery page validation over arbitrary byte images.
 pub fn fuzz_record_page(page_bytes: &[u8]) {
-    let _ = fuzz_decode_span_page_bytes(page_bytes);
-    let _ = fuzz_decode_page_bytes::<u64, u64>(page_bytes);
+    let _ = fuzz_decode_page_bytes_with::<SpanByteKey, SpanByte>(page_bytes, |rec| {
+        let _ = rec.key_bytes().len();
+        let _ = rec.value_bytes().map(<[u8]>::len);
+    });
+    let _ = fuzz_decode_page_bytes_with::<u64, u64>(page_bytes, |rec| {
+        let _ = rec.size();
+    });
+    let len = page_bytes.len().min(64 * 1024);
+    if len > 0 {
+        let mut owned = page_bytes[..len].to_vec();
+        let _ = validate_page_bytes_raw::<SpanByteKey, SpanByte>(1, 0, &mut owned, |prev, addr| {
+            prev == Address::INVALID || prev < addr
+        });
+        let _ = validate_page_bytes_raw::<u64, u64>(1, 0, &mut owned, |prev, addr| {
+            prev == Address::INVALID || prev < addr
+        });
+    }
 }
 
 /// Fuzzes `StoreConfig::from_toml_str` and `F2Config::from_toml_str`.

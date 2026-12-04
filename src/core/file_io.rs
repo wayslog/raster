@@ -227,7 +227,18 @@ impl SegmentCache {
 
         let path = self.directory.join(format!("log.{index}"));
         let file = open_fn(&path)?;
-        self.lowest_segment.fetch_min(index, Ordering::AcqRel);
+        let mut low = self.lowest_segment.load(Ordering::Acquire);
+        while index < low {
+            match self.lowest_segment.compare_exchange_weak(
+                low,
+                index,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(observed) => low = observed,
+            }
+        }
         let seq = self.access_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let fresh = Arc::new(CachedSegment {
             index,
