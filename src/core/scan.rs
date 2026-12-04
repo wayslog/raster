@@ -225,7 +225,7 @@ enum DecodeStep<'p, K, V> {
     Corruption,
 }
 
-/// Decodes the next record at `*offset` from an 8-byte aligned page buffer.
+/// Decodes the next record at `*offset` from a `RECORD_ALIGN`-aligned page buffer.
 ///
 /// # Safety
 /// `ptr` must be aligned to `Layout::<K, V>::RECORD_ALIGN` with `SharedReadWrite`
@@ -314,8 +314,8 @@ unsafe fn decode_next_record<'p, K: Key, V: Value>(
 /// Pre-scans record `(offset, size)` pairs inside an initialized page buffer.
 ///
 /// # Safety
-/// `ptr` must be 8-byte aligned with at least `valid_bytes` initialized bytes
-/// that are not concurrently mutated during indexing.
+/// `ptr` must be aligned to `Layout::<K, V>::RECORD_ALIGN` with at least
+/// `valid_bytes` initialized bytes that are not concurrently mutated during indexing.
 unsafe fn index_page_records<K: Key, V: Value>(
     ptr: *mut u8,
     base: Address,
@@ -784,7 +784,7 @@ impl<'a, K: Key, V: Value> LogRecordIterator<'a, K, V> {
                 }
                 FrameState::Ready { base, valid_bytes } => {
                     let ptr = self.frames[self.active].buf.as_ptr();
-                    // SAFETY: `ptr` is 8-byte aligned with SRW provenance over
+                    // SAFETY: `ptr` is 64-byte aligned with SRW provenance over
                     // `valid_bytes` initialized bytes owned by `self.frames[self.active]`.
                     // The returned record borrows `&mut self`, preventing mutation or
                     // reuse of the active frame while the record is live.

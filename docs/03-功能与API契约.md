@@ -7,8 +7,8 @@ Rust 入口为 `raster::core::*`（F2 入口位于 `raster::core::f2::*`、`rast
 ### 键、值和上下文
 
 - `Key: Eq + Send + Sync + 'static`：`hash()` 必需，`size()` 默认返回固定头。内置整数、`[u8; N]` 与 `SpanByteKey`。
-- `Value: Send + Sync + 'static`：`size()` 默认返回固定头，`initialize_empty` 必需。内置标量、原子整数、`[u8; N]`、`SpanByte` 与 `AtomicSpanByte`。
-- Key/Value 可按字节搬移且不执行 Drop，不得持有堆资源或引用。记录对齐为 `max(8, align_of::<K>(), align_of::<V>())`，上限 64 字节，单记录不超过一页。
+- `Value: Send + Sync + 'static`：需实现 `initialize_empty`。内置标量、原子、`[u8; N]` 与 `SpanByte` 系列。
+- Key/Value 按字节搬移且不 Drop，不得持有堆资源或引用。记录对齐为 `RECORD_ALIGN`（8..=64 字节），单记录不超一页。
 - 普通变长字节场景可直接使用 `BytesRead`/`BytesUpsert`/`BytesRmw`/`BytesDelete`，零 `unsafe`。
 - `KeyContext<K>` 提供 `key()`、`key_hash()`、`key_size()`、`key_equals()` 和 unsafe `write_key(dst)`。默认 deep copy 要求 key 引用后确有 key_size 字节；浅键必须覆盖 deep write、hash 和 equality。请求完成前，键、哈希和等值判断必须保持一致，包括重试和 Pending 副本。Pending 的 Clone 必须拥有全部请求数据。
 - `ValueSlot<'_,V>` 提供 `write(V)`、`len()`、`as_mut_ptr()`。原地初始化必须写入全部会被读取的字节，且初始化后的 `V::size()` 必须等于预留长度。
@@ -55,11 +55,11 @@ DeleteContext 不携带 V 参数，因此用 None 表达固定头默认值。变
 
 `HybridLog` 与内部边界原子为 crate 私有，外部仅能通过 `FasterKv` 只读访问器观察地址。
 
-检查点的 begin/start/end 地址必须符合页几何、按 `RECORD_ALIGN`（8..=64 字节）对齐且有序，否则返回 `Corruption`。初始空库检查点可正常恢复并继续写入。
+检查点的 begin/start/end 必须符合页几何、按 `RECORD_ALIGN` 对齐且有序，否则返回 `Corruption`。初始空库检查点可正常恢复。
 
 扫描仍将范围夹紧到日志 begin 和 safe_read_only，`Address::MAX` 可用作上界。夹紧后的非空范围若包含超出配置页大小的偏移，`next_page` 返回 InvalidArgument，且不复制内存、不提交磁盘读取；页末必须表示为下一页偏移 0。空范围返回 None。单次读取的长度按当前页剩余空间计算，不从未校验的设备偏移相减推导。
 
-`shift_begin_address` 与恢复共用页几何和 `RECORD_ALIGN`（8..=64 字节）对齐规则；无效地址返回 false，begin 不变。调用方仍须传入记录边界。
+`shift_begin_address` 与恢复共用页几何和 `RECORD_ALIGN` 对齐规则；无效地址返回 false，begin 不变。调用方须传记录边界。
 
 `FasterKv::shift_read_only_to` 在发布边界前检查地址：页内偏移必须小于配置页大小，不带读缓存标记，且不超过当前 tail；无效请求会 panic，日志边界不变。页末地址使用下一页偏移 0 的规范形式；若配合压缩/GC/扫描，应传入记录边界或 `tail_address()`。
 

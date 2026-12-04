@@ -467,8 +467,8 @@ pub(crate) struct ReservationGuard<K: Key, V: Value> {
 impl<K: Key, V: Value> ReservationGuard<K, V> {
     /// # Safety
     /// `record` must point to an exclusively owned, unpublished allocation of
-    /// `size` bytes (`size >= 8`, 8-byte aligned) that remains live until either
-    /// [`Self::disarm`] or `Drop` runs.
+    /// `size` bytes (`size >= RECORD_ALIGN`, aligned to `Layout::<K, V>::RECORD_ALIGN`)
+    /// that remains live until either [`Self::disarm`] or `Drop` runs.
     #[inline(always)]
     pub(crate) unsafe fn new(record: Record<K, V>, size: u32) -> Self {
         let align = Layout::<K, V>::RECORD_ALIGN as u32;

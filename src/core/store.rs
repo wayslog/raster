@@ -766,7 +766,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     #[inline(always)]
     pub(crate) fn record(&self, address: Address) -> Record<K, V> {
         // SAFETY: callers only pass addresses in [head, tail) under epoch
-        // protection; such addresses are 8-byte aligned record starts.
+        // protection; such addresses are aligned to `Layout::<K, V>::RECORD_ALIGN`.
         unsafe { Record::from_ptr(self.hlog.get(address)) }
     }
 
