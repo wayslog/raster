@@ -906,14 +906,21 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
                 hot,
                 cold,
                 index,
-                sessions: p.sessions.get_mut().unwrap().snapshot_completed(),
+                sessions: p
+                    .sessions
+                    .get_mut()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .snapshot_completed(),
             },
             previous: old.map(|catalog| catalog.current),
         };
         catalog.write(&path)?;
-        p.sessions.get_mut().unwrap().clear_completed();
+        p.sessions
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear_completed();
         {
-            let floors = p.floors.get_mut().unwrap();
+            let floors = p.floors.get_mut().unwrap_or_else(|e| e.into_inner());
             floors.retained = Some(RetainedFloor::from_catalog(&catalog));
             floors.in_flight = [Address::MAX; 3];
         }
@@ -1423,12 +1430,12 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             catalog
         };
         {
-            let floors = p.floors.get_mut().unwrap();
+            let floors = p.floors.get_mut().unwrap_or_else(|e| e.into_inner());
             floors.retained = Some(RetainedFloor::from_catalog(&active_catalog));
             floors.in_flight = [Address::MAX; 3];
         }
         let sessions = generation.sessions.keys().copied().collect();
-        let history = p.sessions.get_mut().unwrap();
+        let history = p.sessions.get_mut().unwrap_or_else(|e| e.into_inner());
         history.resumable = generation.sessions;
         history.clear_completed();
         self.checkpoint
@@ -1586,12 +1593,12 @@ fn checkpoint_hot<K: Key, V: Value>(store: &FasterKv<K, V>) -> Result<Guid, Stat
         .checkpoint(
             None,
             Some(Arc::new(move |status, _| {
-                *completed.lock().unwrap() = status;
+                *completed.lock().unwrap_or_else(|e| e.into_inner()) = status;
             })),
         )
         .ok_or(Status::IoError)?;
     session.complete_pending(true);
-    let status = *result.lock().unwrap();
+    let status = *result.lock().unwrap_or_else(|e| e.into_inner());
     if status == Status::Ok {
         Ok(token)
     } else {

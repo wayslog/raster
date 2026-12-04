@@ -134,23 +134,36 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
     /// The slot is protected before the state is checked, so an action that starts
     /// afterwards waits for this session like any other.
     pub(crate) fn try_new(store: &'a FasterKvCore<K, V>, guid: Guid, serial: u64) -> Option<Self> {
+        let initial = store.state.load();
+        if initial.phase != Phase::Rest || initial.action != Action::None {
+            return None;
+        }
         let slot = store.epoch.reserve()?;
-        store.epoch.protect_and_drain(&slot);
+        store.epoch.protect(&slot);
         // Pair with `AtomicSystemState::store/compare_exchange` (`SeqCst`) so any
         // action that starts after this slot is reserved sees `slot.session == true`.
         std::sync::atomic::fence(Ordering::SeqCst);
         let state = store.state.load();
         // Reject while any state-machine action is starting, running, or tearing down.
         if state.phase != Phase::Rest || state.action != Action::None {
+            store.epoch.demote_to_helper(&slot);
+            if store.state.load().phase != Phase::Rest {
+                store.advance_abandoned_barriers(&slot);
+            }
             store.epoch.release(slot);
             return None;
         }
+        store.epoch.protect_and_drain(&slot);
         if !store
             .active_guids
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(guid)
         {
+            store.epoch.demote_to_helper(&slot);
+            if store.state.load().phase != Phase::Rest {
+                store.advance_abandoned_barriers(&slot);
+            }
             store.epoch.release(slot);
             return None;
         }

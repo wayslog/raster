@@ -371,13 +371,9 @@ impl<'a, K: Key, V: Value> super::session::Session<'a, K, V> {
             impl<K: Key, V: Value> Drop for ScopeWaitGuard<'_, '_, K, V> {
                 fn drop(&mut self) {
                     while self.finished.load(Ordering::Acquire) < self.helpers {
-                        if std::thread::panicking() {
-                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                self.session.refresh();
-                            }));
-                        } else {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             self.session.refresh();
-                        }
+                        }));
                         std::thread::yield_now();
                     }
                 }

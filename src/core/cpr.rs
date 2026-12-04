@@ -554,7 +554,6 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 return;
             }
             let phase_id = current.phase as u8;
-            let no_sessions = self.epoch.num_active_sessions() == 0;
             if !self.epoch.all_sessions_finished(phase_id) {
                 return;
             }
@@ -600,23 +599,23 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                     }
                 }
                 Phase::GcInProgress => {
-                    if no_sessions {
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            let _guard = self.epoch.scoped_protection(helper_slot);
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let _guard = self.epoch.scoped_protection(helper_slot);
+                        if self.state.load() == current {
                             self.gc_collect_all();
-                        }));
-                    }
+                        }
+                    }));
                     move_next();
                     spins = 0;
                     continue;
                 }
                 Phase::GrowInProgress => {
-                    if no_sessions {
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            let _guard = self.epoch.scoped_protection(helper_slot);
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let _guard = self.epoch.scoped_protection(helper_slot);
+                        if self.state.load() == current {
                             self.grow_split_all();
-                        }));
-                    }
+                        }
+                    }));
                     move_next();
                     spins = 0;
                     continue;
@@ -633,7 +632,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 }
                 Phase::Rest => return,
             }
-            if !no_sessions {
+            if self.epoch.num_active_sessions() != 0 {
                 return;
             }
             // Zero active sessions remain; bump epoch while unprotected so

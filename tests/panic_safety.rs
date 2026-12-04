@@ -908,10 +908,13 @@ fn compaction_helper_panic_does_not_deadlock_coordinator_or_wedge_maintenance() 
             unsafe { self.inner.write_async(offset, data, len, done) };
         }
         fn read_async(&self, offset: u64, len: usize, done: ReadCallback) {
-            if std::thread::current().id() != self.coordinator_tid
-                && !self.panicked.swap(true, Ordering::SeqCst)
-            {
-                panic!("intentional compaction helper disk read panic");
+            if std::thread::current().id() != self.coordinator_tid {
+                if !self.panicked.swap(true, Ordering::SeqCst) {
+                    panic!("intentional compaction helper disk read panic");
+                }
+            } else if !self.panicked.load(Ordering::Acquire) {
+                // Give helper threads a deterministic window to claim at least one page.
+                std::thread::sleep(Duration::from_millis(2));
             }
             self.inner.read_async(offset, len, done);
         }
@@ -944,18 +947,13 @@ fn compaction_helper_panic_does_not_deadlock_coordinator_or_wedge_maintenance() 
     assert!(until >= Address::new(10, 0));
 
     // Helper thread panics on its first disk read; coordinator must NOT deadlock
-    // or panic, and must return `Err(Status::Aborted)` (or succeed if coordinator
-    // raced ahead before helpers claimed a page, in which case `panicked` is false).
+    // or panic, and must return `Err(Status::Aborted)`.
     let first = s.compact(until, true, 4, false);
-    if device.panicked.load(Ordering::SeqCst) {
-        assert_eq!(first, Err(Status::Aborted));
-        // Second compaction must succeed cleanly (proving `maintenance` & `work` were cleaned up).
-        let res = s.compact(until, true, 2, false).unwrap();
-        assert_eq!(res.begin_address, until);
-    } else {
-        let res = first.unwrap();
-        assert_eq!(res.begin_address, until);
-    }
+    assert!(device.panicked.load(Ordering::SeqCst));
+    assert_eq!(first, Err(Status::Aborted));
+    // Second compaction must succeed cleanly (proving `maintenance` & `work` were cleaned up).
+    let res = s.compact(until, true, 2, false).unwrap();
+    assert_eq!(res.begin_address, until);
     for k in 1..=3500u64 {
         assert_eq!(read_u64(&mut s, k, 4000 + k), Some(k * 2));
     }
