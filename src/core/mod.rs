@@ -2,7 +2,7 @@ pub mod address;
 pub mod auto_compact;
 pub mod buffer_pool;
 pub mod bytes;
-pub(crate) mod checkpoint;
+pub mod checkpoint;
 pub(crate) mod checkpoint_locks;
 pub(crate) mod checksum;
 pub mod cold_index;
@@ -23,6 +23,7 @@ pub(crate) mod index;
 pub mod io_uring;
 pub mod kv;
 mod maintenance;
+pub(crate) mod observe;
 pub mod options;
 mod pending;
 pub mod read_cache;
@@ -43,11 +44,15 @@ pub use buffer_pool::{AlignedBufferPool, DEFAULT_MAX_POOL_BYTES, PooledAlignedBu
 pub use bytes::{
     AtomicSpanByte, BytesDelete, BytesRead, BytesRmw, BytesUpsert, SpanByte, SpanByteKey,
 };
-pub use checkpoint::{CheckpointDirs, IndexMetadata, LogMetadata, SessionRecord};
-pub use cold_index::{
-    ColdIndex, ColdIndexEntry, ColdIndexOutcome, ColdIndexResult, ColdIndexSession, ColdIndexUpdate,
+pub use checkpoint::{
+    ArtifactKind, ArtifactReport, CheckpointDirs, IndexMetadata, InspectReport, LogMetadata,
+    SessionRecord, inspect_path,
 };
-pub use cold_store::{ColdStore, ColdStoreSession};
+pub use cold_index::{
+    ColdIndex, ColdIndexCompletePendingFuture, ColdIndexEntry, ColdIndexOutcome, ColdIndexResult,
+    ColdIndexSession, ColdIndexUpdate,
+};
+pub use cold_store::{ColdStore, ColdStoreCompletePendingFuture, ColdStoreSession};
 pub use compact::CompactionResult;
 pub use config::ConfigError;
 pub use cpr::{IndexCallback, LogCallback};
@@ -60,8 +65,8 @@ pub use epoch::{
 };
 pub use f2::{
     DEFAULT_LAZY_COMPACTION_WAIT, DEFAULT_MAX_COMPLETED_SESSIONS, F2CheckpointPhase,
-    F2CompactionOptions, F2Config, F2EpochDiagnostics, F2IndexDistribution, F2Kv, F2Session,
-    PausedF2Session,
+    F2CompactionOptions, F2CompletePendingFuture, F2Config, F2EpochDiagnostics,
+    F2IndexDistribution, F2Kv, F2Session, PausedF2Session,
 };
 pub use gc::{GcCompleteCallback, TruncateCallback};
 pub use grow::GrowCallback;
@@ -82,11 +87,12 @@ pub use scan::{
     ConcurrentLogPage, ConcurrentLogPageIterator, ConcurrentLogWorker, LogBuffering,
     LogRecordIterator, LogScanner, ScanPage, ScannedRecord,
 };
-pub use session::{PausedSession, Session};
+pub use session::{CompletePendingFuture, PausedSession, Session};
 pub use state::{Action, Phase, SystemState};
 #[cfg(feature = "stats")]
 pub use stats::{
     ColdIndexOpStats, ColdStoreStats, ConditionalInsertStats, F2Stats, HashIndexOpStats, IoStats,
-    OpStats, PER_REQ_BUCKETS, ReadCacheStats, StoreStats,
+    LATENCY_BUCKETS, LatencyHistogram, MaintenanceStats, OpStats, PER_REQ_BUCKETS, ReadCacheStats,
+    StoreStats,
 };
-pub use store::{FasterKv, Status, StoreConfig};
+pub use store::{FasterKv, RefreshCallback, Status, StoreConfig};

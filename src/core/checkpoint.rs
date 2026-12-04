@@ -9,15 +9,22 @@
 //! Files are little-endian fixed fields after a magic word, written to a
 //! temporary name, synced and renamed so a crash never leaves a torn file.
 use super::address::Address;
+use super::checksum::{Crc32c, combine_part_crcs};
 use super::guid::Guid;
+use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 const INDEX_MAGIC: u64 = 0x5241_5354_4552_4932; // "RASTERI2"
 const LOG_MAGIC: u64 = 0x5241_5354_4552_4C32; // "RASTERL2"
 const SESSION_MAGIC: u64 = 0x5241_5354_4552_5332; // "RASTERS2"
 const COLD_TOKEN_MAGIC: u64 = 0x5241_5354_4552_4332; // "RASTERC2"
+const F2_CATALOG_MAGIC: u64 = 0x5241_5354_4552_4632; // "RASTERF2"
+const F2_CATALOG_FORMAT: u64 = 2;
+const HT_MAGIC_V1: u64 = 0x5241_5354_4552_4854; // "RASTERHT"
+const HT_MAGIC_V2: u64 = 0x5241_5354_4552_4832; // "RASTERH2"
+const HT_HEADER_SIZE_V2: usize = 4096;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct IndexMetadata {
@@ -384,6 +391,1013 @@ impl SessionRecord {
         }
         Ok(record)
     }
+}
+
+/// Classification of an inspected checkpoint artifact.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArtifactKind {
+    IndexMetadata,
+    LogMetadata,
+    SessionRecord,
+    ColdIndexToken,
+    F2Catalog,
+    IndexHashTable,
+    IndexCheckpointDir,
+    CprCheckpointDir,
+    StoreRoot,
+    F2Root,
+    Unknown,
+}
+
+impl ArtifactKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::IndexMetadata => "index_metadata",
+            Self::LogMetadata => "log_metadata",
+            Self::SessionRecord => "session_record",
+            Self::ColdIndexToken => "cold_index_token",
+            Self::F2Catalog => "f2_catalog",
+            Self::IndexHashTable => "index_hash_table",
+            Self::IndexCheckpointDir => "index_checkpoint_dir",
+            Self::CprCheckpointDir => "cpr_checkpoint_dir",
+            Self::StoreRoot => "store_root",
+            Self::F2Root => "f2_root",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Offline inspection result for one checkpoint file or directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArtifactReport {
+    pub path: PathBuf,
+    pub kind: ArtifactKind,
+    pub valid: bool,
+    pub summary: String,
+    pub error: Option<String>,
+    pub details: Vec<(String, String)>,
+}
+
+/// Aggregate offline inspection result returned by [`inspect_path`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InspectReport {
+    pub target: PathBuf,
+    pub valid: bool,
+    pub artifacts: Vec<ArtifactReport>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct InspectedF2Component {
+    token: Guid,
+    version: u64,
+    page_bits: u64,
+    begin: Address,
+    end: Address,
+}
+
+#[derive(Clone, Debug)]
+struct InspectedF2Generation {
+    token: Guid,
+    hot: InspectedF2Component,
+    cold: InspectedF2Component,
+    index: InspectedF2Component,
+    sessions: BTreeMap<Guid, u64>,
+}
+
+struct InspectedF2Catalog {
+    current: InspectedF2Generation,
+    previous: Option<InspectedF2Generation>,
+}
+
+fn decode_f2_component(input: &mut Decoder<'_>) -> io::Result<InspectedF2Component> {
+    let token = Guid(input.u128()?);
+    let version = input.u64()?;
+    let page_bits = input.u64()?;
+    let begin = input.u64()?;
+    let end = input.u64()?;
+    if begin > end || end > Address::MAX.control() || page_bits > 48 {
+        return Err(invalid("invalid F2 component address range or page_bits"));
+    }
+    Ok(InspectedF2Component {
+        token,
+        version,
+        page_bits,
+        begin: Address::from_control(begin),
+        end: Address::from_control(end),
+    })
+}
+
+fn decode_f2_generation(input: &mut Decoder<'_>) -> io::Result<InspectedF2Generation> {
+    let token = Guid(input.u128()?);
+    let hot = decode_f2_component(input)?;
+    let cold = decode_f2_component(input)?;
+    let index = decode_f2_component(input)?;
+    let count = input.u64()?;
+    if count > (input.remaining() / 24) as u64 {
+        return Err(invalid("F2 generation session count exceeds file length"));
+    }
+    let mut sessions = BTreeMap::new();
+    for _ in 0..count {
+        if sessions.insert(Guid(input.u128()?), input.u64()?).is_some() {
+            return Err(invalid("duplicate session GUID in F2 generation"));
+        }
+    }
+    Ok(InspectedF2Generation {
+        token,
+        hot,
+        cold,
+        index,
+        sessions,
+    })
+}
+
+fn decode_f2_catalog_bytes(bytes: &[u8]) -> io::Result<InspectedF2Catalog> {
+    let mut input = Decoder::new_checked(bytes)?;
+    input.magic(F2_CATALOG_MAGIC)?;
+    if input.u64()? != F2_CATALOG_FORMAT {
+        return Err(invalid("unsupported F2 catalog format"));
+    }
+    let count = input.u64()?;
+    if !(1..=2).contains(&count) {
+        return Err(invalid("invalid F2 catalog generation count"));
+    }
+    let current = decode_f2_generation(&mut input)?;
+    let previous = if count == 2 {
+        Some(decode_f2_generation(&mut input)?)
+    } else {
+        None
+    };
+    input.finish()?;
+    Ok(InspectedF2Catalog { current, previous })
+}
+
+fn part_bucket_range(buckets: u64, part: usize, parts: usize) -> std::ops::Range<u64> {
+    let len = buckets as u128;
+    let parts = parts as u128;
+    let start = (len * part as u128 / parts) as u64;
+    let end = (len * (part as u128 + 1) / parts) as u64;
+    start..end
+}
+
+struct VerifiedHashTable {
+    format: &'static str,
+    buckets: u64,
+    parts: usize,
+    ht_crc: u32,
+    ofb_count: u64,
+    ofb_crc: u32,
+}
+
+fn verify_ht_file(ht_path: &Path, verify_ofb_dir: Option<&Path>) -> io::Result<VerifiedHashTable> {
+    let mut ht = fs::File::open(ht_path)?;
+    let mut header = [0u8; 24];
+    ht.read_exact(&mut header)?;
+    let word = |bytes: &[u8], i: usize| {
+        u64::from_le_bytes(bytes[i * 8..i * 8 + 8].try_into().expect("8 bytes"))
+    };
+    let magic = word(&header, 0);
+    let (format, header_size) = if magic == HT_MAGIC_V2 {
+        let mut pad = [0u8; HT_HEADER_SIZE_V2 - 24];
+        ht.read_exact(&mut pad)?;
+        if pad.iter().any(|&b| b != 0) {
+            return Err(invalid("non-zero v2 index checkpoint header padding"));
+        }
+        ("v2 (RASTERH2)", HT_HEADER_SIZE_V2 as u64)
+    } else if magic == HT_MAGIC_V1 {
+        ("v1 (RASTERHT)", 24u64)
+    } else {
+        return Err(invalid("not an index hash table checkpoint"));
+    };
+    let buckets = word(&header, 1);
+    if buckets == 0 || !buckets.is_power_of_two() || buckets > i32::MAX as u64 {
+        return Err(invalid("invalid index checkpoint bucket count"));
+    }
+    let parts = usize::try_from(word(&header, 2))
+        .map_err(|_| invalid("invalid index checkpoint part count"))?;
+    if parts == 0 || (parts as u64) > buckets {
+        return Err(invalid("invalid index checkpoint part count"));
+    }
+    let expected_len = buckets
+        .checked_mul(64)
+        .and_then(|n| n.checked_add(header_size))
+        .ok_or_else(|| invalid("index checkpoint size overflow"))?;
+    let actual_len = ht.metadata()?.len();
+    if actual_len < expected_len {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "truncated index checkpoint",
+        ));
+    }
+    if actual_len > expected_len {
+        return Err(invalid("index checkpoint has trailing bytes"));
+    }
+
+    let mut ht_reader = io::BufReader::with_capacity(1 << 20, ht);
+    let mut bucket_buf = [0u8; 64];
+    let mut ofb_buf = [0u8; 64];
+    let mut ht_part_crcs = Vec::with_capacity(parts);
+    let mut ofb_part_crcs = Vec::with_capacity(parts);
+    let mut ofb_total = 0u64;
+
+    for part in 0..parts {
+        let mut ofb_reader = if let Some(dir) = verify_ofb_dir {
+            let ofb_path = dir.join(format!("ofb.{part}.dat"));
+            let file = fs::File::open(&ofb_path)?;
+            let len = file.metadata()?.len();
+            if len % 64 != 0 {
+                return Err(invalid(
+                    "overflow bucket file length is not 64-byte aligned",
+                ));
+            }
+            if len == 0 {
+                None
+            } else {
+                Some(io::BufReader::with_capacity(1 << 20, file))
+            }
+        } else {
+            None
+        };
+        let mut part_ht_crc = Crc32c::new();
+        let mut part_ofb_crc = Crc32c::new();
+        let range = part_bucket_range(buckets, part, parts);
+        for _ in range {
+            ht_reader.read_exact(&mut bucket_buf)?;
+            part_ht_crc.update(&bucket_buf);
+            if verify_ofb_dir.is_some() {
+                let mut has_next = word(&bucket_buf, 7) != 0;
+                while has_next {
+                    let Some(reader) = ofb_reader.as_mut() else {
+                        return Err(invalid("missing overflow bucket"));
+                    };
+                    reader
+                        .read_exact(&mut ofb_buf)
+                        .map_err(|_| invalid("missing overflow bucket"))?;
+                    part_ofb_crc.update(&ofb_buf);
+                    ofb_total += 1;
+                    has_next = word(&ofb_buf, 7) != 0;
+                }
+            }
+        }
+        if let Some(reader) = ofb_reader.as_mut() {
+            let mut extra = [0u8; 1];
+            if reader.read(&mut extra)? != 0 {
+                return Err(invalid("trailing bytes in overflow bucket file"));
+            }
+        }
+        ht_part_crcs.push(part_ht_crc.finalize());
+        if verify_ofb_dir.is_some() {
+            ofb_part_crcs.push(part_ofb_crc.finalize());
+        }
+    }
+
+    Ok(VerifiedHashTable {
+        format,
+        buckets,
+        parts,
+        ht_crc: combine_part_crcs(&ht_part_crcs),
+        ofb_count: ofb_total,
+        ofb_crc: if verify_ofb_dir.is_some() {
+            combine_part_crcs(&ofb_part_crcs)
+        } else {
+            0
+        },
+    })
+}
+
+fn inspect_file(path: &Path) -> ArtifactReport {
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(err) => {
+            return ArtifactReport {
+                path: path.to_path_buf(),
+                kind: ArtifactKind::Unknown,
+                valid: false,
+                summary: "failed to read file".into(),
+                error: Some(err.to_string()),
+                details: Vec::new(),
+            };
+        }
+    };
+    if bytes.len() < 8 {
+        return ArtifactReport {
+            path: path.to_path_buf(),
+            kind: ArtifactKind::Unknown,
+            valid: false,
+            summary: "truncated checkpoint file".into(),
+            error: Some("file shorter than 8-byte magic header".into()),
+            details: Vec::new(),
+        };
+    }
+    let magic = u64::from_le_bytes(bytes[..8].try_into().expect("8 bytes"));
+    match magic {
+        INDEX_MAGIC => match inspect_index_metadata_bytes(&bytes) {
+            Ok(meta) => ArtifactReport {
+                path: path.to_path_buf(),
+                kind: ArtifactKind::IndexMetadata,
+                valid: true,
+                summary: format!(
+                    "index metadata v{} (buckets={}, ofb={})",
+                    meta.version, meta.table_size, meta.ofb_count
+                ),
+                error: None,
+                details: vec![
+                    ("version".into(), meta.version.to_string()),
+                    ("table_size".into(), meta.table_size.to_string()),
+                    ("ofb_count".into(), meta.ofb_count.to_string()),
+                    (
+                        "log_begin_address".into(),
+                        format!("{:?}", meta.log_begin_address),
+                    ),
+                    (
+                        "checkpoint_start_address".into(),
+                        format!("{:?}", meta.checkpoint_start_address),
+                    ),
+                    ("ht_crc".into(), format!("0x{:08x}", meta.ht_crc)),
+                    ("ofb_crc".into(), format!("0x{:08x}", meta.ofb_crc)),
+                ],
+            },
+            Err(err) => ArtifactReport {
+                path: path.to_path_buf(),
+                kind: ArtifactKind::IndexMetadata,
+                valid: false,
+                summary: "corrupt index metadata".into(),
+                error: Some(err.to_string()),
+                details: Vec::new(),
+            },
+        },
+        LOG_MAGIC => match inspect_log_metadata_bytes(&bytes) {
+            Ok(meta) => {
+                let valid = !meta.use_snapshot_file && meta.flushed_address >= meta.final_address;
+                let error = if meta.use_snapshot_file {
+                    Some("unsupported snapshot checkpoint file flag".into())
+                } else if meta.flushed_address < meta.final_address {
+                    Some("flushed_address precedes final_address".into())
+                } else {
+                    None
+                };
+                ArtifactReport {
+                    path: path.to_path_buf(),
+                    kind: ArtifactKind::LogMetadata,
+                    valid,
+                    summary: format!(
+                        "log metadata v{} (sessions={})",
+                        meta.version,
+                        meta.sessions.len()
+                    ),
+                    error,
+                    details: vec![
+                        ("version".into(), meta.version.to_string()),
+                        (
+                            "flushed_address".into(),
+                            format!("{:?}", meta.flushed_address),
+                        ),
+                        ("final_address".into(), format!("{:?}", meta.final_address)),
+                        ("session_count".into(), meta.sessions.len().to_string()),
+                    ],
+                }
+            }
+            Err(err) => ArtifactReport {
+                path: path.to_path_buf(),
+                kind: ArtifactKind::LogMetadata,
+                valid: false,
+                summary: "corrupt log metadata".into(),
+                error: Some(err.to_string()),
+                details: Vec::new(),
+            },
+        },
+        SESSION_MAGIC => match inspect_session_record_bytes(&bytes) {
+            Ok(rec) => ArtifactReport {
+                path: path.to_path_buf(),
+                kind: ArtifactKind::SessionRecord,
+                valid: true,
+                summary: format!(
+                    "session {} (serial={}, v{})",
+                    rec.guid, rec.serial, rec.version
+                ),
+                error: None,
+                details: vec![
+                    ("guid".into(), rec.guid.to_string()),
+                    ("serial".into(), rec.serial.to_string()),
+                    ("version".into(), rec.version.to_string()),
+                ],
+            },
+            Err(err) => ArtifactReport {
+                path: path.to_path_buf(),
+                kind: ArtifactKind::SessionRecord,
+                valid: false,
+                summary: "corrupt session record".into(),
+                error: Some(err.to_string()),
+                details: Vec::new(),
+            },
+        },
+        COLD_TOKEN_MAGIC => match read_cold_index_token(path) {
+            Ok(token) => ArtifactReport {
+                path: path.to_path_buf(),
+                kind: ArtifactKind::ColdIndexToken,
+                valid: true,
+                summary: format!("cold-index-token {token}"),
+                error: None,
+                details: vec![("cold_index_token".into(), token.to_string())],
+            },
+            Err(err) => ArtifactReport {
+                path: path.to_path_buf(),
+                kind: ArtifactKind::ColdIndexToken,
+                valid: false,
+                summary: "corrupt cold-index-token".into(),
+                error: Some(err.to_string()),
+                details: Vec::new(),
+            },
+        },
+        F2_CATALOG_MAGIC => match decode_f2_catalog_bytes(&bytes) {
+            Ok(catalog) => {
+                let mut details = vec![
+                    ("current_token".into(), catalog.current.token.to_string()),
+                    (
+                        "current_hot_token".into(),
+                        catalog.current.hot.token.to_string(),
+                    ),
+                    (
+                        "current_cold_token".into(),
+                        catalog.current.cold.token.to_string(),
+                    ),
+                    (
+                        "current_index_token".into(),
+                        catalog.current.index.token.to_string(),
+                    ),
+                    (
+                        "current_sessions".into(),
+                        catalog.current.sessions.len().to_string(),
+                    ),
+                ];
+                if let Some(prev) = &catalog.previous {
+                    details.push(("previous_token".into(), prev.token.to_string()));
+                    details.push(("previous_hot_token".into(), prev.hot.token.to_string()));
+                    details.push(("previous_cold_token".into(), prev.cold.token.to_string()));
+                    details.push(("previous_index_token".into(), prev.index.token.to_string()));
+                    details.push(("previous_sessions".into(), prev.sessions.len().to_string()));
+                }
+                ArtifactReport {
+                    path: path.to_path_buf(),
+                    kind: ArtifactKind::F2Catalog,
+                    valid: true,
+                    summary: format!(
+                        "F2 catalog ({} generation(s), current={})",
+                        if catalog.previous.is_some() { 2 } else { 1 },
+                        catalog.current.token
+                    ),
+                    error: None,
+                    details,
+                }
+            }
+            Err(err) => ArtifactReport {
+                path: path.to_path_buf(),
+                kind: ArtifactKind::F2Catalog,
+                valid: false,
+                summary: "corrupt F2 catalog".into(),
+                error: Some(err.to_string()),
+                details: Vec::new(),
+            },
+        },
+        HT_MAGIC_V1 | HT_MAGIC_V2 => match verify_ht_file(path, None) {
+            Ok(ht) => ArtifactReport {
+                path: path.to_path_buf(),
+                kind: ArtifactKind::IndexHashTable,
+                valid: true,
+                summary: format!(
+                    "index hash table {} (buckets={}, parts={}, crc=0x{:08x})",
+                    ht.format, ht.buckets, ht.parts, ht.ht_crc
+                ),
+                error: None,
+                details: vec![
+                    ("format".into(), ht.format.into()),
+                    ("buckets".into(), ht.buckets.to_string()),
+                    ("parts".into(), ht.parts.to_string()),
+                    ("ht_crc".into(), format!("0x{:08x}", ht.ht_crc)),
+                ],
+            },
+            Err(err) => ArtifactReport {
+                path: path.to_path_buf(),
+                kind: ArtifactKind::IndexHashTable,
+                valid: false,
+                summary: "corrupt index hash table".into(),
+                error: Some(err.to_string()),
+                details: Vec::new(),
+            },
+        },
+        _ => ArtifactReport {
+            path: path.to_path_buf(),
+            kind: ArtifactKind::Unknown,
+            valid: false,
+            summary: "unrecognized checkpoint file format".into(),
+            error: Some(format!("unknown magic 0x{magic:016x}")),
+            details: Vec::new(),
+        },
+    }
+}
+
+fn inspect_index_metadata_bytes(bytes: &[u8]) -> io::Result<IndexMetadata> {
+    let mut d = Decoder::new_checked(bytes)?;
+    d.magic(INDEX_MAGIC)?;
+    let decode_addr = |d: &mut Decoder<'_>| -> io::Result<Address> {
+        let raw = d.u64()?;
+        if raw > Address::MAX.control() {
+            return Err(invalid("address exceeds 48-bit range"));
+        }
+        Ok(Address::from_control(raw))
+    };
+    let meta = IndexMetadata {
+        version: d.u32_from_u64()?,
+        table_size: d.u64()?,
+        ofb_count: d.u64()?,
+        log_begin_address: decode_addr(&mut d)?,
+        checkpoint_start_address: decode_addr(&mut d)?,
+        ht_crc: d.u32_from_u64()?,
+        ofb_crc: d.u32_from_u64()?,
+    };
+    d.finish()?;
+    Ok(meta)
+}
+
+fn inspect_log_metadata_bytes(bytes: &[u8]) -> io::Result<LogMetadata> {
+    let mut d = Decoder::new_checked(bytes)?;
+    d.magic(LOG_MAGIC)?;
+    let decode_addr = |d: &mut Decoder<'_>| -> io::Result<Address> {
+        let raw = d.u64()?;
+        if raw > Address::MAX.control() {
+            return Err(invalid("address exceeds 48-bit range"));
+        }
+        Ok(Address::from_control(raw))
+    };
+    let use_snapshot_file = d.u64()? != 0;
+    let version = d.u32_from_u64()?;
+    let flushed_address = decode_addr(&mut d)?;
+    let final_address = decode_addr(&mut d)?;
+    let count = d.u64()?;
+    if count > (d.remaining() / 16) as u64 {
+        return Err(invalid("session count exceeds checkpoint file length"));
+    }
+    let mut sessions = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        sessions.push(Guid(d.u128()?));
+    }
+    d.finish()?;
+    Ok(LogMetadata {
+        use_snapshot_file,
+        version,
+        flushed_address,
+        final_address,
+        sessions,
+    })
+}
+
+fn inspect_session_record_bytes(bytes: &[u8]) -> io::Result<SessionRecord> {
+    let mut d = Decoder::new_checked(bytes)?;
+    d.magic(SESSION_MAGIC)?;
+    let rec = SessionRecord {
+        guid: Guid(d.u128()?),
+        serial: d.u64()?,
+        version: d.u32_from_u64()?,
+    };
+    d.finish()?;
+    Ok(rec)
+}
+
+fn inspect_index_checkpoint_dir(dir: &Path) -> ArtifactReport {
+    let meta = match IndexMetadata::read(dir) {
+        Ok(m) => m,
+        Err(err) => {
+            return ArtifactReport {
+                path: dir.to_path_buf(),
+                kind: ArtifactKind::IndexCheckpointDir,
+                valid: false,
+                summary: "invalid index checkpoint metadata".into(),
+                error: Some(err.to_string()),
+                details: Vec::new(),
+            };
+        }
+    };
+    let ht_path = dir.join("ht.dat");
+    let verified = match verify_ht_file(&ht_path, Some(dir)) {
+        Ok(v) => v,
+        Err(err) => {
+            return ArtifactReport {
+                path: dir.to_path_buf(),
+                kind: ArtifactKind::IndexCheckpointDir,
+                valid: false,
+                summary: "invalid index checkpoint data".into(),
+                error: Some(err.to_string()),
+                details: vec![("version".into(), meta.version.to_string())],
+            };
+        }
+    };
+
+    let mut errors = Vec::new();
+    if verified.buckets != meta.table_size {
+        errors.push(format!(
+            "ht.dat bucket count {} != info.dat table_size {}",
+            verified.buckets, meta.table_size
+        ));
+    }
+    if verified.ofb_count != meta.ofb_count {
+        errors.push(format!(
+            "ofb bucket count {} != info.dat ofb_count {}",
+            verified.ofb_count, meta.ofb_count
+        ));
+    }
+    if verified.ht_crc != meta.ht_crc {
+        errors.push(format!(
+            "ht.dat crc 0x{:08x} != info.dat ht_crc 0x{:08x}",
+            verified.ht_crc, meta.ht_crc
+        ));
+    }
+    if verified.ofb_crc != meta.ofb_crc {
+        errors.push(format!(
+            "ofb crc 0x{:08x} != info.dat ofb_crc 0x{:08x}",
+            verified.ofb_crc, meta.ofb_crc
+        ));
+    }
+
+    let mut details = vec![
+        ("version".into(), meta.version.to_string()),
+        ("format".into(), verified.format.into()),
+        ("table_size".into(), meta.table_size.to_string()),
+        ("parts".into(), verified.parts.to_string()),
+        ("ofb_count".into(), meta.ofb_count.to_string()),
+        (
+            "log_begin_address".into(),
+            format!("{:?}", meta.log_begin_address),
+        ),
+        (
+            "checkpoint_start_address".into(),
+            format!("{:?}", meta.checkpoint_start_address),
+        ),
+        ("ht_crc".into(), format!("0x{:08x}", meta.ht_crc)),
+        ("ofb_crc".into(), format!("0x{:08x}", meta.ofb_crc)),
+    ];
+
+    let cold_tok_path = dir.join("cold-index-token");
+    if cold_tok_path.exists() {
+        match read_cold_index_token(&cold_tok_path) {
+            Ok(tok) => details.push(("cold_index_token".into(), tok.to_string())),
+            Err(err) => errors.push(format!("corrupt cold-index-token: {err}")),
+        }
+    }
+
+    let valid = errors.is_empty();
+    ArtifactReport {
+        path: dir.to_path_buf(),
+        kind: ArtifactKind::IndexCheckpointDir,
+        valid,
+        summary: if valid {
+            format!(
+                "index checkpoint v{} {} (buckets={}, ofb={}, crc ok)",
+                meta.version, verified.format, meta.table_size, meta.ofb_count
+            )
+        } else {
+            "index checkpoint verification failed".into()
+        },
+        error: if errors.is_empty() {
+            None
+        } else {
+            Some(errors.join("; "))
+        },
+        details,
+    }
+}
+
+fn inspect_cpr_checkpoint_dir(dir: &Path) -> ArtifactReport {
+    let meta = match LogMetadata::read(dir) {
+        Ok(m) => m,
+        Err(err) => {
+            return ArtifactReport {
+                path: dir.to_path_buf(),
+                kind: ArtifactKind::CprCheckpointDir,
+                valid: false,
+                summary: "invalid CPR log checkpoint metadata".into(),
+                error: Some(err.to_string()),
+                details: Vec::new(),
+            };
+        }
+    };
+    let mut errors = Vec::new();
+    if meta.use_snapshot_file {
+        errors.push("unsupported snapshot checkpoint flag".into());
+    }
+    if meta.flushed_address < meta.final_address {
+        errors.push("flushed_address precedes final_address".into());
+    }
+    for &guid in &meta.sessions {
+        match SessionRecord::read(dir, guid) {
+            Ok(rec) => {
+                if rec.version != meta.version {
+                    errors.push(format!(
+                        "session {guid} version {} != log metadata version {}",
+                        rec.version, meta.version
+                    ));
+                }
+            }
+            Err(err) => errors.push(format!("session {guid}: {err}")),
+        }
+    }
+
+    let valid = errors.is_empty();
+    ArtifactReport {
+        path: dir.to_path_buf(),
+        kind: ArtifactKind::CprCheckpointDir,
+        valid,
+        summary: if valid {
+            format!(
+                "CPR checkpoint v{} (sessions={}, final={:?})",
+                meta.version,
+                meta.sessions.len(),
+                meta.final_address
+            )
+        } else {
+            "CPR checkpoint verification failed".into()
+        },
+        error: if errors.is_empty() {
+            None
+        } else {
+            Some(errors.join("; "))
+        },
+        details: vec![
+            ("version".into(), meta.version.to_string()),
+            (
+                "flushed_address".into(),
+                format!("{:?}", meta.flushed_address),
+            ),
+            ("final_address".into(), format!("{:?}", meta.final_address)),
+            ("session_count".into(), meta.sessions.len().to_string()),
+        ],
+    }
+}
+
+fn sorted_child_dirs(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(paths),
+        Err(err) => return Err(err),
+    };
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            paths.push(entry.path());
+        }
+    }
+    paths.sort();
+    Ok(paths)
+}
+
+fn inspect_store_root(root: &Path, artifacts: &mut Vec<ArtifactReport>) -> io::Result<()> {
+    let index_dirs = sorted_child_dirs(&root.join("index-checkpoints"))?;
+    let cpr_dirs = sorted_child_dirs(&root.join("cpr-checkpoints"))?;
+    for dir in &index_dirs {
+        artifacts.push(inspect_index_checkpoint_dir(dir));
+    }
+    for dir in &cpr_dirs {
+        artifacts.push(inspect_cpr_checkpoint_dir(dir));
+    }
+    if index_dirs.is_empty() && cpr_dirs.is_empty() {
+        artifacts.push(ArtifactReport {
+            path: root.to_path_buf(),
+            kind: ArtifactKind::StoreRoot,
+            valid: true,
+            summary: "store checkpoint root (no checkpoints present)".into(),
+            error: None,
+            details: Vec::new(),
+        });
+    }
+    Ok(())
+}
+
+fn verify_f2_component_dirs(
+    label: &str,
+    dirs: &CheckpointDirs,
+    comp: InspectedF2Component,
+    expected_paired_index: Option<Guid>,
+    artifacts: &mut Vec<ArtifactReport>,
+) {
+    let idx_dir = dirs.index(comp.token);
+    let mut idx_report = inspect_index_checkpoint_dir(&idx_dir);
+    let cpr_dir = dirs.log(comp.token);
+    let mut cpr_report = inspect_cpr_checkpoint_dir(&cpr_dir);
+
+    if idx_report.valid
+        && let Ok(meta) = IndexMetadata::read(&idx_dir)
+    {
+        idx_report
+            .details
+            .push(("page_bits".into(), comp.page_bits.to_string()));
+        if u64::from(meta.version) != comp.version {
+            idx_report.valid = false;
+            idx_report.error = Some(format!(
+                "{label} index version {} != catalog version {}",
+                meta.version, comp.version
+            ));
+        } else if meta.log_begin_address != comp.begin {
+            idx_report.valid = false;
+            idx_report.error = Some(format!(
+                "{label} log_begin_address {:?} != catalog begin {:?}",
+                meta.log_begin_address, comp.begin
+            ));
+        }
+    }
+    if let Some(expected_index) = expected_paired_index {
+        let pair_path = idx_dir.join("cold-index-token");
+        match read_cold_index_token(&pair_path) {
+            Ok(actual) if actual == expected_index => {}
+            Ok(actual) => {
+                idx_report.valid = false;
+                idx_report.error = Some(format!(
+                    "{label} cold-index-token {actual} != catalog index token {expected_index}"
+                ));
+            }
+            Err(err) => {
+                idx_report.valid = false;
+                idx_report.error = Some(format!("{label} cold-index-token error: {err}"));
+            }
+        }
+    }
+    if cpr_report.valid
+        && let Ok(meta) = LogMetadata::read(&cpr_dir)
+    {
+        if u64::from(meta.version) != comp.version {
+            cpr_report.valid = false;
+            cpr_report.error = Some(format!(
+                "{label} log version {} != catalog version {}",
+                meta.version, comp.version
+            ));
+        } else if meta.final_address != comp.end {
+            cpr_report.valid = false;
+            cpr_report.error = Some(format!(
+                "{label} final_address {:?} != catalog end {:?}",
+                meta.final_address, comp.end
+            ));
+        }
+    }
+
+    artifacts.push(idx_report);
+    artifacts.push(cpr_report);
+}
+
+fn find_f2_component_checkpoint_root(root: &Path, default_rel: &Path, token: Guid) -> PathBuf {
+    let default = root.join(default_rel);
+    if default
+        .join("index-checkpoints")
+        .join(token.to_string())
+        .exists()
+    {
+        return default;
+    }
+    // Search up to two directory levels for custom `hot_dir` / `cold_dir` names.
+    if let Ok(entries) = fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_dir() {
+                continue;
+            }
+            for cand in [
+                p.join("checkpoints"),
+                p.join("data").join("checkpoints"),
+                p.join("index").join("checkpoints"),
+            ] {
+                if cand
+                    .join("index-checkpoints")
+                    .join(token.to_string())
+                    .exists()
+                {
+                    return cand;
+                }
+            }
+        }
+    }
+    default
+}
+
+fn inspect_f2_root(root: &Path, artifacts: &mut Vec<ArtifactReport>) {
+    let catalog_path = root.join("f2-checkpoints");
+    let catalog_report = inspect_file(&catalog_path);
+    let catalog_valid = catalog_report.valid;
+    artifacts.push(catalog_report);
+    if !catalog_valid {
+        return;
+    }
+    let Ok(bytes) = fs::read(&catalog_path) else {
+        return;
+    };
+    let Ok(catalog) = decode_f2_catalog_bytes(&bytes) else {
+        return;
+    };
+    let generations: Vec<(&str, &InspectedF2Generation)> =
+        std::iter::once(("current", &catalog.current))
+            .chain(catalog.previous.iter().map(|g| ("previous", g)))
+            .collect();
+    for (gen_label, generation) in generations {
+        let hot_dirs = CheckpointDirs {
+            root: find_f2_component_checkpoint_root(
+                root,
+                Path::new("hot/checkpoints"),
+                generation.hot.token,
+            ),
+        };
+        let cold_dirs = CheckpointDirs {
+            root: find_f2_component_checkpoint_root(
+                root,
+                Path::new("cold/data/checkpoints"),
+                generation.cold.token,
+            ),
+        };
+        let index_dirs = CheckpointDirs {
+            root: find_f2_component_checkpoint_root(
+                root,
+                Path::new("cold/index/checkpoints"),
+                generation.index.token,
+            ),
+        };
+        verify_f2_component_dirs(
+            &format!("{gen_label}/hot"),
+            &hot_dirs,
+            generation.hot,
+            None,
+            artifacts,
+        );
+        verify_f2_component_dirs(
+            &format!("{gen_label}/cold"),
+            &cold_dirs,
+            generation.cold,
+            Some(generation.index.token),
+            artifacts,
+        );
+        verify_f2_component_dirs(
+            &format!("{gen_label}/cold-index"),
+            &index_dirs,
+            generation.index,
+            None,
+            artifacts,
+        );
+    }
+}
+
+/// Inspects and CRC32C-verifies a Raster checkpoint file, checkpoint token
+/// directory, store checkpoint root, or F2 root directory.
+pub fn inspect_path(path: &Path) -> io::Result<InspectReport> {
+    let metadata = fs::metadata(path)?;
+    let mut artifacts = Vec::new();
+
+    if metadata.is_file() {
+        artifacts.push(inspect_file(path));
+    } else if metadata.is_dir() {
+        if path.join("f2-checkpoints").is_file() {
+            inspect_f2_root(path, &mut artifacts);
+        } else if path.join("index-checkpoints").is_dir() || path.join("cpr-checkpoints").is_dir() {
+            inspect_store_root(path, &mut artifacts)?;
+        } else if path.join("checkpoints").is_dir()
+            && (path.join("checkpoints/index-checkpoints").is_dir()
+                || path.join("checkpoints/cpr-checkpoints").is_dir())
+        {
+            inspect_store_root(&path.join("checkpoints"), &mut artifacts)?;
+        } else if path.join("ht.dat").is_file() {
+            artifacts.push(inspect_index_checkpoint_dir(path));
+        } else if path.join("info.dat").is_file() {
+            let info_bytes = fs::read(path.join("info.dat"))?;
+            let magic = if info_bytes.len() >= 8 {
+                u64::from_le_bytes(info_bytes[..8].try_into().expect("8 bytes"))
+            } else {
+                0
+            };
+            if magic == INDEX_MAGIC {
+                artifacts.push(inspect_index_checkpoint_dir(path));
+            } else if magic == LOG_MAGIC {
+                artifacts.push(inspect_cpr_checkpoint_dir(path));
+            } else {
+                artifacts.push(inspect_file(&path.join("info.dat")));
+            }
+        } else {
+            artifacts.push(ArtifactReport {
+                path: path.to_path_buf(),
+                kind: ArtifactKind::Unknown,
+                valid: false,
+                summary: "no Raster checkpoint artifacts found in directory".into(),
+                error: Some(
+                    "expected f2-checkpoints, index-checkpoints, cpr-checkpoints, or info.dat"
+                        .into(),
+                ),
+                details: Vec::new(),
+            });
+        }
+    } else {
+        return Err(invalid(
+            "target path is neither a regular file nor a directory",
+        ));
+    }
+
+    let valid = !artifacts.is_empty() && artifacts.iter().all(|a| a.valid);
+    Ok(InspectReport {
+        target: path.to_path_buf(),
+        valid,
+        artifacts,
+    })
 }
 
 #[cfg(test)]

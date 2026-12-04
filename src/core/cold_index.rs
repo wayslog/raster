@@ -344,6 +344,22 @@ pub struct ColdIndexSession<'a> {
     stats: std::sync::Arc<super::stats::ColdIndexStatsCounters>,
 }
 
+/// Runtime-agnostic `Future` driving pending operations on a [`ColdIndexSession`].
+pub struct ColdIndexCompletePendingFuture<'s, 'a> {
+    inner: super::session::CompletePendingFuture<'s, 'a, ChunkKey, Chunk>,
+}
+
+impl std::future::Future for ColdIndexCompletePendingFuture<'_, '_> {
+    type Output = ();
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        std::pin::Pin::new(&mut self.inner).poll(cx)
+    }
+}
+
 impl<'a> ColdIndexSession<'a> {
     pub fn guid(&self) -> Guid {
         self.session.guid()
@@ -371,6 +387,21 @@ impl<'a> ColdIndexSession<'a> {
 
     pub(crate) fn set_disk_pin(&mut self, pin: DiskPin<'a>) {
         self.session.set_disk_pin(pin);
+    }
+
+    pub(crate) fn set_notifier(
+        &mut self,
+        notifier: std::sync::Arc<super::session::PendingNotifier>,
+    ) {
+        self.session.set_notifier(notifier);
+    }
+
+    pub(crate) fn has_in_flight_disk_io(&self) -> bool {
+        self.session.has_in_flight_disk_io()
+    }
+
+    pub(crate) fn has_retry(&self) -> bool {
+        self.session.has_retry()
     }
 
     /// Compacts `[begin, safe_head)` of the cold index log, advances `begin`,
@@ -409,6 +440,18 @@ impl<'a> ColdIndexSession<'a> {
 
     pub fn complete_pending(&mut self, wait: bool) -> bool {
         self.session.complete_pending(wait)
+    }
+
+    /// Non-busy-spin bounded wait for pending cold-index operations.
+    pub fn complete_pending_wait(&mut self, timeout: Option<std::time::Duration>) -> bool {
+        self.session.complete_pending_wait(timeout)
+    }
+
+    /// Runtime-agnostic `Future` driving pending cold-index operations via `Waker`.
+    pub fn complete_pending_future(&mut self) -> ColdIndexCompletePendingFuture<'_, 'a> {
+        ColdIndexCompletePendingFuture {
+            inner: self.session.complete_pending_future(),
+        }
     }
 
     /// Returns the outcome immediately or calls `complete` once after Pending.

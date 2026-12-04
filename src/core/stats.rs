@@ -5,6 +5,7 @@
 //! When `stats` is disabled, all counters, fields, and hooks are compiled out
 //! with zero layout or hot-path overhead.
 
+use serde::Serialize;
 use std::cell::Cell;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -14,13 +15,105 @@ use std::time::Instant;
 /// C++ FASTER `kPerReqResolution = 6`.
 pub const PER_REQ_BUCKETS: usize = 6;
 
+/// Number of power-of-two microsecond latency histogram buckets:
+/// - bucket `0`: `< 1 µs`
+/// - bucket `i` (`1..=14`): `[2^(i-1), 2^i) µs`
+/// - bucket `15`: `>= 16_384 µs`
+pub const LATENCY_BUCKETS: usize = 16;
+
+/// Power-of-two microsecond latency histogram for completed operations.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct LatencyHistogram {
+    pub buckets: [u64; LATENCY_BUCKETS],
+}
+
+impl LatencyHistogram {
+    /// Upper bound in microseconds represented by `bucket`.
+    #[inline]
+    pub const fn bucket_upper_us(bucket: usize) -> u64 {
+        if bucket == 0 {
+            1
+        } else if bucket < LATENCY_BUCKETS - 1 {
+            1u64 << bucket
+        } else {
+            1u64 << (LATENCY_BUCKETS - 1)
+        }
+    }
+
+    /// Maps a duration in microseconds to its bucket index (`0..LATENCY_BUCKETS`).
+    #[inline]
+    pub const fn bucket_for_us(us: u64) -> usize {
+        if us == 0 {
+            0
+        } else {
+            let bits = (u64::BITS - us.leading_zeros()) as usize;
+            if bits >= LATENCY_BUCKETS {
+                LATENCY_BUCKETS - 1
+            } else {
+                bits
+            }
+        }
+    }
+
+    /// Total number of recorded latency samples.
+    pub fn count(&self) -> u64 {
+        self.buckets.iter().sum()
+    }
+
+    /// Approximate upper-bound latency in microseconds for percentile `pct` in
+    /// `[0.0, 100.0]`. Returns `0` when no samples have been recorded.
+    pub fn percentile_us(&self, pct: f64) -> u64 {
+        let total = self.count();
+        if total == 0 {
+            return 0;
+        }
+        let clamped = pct.clamp(0.0, 100.0);
+        let rank = ((total as f64) * (clamped / 100.0)).ceil().max(1.0) as u64;
+        let mut cumulative = 0u64;
+        for (idx, &count) in self.buckets.iter().enumerate() {
+            cumulative = cumulative.saturating_add(count);
+            if cumulative >= rank {
+                return Self::bucket_upper_us(idx);
+            }
+        }
+        Self::bucket_upper_us(LATENCY_BUCKETS - 1)
+    }
+
+    /// Approximate 50th percentile latency in microseconds (`0` if empty).
+    pub fn p50_us(&self) -> u64 {
+        self.percentile_us(50.0)
+    }
+
+    /// Approximate 95th percentile latency in microseconds (`0` if empty).
+    pub fn p95_us(&self) -> u64 {
+        self.percentile_us(95.0)
+    }
+
+    /// Approximate 99th percentile latency in microseconds (`0` if empty).
+    pub fn p99_us(&self) -> u64 {
+        self.percentile_us(99.0)
+    }
+}
+
+/// Checkpoint and compaction operational counters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct MaintenanceStats {
+    pub checkpoints_started: u64,
+    pub checkpoints_succeeded: u64,
+    pub checkpoints_failed: u64,
+    pub checkpoint_total_us: u64,
+    pub compactions_completed: u64,
+    pub compactions_failed: u64,
+    pub compaction_bytes_reclaimed: u64,
+}
+
 /// Device-level I/O counters matching C++ FASTER `IO_STATISTICS`.
 ///
 /// Covers `HybridLog` [`super::device::Device`] transfers (`FileDevice` and
 /// `IoUringDevice`); out-of-band checkpoint metadata files are not included.
 /// Always active when compiled with `--features stats`, independent of
 /// `disable_stats_collection()`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct IoStats {
     pub write_count: u64,
     pub bytes_written: u64,
@@ -38,7 +131,7 @@ impl fmt::Display for IoStats {
 }
 
 /// Per-operation request, I/O, and record-invalidation counters.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct OpStats {
     pub total: u64,
     pub sync: u64,
@@ -49,14 +142,14 @@ pub struct OpStats {
 }
 
 /// Conditional-insert counters (used by log compaction).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct ConditionalInsertStats {
     pub op: OpStats,
     pub copied: u64,
 }
 
 /// Runtime per-operation counters for the in-memory `HashIndex`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct HashIndexOpStats {
     pub find_entry_calls: u64,
     pub find_entry_success_count: u64,
@@ -97,7 +190,7 @@ impl fmt::Display for HashIndexOpStats {
 }
 
 /// Runtime counters for `ReadCache`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct ReadCacheStats {
     pub read_calls: u64,
     pub read_success_count: u64,
@@ -149,7 +242,7 @@ impl fmt::Display for ReadCacheStats {
 ///
 /// Note: `refresh_time_ns` includes `special_phases_time_ns` because
 /// `handle_special_phases` executes within `Session::refresh`, matching C++ FASTER.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct StoreStats {
     pub reads: OpStats,
     pub upserts: OpStats,
@@ -159,6 +252,8 @@ pub struct StoreStats {
     pub refresh_time_ns: u64,
     pub special_phases_time_ns: u64,
     pub throttling_time_ns: u64,
+    pub latency: LatencyHistogram,
+    pub maintenance: MaintenanceStats,
     pub hash_index: HashIndexOpStats,
     pub read_cache: Option<ReadCacheStats>,
     pub io: Option<IoStats>,
@@ -230,7 +325,7 @@ impl fmt::Display for StoreStats {
 }
 
 /// Statistics snapshot for `ColdIndex` (outer chunk-slot operations plus inner `FasterKv`).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct ColdIndexOpStats {
     pub find_entry_calls: u64,
     pub find_entry_success_count: u64,
@@ -274,7 +369,7 @@ impl fmt::Display for ColdIndexOpStats {
 }
 
 /// Statistics snapshot for `ColdStore` (cold index + cold data log).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct ColdStoreStats {
     pub cold_index: ColdIndexOpStats,
     pub data: StoreStats,
@@ -290,10 +385,11 @@ impl fmt::Display for ColdStoreStats {
 }
 
 /// Statistics snapshot for `F2Kv` (hot store + cold store + session history).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct F2Stats {
     pub hot: StoreStats,
     pub cold: ColdStoreStats,
+    pub maintenance: MaintenanceStats,
     /// Cumulative number of session serials evicted from F2 `SessionHistory`
     /// due to `F2Config::max_completed_sessions`.
     pub session_history_evictions: u64,
@@ -503,6 +599,95 @@ impl OpCounters {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct LatencyHistogramCounters {
+    buckets: [AtomicU64; LATENCY_BUCKETS],
+}
+
+impl LatencyHistogramCounters {
+    #[inline]
+    pub(crate) fn record_us(&self, us: u64) {
+        let idx = LatencyHistogram::bucket_for_us(us);
+        self.buckets[idx].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn snapshot(&self) -> LatencyHistogram {
+        let mut buckets = [0u64; LATENCY_BUCKETS];
+        for (dst, src) in buckets.iter_mut().zip(self.buckets.iter()) {
+            *dst = src.load(Ordering::Relaxed);
+        }
+        LatencyHistogram { buckets }
+    }
+
+    pub(crate) fn reset(&self) {
+        for b in &self.buckets {
+            b.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct MaintenanceStatsCounters {
+    checkpoints_started: AtomicU64,
+    checkpoints_succeeded: AtomicU64,
+    checkpoints_failed: AtomicU64,
+    checkpoint_total_us: AtomicU64,
+    compactions_completed: AtomicU64,
+    compactions_failed: AtomicU64,
+    compaction_bytes_reclaimed: AtomicU64,
+}
+
+impl MaintenanceStatsCounters {
+    #[inline]
+    pub(crate) fn record_checkpoint_start(&self) {
+        self.checkpoints_started.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn record_checkpoint_finish(&self, ok: bool, elapsed_us: u64) {
+        if ok {
+            self.checkpoints_succeeded.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.checkpoints_failed.fetch_add(1, Ordering::Relaxed);
+        }
+        self.checkpoint_total_us
+            .fetch_add(elapsed_us, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn record_compaction_finish(&self, ok: bool, reclaimed_bytes: u64) {
+        if ok {
+            self.compactions_completed.fetch_add(1, Ordering::Relaxed);
+            self.compaction_bytes_reclaimed
+                .fetch_add(reclaimed_bytes, Ordering::Relaxed);
+        } else {
+            self.compactions_failed.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> MaintenanceStats {
+        MaintenanceStats {
+            checkpoints_started: self.checkpoints_started.load(Ordering::Relaxed),
+            checkpoints_succeeded: self.checkpoints_succeeded.load(Ordering::Relaxed),
+            checkpoints_failed: self.checkpoints_failed.load(Ordering::Relaxed),
+            checkpoint_total_us: self.checkpoint_total_us.load(Ordering::Relaxed),
+            compactions_completed: self.compactions_completed.load(Ordering::Relaxed),
+            compactions_failed: self.compactions_failed.load(Ordering::Relaxed),
+            compaction_bytes_reclaimed: self.compaction_bytes_reclaimed.load(Ordering::Relaxed),
+        }
+    }
+
+    pub(crate) fn reset(&self) {
+        self.checkpoints_started.store(0, Ordering::Relaxed);
+        self.checkpoints_succeeded.store(0, Ordering::Relaxed);
+        self.checkpoints_failed.store(0, Ordering::Relaxed);
+        self.checkpoint_total_us.store(0, Ordering::Relaxed);
+        self.compactions_completed.store(0, Ordering::Relaxed);
+        self.compactions_failed.store(0, Ordering::Relaxed);
+        self.compaction_bytes_reclaimed.store(0, Ordering::Relaxed);
+    }
+}
+
 pub(crate) struct StoreStatsCounters {
     collect: AtomicBool,
     pub(crate) reads: OpCounters,
@@ -514,6 +699,8 @@ pub(crate) struct StoreStatsCounters {
     pub(crate) refresh_time_ns: AtomicU64,
     pub(crate) special_phases_time_ns: AtomicU64,
     pub(crate) throttling_time_ns: AtomicU64,
+    pub(crate) latency: LatencyHistogramCounters,
+    pub(crate) maintenance: MaintenanceStatsCounters,
 }
 
 impl Default for StoreStatsCounters {
@@ -529,6 +716,8 @@ impl Default for StoreStatsCounters {
             refresh_time_ns: AtomicU64::new(0),
             special_phases_time_ns: AtomicU64::new(0),
             throttling_time_ns: AtomicU64::new(0),
+            latency: LatencyHistogramCounters::default(),
+            maintenance: MaintenanceStatsCounters::default(),
         }
     }
 }
@@ -614,6 +803,8 @@ impl StoreStatsCounters {
             refresh_time_ns: self.refresh_time_ns.load(Ordering::Relaxed),
             special_phases_time_ns: self.special_phases_time_ns.load(Ordering::Relaxed),
             throttling_time_ns: self.throttling_time_ns.load(Ordering::Relaxed),
+            latency: self.latency.snapshot(),
+            maintenance: self.maintenance.snapshot(),
             hash_index,
             read_cache,
             io,
@@ -630,6 +821,8 @@ impl StoreStatsCounters {
         self.refresh_time_ns.store(0, Ordering::Relaxed);
         self.special_phases_time_ns.store(0, Ordering::Relaxed);
         self.throttling_time_ns.store(0, Ordering::Relaxed);
+        self.latency.reset();
+        self.maintenance.reset();
     }
 }
 

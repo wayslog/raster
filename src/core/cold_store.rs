@@ -15,17 +15,22 @@ use super::guid::Guid;
 use super::hlog::LogConfig;
 use super::record::AlignedUninitBlock;
 use super::recovery::RecoveryInfo;
+use super::session::PendingNotifier;
 use super::{
     DeleteContext, DeleteOptions, FasterKv, Key, KeyContext, ReadContext, RmwContext, RmwOptions,
     Session, Status, StoreConfig, UpsertContext, Value, ValueSlot,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::future::Future;
 use std::io;
 use std::ops::ControlFlow;
 use std::path::Path;
+use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 #[derive(Default)]
 struct InFlightColdCheckpoint {
@@ -321,6 +326,11 @@ impl<K: Key, V: Value> ColdStore<K, V> {
         index.park_epoch();
         let data = Session::try_new_result(&self.data.inner, guid, 0)?;
         data.park_epoch();
+        let notifier = Arc::new(PendingNotifier::default());
+        let mut index = index;
+        let mut data = data;
+        index.set_notifier(notifier.clone());
+        data.set_notifier(notifier.clone());
         Ok(ColdStoreSession {
             index,
             data,
@@ -328,6 +338,7 @@ impl<K: Key, V: Value> ColdStore<K, V> {
             pending_index_ops: Rc::default(),
             next_index_op: 0,
             cold_data_pin: None,
+            notifier,
         })
     }
 
@@ -880,11 +891,26 @@ pub struct ColdStoreSession<'a, K: Key, V: Value> {
     pending_index_ops: Rc<RefCell<HashMap<u64, PendingIndexOp<K, V>>>>,
     next_index_op: u64,
     cold_data_pin: Option<DiskPin<'a>>,
+    notifier: Arc<PendingNotifier>,
 }
 
 impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
     pub fn guid(&self) -> Guid {
         self.data.guid()
+    }
+
+    pub(crate) fn set_notifier(&mut self, notifier: Arc<PendingNotifier>) {
+        self.index.set_notifier(notifier.clone());
+        self.data.set_notifier(notifier.clone());
+        self.notifier = notifier;
+    }
+
+    pub(crate) fn has_in_flight_disk_io(&self) -> bool {
+        self.index.has_in_flight_disk_io() || self.data.has_in_flight_disk_io()
+    }
+
+    pub(crate) fn has_queued_ready_or_retry(&self) -> bool {
+        !self.ready.borrow().is_empty() || self.index.has_retry() || self.data.has_retry()
     }
 
     pub(crate) fn set_disk_pins(&mut self, data_pin: DiskPin<'a>, index_pin: DiskPin<'a>) {
@@ -1947,6 +1973,52 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
             }
         }
     }
+    /// Non-busy-spin bounded wait for pending cold-store operations.
+    ///
+    /// Returns `true` when all pending operations finish and both layers are at
+    /// `Phase::Rest`; returns `false` if `timeout` elapses first.
+    pub fn complete_pending_wait(&mut self, timeout: Option<Duration>) -> bool {
+        let deadline = timeout.and_then(|dur| Instant::now().checked_add(dur));
+        loop {
+            let before_seq = self.notifier.seq();
+            if self.complete_pending(false) {
+                return true;
+            }
+            if timeout == Some(Duration::ZERO) {
+                return false;
+            }
+            let remaining = match deadline {
+                Some(dl) => match dl.checked_duration_since(Instant::now()) {
+                    Some(rem) if !rem.is_zero() => Some(rem),
+                    _ => return false,
+                },
+                None => None,
+            };
+            if self.notifier.seq() != before_seq {
+                continue;
+            }
+            if self.has_queued_ready_or_retry() {
+                std::thread::yield_now();
+                continue;
+            }
+            if self.in_checkpoint() {
+                let step = remaining.map_or(Duration::from_millis(1), |r| {
+                    r.min(Duration::from_millis(1))
+                });
+                self.notifier.wait_timeout(before_seq, Some(step));
+            } else if self.has_in_flight_disk_io() {
+                self.notifier.wait_timeout(before_seq, remaining);
+            } else {
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    /// Runtime-agnostic [`Future`] driving pending cold-store operations via
+    /// [`std::task::Waker`] notifications from async device I/O callbacks.
+    pub fn complete_pending_future(&mut self) -> ColdStoreCompletePendingFuture<'_, 'a, K, V> {
+        ColdStoreCompletePendingFuture { session: self }
+    }
 }
 
 impl<K: Key, V: Value> Drop for ColdStoreSession<'_, K, V> {
@@ -1957,6 +2029,39 @@ impl<K: Key, V: Value> Drop for ColdStoreSession<'_, K, V> {
         } else {
             self.complete_pending(true);
         }
+    }
+}
+
+/// Runtime-agnostic [`Future`] returned by [`ColdStoreSession::complete_pending_future`].
+pub struct ColdStoreCompletePendingFuture<'s, 'a, K: Key, V: Value> {
+    session: &'s mut ColdStoreSession<'a, K, V>,
+}
+
+impl<K: Key, V: Value> Future for ColdStoreCompletePendingFuture<'_, '_, K, V> {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let session = &mut *self.session;
+        session.notifier.register_waker(cx.waker());
+        let before_seq = session.notifier.seq();
+        if session.complete_pending(false) {
+            session.notifier.clear_waker();
+            return Poll::Ready(());
+        }
+        if session.notifier.seq() != before_seq
+            || session.has_queued_ready_or_retry()
+            || session.in_checkpoint()
+            || !session.has_in_flight_disk_io()
+        {
+            cx.waker().wake_by_ref();
+        }
+        Poll::Pending
+    }
+}
+
+impl<K: Key, V: Value> Drop for ColdStoreCompletePendingFuture<'_, '_, K, V> {
+    fn drop(&mut self) {
+        self.session.notifier.clear_waker();
     }
 }
 

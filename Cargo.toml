@@ -13,6 +13,7 @@ path = "src/lib.rs"
 default = []
 io_uring = []
 stats = []
+tracing = ["dep:tracing"]
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
@@ -23,6 +24,7 @@ undocumented_unsafe_blocks = "deny"
 [dependencies]
 serde = { version = "1.0.229", features = ["derive"] }
 toml = "1.1.8"
+tracing = { version = "0.1", optional = true }
 
 [profile.release]
 debug = 1

@@ -1080,6 +1080,10 @@ impl Table {
                 if let Some(ht_file) = self.try_open_direct_v2(ht, parts)? {
                     self.write_checkpoint_v2_parts(&ht_file, ofb, parts, resolve)?
                 } else {
+                    super::observe::trace_warn!(
+                        path = ?ht,
+                        "O_DIRECT v2 index checkpoint unavailable; falling back to buffered v1"
+                    );
                     self.write_checkpoint_v1(ht, ofb, parts, resolve)?
                 }
             } else {
@@ -1125,7 +1129,16 @@ impl Table {
         #[cfg(all(target_os = "linux", feature = "io_uring", not(miri)))]
         let mut async_writer = {
             use std::os::fd::AsRawFd;
-            super::io_uring::DirectWriter::new(ht.as_raw_fd()).ok()
+            match super::io_uring::DirectWriter::new(ht.as_raw_fd()) {
+                Ok(writer) => Some(writer),
+                Err(err) => {
+                    super::observe::trace_warn!(
+                        error = %err,
+                        "io_uring DirectWriter unavailable for index checkpoint; falling back to pwrite"
+                    );
+                    None
+                }
+            }
         };
 
         #[cfg(all(target_os = "linux", feature = "io_uring", not(miri)))]
@@ -1571,6 +1584,11 @@ impl Table {
                             if offset == HEADER_SIZE_V2 as u64
                                 && err.kind() == io::ErrorKind::InvalidInput =>
                         {
+                            super::observe::trace_warn!(
+                                path = ?ht_path,
+                                error = %err,
+                                "O_DIRECT index checkpoint read rejected; falling back to buffered read"
+                            );
                             direct_failed = true;
                             break 'parts;
                         }
