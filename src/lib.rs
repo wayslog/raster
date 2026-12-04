@@ -67,14 +67,16 @@
 //! `unsafe trait`s in [`core::kv`]:
 //!
 //! 1. [`core::Key`] and [`core::Value`]: bytewise-relocatable (`!Drop`), alignment
-//!    `<= 64` bytes (`FIRST_VALID_OFFSET`), exact `size()` / `required_bytes()` bounds,
+//!    `<= 64` bytes (`FIRST_VALID_OFFSET`), exact `size()` / `size_ptr()` bounds,
 //!    and interior-mutable atomic synchronization for any value updated in place.
-//! 2. [`core::KeyContext`]: consistent `key_hash()` / `equals()` / `key_size()` and full
-//!    initialization of `key_size()` bytes in `write_key()`.
-//! 3. [`core::UpsertContext`], [`core::RmwContext`], and [`core::DeleteContext`]:
-//!    initialize all `value_size()` bytes through [`core::ValueSlot`] before returning,
-//!    and only return `true` from `put_atomic` / `rmw_atomic` when thread-safe.
-//!    ([`core::ReadContext`] is a safe trait.)
+//! 2. [`core::KeyContext`]: consistent `key_hash()` / `key_equals()` / `key_size()` and
+//!    full initialization of `key_size()` bytes in `write_key()`.
+//! 3. [`core::UpsertContext`] and [`core::RmwContext`]: initialize all `value_size()`
+//!    (or `initial_value_size()` / `copy_value_size()`) bytes through [`core::ValueSlot`]
+//!    before returning, and only return `true` from `put_atomic` / `rmw_atomic` when
+//!    thread-safe. [`core::DeleteContext`] supplies the tombstone `value_size()`
+//!    (initialized via [`core::Value::initialize_empty`]); [`core::ReadContext`] is a
+//!    safe trait.
 //! 4. [`core::Device`] is a **safe** trait whose `write_async` is an `unsafe fn`
 //!    (callers keep `data..data + len` valid until the callback runs); implementations
 //!    must return exactly `len` initialized bytes or `Err` from `read_async`.

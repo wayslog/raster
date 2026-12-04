@@ -744,16 +744,16 @@ Across all 18 fixed resident workloads (`fixed_run.py memory`), the default buil
 
 Following completion of the production-readiness series (`#36`–`#46`: CRC32C persistence verification, direct I/O & `io_uring` resilience, lock-free overflow bucket reclamation, `max_sessions` scaling, built-in `SpanByte*` & 64-byte alignment, runtime-agnostic `Future`s, `--features tracing`, `raster-inspect`, and `SIGKILL` crash fault injection), commit `fa87833` was verified on a 64-CPU Linux x86-64 host:
 
-- **Host & storage hardware**: Linux `5.15.0` x86-64 (Ubuntu 24.04), dual-socket Intel Xeon Silver 4216 (64 CPUs, 2 NUMA nodes; benchmark commands pinned via `numactl --membind=0 --physcpubind=4-9` onto distinct physical cores 4–9 on NUMA 0), Rust `1.98.1`, `RLIMIT_NOFILE = 655350`, `RLIMIT_MEMLOCK = unlimited`. Working directory on `/dev/sda4`: `1.1T HW-SAS3508` hardware SAS RAID (`ROTA=1`, 512 B logical/physical sector size, `mq-deadline`).
-- **NVMe SSD hardware disclosure**: **No physical NVMe PCI/block device is attached on this Linux test host** (`lsblk` reports `ROTA=1` `HW-SAS3508` drives only). The numbers below validate full Linux `io_uring` + `O_DIRECT` correctness, `RASTERH2` offline CRC verification, and zero hot-path regression after `#36`–`#46`, but do **not** measure physical NVMe sub-100µs random-read P99 tail latency. Once a physical NVMe SSD host (`ROTA=0`) is provisioned, run the exact paired acceptance commands in the previous section (`fixed_run.py`, `f2_run.py`, `checkpoint_run.py` with `RASTER_BENCH_DIRECT=1 RASTER_BENCH_IO_BACKEND=io_uring --rust-io-threads 1 --pin`).
-- **Full Linux regression (`100% pass`)**:
+- **Host & storage hardware**: Linux `5.15.0` x86-64 (Ubuntu 24.04), dual-socket Intel Xeon Silver 4216 (64 CPUs, 2 NUMA nodes; benchmark commands pinned via `numactl --membind=0 --physcpubind=4-9` onto distinct physical cores 4–9 on NUMA 0, without `libpin_threads.so`—do not compare raw timings directly against the `libpin_threads.so` `5224c71` table above), Rust `1.98.1`, `RLIMIT_NOFILE = 655350`, `RLIMIT_MEMLOCK = unlimited`. Working directory on `/dev/sda4`: `1.1T HW-SAS3508` hardware SAS RAID (`ROTA=1`, 512 B logical/physical sector size, `mq-deadline`).
+- **NVMe SSD hardware disclosure**: **No physical NVMe PCI/block device is attached on this Linux test host** (`lsblk` reports `ROTA=1` `HW-SAS3508` drives only). The single-engine Rust runs below validate Linux `io_uring` + `O_DIRECT` functionality, `RASTERH2` offline CRC verification, and end-to-end throughput/latency on `fa87833`, but do **not** establish a paired baseline delta or measure physical NVMe sub-100µs random-read P99 tail latency.
+- **Full Linux regression on `fa87833` (`100% pass`)**:
   - `cargo test --locked --all-features` — all unit (`157/157`), integration (including `crash_fault_injection` `SIGKILL` recovery, `async_and_observability`, `types_and_alignment`, `scalability_diagnostics`, `stats`), and doc tests passed.
   - `cargo test --locked --features io_uring` — all `IoUringDevice` (`O_DIRECT` + `io_uring`) unit and integration suites passed.
 - **Real-block-device `O_DIRECT` + `io_uring` release measurements** (`--release --locked --features io_uring`, `RASTER_BENCH_DIRECT=1 RASTER_BENCH_IO_BACKEND=io_uring RASTER_BENCH_IO_THREADS=1`):
 
 | Suite / Workload | Threads | Metric | Measured (`fa87833`) | Verification |
 |---|---:|---|---:|---|
-| `checkpoint` (4M keys, 40M ops) | 4 | Whole-run throughput / `checkpoint_ns` / `recover_ns` | `21.49 Mops/s` (`1.862 s`) / `340.50 ms` / `850.19 ms` | `sum == expected` (`8796107005184`), `raster-inspect` `RASTERH2` 8-part CRC `[VALID]` |
+| `checkpoint` (`2^22` = `4,194,304` keys, 40M ops) | 4 | Whole-run throughput / `checkpoint_ns` / `recover_ns` | `21.49 Mops/s` (`1.862 s`) / `340.50 ms` / `850.19 ms` | `sum == expected` (`8796107005184`), `raster-inspect` `RASTERH2` 8-part CRC `[VALID]` |
 | `f2_bench` `migrate` | 1 | `migration_ns` / `checkpoint_ns` / `recover_ns` | `129.13 ms` / `87.16 ms` / `351.93 ms` | `data_bytes = 67,108,288`, `index_bytes = 4,439,040` |
 | `f2_bench` `resident` (1M reqs) | 1 | Elapsed / P99 | `136.86 ms` / `220 ns` | `pending = 0`, `checksum = 2048378656` |
 | `f2_bench` `index` (8,192 reqs) | 1 | Elapsed / P99 | `431.77 ms` / `144.60 µs` | `pending = 8192`, `checksum = 16781312` |
@@ -763,10 +763,47 @@ Following completion of the production-readiness series (`#36`–`#46`: CRC32C p
 | `f2_bench` `index` (8,192 reqs) | 4 | Elapsed / P99 | `192.51 ms` / `193.44 µs` | `pending = 8192`, `checksum = 16781312` |
 | `f2_bench` `both` (8,192 reqs) | 4 | Elapsed / P99 | `327.62 ms` / `353.93 µs` | `pending = 8192`, `checksum = 16781312` |
 | `f2_bench` `rmw` (8,192 reqs) | 4 | Elapsed / P99 | `327.77 ms` / `305.86 µs` | `pending = 8192`, `checksum = 33566720` |
-| `disk` `read` (16M keys, `rc=0`) | 1 | Elapsed / P99 (`16,384` ops) | `81.18 ms` / `2.53 ms` | `pending = 8,252`, `digest = 140737479966720` |
-| `disk` `read` (16M keys, `rc=0`) | 4 | Elapsed / P99 (`16,384` ops) | `798.13 ms` / `143.69 ms` | `pending = 8,197`, `digest = 140737479966720` |
-| `disk` `hotread` (16M keys, `rc=256M`) | 4 | Elapsed / P99 (`16,384` ops) | `1,208.87 ms` / `184.64 ms` | `pending = 15,323`, `digest = 140737479966720` |
+| `disk` `read` (`2^24` = `16,777,216` keys, `rc=0`) | 1 | Elapsed / P99 (`16,384` ops) | `81.18 ms` / `2.53 ms` | `pending = 8,252`, `digest = 140737479966720` |
+| `disk` `read` (`2^24` = `16,777,216` keys, `rc=0`) | 4 | Elapsed / P99 (`16,384` ops) | `798.13 ms` / `143.69 ms` | `pending = 8,197`, `digest = 140737479966720` |
+| `disk` `hotread` (`2^24` = `16,777,216` keys, `rc=256M`) | 4 | Elapsed / P99 (`16,384` ops) | `1,208.87 ms` / `184.64 ms` | `pending = 15,323`, `digest = 140737479966720` |
 
+### Paired NVMe SSD (`ROTA=0`) acceptance commands
 
+Once a physical NVMe SSD mount (`NVME_DIR`, verified `ROTA=0` via `lsblk -d -o NAME,MODEL,ROTA,LOG-SEC,PHY-SEC`) is provisioned alongside a FASTER C++ `321d872e` checkout (`FASTER_ROOT`), build both engines and execute the paired `O_DIRECT` + `io_uring` acceptance suites:
 
+```sh
+# 1. Build Rust io_uring release examples and role-pinning library
+cargo build --release --locked --features io_uring --examples
+cc -O2 -shared -fPIC tools/performance/pin_threads.c -o target/libpin_threads.so -ldl -lpthread
 
+# 2. Build paired C++ FASTER (321d872e) drivers (apply cpp-pending-retry.patch for faster-checkpoint)
+#    producing target/cpp-bench/{faster-disk,faster-compact,faster-checkpoint,faster-varlen,faster-f2}
+
+# 3. Execute paired O_DIRECT + io_uring suites on NVME_DIR (after verifying NUMA 0 cores 4-9 via lscpu)
+export RASTER_BENCH_DIRECT=1
+export RASTER_BENCH_IO_BACKEND=io_uring
+export RASTER_BENCH_PIN_LIBRARY="$PWD/target/libpin_threads.so"
+
+python3 tools/performance/fixed_run.py disk target/nvme/disk \
+  target/cpp-bench/faster-disk target/release/examples/disk \
+  --pair --p99-gate --rust-io-threads 1 --log-root "$NVME_DIR"
+
+python3 tools/performance/fixed_run.py compact target/nvme/compact \
+  target/cpp-bench/faster-compact target/release/examples/compact \
+  --pair --rust-io-threads 1 --log-root "$NVME_DIR"
+
+python3 tools/performance/checkpoint_run.py pair target/nvme/checkpoint \
+  target/release/examples/checkpoint --cpp target/cpp-bench/faster-checkpoint \
+  --rounds 12 --rust-io-threads 1 --log-root "$NVME_DIR"
+
+python3 tools/performance/varlen_run.py target/nvme/varlen \
+  target/cpp-bench/faster-varlen target/release/examples/varlen "$NVME_DIR" disk 1
+
+python3 tools/performance/f2_run.py target/nvme/f2-1t \
+  target/cpp-bench/faster-f2 target/release/examples/f2_bench \
+  --threads 1 --pin --rust-io-threads 1 --log-root "$NVME_DIR"
+
+python3 tools/performance/f2_run.py target/nvme/f2-4t \
+  target/cpp-bench/faster-f2 target/release/examples/f2_bench \
+  --threads 4 --pin --rust-io-threads 1 --log-root "$NVME_DIR"
+```
