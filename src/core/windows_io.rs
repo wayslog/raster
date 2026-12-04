@@ -388,9 +388,9 @@ impl WindowsIocpInner {
         let seg_idx = at >> self.segment_bits;
         let in_segment = at & (segment_size - 1);
         let remaining = op.total_len() - op.bytes_done;
-        let piece_len = ((segment_size - in_segment) as usize)
-            .min(remaining)
-            .min(MAX_WIN32_RW);
+        let piece_len = (segment_size - in_segment)
+            .min(remaining as u64)
+            .min(MAX_WIN32_RW as u64) as usize;
 
         let handle = if reuse_file && let Some(file) = op.current_file.as_ref() {
             file.as_raw_handle()
@@ -629,7 +629,9 @@ impl WindowsIocpInner {
                     break;
                 }
                 self.handle_completion(overlapped, bytes, Some(err));
-            } else if key == SHUTDOWN_KEY || overlapped.is_null() {
+            } else if key == SHUTDOWN_KEY {
+                break;
+            } else if overlapped.is_null() {
                 if self.closing.load(Ordering::Acquire) {
                     break;
                 }
@@ -859,6 +861,11 @@ impl Drop for WindowsIocpDevice {
             }
         }
         self.inner.closing.store(true, Ordering::Release);
+        self.inner
+            .segments
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clear();
         for _ in 0..self.workers.len() {
             // SAFETY: `self.inner.iocp.0` remains valid until every worker exits
             // and drops its `Arc<WindowsIocpInner>`.

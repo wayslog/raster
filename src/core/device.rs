@@ -138,7 +138,7 @@ pub enum IoBackend {
 pub struct DeviceOptions {
     /// Allocate and zero all log frames upfront when `true`; lazily on demand when `false`.
     pub pre_allocate: bool,
-    /// Enable unbuffered direct I/O (`O_DIRECT` on Linux). Default: `false`.
+    /// Enable unbuffered direct I/O (`O_DIRECT` on Linux, `FILE_FLAG_NO_BUFFERING` on Windows). Default: `false`.
     pub direct: bool,
     /// log2 of segment file size in bytes (range `9..=62`). Default: `30` (1 GiB).
     pub segment_bits: u32,
@@ -347,9 +347,10 @@ impl FileDevice {
         Self::open_with(directory, segment_bits, threads, false)
     }
 
-    /// With `direct`, bypasses the OS page cache (O_DIRECT on Linux), like
-    /// FASTER's default unbuffered files. Page writes are already sector
-    /// aligned; reads are widened to sector boundaries.
+    /// With `direct`, bypasses the OS page cache (`O_DIRECT` on Linux,
+    /// `FILE_FLAG_NO_BUFFERING` on Windows), like FASTER's default unbuffered
+    /// files. Page writes are already sector aligned; reads are widened to
+    /// sector boundaries.
     pub fn open_with(
         directory: impl Into<PathBuf>,
         segment_bits: u32,
@@ -889,16 +890,19 @@ mod tests {
         rx.recv().unwrap().unwrap();
 
         let (tx, rx) = mpsc::channel();
+        let (go_tx, go_rx) = mpsc::channel();
         let dev_cb = device.clone();
         device.read_async(
             0,
             4096,
             Box::new(move |r| {
+                go_rx.recv().unwrap();
                 drop(dev_cb);
                 tx.send(r).unwrap();
             }),
         );
         drop(device);
+        go_tx.send(()).unwrap();
         assert_eq!(rx.recv().unwrap().unwrap().len(), 4096);
         std::fs::remove_dir_all(dir).unwrap();
     }

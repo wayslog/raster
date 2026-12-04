@@ -268,7 +268,7 @@ pub struct F2Config {
     pub cold_pre_allocate: bool,
     /// When true, pre-allocate all cold index log frames upfront.
     pub cold_index_pre_allocate: bool,
-    /// Enable unbuffered direct I/O (`O_DIRECT` on Linux) on F2 `FileDevice`s.
+    /// Enable unbuffered direct I/O (`O_DIRECT` on Linux, `FILE_FLAG_NO_BUFFERING` on Windows) on F2 `FileDevice`s.
     pub direct: bool,
     /// log2 of segment file size in bytes for F2 `FileDevice`s (range `9..=62`).
     pub segment_bits: u32,
