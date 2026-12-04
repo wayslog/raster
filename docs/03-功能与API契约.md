@@ -352,3 +352,14 @@ Rust 扫描页拥有记录副本，`ScannedRecord` 借用该页并提供 `addres
 - `Size`、扫描记录数、有效键数分别验证，避免指标和逻辑 API 混用。
 
 这些是从现有契约提取的验收需求，不代表本次已经编写或执行了相应测试，也不预先决定 Rust 的接口设计。
+
+## 9. Rust 异步等待、可观测性与工具补充（ADR-0007）
+
+- 线程绑定会话新增 `complete_pending_wait`（非忙等条件变量）与 `complete_pending_future`。
+- 上述能力同时覆盖 `Session`、`ColdIndexSession`、`ColdStoreSession` 与 `F2Session`。
+- 新增 `FasterKv::set_refresh_callback` 与 `F2Kv::set_refresh_callback` 生命周期回调。
+- 可选 `--features tracing` 在冷路径输出结构化运维事件，关闭时零开销。
+- `--features stats` 派生 `serde::Serialize`，并新增 `LatencyHistogram` 与 `MaintenanceStats`。
+- 提供 `inspect_path` 与 `raster-inspect [--json] <path>` 离线校验全部 `RASTER*` 检查点。
+- `libaio`、冷层自定义设备与无锁 ReadCache 淘汰已裁决为 `wontfix`。
+- 上述完整裁决与约束详见 [ADR-0007](adr/0007-async-observability-and-edge-parity.md)。

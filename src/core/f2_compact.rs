@@ -226,143 +226,191 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             });
         }
         let threads = options.threads.max(1);
-        if hot_source {
-            let mut session = self
-                .start_session_inner(Guid::new(), 0, false)
-                .ok_or(Status::OutOfMemory)?;
-            let valid = {
-                let _epoch = session.hot().epoch_scope();
-                session.hot().validate_compaction_boundary(until)
-            };
-            if let Err(status) = valid {
-                if clamped_by_checkpoint && status == Status::InvalidArgument {
-                    until = Address::new(until.page(), 0).max(begin);
-                    if until == begin {
-                        return Ok(CompactionResult {
-                            until,
-                            begin_address: begin,
-                            checkpoint: None,
-                        });
+        crate::core::observe::trace_info!(
+            hot_source = hot_source,
+            begin = ?begin,
+            until = ?until,
+            threads = threads,
+            "f2 compaction started"
+        );
+        let run_result: Result<(), Status> = (|| {
+            if hot_source {
+                let mut session = self
+                    .start_session_inner(Guid::new(), 0, false)
+                    .ok_or(Status::OutOfMemory)?;
+                let valid = {
+                    let _epoch = session.hot().epoch_scope();
+                    session.hot().validate_compaction_boundary(until)
+                };
+                if let Err(status) = valid {
+                    if clamped_by_checkpoint && status == Status::InvalidArgument {
+                        until = Address::new(until.page(), 0).max(begin);
+                        if until == begin {
+                            return Ok(());
+                        }
+                    } else {
+                        return Err(status);
                     }
+                }
+                if threads == 1 {
+                    copy_pages_hot_single(&mut session, source, begin, until)?;
                 } else {
-                    return Err(status);
-                }
-            }
-            if threads == 1 {
-                copy_pages_hot_single(&mut session, source, begin, until)?;
-            } else {
-                let work = CompactionWork::new(begin, until);
-                std::thread::scope(|scope| {
-                    let handles: Vec<_> = (1..threads)
-                        .map(|_| {
-                            let work = &work;
-                            scope.spawn(move || {
-                                if let Some(mut session) =
-                                    self.start_session_inner(Guid::new(), 0, false)
-                                    && let Err(status) = copy_pages_hot(&mut session, source, work)
-                                {
-                                    work.fail(status);
-                                }
+                    let work = CompactionWork::new(begin, until);
+                    std::thread::scope(|scope| {
+                        let handles: Vec<_> = (1..threads)
+                            .map(|_| {
+                                let work = &work;
+                                scope.spawn(move || {
+                                    if let Some(mut session) =
+                                        self.start_session_inner(Guid::new(), 0, false)
+                                        && let Err(status) =
+                                            copy_pages_hot(&mut session, source, work)
+                                    {
+                                        work.fail(status);
+                                    }
+                                })
                             })
-                        })
-                        .collect();
-                    if let Err(status) = copy_pages_hot(&mut session, source, &work) {
-                        work.fail(status);
+                            .collect();
+                        if let Err(status) = copy_pages_hot(&mut session, source, &work) {
+                            work.fail(status);
+                        }
+                        for handle in handles {
+                            if handle.join().is_err() {
+                                work.fail(Status::Aborted);
+                            }
+                        }
+                    });
+                    if let Some(status) = *work.failure.lock().unwrap_or_else(|e| e.into_inner()) {
+                        return Err(status);
                     }
-                    for handle in handles {
-                        if handle.join().is_err() {
-                            work.fail(Status::Aborted);
+                }
+
+                // Compact the cold index prefix before shifting the source boundary so
+                // an index compaction failure leaves the source boundary intact.
+                session.cold_mut().compact_index_prefix(threads)?;
+
+                if options.shift_begin {
+                    let mut retired = crate::core::index::RetiredBuckets::default();
+                    {
+                        let _cut = self.hot_cut.write().unwrap_or_else(|e| e.into_inner());
+                        if until > source.inner.hlog.begin.load() {
+                            // Bump truncations strictly before advancing `begin` so concurrent
+                            // lookups that observed an old entry retry instead of returning NotFound.
+                            source.inner.truncations.fetch_add(1, Ordering::AcqRel);
+                            if source.inner.hlog.begin.monotonic_update(until) {
+                                session.with_hot(|_| {
+                                    for chunk in 0..source.inner.index.chunks() {
+                                        source.inner.index.garbage_collect_chunk(
+                                            chunk,
+                                            until,
+                                            &|entry| source.inner.skip_read_cache(entry),
+                                            &mut retired,
+                                        );
+                                    }
+                                });
+                            }
                         }
                     }
-                });
-                if let Some(status) = *work.failure.lock().unwrap_or_else(|e| e.into_inner()) {
-                    return Err(status);
+                    source
+                        .inner
+                        .index
+                        .retire_buckets(&source.inner.epoch, retired);
+                    self.try_truncate_logs();
                 }
-            }
-
-            // Compact the cold index prefix before shifting the source boundary so
-            // an index compaction failure leaves the source boundary intact.
-            session.cold_mut().compact_index_prefix(threads)?;
-
-            if options.shift_begin {
-                let mut retired = crate::core::index::RetiredBuckets::default();
+            } else {
+                // Cold compaction opens ONLY `ColdStoreSession` (no hot epoch slot)
+                // so it never participates in or blocks `HotStoreCheckpoint`.
+                let mut session = self.cold.try_start_session().ok_or(Status::OutOfMemory)?;
                 {
-                    let _cut = self.hot_cut.write().unwrap_or_else(|e| e.into_inner());
-                    if until > source.inner.hlog.begin.load() {
-                        // Bump truncations strictly before advancing `begin` so concurrent
-                        // lookups that observed an old entry retry instead of returning NotFound.
-                        source.inner.truncations.fetch_add(1, Ordering::AcqRel);
-                        if source.inner.hlog.begin.monotonic_update(until) {
-                            session.with_hot(|_| {
-                                for chunk in 0..source.inner.index.chunks() {
-                                    source.inner.index.garbage_collect_chunk(
-                                        chunk,
-                                        until,
-                                        &|entry| source.inner.skip_read_cache(entry),
-                                        &mut retired,
-                                    );
-                                }
-                            });
-                        }
-                    }
+                    let _epoch = session.data_session().epoch_scope();
+                    session.data_session().validate_compaction_boundary(until)?;
                 }
-                source
-                    .inner
-                    .index
-                    .retire_buckets(&source.inner.epoch, retired);
-                self.try_truncate_logs();
-            }
-        } else {
-            // Cold compaction opens ONLY `ColdStoreSession` (no hot epoch slot)
-            // so it never participates in or blocks `HotStoreCheckpoint`.
-            let mut session = self.cold.try_start_session().ok_or(Status::OutOfMemory)?;
-            {
-                let _epoch = session.data_session().epoch_scope();
-                session.data_session().validate_compaction_boundary(until)?;
-            }
-            if threads == 1 {
-                copy_pages_cold_single(&mut session, source, begin, until)?;
-            } else {
-                let work = CompactionWork::new(begin, until);
-                std::thread::scope(|scope| {
-                    let handles: Vec<_> = (1..threads)
-                        .map(|_| {
-                            let work = &work;
-                            scope.spawn(move || {
-                                if let Some(mut session) = self.cold.try_start_session()
-                                    && let Err(status) = copy_pages_cold(&mut session, source, work)
-                                {
-                                    work.fail(status);
-                                }
+                if threads == 1 {
+                    copy_pages_cold_single(&mut session, source, begin, until)?;
+                } else {
+                    let work = CompactionWork::new(begin, until);
+                    std::thread::scope(|scope| {
+                        let handles: Vec<_> = (1..threads)
+                            .map(|_| {
+                                let work = &work;
+                                scope.spawn(move || {
+                                    if let Some(mut session) = self.cold.try_start_session()
+                                        && let Err(status) =
+                                            copy_pages_cold(&mut session, source, work)
+                                    {
+                                        work.fail(status);
+                                    }
+                                })
                             })
-                        })
-                        .collect();
-                    if let Err(status) = copy_pages_cold(&mut session, source, &work) {
-                        work.fail(status);
-                    }
-                    for handle in handles {
-                        if handle.join().is_err() {
-                            work.fail(Status::Aborted);
+                            .collect();
+                        if let Err(status) = copy_pages_cold(&mut session, source, &work) {
+                            work.fail(status);
                         }
+                        for handle in handles {
+                            if handle.join().is_err() {
+                                work.fail(Status::Aborted);
+                            }
+                        }
+                    });
+                    if let Some(status) = *work.failure.lock().unwrap_or_else(|e| e.into_inner()) {
+                        return Err(status);
                     }
-                });
-                if let Some(status) = *work.failure.lock().unwrap_or_else(|e| e.into_inner()) {
-                    return Err(status);
+                }
+
+                session.compact_index_prefix(threads)?;
+
+                if options.shift_begin {
+                    source.inner.hlog.begin.monotonic_update(until);
+                    self.try_truncate_logs();
                 }
             }
+            Ok(())
+        })();
 
-            session.compact_index_prefix(threads)?;
-
-            if options.shift_begin {
-                source.inner.hlog.begin.monotonic_update(until);
-                self.try_truncate_logs();
+        if let Err(status) = run_result {
+            #[cfg(feature = "stats")]
+            if self.hot.stats_collection_enabled() {
+                self.maintenance_stats.record_compaction_finish(false, 0);
             }
+            crate::core::observe::trace_warn!(
+                hot_source = hot_source,
+                begin = ?begin,
+                until = ?until,
+                status = ?status,
+                "f2 compaction failed"
+            );
+            return Err(status);
+        }
+        if until == begin {
+            return Ok(CompactionResult {
+                until,
+                begin_address: begin,
+                checkpoint: None,
+            });
         }
 
         self.checkpoint.notify_compaction_done();
+        let begin_after = source.begin_address();
+        let reclaimed_bytes = source
+            .inner
+            .hlog
+            .device_offset(begin_after)
+            .saturating_sub(source.inner.hlog.device_offset(begin));
+        #[cfg(feature = "stats")]
+        if self.hot.stats_collection_enabled() {
+            self.maintenance_stats
+                .record_compaction_finish(true, reclaimed_bytes);
+        }
+        crate::core::observe::trace_info!(
+            hot_source = hot_source,
+            begin_before = ?begin,
+            begin_after = ?begin_after,
+            reclaimed_bytes = reclaimed_bytes,
+            "f2 compaction completed"
+        );
         Ok(CompactionResult {
             until,
-            begin_address: source.begin_address(),
+            begin_address: begin_after,
             checkpoint: None,
         })
     }

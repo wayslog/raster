@@ -889,6 +889,7 @@ impl HybridLogStorage {
         impl Drop for PendingFlushGuard {
             fn drop(&mut self) {
                 if !self.completed {
+                    super::observe::trace_warn!("hybrid log flush aborted before completion");
                     self.log.flush_failed.store(true, Ordering::Release);
                 }
                 self.log.pending_flushes.fetch_sub(1, Ordering::AcqRel);
@@ -909,7 +910,15 @@ impl HybridLogStorage {
             match result {
                 Ok(()) => flush_guard.log.complete_flush(range.start, range.end),
                 // Leave the range unflushed; waiters observe `flush_failed`.
-                Err(_) => flush_guard.log.flush_failed.store(true, Ordering::Release),
+                Err(err) => {
+                    super::observe::trace_warn!(
+                        error = %err,
+                        start = ?range.start,
+                        end = ?range.end,
+                        "hybrid log flush failed"
+                    );
+                    flush_guard.log.flush_failed.store(true, Ordering::Release);
+                }
             }
             flush_guard.completed = true;
             drop(flush_guard);

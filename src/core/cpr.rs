@@ -190,6 +190,16 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             let locks = Box::into_raw(Box::new(CheckpointLocks::new(self.index.buckets())));
             self.checkpoint_locks.store(locks, Ordering::Release);
         }
+        #[cfg(feature = "stats")]
+        if self.stats.enabled() {
+            self.stats.maintenance.record_checkpoint_start();
+        }
+        super::observe::trace_info!(
+            action = ?action,
+            token = %token,
+            version = rest.version,
+            "checkpoint started"
+        );
         self.state.store(started.next());
         Some(token)
     }
@@ -210,6 +220,12 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             if !self.state.compare_exchange(current, rest_teardown) {
                 return false;
             }
+            super::observe::trace_debug!(
+                from = ?current.phase,
+                to = ?next.phase,
+                action = ?current.action,
+                "cpr phase transition"
+            );
             if trace_enabled() {
                 let elapsed = self
                     .cpr
@@ -231,6 +247,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 }
                 Action::GrowIndex => {
                     let (buckets, callback) = self.grow_retire_and_take_callback();
+                    super::observe::trace_info!(buckets = buckets, "hash index growth completed");
                     self.state.store(next);
                     self.notify_admission_waiters();
                     if let Some(callback) = callback {
@@ -238,16 +255,40 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                     }
                 }
                 Action::CheckpointIndex => {
-                    let (token, status, index_callback, on_rest) = {
+                    let (token, status, elapsed_us, index_callback, on_rest) = {
                         let mut run = self.cpr.lock().unwrap_or_else(|e| e.into_inner());
                         let token = run.token;
+                        let elapsed_us = run
+                            .started
+                            .map(|t| t.elapsed().as_micros().min(u64::MAX as u128) as u64)
+                            .unwrap_or(0);
                         let (status, index_callback) =
                             self.finish_index_checkpoint_locked(&mut run);
                         run.log_callback = None;
                         run.session_log_callback = None;
                         let on_rest = run.on_rest.take();
-                        (token, status, index_callback, on_rest)
+                        (token, status, elapsed_us, index_callback, on_rest)
                     };
+                    #[cfg(feature = "stats")]
+                    if self.stats.enabled() {
+                        self.stats
+                            .maintenance
+                            .record_checkpoint_finish(status == Status::Ok, elapsed_us);
+                    }
+                    if status == Status::Ok {
+                        super::observe::trace_info!(
+                            token = %token,
+                            elapsed_us = elapsed_us,
+                            "index checkpoint completed"
+                        );
+                    } else {
+                        super::observe::trace_warn!(
+                            token = %token,
+                            status = ?status,
+                            elapsed_us = elapsed_us,
+                            "index checkpoint failed"
+                        );
+                    }
                     if status != Status::Ok
                         && let Some(dirs) = self.dirs.as_ref()
                     {
@@ -267,9 +308,13 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                     }
                 }
                 _ => {
-                    let (token, status, on_rest) = {
+                    let (token, status, elapsed_us, on_rest) = {
                         let mut run = self.cpr.lock().unwrap_or_else(|e| e.into_inner());
                         let token = run.token;
+                        let elapsed_us = run
+                            .started
+                            .map(|t| t.elapsed().as_micros().min(u64::MAX as u128) as u64)
+                            .unwrap_or(0);
                         let locks = self
                             .checkpoint_locks
                             .swap(std::ptr::null_mut(), Ordering::AcqRel);
@@ -287,8 +332,30 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                             Status::Ok
                         };
                         let on_rest = run.on_rest.take();
-                        (token, status, on_rest)
+                        (token, status, elapsed_us, on_rest)
                     };
+                    #[cfg(feature = "stats")]
+                    if self.stats.enabled() {
+                        self.stats
+                            .maintenance
+                            .record_checkpoint_finish(status == Status::Ok, elapsed_us);
+                    }
+                    if status == Status::Ok {
+                        super::observe::trace_info!(
+                            action = ?current.action,
+                            token = %token,
+                            elapsed_us = elapsed_us,
+                            "checkpoint completed"
+                        );
+                    } else {
+                        super::observe::trace_warn!(
+                            action = ?current.action,
+                            token = %token,
+                            status = ?status,
+                            elapsed_us = elapsed_us,
+                            "checkpoint failed"
+                        );
+                    }
                     if status != Status::Ok
                         && let Some(dirs) = self.dirs.as_ref()
                     {
@@ -311,6 +378,12 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             return false;
         }
         let mut run = self.cpr.lock().unwrap_or_else(|e| e.into_inner());
+        super::observe::trace_debug!(
+            from = ?current.phase,
+            to = ?next.phase,
+            action = ?current.action,
+            "cpr phase transition"
+        );
         if trace_enabled() {
             let elapsed = run.started.map(|t| t.elapsed()).unwrap_or_default();
             eprintln!("cpr {:?} -> {:?} at {elapsed:?}", current.phase, next.phase);
@@ -370,7 +443,11 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                         index_guard.armed = false;
                         return true;
                     }
-                    Ok(None) => {}
+                    Ok(None) => {
+                        super::observe::trace_warn!(
+                            "io_uring async index checkpoint unavailable; falling back to synchronous write"
+                        );
+                    }
                 }
             }
             // Write the fuzzy index on this session thread, as FASTER's

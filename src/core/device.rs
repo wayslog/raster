@@ -425,6 +425,12 @@ impl FileDevice {
         }
 
         let actual_direct = requested_direct && cfg!(target_os = "linux");
+        if direct && !actual_direct {
+            super::observe::trace_warn!(
+                directory = ?directory,
+                "direct I/O requested but unavailable on this platform/filesystem; falling back to buffered I/O"
+            );
+        }
         let spawn_workers = cfg!(not(windows)) || actual_direct;
         let workers = if spawn_workers {
             (0..threads.max(1))

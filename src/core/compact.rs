@@ -359,10 +359,16 @@ impl<'a, K: Key, V: Value> super::session::Session<'a, K, V> {
             return Err(Status::Aborted);
         }
         let _coordinator = store.maintenance.start().ok_or(Status::Aborted)?;
-        let until = until
-            .min(store.hlog.safe_read_only())
-            .max(store.hlog.begin.load());
+        let begin_before = store.hlog.begin.load();
+        let until = until.min(store.hlog.safe_read_only()).max(begin_before);
         self.validate_compaction_boundary(until)?;
+        super::observe::trace_info!(
+            begin = ?begin_before,
+            until = ?until,
+            shift_begin = shift_begin,
+            threads = threads,
+            "compaction started"
+        );
         let work = std::sync::Arc::new(super::maintenance::CompactionWork::new(
             store.hlog.begin.load(),
             until,
@@ -455,6 +461,11 @@ impl<'a, K: Key, V: Value> super::session::Session<'a, K, V> {
             std::thread::yield_now();
         }
         if let Some(status) = *work.failure.lock().unwrap_or_else(|e| e.into_inner()) {
+            #[cfg(feature = "stats")]
+            if store.stats.enabled() {
+                store.stats.maintenance.record_compaction_finish(false, 0);
+            }
+            super::observe::trace_warn!(status = ?status, "compaction failed");
             return Err(status);
         }
         if shift_begin {
@@ -494,9 +505,27 @@ impl<'a, K: Key, V: Value> super::session::Session<'a, K, V> {
         } else {
             None
         };
+        let begin_after = store.hlog.begin.load();
+        let reclaimed_bytes = store
+            .hlog
+            .device_offset(begin_after)
+            .saturating_sub(store.hlog.device_offset(begin_before));
+        #[cfg(feature = "stats")]
+        if store.stats.enabled() {
+            store
+                .stats
+                .maintenance
+                .record_compaction_finish(true, reclaimed_bytes);
+        }
+        super::observe::trace_info!(
+            begin_before = ?begin_before,
+            begin_after = ?begin_after,
+            reclaimed_bytes = reclaimed_bytes,
+            "compaction completed"
+        );
         Ok(CompactionResult {
             until,
-            begin_address: store.hlog.begin.load(),
+            begin_address: begin_after,
             checkpoint,
         })
     }

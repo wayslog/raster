@@ -20,12 +20,101 @@ use super::record::Layout;
 use super::state::{Action, Phase, SystemState};
 use super::store::{FasterKvCore, OpMode, Outcome, Status};
 use std::collections::HashMap;
+use std::future::Future;
 use std::io;
 use std::ops::ControlFlow;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant};
 
 type Response = (u64, io::Result<Vec<u8>>);
+
+#[derive(Default)]
+struct NotifyState {
+    seq: u64,
+    waker: Option<Waker>,
+}
+
+/// Cold-path completion notifier shared between a session (or F2 session trio)
+/// and its asynchronous device I/O callbacks. Never touched on synchronous hits.
+#[derive(Default)]
+pub(crate) struct PendingNotifier {
+    seq: AtomicU64,
+    state: Mutex<NotifyState>,
+    cvar: Condvar,
+}
+
+impl PendingNotifier {
+    #[inline]
+    pub(crate) fn seq(&self) -> u64 {
+        self.seq.load(Ordering::Acquire)
+    }
+
+    /// Signals that at least one asynchronous I/O response was enqueued.
+    ///
+    /// Drops the internal mutex strictly before calling `Waker::wake()` so an
+    /// executor waker can never deadlock on `PendingNotifier`.
+    pub(crate) fn notify(&self) {
+        let waker = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.seq = guard.seq.wrapping_add(1);
+            self.seq.store(guard.seq, Ordering::Release);
+            let w = guard.waker.take();
+            self.cvar.notify_all();
+            w
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    /// Registers `waker` to be woken on the next [`Self::notify`], dropping
+    /// any replaced waker outside the lock.
+    pub(crate) fn register_waker(&self, waker: &Waker) {
+        let displaced = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.waker.as_ref().is_some_and(|w| w.will_wake(waker)) {
+                None
+            } else {
+                guard.waker.replace(waker.clone())
+            }
+        };
+        drop(displaced);
+    }
+
+    /// Clears any registered waker (e.g. on `Future::drop`), dropping it outside the lock.
+    pub(crate) fn clear_waker(&self) {
+        let displaced = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.waker.take()
+        };
+        drop(displaced);
+    }
+
+    /// Blocks until `seq != seen_seq` or `timeout` elapses (`None` waits unboundedly).
+    pub(crate) fn wait_timeout(&self, seen_seq: u64, timeout: Option<Duration>) {
+        if timeout == Some(Duration::ZERO) || self.seq() != seen_seq {
+            return;
+        }
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.seq != seen_seq {
+            return;
+        }
+        match timeout {
+            Some(dur) => {
+                let _ = self
+                    .cvar
+                    .wait_timeout(guard, dur)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+            None => {
+                drop(self.cvar.wait(guard).unwrap_or_else(|e| e.into_inner()));
+            }
+        }
+    }
+}
 
 struct PendingIoGuard(Arc<AtomicUsize>);
 
@@ -77,6 +166,7 @@ pub(crate) enum EntryStats {
         kind: super::stats::StatsOpKind,
         iops: u32,
         invalidations: u32,
+        started: Instant,
     },
     External(std::rc::Rc<super::stats::ColdOpTracker>),
 }
@@ -87,6 +177,8 @@ struct Entry<K, V> {
     version: u32,
     /// Holds the old-side checkpoint lock for its key.
     marked: bool,
+    /// True while a device `read_async` callback is currently outstanding for this entry.
+    awaiting_io: bool,
     address: Address,
     #[cfg(feature = "stats")]
     tracked: Option<EntryStats>,
@@ -122,6 +214,8 @@ pub struct Session<'a, K: Key, V: Value> {
     registered_checkpoint: Option<(u16, u32)>,
     /// Generation for which this session already persisted its `SessionRecord`.
     session_persisted_generation: Option<u16>,
+    /// Cold-path notifier woken by async device I/O callbacks.
+    notifier: Arc<PendingNotifier>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -274,6 +368,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
             persistence_callback_done_for: None,
             registered_checkpoint: None,
             session_persisted_generation: None,
+            notifier: Arc::default(),
         })
     }
 
@@ -351,6 +446,18 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
 
     pub(crate) fn set_disk_pin(&mut self, pin: DiskPin<'a>) {
         self.disk_pin = Some(pin);
+    }
+
+    pub(crate) fn set_notifier(&mut self, notifier: Arc<PendingNotifier>) {
+        self.notifier = notifier;
+    }
+
+    pub(crate) fn has_in_flight_disk_io(&self) -> bool {
+        self.pending.values().any(|e| e.awaiting_io)
+    }
+
+    pub(crate) fn has_retry(&self) -> bool {
+        !self.retry.is_empty()
     }
 
     pub(crate) fn is_epoch_protected(&self) -> bool {
@@ -444,6 +551,8 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
     {
         #[cfg(feature = "stats")]
         let collect = self.store.stats.enabled();
+        #[cfg(feature = "stats")]
+        let op_start = collect.then(Instant::now);
         if self.phase != Phase::Rest {
             self.heavy_enter();
         }
@@ -471,6 +580,12 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                         self.store
                             .stats
                             .record_sync(super::stats::StatsOpKind::Read, 0, 0);
+                        if let Some(start) = op_start {
+                            self.store
+                                .stats
+                                .latency
+                                .record_us(start.elapsed().as_micros().min(u64::MAX as u128) as u64);
+                        }
                     }
                     return status;
                 }
@@ -690,6 +805,8 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         #[cfg(feature = "stats")]
         let collect = self.store.stats.enabled();
         #[cfg(feature = "stats")]
+        let op_start = collect.then(Instant::now);
+        #[cfg(feature = "stats")]
         let mut invalidations = 0u32;
         if !self.plain {
             self.heavy_enter();
@@ -715,6 +832,12 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                             0,
                             invalidations,
                         );
+                        if let Some(start) = op_start {
+                            self.store
+                                .stats
+                                .latency
+                                .record_us(start.elapsed().as_micros().min(u64::MAX as u128) as u64);
+                        }
                     }
                     return status;
                 }
@@ -767,6 +890,8 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         #[cfg(feature = "stats")]
         let collect = self.store.stats.enabled();
         #[cfg(feature = "stats")]
+        let op_start = collect.then(Instant::now);
+        #[cfg(feature = "stats")]
         let mut invalidations = 0u32;
         if !self.plain {
             self.heavy_enter();
@@ -793,6 +918,12 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                             0,
                             invalidations,
                         );
+                        if let Some(start) = op_start {
+                            self.store
+                                .stats
+                                .latency
+                                .record_us(start.elapsed().as_micros().min(u64::MAX as u128) as u64);
+                        }
                     }
                     return status;
                 }
@@ -990,6 +1121,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                             kind: super::stats::StatsOpKind::Rmw,
                             iops: 0,
                             invalidations: *invalidations,
+                            started: Instant::now(),
                         }
                     });
                     let entry = Entry {
@@ -997,6 +1129,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                         version: self.version,
                         marked,
                         address: Address::INVALID,
+                        awaiting_io: false,
                         #[cfg(feature = "stats")]
                         tracked,
                     };
@@ -1134,6 +1267,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                 kind,
                 iops: 0,
                 invalidations,
+                started: Instant::now(),
             }
         });
         let entry = Entry {
@@ -1143,6 +1277,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
             }),
             version: self.version,
             marked,
+            awaiting_io: false,
             address: Address::INVALID,
             #[cfg(feature = "stats")]
             tracked,
@@ -1234,6 +1369,8 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         #[cfg(feature = "stats")]
         let collect = self.store.stats.enabled();
         #[cfg(feature = "stats")]
+        let op_start = collect.then(Instant::now);
+        #[cfg(feature = "stats")]
         let mut invalidations = 0u32;
         if self.phase != Phase::Rest {
             self.heavy_enter();
@@ -1258,6 +1395,12 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                             0,
                             invalidations,
                         );
+                        if let Some(start) = op_start {
+                            self.store
+                                .stats
+                                .latency
+                                .record_us(start.elapsed().as_micros().min(u64::MAX as u128) as u64);
+                        }
                     }
                     return status;
                 }
@@ -1424,6 +1567,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                 kind,
                 iops: 0,
                 invalidations,
+                started: Instant::now(),
             }
         });
         self.suspend_with_entry_stats(
@@ -1460,6 +1604,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
             op: Box::new(op),
             version: self.version,
             marked: lock_guard.armed,
+            awaiting_io: false,
             address: Address::INVALID,
             #[cfg(feature = "stats")]
             tracked,
@@ -1527,8 +1672,12 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                 None => {}
             }
         }
+        if let Some(entry) = self.pending.get_mut(&id) {
+            entry.awaiting_io = true;
+        }
         let guard = self.acquire_pending_io_guard();
         let responses = self.responses.clone();
+        let notifier = self.notifier.clone();
         let read_len = if self.store.hlog.is_direct_device() {
             let page_rem =
                 usize::try_from(self.store.hlog.page_size().saturating_sub(address.offset()))
@@ -1556,10 +1705,13 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                         Err(io::Error::from(io::ErrorKind::UnexpectedEof))
                     }
                 });
-                responses
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push((id, result));
+                {
+                    responses
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push((id, result));
+                }
+                notifier.notify();
             }),
         );
     }
@@ -1599,11 +1751,16 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                     kind,
                     iops,
                     invalidations,
+                    started,
                 }) = entry.tracked
                 {
                     self.store
                         .stats
                         .record_pending_finish(kind, iops, invalidations);
+                    self.store
+                        .stats
+                        .latency
+                        .record_us(started.elapsed().as_micros().min(u64::MAX as u128) as u64);
                 }
                 if entry.marked {
                     let locks = self
@@ -1659,6 +1816,9 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         self.store.epoch.protect_and_drain(self.slot());
         if self.phase != Phase::Rest || self.store.state.load().phase != Phase::Rest {
             self.handle_special_phases();
+        }
+        if self.store.has_refresh_callback.load(Ordering::Relaxed) {
+            self.store.invoke_refresh_callback();
         }
     }
 
@@ -1839,6 +1999,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         let Some(mut entry) = self.pending.remove(&id) else {
             return;
         };
+        entry.awaiting_io = false;
         struct UnwindLockGuard<'a, K: Key, V: Value> {
             store: &'a FasterKvCore<K, V>,
             hash: u64,
@@ -1898,11 +2059,16 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                     kind,
                     iops,
                     invalidations,
+                    started,
                 }) = entry.tracked
                 {
                     self.store
                         .stats
                         .record_pending_finish(kind, iops, invalidations);
+                    self.store
+                        .stats
+                        .latency
+                        .record_us(started.elapsed().as_micros().min(u64::MAX as u128) as u64);
                 }
                 if entry.marked {
                     let locks = self
@@ -2048,6 +2214,67 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
             }
         }
     }
+    /// Completes pending operations without CPU-spinning when waiting on
+    /// asynchronous device I/O, optionally bounding total wait time by `timeout`.
+    ///
+    /// Returns `true` when all pending operations have finished and the store
+    /// is at `Phase::Rest`; returns `false` if `timeout` elapsed first.
+    ///
+    /// Note: unlike [`Self::complete_pending`], this parks on a condition
+    /// variable when purely awaiting device I/O and therefore assumes the
+    /// configured [`crate::core::Device`] completes callbacks from an I/O thread
+    /// (as `FileDevice`, `IoUringDevice`, and `NullDevice` do) rather than
+    /// requiring continuous `try_complete()` polling.
+    pub fn complete_pending_wait(&mut self, timeout: Option<Duration>) -> bool {
+        let deadline = timeout.and_then(|dur| Instant::now().checked_add(dur));
+        loop {
+            let before_seq = self.notifier.seq();
+            self.drain_responses();
+            if self.refresh_and_retry() {
+                return true;
+            }
+            if timeout == Some(Duration::ZERO) {
+                return false;
+            }
+            let remaining = match deadline {
+                Some(dl) => match dl.checked_duration_since(Instant::now()) {
+                    Some(rem) if !rem.is_zero() => Some(rem),
+                    _ => return false,
+                },
+                None => None,
+            };
+            if self.notifier.seq() != before_seq {
+                continue;
+            }
+            if !self.retry.is_empty() || self.growing() {
+                std::thread::yield_now();
+                continue;
+            }
+            if self.in_checkpoint() {
+                let step = remaining.map_or(Duration::from_millis(1), |r| {
+                    r.min(Duration::from_millis(1))
+                });
+                self.notifier.wait_timeout(before_seq, Some(step));
+            } else if self.has_in_flight_disk_io() {
+                self.notifier.wait_timeout(before_seq, remaining);
+            } else {
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    /// Returns a runtime-agnostic [`Future`] that drives pending operations to
+    /// completion using [`std::task::Waker`] notifications from async device
+    /// I/O callbacks.
+    ///
+    /// `Session` remains thread-pinned (`!Send`), matching ADR-0001; use this
+    /// inside a single-threaded executor or Tokio `LocalSet` (or a dedicated
+    /// worker thread for multi-threaded runtimes). Dropping the future before
+    /// completion clears its registered waker cleanly.
+    pub fn complete_pending_future(&mut self) -> CompletePendingFuture<'_, 'a, K, V> {
+        CompletePendingFuture { session: self }
+    }
+
     /// Drives pending operations and epoch/phase refreshes while an automatic
     /// background compaction is running.
     pub fn complete_pending_compactions(&mut self) {
@@ -2144,5 +2371,43 @@ impl<K: Key, V: Value> Drop for Session<'_, K, V> {
         if !std::thread::panicking() {
             guard.0.complete_pending(true);
         }
+    }
+}
+
+/// Runtime-agnostic [`Future`] returned by [`Session::complete_pending_future`].
+///
+/// Registers the polling task's [`Waker`] on the session's async I/O notifier
+/// before draining pending work, sleeping with zero CPU while waiting on device
+/// I/O and yielding cooperatively when retries or checkpoint/grow transitions
+/// are active. Dropping the future before completion clears the registered waker.
+pub struct CompletePendingFuture<'s, 'a, K: Key, V: Value> {
+    session: &'s mut Session<'a, K, V>,
+}
+
+impl<K: Key, V: Value> Future for CompletePendingFuture<'_, '_, K, V> {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let session = &mut *self.session;
+        session.notifier.register_waker(cx.waker());
+        let before_seq = session.notifier.seq();
+        if session.complete_pending(false) {
+            session.notifier.clear_waker();
+            return Poll::Ready(());
+        }
+        if session.notifier.seq() != before_seq
+            || !session.retry.is_empty()
+            || session.in_checkpoint()
+            || !session.has_in_flight_disk_io()
+        {
+            cx.waker().wake_by_ref();
+        }
+        Poll::Pending
+    }
+}
+
+impl<K: Key, V: Value> Drop for CompletePendingFuture<'_, '_, K, V> {
+    fn drop(&mut self) {
+        self.session.notifier.clear_waker();
     }
 }

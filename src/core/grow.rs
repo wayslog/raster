@@ -83,6 +83,8 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             })),
             callback,
         };
+        let new_buckets = self.index.buckets().saturating_mul(2);
+        super::observe::trace_info!(new_buckets = new_buckets, "hash index growth started");
         self.state.store(started.next());
         true
     }

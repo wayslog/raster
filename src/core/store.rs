@@ -85,6 +85,12 @@ impl Default for StoreConfig {
     }
 }
 
+/// Callback invoked at the end of [`Session::refresh`] (FASTER `SetRefreshCallback`).
+///
+/// The callback runs outside internal store locks. Callers must not start and
+/// refresh another session on the same store inside this callback.
+pub type RefreshCallback = Arc<dyn Fn() + Send + Sync>;
+
 /// Shared core state of a `FasterKv` store, held in an `Arc` so store-owned
 /// background compaction can reference it via `Weak` without `Arc` cycles or
 /// pinning the outer handle.
@@ -131,6 +137,10 @@ pub(crate) struct FasterKvCore<K: Key, V: Value> {
     /// Set once `WaitFlush -> PersistenceCallback` finishes syncing the hybrid
     /// log device and writing `cpr-checkpoints/<token>/info.dat`.
     pub(crate) cpr_log_committed: std::sync::atomic::AtomicBool,
+    /// Fast-path flag indicating whether `refresh_callback` is installed.
+    pub(crate) has_refresh_callback: std::sync::atomic::AtomicBool,
+    /// Optional callback invoked at the end of `Session::refresh()`.
+    refresh_callback: std::sync::Mutex<Option<RefreshCallback>>,
     #[cfg(feature = "stats")]
     pub(crate) stats: Box<super::stats::StoreStatsCounters>,
     _types: PhantomData<Types<K, V>>,
@@ -218,6 +228,30 @@ pub(crate) enum Outcome {
 }
 
 impl<K: Key, V: Value> FasterKv<K, V> {
+    /// Installs or clears a callback invoked at the end of [`Session::refresh`]
+    /// (FASTER `SetRefreshCallback`).
+    ///
+    /// Passing `None` clears the callback and restores the single-atomic-load
+    /// skip path. The callback is invoked outside internal store locks, so it
+    /// may safely clear itself via `store.set_refresh_callback(None)`, but it
+    /// must not start and refresh another session on the same store.
+    pub fn set_refresh_callback(&self, callback: Option<RefreshCallback>) {
+        let prev = {
+            let mut guard = self
+                .inner
+                .refresh_callback
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let is_some = callback.is_some();
+            let prev = std::mem::replace(&mut *guard, callback);
+            self.inner
+                .has_refresh_callback
+                .store(is_some, std::sync::atomic::Ordering::Release);
+            prev
+        };
+        drop(prev);
+    }
+
     /// Current logical begin address of the hybrid log.
     #[inline]
     pub fn begin_address(&self) -> Address {
@@ -569,6 +603,8 @@ impl<K: Key, V: Value> FasterKv<K, V> {
             max_pending_ios: config.max_pending_ios,
             cpr_start_tail: AtomicAddress::new(Address::new(0, super::hlog::FIRST_VALID_OFFSET)),
             cpr_log_committed: std::sync::atomic::AtomicBool::new(false),
+            has_refresh_callback: std::sync::atomic::AtomicBool::new(false),
+            refresh_callback: std::sync::Mutex::new(None),
             #[cfg(feature = "stats")]
             stats: Box::default(),
             _types: PhantomData,
@@ -808,6 +844,22 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     pub(crate) fn block_allocate(&self, slot: &SlotId, size: u64) -> Result<Address, Status> {
         self.block_allocate_tracked(slot, size)
             .map(|(addr, _)| addr)
+    }
+
+    /// Invokes any installed refresh callback outside internal store locks.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn invoke_refresh_callback(&self) {
+        let cb = {
+            let guard = self
+                .refresh_callback
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.clone()
+        };
+        if let Some(cb) = cb {
+            cb();
+        }
     }
 
     /// Wakes any threads blocked in `try_start_session_timeout`.

@@ -81,6 +81,7 @@ struct CheckpointRuntime {
     pending_callbacks: HashMap<Guid, u64>,
     abandoned_guids: HashSet<Guid>,
     callbacks_remaining: usize,
+    started_at: Option<Instant>,
 }
 
 impl Default for CheckpointRuntime {
@@ -96,6 +97,7 @@ impl Default for CheckpointRuntime {
             pending_callbacks: HashMap::new(),
             abandoned_guids: HashSet::new(),
             callbacks_remaining: 0,
+            started_at: None,
         }
     }
 }
@@ -883,7 +885,16 @@ impl<K: Key, V: Value> F2Kv<K, V> {
                 rt.pending_callbacks.clear();
                 rt.abandoned_guids.clear();
                 rt.callbacks_remaining = 0;
+                rt.started_at = Some(Instant::now());
             }
+            #[cfg(feature = "stats")]
+            if self.inner.hot.stats_collection_enabled() {
+                self.inner.maintenance_stats.record_checkpoint_start();
+            }
+            crate::core::observe::trace_info!(
+                token = %joint_token,
+                "f2 concurrent checkpoint started"
+            );
             {
                 let mut lazy = self
                     .inner
@@ -938,6 +949,21 @@ impl<K: Key, V: Value> F2Kv<K, V> {
                 rt.pending_callbacks.clear();
                 rt.abandoned_guids.clear();
                 rt.callbacks_remaining = 0;
+                let elapsed_us = rt
+                    .started_at
+                    .take()
+                    .map_or(0, |t| t.elapsed().as_micros().min(u64::MAX as u128) as u64);
+                #[cfg(feature = "stats")]
+                if self.inner.hot.stats_collection_enabled() {
+                    self.inner
+                        .maintenance_stats
+                        .record_checkpoint_finish(false, elapsed_us);
+                }
+                crate::core::observe::trace_warn!(
+                    token = %joint_token,
+                    elapsed_us = elapsed_us,
+                    "f2 concurrent checkpoint failed to spawn worker thread"
+                );
                 self.inner
                     .checkpoint
                     .phase
@@ -1065,6 +1091,40 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
         if !self.ready {
             return Err(Status::Aborted);
         }
+        if self.persistent.is_none() {
+            return Err(Status::InvalidArgument);
+        }
+        let started_at = Instant::now();
+        #[cfg(feature = "stats")]
+        let track_stats = self.hot.stats_collection_enabled();
+        #[cfg(feature = "stats")]
+        if track_stats {
+            self.maintenance_stats.record_checkpoint_start();
+        }
+        crate::core::observe::trace_info!("f2 quiescent checkpoint started");
+        let result = self.checkpoint_inner_body();
+        let elapsed_us = started_at.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        #[cfg(feature = "stats")]
+        if track_stats {
+            self.maintenance_stats
+                .record_checkpoint_finish(result.is_ok(), elapsed_us);
+        }
+        match &result {
+            Ok(token) => crate::core::observe::trace_info!(
+                token = %token,
+                elapsed_us = elapsed_us,
+                "f2 quiescent checkpoint completed"
+            ),
+            Err(status) => crate::core::observe::trace_warn!(
+                status = ?status,
+                elapsed_us = elapsed_us,
+                "f2 quiescent checkpoint failed"
+            ),
+        }
+        result
+    }
+
+    fn checkpoint_inner_body(&mut self) -> Result<Guid, Status> {
         let p = self.persistent.as_mut().ok_or(Status::InvalidArgument)?;
         let path = p.catalog();
         let old = Catalog::read(&path)?;
@@ -1199,6 +1259,30 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
         rt.joint_result = final_status;
         rt.last_result = final_status;
         rt.hot_checkpoint_ceiling = None;
+        let joint_token = rt.joint_token;
+        let elapsed_us = rt
+            .started_at
+            .take()
+            .map_or(0, |t| t.elapsed().as_micros().min(u64::MAX as u128) as u64);
+        #[cfg(feature = "stats")]
+        if self.hot.stats_collection_enabled() {
+            self.maintenance_stats
+                .record_checkpoint_finish(final_status == Status::Ok, elapsed_us);
+        }
+        if final_status == Status::Ok {
+            crate::core::observe::trace_info!(
+                token = %joint_token,
+                elapsed_us = elapsed_us,
+                "f2 concurrent checkpoint completed"
+            );
+        } else {
+            crate::core::observe::trace_warn!(
+                token = %joint_token,
+                status = ?final_status,
+                elapsed_us = elapsed_us,
+                "f2 concurrent checkpoint failed"
+            );
+        }
         rt.cold_status = if final_status == Status::Ok {
             StoreCheckpointStatus::Finished
         } else {

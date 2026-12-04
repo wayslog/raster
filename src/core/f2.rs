@@ -6,19 +6,24 @@ use super::cold_store::{ColdStore, ColdStoreSession};
 use super::guid::Guid;
 use super::hlog::{FIRST_VALID_OFFSET, HybridLog};
 use super::record::AlignedUninitBlock;
+use super::session::PendingNotifier;
 use super::state::Phase;
-use super::store::{OpMode, Outcome};
+use super::store::{OpMode, Outcome, RefreshCallback};
 use super::{
     DeleteContext, DeleteOptions, FasterKv, Key, KeyContext, ReadContext, RmwContext, Session,
     Status, UpsertContext, Value,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashSet};
+use std::future::Future;
 use std::ops::ControlFlow;
+use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 use std::sync::{Arc, Mutex, RwLock};
+use std::task::{Context, Poll};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 #[path = "f2_checkpoint.rs"]
 mod checkpoint;
@@ -253,6 +258,8 @@ pub(crate) struct F2KvCore<K: Key, V: Value> {
     compaction_scheduled: AtomicBool,
     hot_budget: AtomicU64,
     cold_budget: AtomicU64,
+    #[cfg(feature = "stats")]
+    pub(super) maintenance_stats: super::stats::MaintenanceStatsCounters,
 }
 
 pub struct F2Kv<K: Key, V: Value> {
@@ -308,6 +315,8 @@ impl<K: Key, V: Value> F2Kv<K, V> {
                 compaction_scheduled: AtomicBool::new(false),
                 hot_budget: AtomicU64::new(hot_budget),
                 cold_budget: AtomicU64::new(0),
+                #[cfg(feature = "stats")]
+                maintenance_stats: super::stats::MaintenanceStatsCounters::default(),
             }),
             background: Mutex::new(None),
             checkpoint_worker: Mutex::new(None),
@@ -462,6 +471,7 @@ impl<K: Key, V: Value> F2Kv<K, V> {
         super::stats::F2Stats {
             hot: self.inner.hot.stats(),
             cold: self.inner.cold.stats(),
+            maintenance: self.inner.maintenance_stats.snapshot(),
             session_history_evictions: self.session_history_evictions(),
         }
     }
@@ -470,6 +480,7 @@ impl<K: Key, V: Value> F2Kv<K, V> {
     pub fn reset_stats(&self) {
         self.inner.hot.reset_stats();
         self.inner.cold.reset_stats();
+        self.inner.maintenance_stats.reset();
     }
 
     #[cfg(feature = "stats")]
@@ -499,6 +510,12 @@ impl<K: Key, V: Value> F2Kv<K, V> {
     /// `F2Session::complete_pending_compactions()` to drain pending I/O while waiting.
     pub fn complete_pending_compactions(&self) {
         self.inner.complete_pending_compactions()
+    }
+
+    /// Installs or clears a callback invoked at the end of hot-tier [`Session::refresh`]
+    /// (forwarding to [`FasterKv::set_refresh_callback`]).
+    pub fn set_refresh_callback(&self, callback: Option<RefreshCallback>) {
+        self.inner.hot.set_refresh_callback(callback);
     }
 
     /// Read-only accessor for the underlying hot `FasterKv` store.
@@ -760,6 +777,9 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             hot.set_disk_pin(slot.hot_pin());
             cold.set_disk_pins(slot.cold_data_pin(), slot.cold_index_pin());
         }
+        let notifier = Arc::new(PendingNotifier::default());
+        hot.set_notifier(notifier.clone());
+        cold.set_notifier(notifier.clone());
         if user {
             self.active_user_guids
                 .lock()
@@ -781,6 +801,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
                 .filter(|_| user)
                 .map(|p| &p.sessions),
             ready: Rc::default(),
+            notifier,
         })
     }
 
@@ -852,6 +873,7 @@ pub struct F2Session<'a, K: Key, V: Value> {
     in_complete_pending: bool,
     history: Option<&'a Mutex<checkpoint::SessionHistory>>,
     ready: Rc<RefCell<Vec<Continuation<K, V>>>>,
+    notifier: Arc<PendingNotifier>,
 }
 
 #[derive(Clone, Copy)]
@@ -1230,6 +1252,8 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
         #[cfg(feature = "stats")]
         let collect = self.hot().store().stats.enabled();
         #[cfg(feature = "stats")]
+        let started = collect.then(std::time::Instant::now);
+        #[cfg(feature = "stats")]
         let mut invalidations = 0u32;
         let prev_serial = self.hot().serial();
         loop {
@@ -1277,6 +1301,13 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
                             0,
                             invalidations,
                         );
+                        if let Some(t) = started {
+                            self.hot()
+                                .store()
+                                .stats
+                                .latency
+                                .record_us(t.elapsed().as_micros().min(u64::MAX as u128) as u64);
+                        }
                     }
                     self.unpin_if_idle();
                     return status;
@@ -1849,6 +1880,70 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
         done
     }
 
+    fn has_in_flight_disk_io(&self) -> bool {
+        self.hot().has_in_flight_disk_io() || self.cold().has_in_flight_disk_io()
+    }
+
+    /// Non-busy-spin bounded wait for pending hot/cold operations and active
+    /// joint checkpoints, releasing slow-path pins via `unpin_if_idle()` on completion.
+    ///
+    /// Returns `true` when all pending operations and checkpoint phases finish;
+    /// returns `false` if `timeout` elapses first.
+    pub fn complete_pending_wait(&mut self, timeout: Option<Duration>) -> bool {
+        let deadline = timeout.and_then(|dur| Instant::now().checked_add(dur));
+        loop {
+            let before_seq = self.notifier.seq();
+            if self.complete_pending(false) {
+                return true;
+            }
+            if timeout == Some(Duration::ZERO) {
+                return false;
+            }
+            let remaining = match deadline {
+                Some(dl) => match dl.checked_duration_since(Instant::now()) {
+                    Some(rem) if !rem.is_zero() => Some(rem),
+                    _ => return false,
+                },
+                None => None,
+            };
+            if self.notifier.seq() != before_seq {
+                continue;
+            }
+            if !self.ready.borrow().is_empty()
+                || self.hot().has_retry()
+                || self.cold().has_queued_ready_or_retry()
+                || self.hot().growing()
+            {
+                std::thread::yield_now();
+                continue;
+            }
+            let in_ckpt = self.hot().in_checkpoint()
+                || self.cold().in_checkpoint()
+                || (self.user && self.store.checkpoint.is_pending_for(self.guid));
+            if in_ckpt {
+                let step = remaining.map_or(Duration::from_millis(1), |r| {
+                    r.min(Duration::from_millis(1))
+                });
+                self.notifier.wait_timeout(before_seq, Some(step));
+            } else if self.has_in_flight_disk_io() {
+                self.notifier.wait_timeout(before_seq, remaining);
+            } else {
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    /// Returns a runtime-agnostic [`Future`] driving pending hot/cold
+    /// operations to completion via [`std::task::Waker`] notifications from
+    /// async device I/O callbacks.
+    ///
+    /// `F2Session` remains thread-pinned (`!Send`); use inside a single-threaded
+    /// executor or Tokio `LocalSet`. Dropping the future before completion
+    /// clears its registered waker cleanly.
+    pub fn complete_pending_future(&mut self) -> F2CompletePendingFuture<'_, 'a, K, V> {
+        F2CompletePendingFuture { session: self }
+    }
+
     /// Drives pending operations while an automatic background F2 compaction is running.
     pub fn complete_pending_compactions(&mut self) {
         while self.store.auto_compaction_scheduled() {
@@ -1993,5 +2088,44 @@ impl<K: Key, V: Value> Drop for F2Session<'_, K, V> {
             drop(_gate);
             std::thread::yield_now();
         }
+    }
+}
+
+/// Runtime-agnostic [`Future`] returned by [`F2Session::complete_pending_future`].
+pub struct F2CompletePendingFuture<'s, 'a, K: Key, V: Value> {
+    session: &'s mut F2Session<'a, K, V>,
+}
+
+impl<K: Key, V: Value> Future for F2CompletePendingFuture<'_, '_, K, V> {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let session = &mut *self.session;
+        session.notifier.register_waker(cx.waker());
+        let before_seq = session.notifier.seq();
+        if session.complete_pending(false) {
+            session.notifier.clear_waker();
+            return Poll::Ready(());
+        }
+        let in_ckpt = session.hot().in_checkpoint()
+            || session.cold().in_checkpoint()
+            || (session.user && session.store.checkpoint.is_pending_for(session.guid));
+        if session.notifier.seq() != before_seq
+            || !session.ready.borrow().is_empty()
+            || session.hot().has_retry()
+            || session.cold().has_queued_ready_or_retry()
+            || session.hot().growing()
+            || in_ckpt
+            || !session.has_in_flight_disk_io()
+        {
+            cx.waker().wake_by_ref();
+        }
+        Poll::Pending
+    }
+}
+
+impl<K: Key, V: Value> Drop for F2CompletePendingFuture<'_, '_, K, V> {
+    fn drop(&mut self) {
+        self.session.notifier.clear_waker();
     }
 }
