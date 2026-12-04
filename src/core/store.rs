@@ -1,5 +1,5 @@
 //! Store and internal operations (FASTER `faster.h`).
-use super::address::Address;
+use super::address::{Address, AtomicAddress};
 use super::checkpoint::CheckpointDirs;
 use super::checkpoint_locks::CheckpointLocks;
 use super::cpr::CprRun;
@@ -9,7 +9,9 @@ use super::index::{HashIndex, IndexStats};
 use super::kv::{DeleteContext, Key, KeyContext, ReadContext, RmwContext, UpsertContext, Value};
 use super::record::{Layout, Record, RecordInfo};
 use super::session::Session;
-use super::state::{AtomicSystemState, Phase, SystemState, record_newer};
+use super::state::{
+    AtomicSystemState, Phase, SystemState, is_next_record_version, record_matches_version,
+};
 use std::marker::PhantomData;
 use std::sync::Arc;
 use std::sync::atomic::AtomicPtr;
@@ -113,6 +115,10 @@ pub struct FasterKvCore<K: Key, V: Value> {
     pub(crate) pending_ios: Arc<std::sync::atomic::AtomicUsize>,
     /// Maximum allowed concurrent pending async reads (`0` disables throttling).
     pub(crate) max_pending_ios: usize,
+    /// Log tail captured when the active CPR log checkpoint started (`Rest(v)`).
+    /// Records below this address are guaranteed `<= v`; records at or above it
+    /// can only carry version `v` or `v + 1`.
+    pub(crate) cpr_start_tail: AtomicAddress,
     #[cfg(feature = "stats")]
     pub(crate) stats: Box<super::stats::StoreStatsCounters>,
     _types: PhantomData<Types<K, V>>,
@@ -360,6 +366,7 @@ impl<K: Key, V: Value> FasterKv<K, V> {
             auto_compaction_budget: std::sync::atomic::AtomicU64::new(auto_budget),
             pending_ios: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             max_pending_ios: config.max_pending_ios,
+            cpr_start_tail: AtomicAddress::new(Address::new(0, super::hlog::FIRST_VALID_OFFSET)),
             #[cfg(feature = "stats")]
             stats: Box::default(),
             _types: PhantomData,
@@ -641,26 +648,59 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             .is_some_and(|fresh| fresh.entry == expected && fresh.try_update(new_address))
     }
 
-    /// Version of the newest in-memory record at the index entry, or 0.
+    /// Version classification of the newest record at `entry` relative to the
+    /// active CPR checkpoint's `cpr_start_tail`.
     #[inline(always)]
-    pub(crate) fn latest_version(&self, entry: Address, head: Address) -> u32 {
-        if entry >= head {
-            self.record(entry).info().version()
+    pub(crate) fn latest_version(&self, entry: Address, head: Address) -> EntryVersion {
+        if entry < self.cpr_start_tail.load() {
+            EntryVersion::Prior
+        } else if entry >= head {
+            EntryVersion::Resident(self.record(entry).info().version())
         } else {
-            0
+            EntryVersion::Evicted
+        }
+    }
+
+    /// Re-reads the current index slot's version under a held checkpoint lock.
+    #[inline(always)]
+    pub(crate) fn locked_latest_version(&self, hash: u64) -> EntryVersion {
+        self.index.find(hash).map_or(EntryVersion::Prior, |slot| {
+            let entry = self.skip_read_cache(slot.entry.address());
+            self.latest_version(entry, self.hlog.head.load())
+        })
+    }
+
+    /// True if a `Phase::Prepare` session at version `v` observing `latest`
+    /// must shift to `v + 1`.
+    ///
+    /// For `EntryVersion::Evicted`, checks the global state phase after the
+    /// index `Acquire` load: if global state is still in `Phase::Prepare`, no
+    /// `v + 1` writer exists yet so the evicted record cannot be `v + 1` (and
+    /// shifting would deadlock on the `Prepare` barrier). If global state has
+    /// already moved to `InProgress` or later, shifting advances immediately.
+    #[inline(always)]
+    pub(crate) fn entry_requires_shift(&self, latest: EntryVersion, session_version: u32) -> bool {
+        match latest {
+            EntryVersion::Prior => false,
+            EntryVersion::Resident(record) => is_next_record_version(record, session_version),
+            EntryVersion::Evicted => self.state.load().phase != Phase::Prepare,
         }
     }
 
     /// CPR rules for an update outside REST (FASTER InternalUpsert/Rmw/Delete).
     #[cold]
-    pub(crate) fn cpr_gate(&self, mode: OpMode, hash: u64, latest: u32) -> (Gate, LockGuard<'_>) {
+    pub(crate) fn cpr_gate(
+        &self,
+        mode: OpMode,
+        hash: u64,
+        latest: EntryVersion,
+    ) -> (Gate, LockGuard<'_>) {
         // The table exists from checkpoint start until every session has left
         // PERSISTENCE_CALLBACK, the only phase that needs no locks.
         let locks = || {
             self.locks()
                 .expect("checkpoint locks exist before WAIT_FLUSH")
         };
-        let older = record_newer(mode.version, latest);
         match mode.phase {
             Phase::Prepare if mode.holds_old => (Gate::Normal, LockGuard::none()),
             Phase::Prepare => {
@@ -671,31 +711,30 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 // A new-version writer can publish and release its lock after
                 // our index snapshot but before we acquire the old side.
                 // Recheck while holding the lock before admitting a v request.
-                let locked_latest = self.index.find(hash).map_or(0, |slot| {
-                    let entry = self.skip_read_cache(slot.entry.address());
-                    self.latest_version(entry, self.hlog.head.load())
-                });
-                if record_newer(latest, mode.version) || record_newer(locked_latest, mode.version) {
+                let locked_latest = self.locked_latest_version(hash);
+                if self.entry_requires_shift(latest, mode.version)
+                    || self.entry_requires_shift(locked_latest, mode.version)
+                {
                     (Gate::Shift, guard)
                 } else {
                     (Gate::Normal, guard)
                 }
             }
-            Phase::InProgress if older => {
+            Phase::InProgress if latest.is_older_than(mode.version) => {
                 if locks().try_lock_new(hash) {
                     (Gate::ForceRcu, LockGuard::new(locks(), hash))
                 } else {
                     (Gate::RetryLater, LockGuard::none())
                 }
             }
-            Phase::WaitPending if older => {
+            Phase::WaitPending if latest.is_older_than(mode.version) => {
                 if locks().old_locked(hash) {
                     (Gate::RetryLater, LockGuard::none())
                 } else {
                     (Gate::ForceRcu, LockGuard::none())
                 }
             }
-            Phase::WaitFlush | Phase::PersistenceCallback if older => {
+            Phase::WaitFlush | Phase::PersistenceCallback if latest.is_older_than(mode.version) => {
                 (Gate::ForceRcu, LockGuard::none())
             }
             _ => (Gate::Normal, LockGuard::none()),
@@ -784,7 +823,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         if CHECKPOINT
             && mode.phase == Phase::Prepare
             && !mode.holds_old
-            && record_newer(self.latest_version(entry, head), mode.version)
+            && self.entry_requires_shift(self.latest_version(entry, head), mode.version)
         {
             return Outcome::Shift;
         }
@@ -1524,6 +1563,29 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     }
 }
 
+/// Version status of an index entry relative to the active CPR checkpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EntryVersion {
+    /// Absent (`Address::INVALID`) or allocated before `cpr_start_tail` (`<= v`).
+    Prior,
+    /// Allocated at/after `cpr_start_tail` and resident in memory (`v` or `v + 1`).
+    Resident(u32),
+    /// Allocated at/after `cpr_start_tail` and already evicted below `head`.
+    Evicted,
+}
+
+impl EntryVersion {
+    /// True if a `v + 1` session (`InProgress`..=`PersistenceCallback`) must
+    /// treat the entry as belonging to `<= v` (forcing RCU and lock checks).
+    #[inline(always)]
+    pub(crate) fn is_older_than(self, session_version: u32) -> bool {
+        match self {
+            Self::Prior | Self::Evicted => true,
+            Self::Resident(record) => !record_matches_version(record, session_version),
+        }
+    }
+}
+
 /// How an operation runs relative to the checkpoint state machine.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct OpMode {
@@ -1670,7 +1732,7 @@ mod tests {
         // request then publishes under the new-side lock and releases it.
         let observed = store.index.find(hash).unwrap().entry.address();
         let snapshot_version = store.latest_version(observed, store.hlog.head.load());
-        assert_eq!(snapshot_version, 1);
+        assert_eq!(snapshot_version, EntryVersion::Resident(1));
         let new = OpMode {
             phase: Phase::InProgress,
             plain: false,
@@ -1688,7 +1750,10 @@ mod tests {
             Outcome::Done(Status::Ok)
         ));
         let newest = store.index.find(hash).unwrap().entry.address();
-        assert_eq!(store.latest_version(newest, store.hlog.head.load()), 2);
+        assert_eq!(
+            store.latest_version(newest, store.hlog.head.load()),
+            EntryVersion::Resident(2)
+        );
         let prepare = OpMode {
             phase: Phase::Prepare,
             plain: false,
@@ -1802,5 +1867,143 @@ mod tests {
         );
 
         store.epoch.release(slot_id);
+    }
+
+    #[test]
+    fn cpr_gate_and_routed_locks_survive_4096_8192_and_u32_max_versions() {
+        let store = FasterKv::<u64, AtomicU64>::new(StoreConfig {
+            index_buckets: 64,
+            log: LogConfig {
+                page_bits: 16,
+                memory_pages: 16,
+                mutable_fraction: 0.5,
+            },
+            ..StoreConfig::default()
+        });
+        let slot = store.epoch.reserve_helper().unwrap();
+        store.epoch.protect_and_drain(&slot);
+
+        // Write a resident key at version 1 (older than 4096 and 8191 checkpoints later).
+        let mut old_key_op = Increment(11);
+        let old_hash = old_key_op.key_hash();
+        let rest_v1 = OpMode {
+            phase: Phase::Rest,
+            plain: true,
+            version: 1,
+            holds_old: false,
+        };
+        assert!(matches!(
+            store.internal_rmw::<true, false, _>(
+                &slot,
+                &mut old_key_op,
+                rest_v1,
+                #[cfg(feature = "stats")]
+                &mut 0
+            ),
+            Outcome::Done(Status::Ok)
+        ));
+        let old_addr = store.index.find(old_hash).unwrap().entry.address();
+
+        // Advance `cpr_start_tail` past the old record, simulating a later checkpoint start.
+        let prepare_tail = store.hlog.tail();
+        store.cpr_start_tail.store(prepare_tail);
+
+        let locks = Box::into_raw(Box::new(CheckpointLocks::new(64)));
+        store.checkpoint_locks.store(locks, Ordering::Release);
+
+        let missing_hash = Increment(99).key_hash();
+        for v in [4095u32, 4096, 4097, 4098, 8191, 8192, 8193, u32::MAX] {
+            let v_next = v.wrapping_add(1);
+            let prepare = OpMode {
+                phase: Phase::Prepare,
+                plain: false,
+                version: v,
+                holds_old: false,
+            };
+            let in_progress = OpMode {
+                phase: Phase::InProgress,
+                plain: false,
+                version: v_next,
+                holds_old: false,
+            };
+            let wait_pending = OpMode {
+                phase: Phase::WaitPending,
+                plain: false,
+                version: v_next,
+                holds_old: false,
+            };
+
+            // Both the absent key (`Address::INVALID`) and the ancient v1 resident key
+            // must classify as `EntryVersion::Prior`, never trigger spurious `Shift` in
+            // PREPARE, and always enforce `CheckpointLocks` + `ForceRcu` in IN_PROGRESS / WAIT_PENDING.
+            for (hash, entry) in [(missing_hash, Address::INVALID), (old_hash, old_addr)] {
+                let latest = store.latest_version(entry, store.hlog.head.load());
+                assert_eq!(latest, EntryVersion::Prior, "v={v}");
+
+                let (gate, old_guard) = store.cpr_gate(prepare, hash, latest);
+                assert_eq!(gate, Gate::Normal, "PREPARE must not shift at v={v}");
+
+                // While old_lock is held by `old_guard`, v+1 writers must RetryLater.
+                let (ip_gate, _) = store.cpr_gate(in_progress, hash, latest);
+                assert_eq!(
+                    ip_gate,
+                    Gate::RetryLater,
+                    "IN_PROGRESS must respect old_lock at v={v}"
+                );
+                let (wp_gate, _) = store.cpr_gate(wait_pending, hash, latest);
+                assert_eq!(
+                    wp_gate,
+                    Gate::RetryLater,
+                    "WAIT_PENDING must respect old_lock at v={v}"
+                );
+
+                // Releasing old_guard lets v+1 proceed with ForceRcu (never in-place).
+                drop(old_guard);
+                let (ip_gate, new_guard) = store.cpr_gate(in_progress, hash, latest);
+                assert_eq!(
+                    ip_gate,
+                    Gate::ForceRcu,
+                    "IN_PROGRESS must ForceRcu at v={v}"
+                );
+                drop(new_guard);
+                let (wp_gate, _) = store.cpr_gate(wait_pending, hash, latest);
+                assert_eq!(
+                    wp_gate,
+                    Gate::ForceRcu,
+                    "WAIT_PENDING must ForceRcu at v={v}"
+                );
+            }
+
+            // Evicted in-checkpoint entry does NOT shift while global state is still in
+            // PREPARE (no v+1 writer can exist yet), and shifts once global state reaches IN_PROGRESS.
+            store.state.store(SystemState {
+                action: crate::core::state::Action::CheckpointFull,
+                phase: Phase::Prepare,
+                version: v,
+                generation: 1,
+            });
+            assert!(!store.entry_requires_shift(EntryVersion::Evicted, v));
+            store.state.store(SystemState {
+                action: crate::core::state::Action::CheckpointFull,
+                phase: Phase::InProgress,
+                version: v_next,
+                generation: 1,
+            });
+            assert!(store.entry_requires_shift(EntryVersion::Evicted, v));
+            assert!(EntryVersion::Evicted.is_older_than(v_next));
+            // In-checkpoint entry stamped with v vs v+1 matches exact dual-version semantics.
+            assert!(!store.entry_requires_shift(EntryVersion::Resident(v & 0x1FFF), v));
+            assert!(store.entry_requires_shift(EntryVersion::Resident(v_next & 0x1FFF), v));
+            assert!(EntryVersion::Resident(v & 0x1FFF).is_older_than(v_next));
+            assert!(!EntryVersion::Resident(v_next & 0x1FFF).is_older_than(v_next));
+        }
+        store.state.store(SystemState::rest(1));
+
+        store
+            .checkpoint_locks
+            .store(std::ptr::null_mut(), Ordering::Release);
+        // SAFETY: No operation retains a lock and this test owns the allocation.
+        unsafe { drop(Box::from_raw(locks)) };
+        store.epoch.release(slot);
     }
 }

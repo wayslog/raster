@@ -142,7 +142,7 @@ impl SystemState {
         Self {
             action,
             phase,
-            version: self.version + bump as u32,
+            version: self.version.wrapping_add(bump as u32),
             generation: self.generation,
         }
     }
@@ -174,15 +174,33 @@ impl AtomicSystemState {
     }
 }
 
-/// Record headers keep 13 version bits. Only versions v and v+1 coexist in
-/// the mutable log, so compare modulo 2^13 instead of wrapping silently.
+/// Record headers keep 13 version bits (`0..=8191`).
 pub const RECORD_VERSION_BITS: u32 = 13;
+const RECORD_VERSION_MASK: u32 = (1u32 << RECORD_VERSION_BITS) - 1;
 
-/// True if a record stamped with `record` is newer than `version`.
+/// True if a 13-bit record header version matches `version`.
+#[inline(always)]
+pub fn record_matches_version(record: u32, version: u32) -> bool {
+    (record & RECORD_VERSION_MASK) == (version & RECORD_VERSION_MASK)
+}
+
+/// True if a 13-bit record header version equals `version + 1` (modulo `2^13`).
+///
+/// Exact within any CPR checkpoint interval `[prepare_tail, final_address)`
+/// where only versions `v` and `v + 1` can be allocated.
+#[inline(always)]
+pub fn is_next_record_version(record: u32, version: u32) -> bool {
+    record_matches_version(record, version.wrapping_add(1))
+}
+
+/// Half-window modular comparison over 13-bit record versions.
+///
+/// Prefer [`is_next_record_version`] and [`record_matches_version`] together
+/// with checkpoint address boundaries so records older than 4,096 checkpoints
+/// cannot flip polarity.
 #[inline(always)]
 pub fn record_newer(record: u32, version: u32) -> bool {
-    let mask = (1u32 << RECORD_VERSION_BITS) - 1;
-    let delta = record.wrapping_sub(version) & mask;
+    let delta = record.wrapping_sub(version) & RECORD_VERSION_MASK;
     delta != 0 && delta < (1 << (RECORD_VERSION_BITS - 1))
 }
 
@@ -246,5 +264,24 @@ mod tests {
             record_newer((v + 1) & v, v),
             "8191 -> 0 wraps in the header"
         );
+        assert!(is_next_record_version(0, v));
+        assert!(!is_next_record_version(v, v));
+        assert!(!is_next_record_version(1, 4098));
+        assert!(is_next_record_version(4099, 4098));
+        assert!(record_matches_version(0, 8192));
+        assert!(is_next_record_version(0, u32::MAX));
+    }
+
+    #[test]
+    fn system_state_wraps_u32_max_version_cleanly() {
+        let state = SystemState {
+            action: Action::CheckpointHybridLog,
+            phase: Phase::Prepare,
+            version: u32::MAX,
+            generation: 1,
+        };
+        let next = state.next();
+        assert_eq!(next.phase, Phase::InProgress);
+        assert_eq!(next.version, 0);
     }
 }
