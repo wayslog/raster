@@ -40,7 +40,7 @@ DeleteContext 不携带 V 参数，因此用 None 表达固定头默认值。变
 | `num_active_sessions()` | 观察活跃业务会话数量，不计扫描等内部 helper |
 | `index_distribution()` | 返回直方图的 Result；无 epoch 槽时返回 OutOfMemory。统计已发布且地址有效的链头条目，是并发观测值，不是逻辑键数 |
 | `index_stats()` | 始终可用的结构化索引快照（`IndexStats`）；无 epoch 槽时返回 `OutOfMemory` |
-| `enable_stats_collection()` / `disable_stats_collection()` / `stats_collection_enabled()` | 仅 `--features stats` 可用（默认关闭且零热路径开销）：控制 `StoreStats`、`HashIndexOpStats`、`ReadCacheStats` 等操作级计数采集开关 |
+| `enable_stats_collection()` / `disable_stats_collection()` / `stats_collection_enabled()` | 仅 `--features stats` 编译时可用（Cargo `stats` feature 默认关闭且零热路径开销；启用该 feature 后运行期采集默认开启，即 `stats_collection_enabled() == true`）：控制 `StoreStats`、`HashIndexOpStats`、`ReadCacheStats` 等操作级计数采集开关 |
 | `stats()` / `reset_stats()` / `print_stats()` / `write_stats(w)` / `read_cache_stats()` / `hash_index_op_stats()` / `io_stats()` | 仅 `--features stats` 可用：获取、重置或输出操作/索引/读缓存/设备 I/O 统计（`io_stats()` 在编译期启用 `stats` 后即对 `FileDevice`/`IoUringDevice` 持续统计）；`F2Kv`、`ColdStore`、`ColdIndex` 亦提供对应 `enable_stats_collection`/`disable_stats_collection`/`stats_collection_enabled`/`stats`/`reset_stats`/`print_stats`/`write_stats` |
 | `recover(&mut self, index_token, log_token)` | 独占恢复新建实例；已有日志内容或延迟任务仍持有页存储时返回 Aborted。不能与会话或扫描同时使用 |
 
@@ -77,7 +77,7 @@ DeleteContext 不携带 V 参数，因此用 None 表达固定头默认值。变
 
 `StoreConfig::from_toml_str` / `from_toml_file` 返回 Result；接受 `[faster.hlog]` 等带 faster 前缀的格式，也接受顶层 `[hlog]`。未知字段、越界尺寸和非法索引/日志几何配置会返回错误；单 store 入口明确拒绝 `[f2]` 表，以避免把热冷分层配置静默按单层解析。
 
-F2 配置使用 `F2Config::from_toml_str` / `from_toml_file`，接受 `[f2]`、`[f2.hot]` 与 `[f2.cold]`（均启用 `deny_unknown_fields`）：`f2.filepath` 为根目录，`f2.hot.filepath` 与 `f2.cold.filepath` 为其下互不重叠的相对子目录；`f2.hot` 不允许设置 `checkpoint_dir`（热层检查点固定置于热目录下），支持可选 `[f2.hot.read_cache]`；`f2.cold.index` 必填 `table_size` 与 `in_mem_size_mb`，可选 `mutable_fraction` 与 `pre_allocate`；热冷两层均支持可选 `hlog.compaction`。
+F2 配置使用 `F2Config::from_toml_str` / `from_toml_file`，接受 `[f2]`、`[f2.hot]` 与 `[f2.cold]`（均启用 `deny_unknown_fields`）：`f2.filepath` 为根目录，`f2.cold.filepath` 为其下非空相对子目录，`f2.hot.filepath` 为与冷层互不重叠的相对子目录或空字符串 `""`（空字符串表示内存热层）；`f2.hot` 不允许设置 `checkpoint_dir`（热层检查点固定置于热目录下），支持可选 `[f2.hot.read_cache]`；`f2.cold.index` 必填 `table_size` 与 `in_mem_size_mb`，可选 `mutable_fraction` 与 `pre_allocate`；热冷两层均支持可选 `hlog.compaction`。
 
 ```toml
 [f2]
@@ -106,7 +106,7 @@ in_mem_size_mb = 128
 mutable_fraction = 0.5
 ```
 
-单层 `StoreConfig` 中 `filepath` 必填且空字符串明确选择内存设备（`F2Config` 要求 `f2`、`f2.hot`、`f2.cold` 的 `filepath` 均非空）；hlog.in_mem_size_mb 和 index.table_size 必填。出现 compaction 表时 hlog_size_budget_mb 必填，启用时预算不能小于内存窗口。未启用读缓存时不检查其几何参数。TOML 和直接构造配置的 pre_allocate 默认值均为 false；实际仍沿用 eager allocation。内存窗口最多覆盖日志地址空间的 2^22 个 32 MiB 页，这只是格式上限，不保证宿主内存足够。
+单层 `StoreConfig` 中 `filepath` 必填且空字符串明确选择内存设备（`F2Config` 要求 `f2` 与 `f2.cold` 的 `filepath` 非空，`f2.hot.filepath = ""` 支持内存热层）；`hlog.in_mem_size_mb` 和 `index.table_size` 必填。出现 `compaction` 表时 `hlog_size_budget_mb` 必填，启用时预算不能小于内存窗口。未启用读缓存时不检查其几何参数。TOML 和直接构造配置的 `pre_allocate` 默认值均为 `false`（开启惰性页帧分配，仅在开页与恢复时按需分配页帧；设为 `true` 时启动即预分配全部帧）。内存窗口最多覆盖日志地址空间的 2^22 个 32 MiB 页，这只是格式上限，不保证宿主内存足够。
 
 ```toml
 [faster]
@@ -135,7 +135,7 @@ pre_allocate = true
 
 `FasterKv::open(config)` 根据 `DeviceOptions`（`direct`、`segment_bits`、`io_threads`、`io_backend`、`max_pending_ios`）打开跨平台本地 `FileDevice`（Unix/Linux `O_DIRECT` 或 Windows IOCP `FILE_FLAG_NO_BUFFERING`）或 Linux `IoUringDevice`（`--features io_uring`），空路径选择 `NullDevice`；`new`、`with_device` 与 `with_read_cache` 保留显式设备选择。`StoreConfig` 与 `F2Config` 的 TOML 配置均支持上述设备字段（`io_backend` 可取 `"thread_pool"` 或 `"io_uring"`）。配置中的 `read_cache` 与 `auto_compaction` 自动应用；显式调用 `spawn_auto_compaction` 时由调用方持有并释放返回的句柄以停止后台线程。
 
-配置文件的内存尺寸为 MiB，页为 32 MiB；窗口必须为至少 128 MiB 的二次幂。pre_allocate 目前作为配置提示保留，两个取值都在构造时分配全部页帧，未实现惰性页分配。Rust 拒绝未知字段，区别于 C++ 的警告后忽略行为。配置解析用法依据 [toml 官方 API](https://docs.rs/toml/latest/toml/fn.from_str.html)。
+配置文件的内存尺寸为 MiB，页为 32 MiB；窗口必须为至少 128 MiB 的二次幂。`pre_allocate = false`（默认）启用惰性帧分配（M2-1 / PR #24），`pre_allocate = true` 在构造时预分配全部页帧。Rust 拒绝未知字段，区别于 C++ 的警告后忽略行为。配置解析用法依据 [toml 官方 API](https://docs.rs/toml/latest/toml/fn.from_str.html)。
 
 ## 历史 C++ API 调查
 

@@ -37,7 +37,7 @@ FASTER C++ 在 `f2.h` 中通过 `HotColdCheckpointState` 和后台状态线程�
 | 元数据发布 | 两代原子目录文件 `f2-checkpoints` + `cold-index-token` 配对，支持失败孤儿目录即时清理 | 热/冷各自落盘同 token 目录，无统一两代目录 |
 | 截断保护 | 原子 `FloorState = min(current.begin, previous.begin, in_flight)`，旧代回退先提升为 `current` | 无两代最小边界目录约束 |
 | 错误与状态 | 统一返回 `Result<_, Status>`；加载前可重试，加载后拒绝复用；回调 panic 安全复位 `Rest` | 冲突抛异常；恢复失败归并为 `Aborted` 且可能残留 `RECOVER` 状态 |
-| 设备约束 | 当前仅支持提供 `sync()` 的 buffered `FileDevice` | 支持 `FileSystemDisk` 等设备 |
+| 设备约束 | 支持提供 `sync()` 的跨平台 `FileDevice`（buffered、`O_DIRECT`、Windows IOCP `FILE_FLAG_NO_BUFFERING`）与 Linux `IoUringDevice`（`--features io_uring`） | 支持 `FileSystemDisk` 等设备 |
 
 ## 后果
 

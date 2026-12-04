@@ -99,6 +99,6 @@ Linux x86-64（Skylake-SP）双端性能验收结果已归档于 [性能基准�
 | **M3-2** | [#16](https://github.com/wayslog/raster/issues/16) Add Linux `io_uring` / `libaio` async `Device` backend, buffer pool reuse, and pending I/O throttling | M3 | ✅ 已关闭（PR #28） | `ready-for-agent` | — |
 | **M3-3** | [#17](https://github.com/wayslog/raster/issues/17) Run `O_DIRECT` and async I/O parity acceptance on real NVMe/SSD hardware | M3 | ✅ 已关闭（PR #30） | `ready-for-human` | — |
 | **M4-1** | [#18](https://github.com/wayslog/raster/issues/18) Add opt-in `'stats'` Cargo feature for FASTER `STATISTICS` and `IO_STATISTICS` counters | M4 | ✅ 已关闭（PR #31） | `ready-for-agent` | — |
-| **M4-2** | [#19](https://github.com/wayslog/raster/issues/19) Implement Windows async `FileDevice` backend (IOCP / ThreadPool parity) | M4 | ✅ 已关闭（PR #32） | `enhancement` | — |
+| **M4-2** | [#19](https://github.com/wayslog/raster/issues/19) Implement Windows async `FileDevice` backend (IOCP / ThreadPool parity) | M4 | ✅ 已关闭（PR #32） | `ready-for-agent` | — |
 | **M4-3** | [#20](https://github.com/wayslog/raster/issues/20) Triage scope for `StorageDevice`/Azure Blob tiered storage and C++ binary checkpoint compatibility | M4 | ✅ 已关闭（[ADR 0005](adr/0005-extended-storage-and-checkpoint-format-scope.md)） | `wontfix` | — |
 
