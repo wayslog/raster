@@ -35,6 +35,16 @@ impl Drop for PendingIoGuard {
     }
 }
 
+#[cfg(feature = "stats")]
+pub(crate) enum EntryStats {
+    Local {
+        kind: super::stats::StatsOpKind,
+        iops: u32,
+        invalidations: u32,
+    },
+    External(std::rc::Rc<super::stats::ColdOpTracker>),
+}
+
 struct Entry<K, V> {
     op: Box<dyn PendingOp<K, V>>,
     /// Checkpoint version the request was issued in.
@@ -42,6 +52,8 @@ struct Entry<K, V> {
     /// Holds the old-side checkpoint lock for its key.
     marked: bool,
     address: Address,
+    #[cfg(feature = "stats")]
+    tracked: Option<EntryStats>,
 }
 
 pub struct Session<'a, K: Key, V: Value> {
@@ -206,6 +218,8 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         C: ReadContext<K, V> + Clone + 'static,
         F: FnMut(&mut C, Status) + 'static,
     {
+        #[cfg(feature = "stats")]
+        let collect = self.store.stats.enabled();
         if self.phase != Phase::Rest {
             self.heavy_enter();
         }
@@ -227,7 +241,15 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                 {
                     continue;
                 }
-                Outcome::Done(status) => return status,
+                Outcome::Done(status) => {
+                    #[cfg(feature = "stats")]
+                    if collect {
+                        self.store
+                            .stats
+                            .record_sync(super::stats::StatsOpKind::Read, 0, 0);
+                    }
+                    return status;
+                }
                 Outcome::Shift => self.shift(previous, serial),
                 outcome => {
                     match self.suspend_read::<ABORT, CHECK_TRUNCATIONS, C, F>(
@@ -235,6 +257,8 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                         ctx,
                         complete,
                         truncations,
+                        #[cfg(feature = "stats")]
+                        collect,
                     ) {
                         ControlFlow::Break(status) => return status,
                         ControlFlow::Continue(returned) => complete = returned,
@@ -252,6 +276,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         ctx: &C,
         complete: F,
         truncations: u64,
+        #[cfg(feature = "stats")] collect: bool,
     ) -> ControlFlow<Status, F>
     where
         C: ReadContext<K, V> + Clone + 'static,
@@ -281,7 +306,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         } else {
             self.store.truncations.load(Ordering::Acquire)
         };
-        ControlFlow::Break(self.suspend(
+        ControlFlow::Break(self.suspend_tracked(
             outcome,
             PendingRead::<C, F, ABORT> {
                 ctx: ctx.clone(),
@@ -290,6 +315,8 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                 cold_begin: None,
                 truncations,
             },
+            #[cfg(feature = "stats")]
+            collect.then_some((super::stats::StatsOpKind::Read, 0)),
         ))
     }
 
@@ -302,6 +329,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         ctx: &mut C,
         entry: Address,
         begin: Address,
+        #[cfg(feature = "stats")] tracker: Option<std::rc::Rc<super::stats::ColdOpTracker>>,
     ) -> ControlFlow<Status>
     where
         C: ReadContext<K, V> + Clone + 'static,
@@ -343,7 +371,11 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                             return ControlFlow::Continue(());
                         }
                     }
-                    return ControlFlow::Break(self.suspend(
+                    #[cfg(feature = "stats")]
+                    if let Some(ref tracker) = tracker {
+                        tracker.mark_pending(&self.store.stats);
+                    }
+                    return ControlFlow::Break(self.suspend_with_entry_stats(
                         outcome,
                         PendingRead::<C, _, false> {
                             ctx: ctx.clone(),
@@ -352,10 +384,16 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                             cold_begin: Some(begin),
                             truncations: self.store.truncations.load(Ordering::Acquire),
                         },
+                        #[cfg(feature = "stats")]
+                        tracker.map(EntryStats::External),
                     ));
                 }
                 Outcome::RetryLater { .. } => {
-                    return ControlFlow::Break(self.suspend(
+                    #[cfg(feature = "stats")]
+                    if let Some(ref tracker) = tracker {
+                        tracker.mark_pending(&self.store.stats);
+                    }
+                    return ControlFlow::Break(self.suspend_with_entry_stats(
                         outcome,
                         PendingRead::<C, _, false> {
                             ctx: ctx.clone(),
@@ -364,6 +402,8 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                             cold_begin: Some(begin),
                             truncations: self.store.truncations.load(Ordering::Acquire),
                         },
+                        #[cfg(feature = "stats")]
+                        tracker.map(EntryStats::External),
                     ));
                 }
             }
@@ -403,6 +443,10 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
     where
         C: UpsertContext<K, V> + Clone + 'static,
     {
+        #[cfg(feature = "stats")]
+        let collect = self.store.stats.enabled();
+        #[cfg(feature = "stats")]
+        let mut invalidations = 0u32;
         if !self.plain {
             self.heavy_enter();
             self.assist_compaction();
@@ -412,10 +456,33 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         // while the session switches versions.
         let previous = std::mem::replace(&mut self.serial, serial);
         loop {
-            match self.store.internal_upsert(self.slot(), ctx, self.mode()) {
-                Outcome::Done(status) => return status,
+            match self.store.internal_upsert(
+                self.slot(),
+                ctx,
+                self.mode(),
+                #[cfg(feature = "stats")]
+                &mut invalidations,
+            ) {
+                Outcome::Done(status) => {
+                    #[cfg(feature = "stats")]
+                    if collect {
+                        self.store.stats.record_sync(
+                            super::stats::StatsOpKind::Upsert,
+                            0,
+                            invalidations,
+                        );
+                    }
+                    return status;
+                }
                 Outcome::Shift => self.shift(previous, serial),
-                outcome => return self.suspend(outcome, PendingUpsert { ctx: ctx.clone() }),
+                outcome => {
+                    return self.suspend_tracked(
+                        outcome,
+                        PendingUpsert { ctx: ctx.clone() },
+                        #[cfg(feature = "stats")]
+                        collect.then_some((super::stats::StatsOpKind::Upsert, invalidations)),
+                    );
+                }
             }
         }
     }
@@ -450,6 +517,10 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         C: RmwContext<K, V> + Clone + 'static,
         F: FnMut(&mut C, Status) + 'static,
     {
+        #[cfg(feature = "stats")]
+        let collect = self.store.stats.enabled();
+        #[cfg(feature = "stats")]
+        let mut invalidations = 0u32;
         if !self.plain {
             self.heavy_enter();
             self.assist_compaction();
@@ -460,13 +531,34 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         let previous = std::mem::replace(&mut self.serial, serial);
         let mut complete = complete;
         loop {
-            match self
-                .store
-                .internal_rmw::<CREATE, ABORT, C>(self.slot(), ctx, self.mode())
-            {
-                Outcome::Done(status) => return status,
+            match self.store.internal_rmw::<CREATE, ABORT, C>(
+                self.slot(),
+                ctx,
+                self.mode(),
+                #[cfg(feature = "stats")]
+                &mut invalidations,
+            ) {
+                Outcome::Done(status) => {
+                    #[cfg(feature = "stats")]
+                    if collect {
+                        self.store.stats.record_sync(
+                            super::stats::StatsOpKind::Rmw,
+                            0,
+                            invalidations,
+                        );
+                    }
+                    return status;
+                }
                 Outcome::Shift => self.shift(previous, serial),
-                outcome => match self.suspend_rmw::<CREATE, ABORT, C, F>(outcome, ctx, complete) {
+                outcome => match self.suspend_rmw::<CREATE, ABORT, C, F>(
+                    outcome,
+                    ctx,
+                    complete,
+                    #[cfg(feature = "stats")]
+                    collect,
+                    #[cfg(feature = "stats")]
+                    invalidations,
+                ) {
                     ControlFlow::Break(status) => return status,
                     ControlFlow::Continue(returned) => complete = returned,
                 },
@@ -481,6 +573,8 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         outcome: Outcome,
         ctx: &C,
         complete: F,
+        #[cfg(feature = "stats")] collect: bool,
+        #[cfg(feature = "stats")] invalidations: u32,
     ) -> ControlFlow<Status, F>
     where
         C: RmwContext<K, V> + Clone + 'static,
@@ -510,7 +604,12 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
             complete,
             observed,
         };
-        ControlFlow::Break(self.suspend(outcome, op))
+        ControlFlow::Break(self.suspend_tracked(
+            outcome,
+            op,
+            #[cfg(feature = "stats")]
+            collect.then_some((super::stats::StatsOpKind::Rmw, invalidations)),
+        ))
     }
 
     pub(crate) fn raw_head(&self, hash: u64) -> Address {
@@ -535,9 +634,17 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         mode: OpMode,
         expected: Address,
         source: Option<&V>,
+        #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Outcome {
-        self.store
-            .insert_rmw_if_head(self.slot(), ctx, mode, expected, source)
+        self.store.insert_rmw_if_head(
+            self.slot(),
+            ctx,
+            mode,
+            expected,
+            source,
+            #[cfg(feature = "stats")]
+            invalidations,
+        )
     }
 
     /// Hot-tier RMW probe for F2 routed RMWs (`CREATE = false, ABORT = true`).
@@ -550,6 +657,8 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         &mut self,
         ctx: &mut C,
         serial: u64,
+        #[cfg(feature = "stats")] collect: bool,
+        #[cfg(feature = "stats")] invalidations: &mut u32,
         on_fallback: F,
     ) -> (Address, Address, Status)
     where
@@ -565,10 +674,13 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         loop {
             let begin = self.store.hlog.begin.load();
             let head = self.rmw_head(hash);
-            match self
-                .store
-                .internal_rmw::<false, true, C>(self.slot(), ctx, self.mode())
-            {
+            match self.store.internal_rmw::<false, true, C>(
+                self.slot(),
+                ctx,
+                self.mode(),
+                #[cfg(feature = "stats")]
+                invalidations,
+            ) {
                 Outcome::Done(status) => return (begin, head, status),
                 Outcome::Shift => self.shift(previous, serial),
                 outcome => {
@@ -612,11 +724,24 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                         begin,
                         head,
                     };
+                    #[cfg(feature = "stats")]
+                    let tracked = collect.then(|| {
+                        self.store
+                            .stats
+                            .record_pending_start(super::stats::StatsOpKind::Rmw);
+                        EntryStats::Local {
+                            kind: super::stats::StatsOpKind::Rmw,
+                            iops: 0,
+                            invalidations: *invalidations,
+                        }
+                    });
                     let entry = Entry {
                         op: Box::new(op),
                         version: self.version,
                         marked: false,
                         address: Address::INVALID,
+                        #[cfg(feature = "stats")]
+                        tracked,
                     };
                     self.pending.insert(id, entry);
                     self.advance(id, step);
@@ -643,9 +768,19 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         loop {
             let begin = self.store.hlog.begin.load();
             let head = self.rmw_head(hash);
-            let outcome = self
-                .store
-                .internal_rmw::<false, true, C>(self.slot(), ctx, mode);
+            #[cfg(feature = "stats")]
+            let mut invalidations = 0u32;
+            let outcome = self.store.internal_rmw::<false, true, C>(
+                self.slot(),
+                ctx,
+                mode,
+                #[cfg(feature = "stats")]
+                &mut invalidations,
+            );
+            #[cfg(feature = "stats")]
+            if invalidations != 0 {
+                self.add_entry_invalidations(id, invalidations);
+            }
             match outcome {
                 Outcome::Done(_) | Outcome::Shift => return (begin, head, outcome),
                 Outcome::Disk {
@@ -730,9 +865,23 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
 
     /// Inserts a parked external placeholder in `self.pending` (keeping `version`
     /// and any held `old_lock` alive across `Prepare` / `WaitPending`).
-    pub(crate) fn park_external(&mut self, hash: u64, marked: bool) -> u64 {
+    pub(crate) fn park_external(
+        &mut self,
+        hash: u64,
+        marked: bool,
+        #[cfg(feature = "stats")] tracked: Option<(super::stats::StatsOpKind, u32)>,
+    ) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
+        #[cfg(feature = "stats")]
+        let tracked = tracked.map(|(kind, invalidations)| {
+            self.store.stats.record_pending_start(kind);
+            EntryStats::Local {
+                kind,
+                iops: 0,
+                invalidations,
+            }
+        });
         let entry = Entry {
             op: Box::new(PendingExternal {
                 hash,
@@ -741,9 +890,22 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
             version: self.version,
             marked,
             address: Address::INVALID,
+            #[cfg(feature = "stats")]
+            tracked,
         };
         self.pending.insert(id, entry);
         id
+    }
+
+    #[cfg(feature = "stats")]
+    pub(crate) fn add_entry_invalidations(&mut self, id: u64, invalidations: u32) {
+        if let Some(entry) = self.pending.get_mut(&id)
+            && let Some(EntryStats::Local {
+                invalidations: inv, ..
+            }) = entry.tracked.as_mut()
+        {
+            *inv = inv.saturating_add(invalidations);
+        }
     }
 
     pub(crate) fn set_external_parked(&mut self, id: u64, hash: u64) {
@@ -815,6 +977,10 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
     where
         C: DeleteContext<K> + Clone + 'static,
     {
+        #[cfg(feature = "stats")]
+        let collect = self.store.stats.enabled();
+        #[cfg(feature = "stats")]
+        let mut invalidations = 0u32;
         if self.phase != Phase::Rest {
             self.heavy_enter();
         }
@@ -823,14 +989,32 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         // while the session switches versions.
         let previous = std::mem::replace(&mut self.serial, serial);
         loop {
-            match self
-                .store
-                .internal_delete::<FORCE, C>(self.slot(), ctx, self.mode())
-            {
-                Outcome::Done(status) => return status,
+            match self.store.internal_delete::<FORCE, C>(
+                self.slot(),
+                ctx,
+                self.mode(),
+                #[cfg(feature = "stats")]
+                &mut invalidations,
+            ) {
+                Outcome::Done(status) => {
+                    #[cfg(feature = "stats")]
+                    if collect {
+                        self.store.stats.record_sync(
+                            super::stats::StatsOpKind::Delete,
+                            0,
+                            invalidations,
+                        );
+                    }
+                    return status;
+                }
                 Outcome::Shift => self.shift(previous, serial),
                 outcome => {
-                    return self.suspend(outcome, PendingDelete::<C, FORCE> { ctx: ctx.clone() });
+                    return self.suspend_tracked(
+                        outcome,
+                        PendingDelete::<C, FORCE> { ctx: ctx.clone() },
+                        #[cfg(feature = "stats")]
+                        collect.then_some((super::stats::StatsOpKind::Delete, invalidations)),
+                    );
                 }
             }
         }
@@ -854,15 +1038,40 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         request: super::compact::CopyRequest<'_, K, V>,
         batch: &std::rc::Rc<super::compact::CopyBatch>,
     ) -> Status {
+        #[cfg(feature = "stats")]
+        let collect = self.store.stats.enabled();
+        #[cfg(feature = "stats")]
+        let mut invalidations = 0u32;
         if self.phase != Phase::Rest {
             self.heavy_enter();
         }
         loop {
-            match self
+            #[cfg(feature = "stats")]
+            let outcome = self.store.conditional_insert_tracked(
+                self.slot(),
+                &request,
+                self.mode(),
+                &mut invalidations,
+            );
+            #[cfg(not(feature = "stats"))]
+            let outcome = self
                 .store
-                .conditional_insert(self.slot(), &request, self.mode())
-            {
-                Outcome::Done(status) => return status,
+                .conditional_insert(self.slot(), &request, self.mode());
+            match outcome {
+                Outcome::Done(status) => {
+                    #[cfg(feature = "stats")]
+                    if collect {
+                        self.store.stats.record_sync(
+                            super::stats::StatsOpKind::ConditionalInsert,
+                            0,
+                            invalidations,
+                        );
+                        if status == Status::Ok {
+                            self.store.stats.record_ci_copied();
+                        }
+                    }
+                    return status;
+                }
                 Outcome::Shift => self.shift(self.serial, self.serial),
                 outcome => {
                     let observed = match outcome {
@@ -875,9 +1084,19 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                         batch: batch.clone(),
                         search_min: request.search_min,
                         observed,
+                        #[cfg(feature = "stats")]
+                        track_stats: collect,
                     };
                     batch.pending.set(batch.pending.get() + 1);
-                    return self.suspend(outcome, op);
+                    return self.suspend_tracked(
+                        outcome,
+                        op,
+                        #[cfg(feature = "stats")]
+                        collect.then_some((
+                            super::stats::StatsOpKind::ConditionalInsert,
+                            invalidations,
+                        )),
+                    );
                 }
             }
         }
@@ -928,7 +1147,36 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
     }
 
     #[cold]
-    fn suspend(&mut self, outcome: Outcome, op: impl PendingOp<K, V> + 'static) -> Status {
+    fn suspend_tracked(
+        &mut self,
+        outcome: Outcome,
+        op: impl PendingOp<K, V> + 'static,
+        #[cfg(feature = "stats")] tracked: Option<(super::stats::StatsOpKind, u32)>,
+    ) -> Status {
+        #[cfg(feature = "stats")]
+        let entry_stats = tracked.map(|(kind, invalidations)| {
+            self.store.stats.record_pending_start(kind);
+            EntryStats::Local {
+                kind,
+                iops: 0,
+                invalidations,
+            }
+        });
+        self.suspend_with_entry_stats(
+            outcome,
+            op,
+            #[cfg(feature = "stats")]
+            entry_stats,
+        )
+    }
+
+    #[cold]
+    fn suspend_with_entry_stats(
+        &mut self,
+        outcome: Outcome,
+        op: impl PendingOp<K, V> + 'static,
+        #[cfg(feature = "stats")] tracked: Option<EntryStats>,
+    ) -> Status {
         let id = self.next_id;
         self.next_id += 1;
         let step = match outcome {
@@ -947,6 +1195,8 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
             version: self.version,
             marked: false,
             address: Address::INVALID,
+            #[cfg(feature = "stats")]
+            tracked,
         };
         self.pending.insert(id, entry);
         self.advance(id, step);
@@ -959,6 +1209,8 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         if limit == 0 {
             return;
         }
+        #[cfg(feature = "stats")]
+        let _timer = self.store.stats.time_throttling();
         while self.store.pending_ios.load(Ordering::Acquire) >= limit {
             if !self.store.hlog.try_complete_device() {
                 std::thread::yield_now();
@@ -994,7 +1246,20 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         }
     }
 
-    fn issue(&self, id: u64, address: Address, len: usize) {
+    fn issue(&mut self, id: u64, address: Address, len: usize) {
+        #[cfg(feature = "stats")]
+        if let Some(entry) = self.pending.get_mut(&id) {
+            match entry.tracked.as_mut() {
+                Some(EntryStats::Local { kind, iops, .. }) => {
+                    *iops = iops.saturating_add(1);
+                    self.store.stats.record_io(*kind);
+                }
+                Some(EntryStats::External(tracker)) => {
+                    tracker.record_io(&self.store.stats);
+                }
+                None => {}
+            }
+        }
         let guard = self.acquire_pending_io_guard();
         let responses = self.responses.clone();
         let read_len = if self.store.hlog.is_direct_device() {
@@ -1033,6 +1298,17 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         match step {
             Step::Done => {
                 let entry = self.pending.remove(&id).expect("pending entry");
+                #[cfg(feature = "stats")]
+                if let Some(EntryStats::Local {
+                    kind,
+                    iops,
+                    invalidations,
+                }) = entry.tracked
+                {
+                    self.store
+                        .stats
+                        .record_pending_finish(kind, iops, invalidations);
+                }
                 if entry.marked {
                     let locks = self
                         .store
@@ -1082,6 +1358,8 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
     /// part in any checkpoint state machine in progress.
     #[inline]
     pub fn refresh(&mut self) {
+        #[cfg(feature = "stats")]
+        let _timer = self.store.stats.time_refresh();
         self.store.epoch.protect_and_drain(self.slot());
         if self.phase != Phase::Rest || self.store.state.load().phase != Phase::Rest {
             self.handle_special_phases();
@@ -1090,6 +1368,8 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
 
     #[cold]
     fn handle_special_phases(&mut self) {
+        #[cfg(feature = "stats")]
+        let _timer = self.store.stats.time_special_phases();
         self.follow_state_machine();
         self.plain = matches!(
             self.phase,
@@ -1245,16 +1525,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
     /// Runs one pending entry while removing it from `self.pending` up front so
     /// a panic inside a user completion callback never leaves a stranded entry
     /// or leaked old-side checkpoint lock behind for `Session::drop`.
-    fn run_pending_entry<F>(&mut self, id: u64, f: F)
-    where
-        F: FnOnce(
-            &mut Entry<K, V>,
-            &FasterKvCore<K, V>,
-            &SlotId,
-            OpMode,
-            Option<DiskPin<'_>>,
-        ) -> Step,
-    {
+    fn run_pending_entry(&mut self, id: u64, resume_disk: Option<Option<DiskRecord>>) {
         let Some(mut entry) = self.pending.remove(&id) else {
             return;
         };
@@ -1280,10 +1551,49 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
             hash: entry.op.hash(),
             marked: entry.marked,
         };
-        let step = f(&mut entry, self.store, slot, mode, disk_pin);
+        #[cfg(feature = "stats")]
+        let mut invalidations = 0u32;
+        let step = match resume_disk {
+            Some(disk) => entry.op.resume(
+                self.store,
+                slot,
+                mode,
+                disk,
+                disk_pin,
+                #[cfg(feature = "stats")]
+                &mut invalidations,
+            ),
+            None => entry.op.retry(
+                self.store,
+                slot,
+                mode,
+                disk_pin,
+                #[cfg(feature = "stats")]
+                &mut invalidations,
+            ),
+        };
+        #[cfg(feature = "stats")]
+        if invalidations != 0
+            && let Some(EntryStats::Local {
+                invalidations: inv, ..
+            }) = entry.tracked.as_mut()
+        {
+            *inv = inv.saturating_add(invalidations);
+        }
         unwind.marked = false;
         match step {
             Step::Done => {
+                #[cfg(feature = "stats")]
+                if let Some(EntryStats::Local {
+                    kind,
+                    iops,
+                    invalidations,
+                }) = entry.tracked
+                {
+                    self.store
+                        .stats
+                        .record_pending_finish(kind, iops, invalidations);
+                }
                 if entry.marked {
                     let locks = self
                         .store
@@ -1352,12 +1662,11 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
             // Staged record reads can complete synchronously. Drain their
             // ready continuations before returning to the caller's work.
             for (id, result) in cursor.remaining.by_ref() {
-                self.run_pending_entry(id, |entry, store, slot, mode, disk_pin| {
-                    let disk = result
-                        .ok()
-                        .map(|bytes| DiskRecord::new(bytes, entry.address));
-                    entry.op.resume(store, slot, mode, disk, disk_pin)
-                });
+                let address = self.pending.get(&id).map(|e| e.address);
+                if let Some(address) = address {
+                    let disk = result.ok().map(|bytes| DiskRecord::new(bytes, address));
+                    self.run_pending_entry(id, Some(disk));
+                }
             }
         }
         progressed
@@ -1389,11 +1698,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                 remaining: &mut remaining,
                 armed: true,
             };
-            guard
-                .session
-                .run_pending_entry(id, |entry, store, slot, mode, disk_pin| {
-                    entry.op.retry(store, slot, mode, disk_pin)
-                });
+            guard.session.run_pending_entry(id, None);
             guard.armed = false;
         }
         let global = self.store.state.load();

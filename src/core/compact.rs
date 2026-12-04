@@ -58,11 +58,41 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     /// of its key (FASTER `InternalConditionalInsert`). `Done(Ok)` means
     /// copied, `Done(Aborted)` means a newer version exists or the source is
     /// no longer reachable.
+    #[cfg_attr(feature = "stats", allow(dead_code))]
     pub(crate) fn conditional_insert(
         &self,
         slot_id: &SlotId,
         request: &CopyRequest<'_, K, V>,
         mode: OpMode,
+    ) -> Outcome {
+        #[cfg(feature = "stats")]
+        {
+            let mut invalidations = 0u32;
+            self.conditional_insert_tracked(slot_id, request, mode, &mut invalidations)
+        }
+        #[cfg(not(feature = "stats"))]
+        {
+            self.conditional_insert_inner(slot_id, request, mode)
+        }
+    }
+
+    #[cfg(feature = "stats")]
+    pub(crate) fn conditional_insert_tracked(
+        &self,
+        slot_id: &SlotId,
+        request: &CopyRequest<'_, K, V>,
+        mode: OpMode,
+        invalidations: &mut u32,
+    ) -> Outcome {
+        self.conditional_insert_inner(slot_id, request, mode, invalidations)
+    }
+
+    fn conditional_insert_inner(
+        &self,
+        slot_id: &SlotId,
+        request: &CopyRequest<'_, K, V>,
+        mode: OpMode,
+        #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Outcome {
         let hash = request.key_hash();
         loop {
@@ -117,6 +147,10 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 return Outcome::Done(Status::Ok);
             }
             record.set_invalid();
+            #[cfg(feature = "stats")]
+            {
+                *invalidations = invalidations.saturating_add(1);
+            }
         }
     }
 }
@@ -135,6 +169,8 @@ pub(crate) struct PendingCopy<K, V> {
     pub batch: std::rc::Rc<CopyBatch>,
     /// Index entry observed by the attempt that went to the device.
     pub observed: Address,
+    #[cfg(feature = "stats")]
+    pub track_stats: bool,
 }
 
 impl<K, V> Drop for PendingCopy<K, V> {
@@ -165,6 +201,7 @@ impl<K: Key, V: Value> PendingOp<K, V> for PendingCopy<K, V> {
         mode: OpMode,
         disk: Option<DiskRecord>,
         disk_pin: Option<super::f2::DiskPin<'_>>,
+        #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Step {
         let Some(mut disk) = disk else {
             self.batch.failure.set(Some(Status::IoError));
@@ -202,7 +239,14 @@ impl<K: Key, V: Value> PendingOp<K, V> for PendingCopy<K, V> {
         // Everything older than `observed` is clean; only newer records need
         // checking from here on.
         self.search_min = self.observed;
-        self.retry(store, slot, mode, disk_pin)
+        self.retry(
+            store,
+            slot,
+            mode,
+            disk_pin,
+            #[cfg(feature = "stats")]
+            invalidations,
+        )
     }
 
     fn retry(
@@ -211,9 +255,22 @@ impl<K: Key, V: Value> PendingOp<K, V> for PendingCopy<K, V> {
         slot: &SlotId,
         mode: OpMode,
         _: Option<super::f2::DiskPin<'_>>,
+        #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Step {
-        match store.conditional_insert(slot, &self.request(), mode) {
-            Outcome::Done(_) => Step::Done,
+        #[cfg(feature = "stats")]
+        let outcome = store.conditional_insert_tracked(slot, &self.request(), mode, invalidations);
+        #[cfg(not(feature = "stats"))]
+        let outcome = store.conditional_insert(slot, &self.request(), mode);
+        match outcome {
+            Outcome::Done(status) => {
+                #[cfg(feature = "stats")]
+                if self.track_stats && status == Status::Ok {
+                    store.stats.record_ci_copied();
+                }
+                #[cfg(not(feature = "stats"))]
+                let _ = status;
+                Step::Done
+            }
             Outcome::Disk {
                 address,
                 observed,

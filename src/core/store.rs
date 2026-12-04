@@ -113,6 +113,11 @@ pub struct FasterKvCore<K: Key, V: Value> {
     pub(crate) pending_ios: Arc<std::sync::atomic::AtomicUsize>,
     /// Maximum allowed concurrent pending async reads (`0` disables throttling).
     pub(crate) max_pending_ios: usize,
+    #[cfg(feature = "stats")]
+    pub(crate) stats: Box<super::stats::StoreStatsCounters>,
+    #[cfg(feature = "stats")]
+    pub(crate) cold_index_stats:
+        std::sync::OnceLock<std::sync::Arc<super::stats::ColdIndexStatsCounters>>,
     _types: PhantomData<Types<K, V>>,
 }
 
@@ -225,6 +230,56 @@ impl<K: Key, V: Value> FasterKv<K, V> {
         self.inner.index_stats()
     }
 
+    #[cfg(feature = "stats")]
+    pub fn enable_stats_collection(&self) {
+        self.inner.enable_stats_collection();
+    }
+
+    #[cfg(feature = "stats")]
+    pub fn disable_stats_collection(&self) {
+        self.inner.disable_stats_collection();
+    }
+
+    #[cfg(feature = "stats")]
+    pub fn stats_collection_enabled(&self) -> bool {
+        self.inner.stats_collection_enabled()
+    }
+
+    #[cfg(feature = "stats")]
+    pub fn stats(&self) -> super::stats::StoreStats {
+        self.inner.store_stats()
+    }
+
+    #[cfg(feature = "stats")]
+    pub fn reset_stats(&self) {
+        self.inner.reset_stats();
+    }
+
+    #[cfg(feature = "stats")]
+    pub fn print_stats(&self) {
+        let _ = self.write_stats(&mut std::io::stderr().lock());
+    }
+
+    #[cfg(feature = "stats")]
+    pub fn write_stats(&self, w: &mut (impl std::io::Write + ?Sized)) -> std::io::Result<()> {
+        write!(w, "{}", self.stats())
+    }
+
+    #[cfg(feature = "stats")]
+    pub fn read_cache_stats(&self) -> Option<super::stats::ReadCacheStats> {
+        self.inner.read_cache_stats()
+    }
+
+    #[cfg(feature = "stats")]
+    pub fn hash_index_op_stats(&self) -> super::stats::HashIndexOpStats {
+        self.inner.hash_index_op_stats()
+    }
+
+    #[cfg(feature = "stats")]
+    pub fn io_stats(&self) -> Option<super::stats::IoStats> {
+        self.inner.io_stats()
+    }
+
     /// Opens local storage for a configured filepath, or a memory-only store
     /// for an empty path. When `config.auto_compaction` is `Some`, starts
     /// background compaction automatically and stops it cleanly on `Drop`.
@@ -308,6 +363,10 @@ impl<K: Key, V: Value> FasterKv<K, V> {
             auto_compaction_budget: std::sync::atomic::AtomicU64::new(auto_budget),
             pending_ios: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             max_pending_ios: config.max_pending_ios,
+            #[cfg(feature = "stats")]
+            stats: Box::default(),
+            #[cfg(feature = "stats")]
+            cold_index_stats: std::sync::OnceLock::new(),
             _types: PhantomData,
         });
         let store = Self {
@@ -418,6 +477,63 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         let stats = self.index.stats();
         self.epoch.release(slot);
         Ok(stats)
+    }
+
+    #[cfg(feature = "stats")]
+    pub(crate) fn enable_stats_collection(&self) {
+        self.stats.set_enabled(true);
+        self.index.enable_stats_collection();
+        if let Some(rc) = &self.read_cache {
+            rc.enable_stats_collection();
+        }
+    }
+
+    #[cfg(feature = "stats")]
+    pub(crate) fn disable_stats_collection(&self) {
+        self.stats.set_enabled(false);
+        self.index.disable_stats_collection();
+        if let Some(rc) = &self.read_cache {
+            rc.disable_stats_collection();
+        }
+    }
+
+    #[cfg(feature = "stats")]
+    pub(crate) fn stats_collection_enabled(&self) -> bool {
+        self.stats.enabled()
+    }
+
+    #[cfg(feature = "stats")]
+    pub(crate) fn store_stats(&self) -> super::stats::StoreStats {
+        self.stats.snapshot(
+            self.index.op_stats(),
+            self.read_cache.as_ref().map(|rc| rc.stats()),
+            self.hlog.device_io_stats(),
+        )
+    }
+
+    #[cfg(feature = "stats")]
+    pub(crate) fn reset_stats(&self) {
+        self.stats.reset();
+        self.index.reset_op_stats();
+        if let Some(rc) = &self.read_cache {
+            rc.reset_stats();
+        }
+        self.hlog.reset_device_io_stats();
+    }
+
+    #[cfg(feature = "stats")]
+    pub(crate) fn read_cache_stats(&self) -> Option<super::stats::ReadCacheStats> {
+        self.read_cache.as_ref().map(|rc| rc.stats())
+    }
+
+    #[cfg(feature = "stats")]
+    pub(crate) fn hash_index_op_stats(&self) -> super::stats::HashIndexOpStats {
+        self.index.op_stats()
+    }
+
+    #[cfg(feature = "stats")]
+    pub(crate) fn io_stats(&self) -> Option<super::stats::IoStats> {
+        self.hlog.device_io_stats()
     }
 
     pub(crate) fn start_session(&self) -> Session<'_, K, V> {
@@ -719,11 +835,24 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         slot_id: &SlotId,
         ctx: &mut C,
         mode: OpMode,
+        #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Outcome {
         if mode.plain {
-            self.upsert_loop::<true, false, C>(slot_id, ctx, mode)
+            self.upsert_loop::<true, false, C>(
+                slot_id,
+                ctx,
+                mode,
+                #[cfg(feature = "stats")]
+                invalidations,
+            )
         } else {
-            self.upsert_general(slot_id, ctx, mode)
+            self.upsert_general(
+                slot_id,
+                ctx,
+                mode,
+                #[cfg(feature = "stats")]
+                invalidations,
+            )
         }
     }
 
@@ -734,11 +863,24 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         slot_id: &SlotId,
         ctx: &mut C,
         mode: OpMode,
+        #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Outcome {
         if mode.phase == Phase::Rest {
-            self.upsert_loop::<true, true, C>(slot_id, ctx, mode)
+            self.upsert_loop::<true, true, C>(
+                slot_id,
+                ctx,
+                mode,
+                #[cfg(feature = "stats")]
+                invalidations,
+            )
         } else {
-            self.upsert_loop::<false, true, C>(slot_id, ctx, mode)
+            self.upsert_loop::<false, true, C>(
+                slot_id,
+                ctx,
+                mode,
+                #[cfg(feature = "stats")]
+                invalidations,
+            )
         }
     }
 
@@ -748,10 +890,18 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         slot_id: &SlotId,
         ctx: &mut C,
         mode: OpMode,
+        #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Outcome {
         let hash = ctx.key_hash();
         loop {
-            match self.upsert_attempt::<REST, RC, C>(slot_id, ctx, mode, hash) {
+            match self.upsert_attempt::<REST, RC, C>(
+                slot_id,
+                ctx,
+                mode,
+                hash,
+                #[cfg(feature = "stats")]
+                invalidations,
+            ) {
                 Attempt::Done(status) => return Outcome::Done(status),
                 Attempt::Retry => {}
                 Attempt::Shift => return Outcome::Shift,
@@ -768,6 +918,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         ctx: &mut C,
         mode: OpMode,
         hash: u64,
+        #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Attempt {
         let slot = self.index.find_or_create(hash);
         self.hlog.prefetch_for_write(slot.entry.address());
@@ -798,7 +949,15 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 return Attempt::Done(Status::Ok);
             }
         }
-        self.upsert_append(slot_id, ctx, slot, entry, mode.version)
+        self.upsert_append(
+            slot_id,
+            ctx,
+            slot,
+            entry,
+            mode.version,
+            #[cfg(feature = "stats")]
+            invalidations,
+        )
     }
 
     /// Appends a new record for an upsert. Kept out of line so the in-place
@@ -812,6 +971,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         slot: super::index::Slot<'_>,
         previous: Address,
         version: u32,
+        #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Attempt {
         let (new_address, refreshed) =
             self.append_upsert_record_tracked(slot_id, ctx, previous, version, false);
@@ -819,6 +979,10 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             Attempt::Done(Status::Ok)
         } else {
             self.record(new_address).set_invalid();
+            #[cfg(feature = "stats")]
+            {
+                *invalidations = invalidations.saturating_add(1);
+            }
             Attempt::Retry
         }
     }
@@ -867,11 +1031,24 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         slot_id: &SlotId,
         ctx: &mut C,
         mode: OpMode,
+        #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Outcome {
         if mode.plain {
-            self.rmw_loop::<true, false, CREATE, ABORT, C>(slot_id, ctx, mode)
+            self.rmw_loop::<true, false, CREATE, ABORT, C>(
+                slot_id,
+                ctx,
+                mode,
+                #[cfg(feature = "stats")]
+                invalidations,
+            )
         } else {
-            self.rmw_general::<CREATE, ABORT, C>(slot_id, ctx, mode)
+            self.rmw_general::<CREATE, ABORT, C>(
+                slot_id,
+                ctx,
+                mode,
+                #[cfg(feature = "stats")]
+                invalidations,
+            )
         }
     }
 
@@ -882,11 +1059,24 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         slot_id: &SlotId,
         ctx: &mut C,
         mode: OpMode,
+        #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Outcome {
         if mode.phase == Phase::Rest {
-            self.rmw_loop::<true, true, CREATE, ABORT, C>(slot_id, ctx, mode)
+            self.rmw_loop::<true, true, CREATE, ABORT, C>(
+                slot_id,
+                ctx,
+                mode,
+                #[cfg(feature = "stats")]
+                invalidations,
+            )
         } else {
-            self.rmw_loop::<false, true, CREATE, ABORT, C>(slot_id, ctx, mode)
+            self.rmw_loop::<false, true, CREATE, ABORT, C>(
+                slot_id,
+                ctx,
+                mode,
+                #[cfg(feature = "stats")]
+                invalidations,
+            )
         }
     }
 
@@ -902,10 +1092,18 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         slot_id: &SlotId,
         ctx: &mut C,
         mode: OpMode,
+        #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Outcome {
         let hash = ctx.key_hash();
         loop {
-            match self.rmw_attempt::<REST, RC, CREATE, ABORT, C>(slot_id, ctx, mode, hash) {
+            match self.rmw_attempt::<REST, RC, CREATE, ABORT, C>(
+                slot_id,
+                ctx,
+                mode,
+                hash,
+                #[cfg(feature = "stats")]
+                invalidations,
+            ) {
                 Attempt::Done(status) => return Outcome::Done(status),
                 Attempt::Disk(address, observed, marked) => {
                     return Outcome::Disk {
@@ -930,11 +1128,18 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         mode: OpMode,
         observed: Address,
         source: Option<(&V, bool)>,
+        #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Outcome {
         let hash = ctx.key_hash();
         let slot = self.index.find_or_create(hash);
         if self.skip_and_invalidate(slot.entry.address(), ctx) != observed {
-            return self.internal_rmw::<CREATE, ABORT, C>(slot_id, ctx, mode);
+            return self.internal_rmw::<CREATE, ABORT, C>(
+                slot_id,
+                ctx,
+                mode,
+                #[cfg(feature = "stats")]
+                invalidations,
+            );
         }
         // The request released any checkpoint lock when it went pending, so
         // apply the CPR rules again before appending: a v+1 copy must not
@@ -964,10 +1169,25 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 Status::NotFound
             });
         }
-        if self.publish_rmw(slot_id, ctx, slot, observed, mode.version, value) {
+        if self.publish_rmw(
+            slot_id,
+            ctx,
+            slot,
+            observed,
+            mode.version,
+            value,
+            #[cfg(feature = "stats")]
+            invalidations,
+        ) {
             Outcome::Done(Status::Ok)
         } else {
-            self.internal_rmw::<CREATE, ABORT, C>(slot_id, ctx, mode)
+            self.internal_rmw::<CREATE, ABORT, C>(
+                slot_id,
+                ctx,
+                mode,
+                #[cfg(feature = "stats")]
+                invalidations,
+            )
         }
     }
 
@@ -980,6 +1200,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         mode: OpMode,
         expected: Address,
         source: Option<&V>,
+        #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Outcome {
         let hash = ctx.key_hash();
         let slot = self.index.find_or_create(hash);
@@ -1002,7 +1223,16 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             }
         }
         self.skip_and_invalidate(slot.entry.address(), ctx);
-        if self.publish_rmw(slot_id, ctx, slot, expected, mode.version, source) {
+        if self.publish_rmw(
+            slot_id,
+            ctx,
+            slot,
+            expected,
+            mode.version,
+            source,
+            #[cfg(feature = "stats")]
+            invalidations,
+        ) {
             Outcome::Done(Status::Ok)
         } else {
             Outcome::Done(Status::Aborted)
@@ -1041,6 +1271,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     }
 
     /// Appends from an owned source that cannot be evicted by allocation.
+    #[allow(clippy::too_many_arguments)]
     fn publish_rmw<C: RmwContext<K, V>>(
         &self,
         slot_id: &SlotId,
@@ -1049,6 +1280,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         previous: Address,
         version: u32,
         source: Option<&V>,
+        #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> bool {
         let value_size =
             source.map_or_else(|| ctx.initial_value_size(), |old| ctx.copy_value_size(old));
@@ -1071,6 +1303,10 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             true
         } else {
             record.set_invalid();
+            #[cfg(feature = "stats")]
+            {
+                *invalidations = invalidations.saturating_add(1);
+            }
             false
         }
     }
@@ -1088,6 +1324,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         ctx: &mut C,
         mode: OpMode,
         hash: u64,
+        #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Attempt {
         let slot = self.index.find_or_create(hash);
         self.hlog.prefetch_for_write(slot.entry.address());
@@ -1148,6 +1385,8 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             RecordInfo::new(entry, mode.version, false),
             address,
             head,
+            #[cfg(feature = "stats")]
+            invalidations,
         )
     }
 
@@ -1155,6 +1394,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     /// The caller retains its CPR guard until this attempt returns.
     #[cold]
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn rmw_append<const CREATE: bool, const ABORT: bool, C: RmwContext<K, V>>(
         &self,
         slot_id: &SlotId,
@@ -1163,6 +1403,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         info: RecordInfo,
         address: Address,
         head: Address,
+        #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Attempt {
         let record = (address >= head).then(|| self.record(address));
         let source = record.as_ref().filter(|record| !record.info().tombstone());
@@ -1191,6 +1432,10 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             // SAFETY: freshly allocated and not yet published.
             unsafe { record.initialize_tombstone(info, ctx, value_size) };
             record.set_invalid();
+            #[cfg(feature = "stats")]
+            {
+                *invalidations = invalidations.saturating_add(1);
+            }
             return Attempt::Retry;
         }
         // SAFETY: fresh destination; any source is still resident and protected.
@@ -1206,6 +1451,10 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             Attempt::Done(Status::Ok)
         } else {
             record.set_invalid();
+            #[cfg(feature = "stats")]
+            {
+                *invalidations = invalidations.saturating_add(1);
+            }
             Attempt::Retry
         }
     }
@@ -1216,6 +1465,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         slot_id: &SlotId,
         ctx: &C,
         mode: OpMode,
+        #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Outcome {
         let hash = ctx.key_hash();
         loop {
@@ -1269,6 +1519,10 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 return Outcome::Done(Status::Ok);
             }
             record.set_invalid();
+            #[cfg(feature = "stats")]
+            {
+                *invalidations = invalidations.saturating_add(1);
+            }
         }
     }
 }
@@ -1345,6 +1599,13 @@ impl Drop for LockGuard<'_> {
     }
 }
 
+#[cfg(all(test, not(feature = "stats")))]
+const _: () = {
+    assert!(std::mem::size_of::<OpMode>() == 8);
+    assert!(std::mem::size_of::<RecordInfo>() == 8);
+    assert!(std::mem::size_of::<Address>() == 8);
+};
+
 #[cfg(test)]
 mod tests {
     use super::super::kv::ValueSlot;
@@ -1396,7 +1657,13 @@ mod tests {
             holds_old: false,
         };
         assert!(matches!(
-            store.internal_rmw::<true, false, _>(&slot, &mut op, rest),
+            store.internal_rmw::<true, false, _>(
+                &slot,
+                &mut op,
+                rest,
+                #[cfg(feature = "stats")]
+                &mut 0
+            ),
             Outcome::Done(Status::Ok)
         ));
         let locks = Box::into_raw(Box::new(CheckpointLocks::new(64)));
@@ -1414,7 +1681,13 @@ mod tests {
             holds_old: false,
         };
         assert!(matches!(
-            store.internal_rmw::<true, false, _>(&slot, &mut op, new),
+            store.internal_rmw::<true, false, _>(
+                &slot,
+                &mut op,
+                new,
+                #[cfg(feature = "stats")]
+                &mut 0
+            ),
             Outcome::Done(Status::Ok)
         ));
         let newest = store.index.find(hash).unwrap().entry.address();
@@ -1441,7 +1714,9 @@ mod tests {
                     &mut op,
                     pending,
                     observed,
-                    Some((&disk_value, false))
+                    Some((&disk_value, false)),
+                    #[cfg(feature = "stats")]
+                    &mut 0,
                 ),
                 Outcome::Done(Status::Ok)
             ));
