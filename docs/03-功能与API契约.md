@@ -71,7 +71,7 @@ DeleteContext 不携带 V 参数，因此用 None 表达固定头默认值。变
 | `compact_hot(until, threads)` / `compact_cold(until, threads)` | 将热层存活前缀迁移到冷层，或压缩冷层与冷索引前缀，并按 `ReclaimTracker` 安全截断未检查点段文件；返回 `Result<CompactionResult, Status>` |
 | `compact_hot_with_checkpoint` / `compact_cold_with_checkpoint` | 独占借用 `&mut self`：压缩后执行联合检查点，检查点结果独立保存在 `result.checkpoint` |
 | `spawn_auto_compaction(hot, cold)` / `spawn_configured_compaction()` | 启动后台热/冷自动压缩线程；丢弃返回的 `AutoCompaction` 句柄会停止并等待线程退出 |
-| `checkpoint(&mut self)` / `checkpoint_async(&self, lazy, callback)` / `checkpoint_async_with_wait` / `checkpoint_phase` / `wait_for_checkpoint` / `latest_checkpoint()` / `recover(&mut self, token)` | 静默边界与并发非阻塞联合检查点及两代目录恢复（含 `lazy` 压缩窗口、每会话 `LogCallback` 投递、淘汰/孤儿检查点目录清理与有界 `SessionHistory`，单周期上限 1024）；详见 [ADR 0004](adr/0004-f2-quiescent-checkpoints.md) |
+| `checkpoint(&mut self)` / `checkpoint_async(&self, lazy, callback)` / `checkpoint_async_with_wait` / `checkpoint_phase` / `wait_for_checkpoint` / `latest_checkpoint()` / `recover(&mut self, token)` | 静默与并发非阻塞联合检查点及两代目录恢复（未重连会话跨检查点结转，上限由 `max_completed_sessions` 配置，默认 1024，支持 `session_history_evictions()`）；详见 [ADR 0004](adr/0004-f2-quiescent-checkpoints.md) |
 
 ### TOML 配置
 

@@ -191,8 +191,6 @@ impl Device for GatedMemoryDevice {
             buf[offset as usize..end].copy_from_slice(&bytes);
         }
         if self.gate_writes.load(Ordering::Acquire) {
-            let state = Arc::new((Mutex::new(()), Condvar::new()));
-            let _ = state;
             let mut st = self.gate_state.0.lock().unwrap();
             st.0 = true;
             self.gate_state.1.notify_all();
@@ -706,12 +704,17 @@ fn cold_store_prune_checkpoints_except_and_corrupt_token_guard() {
         assert_eq!(r.out, Some(33));
     }
 
-    // Corrupting the kept checkpoint's `cold-index-token` must fail pruning with InvalidData
-    // BEFORE deleting the paired cold index directory.
+    // Corrupting OR removing the kept checkpoint's `cold-index-token` must fail pruning
+    // with InvalidData BEFORE deleting the paired cold index directory.
     let token_file = data_idx_dir
         .join(tokens[2].to_string())
         .join("cold-index-token");
     std::fs::write(&token_file, b"corrupt").unwrap();
+    let err = reopened.prune_checkpoints_except(&[tokens[2]]).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(count_guid_dirs(&index_idx_dir), 1);
+
+    std::fs::remove_file(&token_file).unwrap();
     let err = reopened.prune_checkpoints_except(&[tokens[2]]).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     assert_eq!(count_guid_dirs(&index_idx_dir), 1);

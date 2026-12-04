@@ -2539,6 +2539,47 @@ mod tests {
         assert_eq!(history.next_seq, seq_before_clear);
     }
 
+    #[test]
+    fn session_history_merge_priority_zero_default_and_rollback() {
+        // `0` falls back to DEFAULT_MAX_COMPLETED_SESSIONS.
+        let default_h = SessionHistory::with_max_completed(0);
+        assert_eq!(default_h.max_completed, DEFAULT_MAX_COMPLETED_SESSIONS);
+
+        let mut h = SessionHistory::with_max_completed(3);
+        let g_res1 = Guid::new();
+        let g_res2 = Guid::new();
+        let g_superseded = Guid::new();
+        let g_comp1 = Guid::new();
+        let g_comp2 = Guid::new();
+        let g_active = Guid::new();
+        h.resumable.insert(g_res1, 10);
+        h.resumable.insert(g_res2, 20);
+        h.resumable.insert(g_superseded, 30);
+        h.record(g_comp1, 40);
+        h.record(g_comp2, 50);
+
+        let snap = h.snapshot_for_checkpoint();
+        // Priority: participating (g_active, g_superseded) > newest completed (g_comp2) > older completed (g_comp1) > resumable (g_res1, g_res2).
+        let merged = snap.merge([(g_active, 60), (g_superseded, 99)]);
+        assert_eq!(merged.sessions.len(), 3);
+        assert_eq!(merged.sessions.get(&g_active), Some(&60));
+        assert_eq!(merged.sessions.get(&g_superseded), Some(&99));
+        assert_eq!(merged.sessions.get(&g_comp2), Some(&50));
+        // g_comp1, g_res1, g_res2 were evicted (3 total); g_superseded was superseded, NOT evicted.
+        assert_eq!(merged.evicted, 3);
+
+        // Before commit (simulating catalog.write failure): history stays completely untouched.
+        assert_eq!(h.evicted_count(), 0);
+        assert_eq!(h.resumable.len(), 3);
+        assert_eq!(h.completed.len(), 2);
+
+        // After commit: completed cleared, evicted & superseded resumable removed, eviction count updated.
+        h.commit_checkpoint(snap.snapshot_seq, &merged, false);
+        assert_eq!(h.evicted_count(), 3);
+        assert!(h.resumable.is_empty());
+        assert!(h.completed.is_empty());
+    }
+
     #[derive(Clone)]
     struct AddRmw {
         key: u64,

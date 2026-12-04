@@ -383,7 +383,7 @@ impl<K: Key, V: Value> ColdStore<K, V> {
                 continue;
             }
             let index_dir = data_dirs.index(tok);
-            if !index_dir.is_dir() {
+            if !index_dir.is_dir() && !data_dirs.log(tok).is_dir() {
                 continue;
             }
             let paired =

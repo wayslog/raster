@@ -475,7 +475,6 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         (status, run.index_callback.take())
     }
 
-    #[inline]
     /// Prunes retired checkpoint directories under `self.dirs`, keeping `keep`
     /// plus any in-flight checkpoint token (protected via `checkpoint_dir_gate`).
     pub(crate) fn prune_checkpoints_except(&self, keep: &[Guid]) -> std::io::Result<usize> {
