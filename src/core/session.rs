@@ -79,6 +79,13 @@ pub struct Session<'a, K: Key, V: Value> {
     generation: u16,
     /// Optional slow-path pin protecting log segments during pending disk reads.
     disk_pin: Option<DiskPin<'a>>,
+    /// `(generation, version)` for which `persistence_callback` has already been
+    /// invoked by this session, preventing duplicate delivery on re-entry/unwind.
+    persistence_callback_done_for: Option<(u16, u32)>,
+    /// `(generation, version)` for which this session registered in `Phase::Prepare`.
+    registered_checkpoint: Option<(u16, u32)>,
+    /// Generation for which this session already persisted its `SessionRecord`.
+    session_persisted_generation: Option<u16>,
 }
 
 impl<'a, K: Key, V: Value> Session<'a, K, V> {
@@ -102,7 +109,12 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
             store.epoch.release(slot);
             return None;
         }
-        if !store.active_guids.lock().unwrap().insert(guid) {
+        if !store
+            .active_guids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(guid)
+        {
             store.epoch.release(slot);
             return None;
         }
@@ -122,6 +134,9 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
             gc_barrier: 0,
             generation: state.generation,
             disk_pin: None,
+            persistence_callback_done_for: None,
+            registered_checkpoint: None,
+            session_persisted_generation: None,
         })
     }
 
@@ -139,7 +154,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
     }
 
     #[inline(always)]
-    fn slot(&self) -> &SlotId {
+    pub(crate) fn slot(&self) -> &SlotId {
         self.slot.as_ref().expect("live session")
     }
 
@@ -1290,9 +1305,38 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                         Err(io::Error::from(io::ErrorKind::UnexpectedEof))
                     }
                 });
-                responses.lock().unwrap().push((id, result));
+                responses
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((id, result));
             }),
         );
+    }
+
+    fn issue_guarded(&mut self, id: u64, address: Address, len: usize) {
+        struct IssueGuard<'s, 'a, K: Key, V: Value> {
+            session: &'s mut Session<'a, K, V>,
+            id: u64,
+            armed: bool,
+        }
+        impl<K: Key, V: Value> Drop for IssueGuard<'_, '_, K, V> {
+            fn drop(&mut self) {
+                if self.armed
+                    && let Some(entry) = self.session.pending.remove(&self.id)
+                    && entry.marked
+                    && let Some(locks) = self.session.store.locks()
+                {
+                    locks.unlock_old(entry.op.hash());
+                }
+            }
+        }
+        let mut guard = IssueGuard {
+            session: self,
+            id,
+            armed: true,
+        };
+        guard.session.issue(id, address, len);
+        guard.armed = false;
     }
 
     fn advance(&mut self, id: u64, step: Step) {
@@ -1325,7 +1369,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
             } => {
                 self.pending.get_mut(&id).expect("pending entry").marked |= marked;
                 self.pending.get_mut(&id).expect("pending entry").address = address;
-                self.issue(id, address, len);
+                self.issue_guarded(id, address, len);
             }
             Step::RetryLater { marked } => {
                 self.pending.get_mut(&id).expect("pending entry").marked |= marked;
@@ -1387,6 +1431,9 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                 self.phase = Phase::Rest;
                 self.version = final_state.version;
                 self.generation = final_state.generation;
+                self.persistence_callback_done_for = None;
+                self.registered_checkpoint = None;
+                self.session_persisted_generation = None;
             }
             return;
         }
@@ -1394,6 +1441,9 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
             // This session missed the REST between the previous action, whose
             // last phase it still shows, and the current one.
             self.phase = Phase::Rest;
+            self.persistence_callback_done_for = None;
+            self.registered_checkpoint = None;
+            self.session_persisted_generation = None;
         }
         self.generation = final_state.generation;
         let mut previous = SystemState {
@@ -1438,6 +1488,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                     if entering {
                         Self::mark_all_pending(store, &mut self.pending);
                         store.register_session(self.guid);
+                        self.registered_checkpoint = Some((current.generation, current.version));
                     }
                     finish(store);
                 }
@@ -1447,11 +1498,14 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                     }
                 }
                 Phase::WaitFlush if !finished && store.log_flushed() => {
-                    store.persist_session(SessionRecord {
-                        guid: self.guid,
-                        serial: self.checkpoint_serial,
-                        version: current.version.wrapping_sub(1),
-                    });
+                    if self.session_persisted_generation != Some(current.generation) {
+                        store.persist_session(SessionRecord {
+                            guid: self.guid,
+                            serial: self.checkpoint_serial,
+                            version: current.version.wrapping_sub(1),
+                        });
+                        self.session_persisted_generation = Some(current.generation);
+                    }
                     finish(store);
                 }
                 Phase::GcIoPending if !finished => {
@@ -1473,7 +1527,11 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                     finish(store);
                 }
                 Phase::PersistenceCallback if !finished && store.log_checkpoint_committed() => {
-                    store.persistence_callback(self.guid, self.checkpoint_serial);
+                    let key = (current.generation, current.version);
+                    if self.persistence_callback_done_for != Some(key) {
+                        self.persistence_callback_done_for = Some(key);
+                        store.persistence_callback(self.guid, self.checkpoint_serial);
+                    }
                     finish(store);
                 }
                 _ => {}
@@ -1611,7 +1669,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                 entry.marked |= marked;
                 entry.address = address;
                 self.pending.insert(id, entry);
-                self.issue(id, address, len);
+                self.issue_guarded(id, address, len);
             }
             Step::RetryLater { marked } => {
                 entry.marked |= marked;
@@ -1640,17 +1698,19 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         }
         impl Drop for RemainingResponses<'_> {
             fn drop(&mut self) {
-                if self.remaining.len() > 0
-                    && let Ok(mut queue) = self.responses.lock()
-                {
-                    queue.extend(&mut self.remaining);
+                if self.remaining.len() > 0 {
+                    self.responses
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .extend(&mut self.remaining);
                 }
             }
         }
         let mut progressed = false;
         loop {
             self.store.hlog.try_complete_device();
-            let batch = std::mem::take(&mut *self.responses.lock().unwrap());
+            let batch =
+                std::mem::take(&mut *self.responses.lock().unwrap_or_else(|e| e.into_inner()));
             if batch.is_empty() {
                 break;
             }
@@ -1750,17 +1810,84 @@ impl<K: Key, V: Value> Drop for Session<'_, K, V> {
         struct ReleaseGuard<'s, 'a, K: Key, V: Value>(&'s mut Session<'a, K, V>);
         impl<K: Key, V: Value> Drop for ReleaseGuard<'_, '_, K, V> {
             fn drop(&mut self) {
+                let store = self.0.store;
                 if let Some(slot) = self.0.slot.take() {
-                    self.0.store.epoch.release(slot);
-                }
-                if let Ok(mut guids) = self.0.store.active_guids.lock() {
-                    guids.remove(&self.0.guid);
+                    struct SlotReleaseGuard<'a>(&'a super::epoch::LightEpoch, Option<SlotId>);
+                    impl Drop for SlotReleaseGuard<'_> {
+                        fn drop(&mut self) {
+                            if let Some(slot) = self.1.take() {
+                                self.0.release(slot);
+                            }
+                        }
+                    }
+                    let slot_guard = SlotReleaseGuard(&store.epoch, Some(slot));
+                    let slot_ref = slot_guard.1.as_ref().expect("held slot");
+
+                    // Abandon any remaining pending entries and unlock any old-side
+                    // checkpoint locks under epoch protection before demoting the slot.
+                    if !self.0.pending.is_empty() {
+                        let _prot = store.epoch.scoped_protection(slot_ref);
+                        let locks = store.locks();
+                        for (_, entry) in self.0.pending.drain() {
+                            if entry.marked
+                                && let Some(locks) = locks
+                            {
+                                locks.unlock_old(entry.op.hash());
+                            }
+                        }
+                        self.0.retry.clear();
+                    }
+
+                    // If this session already registered in `Phase::Prepare` for the
+                    // active checkpoint but unwound before `WaitFlush`, persist its
+                    // session record so recovery never misses a registered GUID.
+                    let state = store.state.load();
+                    if let Some((generation, version)) = self.0.registered_checkpoint
+                        && state.generation == generation
+                        && matches!(
+                            state.phase,
+                            Phase::Prepare
+                                | Phase::InProgress
+                                | Phase::WaitPending
+                                | Phase::WaitFlush
+                        )
+                        && self.0.session_persisted_generation != Some(generation)
+                    {
+                        store.persist_session(SessionRecord {
+                            guid: self.0.guid,
+                            serial: self.0.checkpoint_serial,
+                            version,
+                        });
+                        self.0.session_persisted_generation = Some(generation);
+                    }
+
+                    // Exclude this dying session from phase barriers immediately,
+                    // keeping the slot as an unprotected helper to advance barriers.
+                    store.epoch.demote_to_helper(slot_ref);
+                    store
+                        .active_guids
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&self.0.guid);
+                    if store.state.load().phase != Phase::Rest {
+                        store.advance_abandoned_barriers(slot_ref);
+                    }
+                    drop(slot_guard);
+                } else {
+                    store
+                        .active_guids
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&self.0.guid);
                 }
             }
         }
         let guard = ReleaseGuard(self);
         // Like StopSession: finish outstanding work and any checkpoint first.
-        // The guard ensures epoch slot and GUID cleanup even if a callback panics.
-        guard.0.complete_pending(true);
+        // Skip user continuations/callbacks when already unwinding so a panicking
+        // callback cannot trigger a second panic (`SIGABRT`) or wedge `Drop`.
+        if !std::thread::panicking() {
+            guard.0.complete_pending(true);
+        }
     }
 }

@@ -196,59 +196,74 @@ unsafe fn decode_next_record<'p, K: Key, V: Value>(
     offset: &mut usize,
 ) -> DecodeStep<'p, K, V> {
     let min_size = Layout::<K, V>::min_io_size();
-    let cur = *offset;
-    if cur + min_size > valid_bytes {
-        if cur < valid_bytes {
-            // SAFETY: `cur..valid_bytes` lies within initialized, immutable scan bytes.
-            let tail = unsafe { std::slice::from_raw_parts(ptr.add(cur), valid_bytes - cur) };
+    let mut cur = *offset;
+    loop {
+        if cur + 8 > valid_bytes {
+            if cur < valid_bytes {
+                // SAFETY: `cur..valid_bytes` lies within initialized, immutable scan bytes.
+                let tail = unsafe { std::slice::from_raw_parts(ptr.add(cur), valid_bytes - cur) };
+                if tail.iter().any(|&b| b != 0) {
+                    return DecodeStep::Corruption;
+                }
+            }
+            return DecodeStep::EndOfPage;
+        }
+        // SAFETY: `cur` is 8-byte aligned and at least 8 initialized bytes remain.
+        let record = unsafe { Record::<K, V>::from_ptr(ptr.add(cur)) };
+        let info = record.info();
+        if info.is_null() {
+            // SAFETY: `(cur + 8)..valid_bytes` lies within initialized, immutable scan bytes.
+            let tail =
+                unsafe { std::slice::from_raw_parts(ptr.add(cur + 8), valid_bytes - cur - 8) };
             if tail.iter().any(|&b| b != 0) {
                 return DecodeStep::Corruption;
             }
+            return DecodeStep::EndOfPage;
         }
-        return DecodeStep::EndOfPage;
-    }
-    // SAFETY: `cur` is 8-byte aligned and at least `min_size` initialized bytes remain.
-    let record = unsafe { Record::<K, V>::from_ptr(ptr.add(cur)) };
-    let info = record.info();
-    if info.is_null() {
-        // SAFETY: `(cur + 8)..valid_bytes` lies within initialized, immutable scan bytes.
-        let tail = unsafe { std::slice::from_raw_parts(ptr.add(cur + 8), valid_bytes - cur - 8) };
-        if tail.iter().any(|&b| b != 0) {
+        if info.is_skip() {
+            let skip = info.skip_size();
+            if skip < 8 || !skip.is_multiple_of(8) || cur + skip > valid_bytes {
+                return DecodeStep::Corruption;
+            }
+            cur += skip;
+            *offset = cur;
+            continue;
+        }
+        let remaining = valid_bytes - cur;
+        if remaining < min_size {
             return DecodeStep::Corruption;
         }
-        return DecodeStep::EndOfPage;
+        // SAFETY: `remaining` initialized bytes exist at the aligned record pointer.
+        let required = match unsafe { record.required_bytes(remaining, remaining) } {
+            Ok(required) => required,
+            Err(()) => return DecodeStep::Corruption,
+        };
+        if required > remaining {
+            return DecodeStep::Corruption;
+        }
+        // SAFETY: key and value headers were validated by `required_bytes`.
+        let size = unsafe { record.size() } as usize;
+        if size < 8 || !size.is_multiple_of(8) || cur + size > valid_bytes {
+            return DecodeStep::Corruption;
+        }
+        let address = base.add(cur as u64);
+        *offset = cur + size;
+        // SAFETY: a non-null, non-skip header means the record was fully written
+        // before becoming read-only, and `ptr` remains live for `'p`.
+        let key = unsafe { &*(record.key() as *const K) };
+        let value = (!info.tombstone()).then(|| {
+            // SAFETY: as above.
+            unsafe { &*(record.value() as *const V) }
+        });
+        return DecodeStep::Record(ScannedRecord {
+            address,
+            info,
+            key,
+            value,
+            raw: ptr.wrapping_add(cur).cast(),
+            size,
+        });
     }
-    let remaining = valid_bytes - cur;
-    // SAFETY: `remaining` initialized bytes exist at the aligned record pointer.
-    let required = match unsafe { record.required_bytes(remaining, remaining) } {
-        Ok(required) => required,
-        Err(()) => return DecodeStep::Corruption,
-    };
-    if required > remaining {
-        return DecodeStep::Corruption;
-    }
-    // SAFETY: key and value headers were validated by `required_bytes`.
-    let size = unsafe { record.size() } as usize;
-    if size < 8 || !size.is_multiple_of(8) || cur + size > valid_bytes {
-        return DecodeStep::Corruption;
-    }
-    let address = base.add(cur as u64);
-    *offset = cur + size;
-    // SAFETY: a non-null header means the record was fully written before
-    // becoming read-only, and `ptr` remains live for `'p`.
-    let key = unsafe { &*(record.key() as *const K) };
-    let value = (!info.tombstone()).then(|| {
-        // SAFETY: as above.
-        unsafe { &*(record.value() as *const V) }
-    });
-    DecodeStep::Record(ScannedRecord {
-        address,
-        info,
-        key,
-        value,
-        raw: ptr.wrapping_add(cur).cast(),
-        size,
-    })
 }
 
 /// Pre-scans record `(offset, size)` pairs inside an initialized page buffer.
@@ -265,10 +280,9 @@ unsafe fn index_page_records<K: Key, V: Value>(
     out.clear();
     let mut offset = 0usize;
     loop {
-        let start = offset;
         // SAFETY: caller guarantees `ptr` is valid for `valid_bytes` bytes.
         match unsafe { decode_next_record::<K, V>(ptr, base, valid_bytes, &mut offset) } {
-            DecodeStep::Record(record) => out.push((start, record.size())),
+            DecodeStep::Record(record) => out.push((offset - record.size(), record.size())),
             DecodeStep::EndOfPage => return None,
             DecodeStep::Corruption => return Some(Status::Corruption),
         }
@@ -500,6 +514,82 @@ impl<K: Key, V: Value> ScanPage<K, V> {
                 }
             }
         })
+    }
+
+    /// Walks both published records and unwind-inserted skip records to check
+    /// whether `until` falls on an exact entry boundary in this page.
+    pub(crate) fn contains_record_boundary(&mut self, until: Address) -> Result<bool, Status> {
+        let valid_bytes = self.words.len() * 8;
+        let base = self.base;
+        let ptr = self.words.as_mut_ptr().cast::<u8>();
+        let min_size = Layout::<K, V>::min_io_size();
+        let mut cur = 0usize;
+        while cur + 8 <= valid_bytes {
+            // SAFETY: `cur` is 8-byte aligned and at least 8 initialized bytes remain.
+            let record = unsafe { Record::<K, V>::from_ptr(ptr.add(cur)) };
+            let info = record.info();
+            if info.is_null() {
+                // SAFETY: `(cur + 8)..valid_bytes` lies within initialized scan bytes.
+                let tail =
+                    unsafe { std::slice::from_raw_parts(ptr.add(cur + 8), valid_bytes - cur - 8) };
+                if tail.iter().any(|&b| b != 0) {
+                    self.error = Some(Status::Corruption);
+                    return Err(Status::Corruption);
+                }
+                return Ok(false);
+            }
+            let step = if info.is_skip() {
+                let skip = info.skip_size();
+                if skip < 8 || !skip.is_multiple_of(8) || cur + skip > valid_bytes {
+                    self.error = Some(Status::Corruption);
+                    return Err(Status::Corruption);
+                }
+                skip
+            } else {
+                let remaining = valid_bytes - cur;
+                if remaining < min_size {
+                    self.error = Some(Status::Corruption);
+                    return Err(Status::Corruption);
+                }
+                // SAFETY: `remaining` initialized bytes exist at the aligned record pointer.
+                let required = match unsafe { record.required_bytes(remaining, remaining) } {
+                    Ok(required) => required,
+                    Err(()) => {
+                        self.error = Some(Status::Corruption);
+                        return Err(Status::Corruption);
+                    }
+                };
+                if required > remaining {
+                    self.error = Some(Status::Corruption);
+                    return Err(Status::Corruption);
+                }
+                // SAFETY: key and value headers were validated by `required_bytes`.
+                let size = unsafe { record.size() } as usize;
+                if size < 8 || !size.is_multiple_of(8) || cur + size > valid_bytes {
+                    self.error = Some(Status::Corruption);
+                    return Err(Status::Corruption);
+                }
+                size
+            };
+            let addr = base.add(cur as u64);
+            let end = addr.add(step as u64);
+            if addr == until || end == until {
+                return Ok(true);
+            }
+            if addr > until {
+                return Ok(false);
+            }
+            cur += step;
+        }
+        if cur < valid_bytes {
+            // SAFETY: `cur..valid_bytes` lies within initialized scan bytes.
+            let tail = unsafe { std::slice::from_raw_parts(ptr.add(cur), valid_bytes - cur) };
+            if tail.iter().any(|&b| b != 0) {
+                self.error = Some(Status::Corruption);
+                return Err(Status::Corruption);
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -865,7 +955,7 @@ unsafe impl<K: Key, V: Value> Sync for ConcurrentScanState<K, V> {}
 
 impl<K: Key, V: Value> ConcurrentScanState<K, V> {
     fn notify_waiters(&self) {
-        let mut seq = self.notify_mutex.lock().unwrap();
+        let mut seq = self.notify_mutex.lock().unwrap_or_else(|e| e.into_inner());
         *seq = seq.wrapping_add(1);
         self.notify_condvar.notify_all();
     }

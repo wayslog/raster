@@ -12,7 +12,7 @@ use super::epoch::LightEpoch;
 use super::hlog::{Allocation, HybridLog, LogConfig};
 use super::index::Slot;
 use super::kv::{Key, KeyContext, ReadContext, Value};
-use super::record::{Layout, Record, RecordInfo};
+use super::record::{Layout, Record, RecordInfo, ReservationGuard};
 #[cfg(test)]
 use super::store::FasterKv;
 use super::store::{FasterKvCore, Status};
@@ -213,11 +213,11 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 previous = Address::INVALID;
             }
             // SAFETY: the source is complete and immutable.
-            let size = unsafe { source.size() } as u64;
-            if size > cache.log.page_size() {
+            let size = unsafe { source.size() };
+            if size as u64 > cache.log.page_size() {
                 return false;
             }
-            let address = match cache.log.allocate(size) {
+            let address = match cache.log.allocate(size as u64) {
                 Allocation::Ok(address) => address,
                 Allocation::PageFull(page) | Allocation::Retry(page) => {
                     cache
@@ -229,9 +229,12 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             // SAFETY: the frame of a freshly allocated address is live.
             let record = unsafe { Record::<K, V>::from_ptr(cache.log.get(address)) };
             // SAFETY: freshly allocated and not yet linked.
+            let guard = unsafe { ReservationGuard::new(record, size) };
+            // SAFETY: freshly allocated and not yet linked.
             unsafe {
                 record.initialize_copy(RecordInfo::new_cached(previous, in_cold_hlog), source)
             };
+            guard.disarm();
             if slot.try_update(address.to_read_cache()) {
                 true
             } else {
@@ -290,11 +293,11 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             }
             // SAFETY: `value` points to a complete, initialized `V` per contract.
             let value_size = unsafe { (*value).size() };
-            let size = Layout::<K, V>::size(ctx.key_size(), value_size) as u64;
-            if size > cache.log.page_size() {
+            let size = Layout::<K, V>::size(ctx.key_size(), value_size);
+            if size as u64 > cache.log.page_size() {
                 return false;
             }
-            let address = match cache.log.allocate(size) {
+            let address = match cache.log.allocate(size as u64) {
                 Allocation::Ok(address) => address,
                 Allocation::PageFull(page) | Allocation::Retry(page) => {
                     cache
@@ -305,6 +308,8 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             };
             // SAFETY: the frame of a freshly allocated address is live.
             let record = unsafe { Record::<K, V>::from_ptr(cache.log.get(address)) };
+            // SAFETY: freshly allocated and unpublished.
+            let guard = unsafe { ReservationGuard::new(record, size) };
             // SAFETY: freshly allocated and unpublished; `ctx` writes a complete
             // key and `value` holds `value_size` initialized bytes in a disjoint buffer.
             unsafe {
@@ -316,6 +321,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 );
                 record.publish(RecordInfo::new_cached(previous, true));
             }
+            guard.disarm();
             let slot = if expected == Address::INVALID {
                 self.index.find_or_create(hash)
             } else {
@@ -345,13 +351,13 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     #[cold]
     fn evict_cached(&self, from: Address, to: Address) {
         let cache = self.cache();
-        let mut evicted = cache.evicted_to.lock().unwrap();
+        let mut evicted = cache.evicted_to.lock().unwrap_or_else(|e| e.into_inner());
         debug_assert!(*evicted >= from);
         let min_size = Layout::<K, V>::min_io_size() as u64;
         let page_size = cache.log.page_size();
         let mut address = *evicted;
         while address < to {
-            if address.offset() + min_size > page_size {
+            if address.offset() + 8 > page_size {
                 address = Address::new(address.page() + 1, 0);
                 continue;
             }
@@ -360,6 +366,19 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             let info = record.info();
             if info.is_null() {
                 // Unused space at the end of the page.
+                address = Address::new(address.page() + 1, 0);
+                continue;
+            }
+            if info.is_skip() {
+                let skip = info.skip_size() as u64;
+                if skip < 8 || !skip.is_multiple_of(8) || address.offset() + skip > page_size {
+                    address = Address::new(address.page() + 1, 0);
+                } else {
+                    address = address.add(skip);
+                }
+                continue;
+            }
+            if address.offset() + min_size > page_size {
                 address = Address::new(address.page() + 1, 0);
                 continue;
             }

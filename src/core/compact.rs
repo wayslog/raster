@@ -9,7 +9,7 @@ use super::address::Address;
 use super::epoch::SlotId;
 use super::kv::{Key, KeyContext, Value};
 use super::pending::{DiskError, DiskRecord, PendingOp, Step};
-use super::record::{Layout, RecordInfo};
+use super::record::{Layout, RecordInfo, ReservationGuard};
 #[cfg(test)]
 use super::store::FasterKv;
 use super::store::{FasterKvCore, OpMode, Outcome, Status};
@@ -141,12 +141,15 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                     None => Outcome::Shift,
                 };
             }
-            let (new_address, refreshed) =
-                self.block_allocate_tracked(slot_id, (request.words.len() * 8) as u64);
+            let size = u32::try_from(request.words.len() * 8).expect("record size exceeds u32");
+            let (new_address, refreshed) = self.block_allocate_tracked(slot_id, size as u64);
             let record = self.record(new_address);
             let info = RecordInfo::new(entry, mode.version, false);
             // SAFETY: freshly allocated and not yet published.
+            let guard = unsafe { ReservationGuard::new(record, size) };
+            // SAFETY: freshly allocated and not yet published.
             unsafe { record.initialize_from(info, request.words) };
+            guard.disarm();
             if self.try_update_after_alloc(slot, new_address, refreshed, || hash) {
                 return Outcome::Done(Status::Ok);
             }
@@ -327,19 +330,64 @@ impl<'a, K: Key, V: Value> super::session::Session<'a, K, V> {
             until,
         ));
         {
-            let mut active = store.maintenance.work.lock().unwrap();
+            let mut active = store
+                .maintenance
+                .work
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if active.is_some() {
                 return Err(Status::Aborted);
             }
             *active = Some(work.clone());
         }
+        // Always clear `maintenance.work` on return or unwind so a panicked
+        // coordinator cannot permanently block future compactions.
+        struct WorkClearGuard<'a, K: Key, V: Value>(&'a FasterKvCore<K, V>);
+        impl<K: Key, V: Value> Drop for WorkClearGuard<'_, K, V> {
+            fn drop(&mut self) {
+                self.0
+                    .maintenance
+                    .work
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+            }
+        }
+        let clear_work = WorkClearGuard(store);
         let helpers = threads.max(1) - 1;
         let finished = AtomicUsize::new(0);
         std::thread::scope(|scope| {
+            struct FinishGuard<'a>(&'a AtomicUsize);
+            impl Drop for FinishGuard<'_> {
+                fn drop(&mut self) {
+                    self.0.fetch_add(1, Ordering::AcqRel);
+                }
+            }
+            struct ScopeWaitGuard<'s, 'a, K: Key, V: Value> {
+                session: &'s mut super::session::Session<'a, K, V>,
+                finished: &'s AtomicUsize,
+                helpers: usize,
+            }
+            impl<K: Key, V: Value> Drop for ScopeWaitGuard<'_, '_, K, V> {
+                fn drop(&mut self) {
+                    while self.finished.load(Ordering::Acquire) < self.helpers {
+                        if std::thread::panicking() {
+                            self.session
+                                .store()
+                                .epoch
+                                .protect_and_drain(self.session.slot());
+                        } else {
+                            self.session.refresh();
+                        }
+                        std::thread::yield_now();
+                    }
+                }
+            }
             let handles: Vec<_> = (0..helpers)
                 .map(|_| {
                     let (work, finished) = (&work, &finished);
                     scope.spawn(move || {
+                        let _finish = FinishGuard(finished);
                         // The coordinator can consume every unclaimed page.
                         // Never wait for a slot held by a persistent user session.
                         if let Some(mut session) = store.try_start_session()
@@ -347,29 +395,33 @@ impl<'a, K: Key, V: Value> super::session::Session<'a, K, V> {
                         {
                             work.fail(status);
                         }
-                        finished.fetch_add(1, Ordering::AcqRel);
                     })
                 })
                 .collect();
-            if let Err(status) = copy_pages(self, &work, usize::MAX) {
-                work.fail(status);
-            }
-            while finished.load(Ordering::Acquire) < helpers {
-                self.refresh();
-                std::thread::yield_now();
+            {
+                let wait = ScopeWaitGuard {
+                    session: self,
+                    finished: &finished,
+                    helpers,
+                };
+                if let Err(status) = copy_pages(wait.session, &work, usize::MAX) {
+                    work.fail(status);
+                }
             }
             for handle in handles {
-                handle.join().expect("compaction worker panicked");
+                if handle.join().is_err() {
+                    work.fail(Status::Aborted);
+                }
             }
         });
         // Closing registration under this lock prevents a late assistant from
         // entering after the final wait and before truncation.
-        store.maintenance.work.lock().unwrap().take();
+        drop(clear_work);
         while work.assistants.load(Ordering::Acquire) != 0 {
             self.refresh();
             std::thread::yield_now();
         }
-        if let Some(status) = *work.failure.lock().unwrap() {
+        if let Some(status) = *work.failure.lock().unwrap_or_else(|e| e.into_inner()) {
             return Err(status);
         }
         if shift_begin {
@@ -430,20 +482,7 @@ impl<'a, K: Key, V: Value> super::session::Session<'a, K, V> {
         let Some(mut page) = self.copy_scan_page(&mut scanner)? else {
             return Err(Status::InvalidArgument);
         };
-        let mut boundary = false;
-        for record in page.records() {
-            if record.address == until || record.address.add(record.size() as u64) == until {
-                boundary = true;
-                break;
-            }
-            if record.address > until {
-                break;
-            }
-        }
-        if let Some(status) = page.error() {
-            return Err(status);
-        }
-        if boundary {
+        if page.contains_record_boundary(until)? {
             Ok(())
         } else {
             Err(Status::InvalidArgument)
@@ -464,7 +503,11 @@ impl<'a, K: Key, V: Value> super::session::Session<'a, K, V> {
             return;
         }
         let work = {
-            let active = store.maintenance.work.lock().unwrap();
+            let active = store
+                .maintenance
+                .work
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let Some(work) = active.as_ref() else {
                 return;
             };

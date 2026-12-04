@@ -509,10 +509,15 @@ struct RingInner {
 
 impl RingInner {
     fn segment(&self, index: u64) -> io::Result<Arc<File>> {
-        if let Some(file) = self.segments.read().unwrap().get(&index) {
+        if let Some(file) = self
+            .segments
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&index)
+        {
             return Ok(file.clone());
         }
-        let mut segments = self.segments.write().unwrap();
+        let mut segments = self.segments.write().unwrap_or_else(|e| e.into_inner());
         if let Some(file) = segments.get(&index) {
             return Ok(file.clone());
         }
@@ -549,7 +554,7 @@ impl RingInner {
         user_data: u64,
     ) -> io::Result<()> {
         let my_tail = {
-            let mut sq = self.sq.lock().unwrap();
+            let mut sq = self.sq.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 // SAFETY: `ptrs.sq_head` and `sq.flags` point into the live SQ ring mapping.
                 let (khead, flags) = unsafe {
@@ -586,11 +591,11 @@ impl RingInner {
                 // callbacks that re-submit retries or continuations cannot deadlock.
                 drop(sq);
                 self.backoff_while_submitting();
-                sq = self.sq.lock().unwrap();
+                sq = self.sq.lock().unwrap_or_else(|e| e.into_inner());
             }
         };
 
-        let mut sq_submit = self.sq_submit.lock().unwrap();
+        let mut sq_submit = self.sq_submit.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             // SAFETY: `ptrs.sq_head` points into the live SQ ring mapping.
             let khead = unsafe { (*self.ptrs.sq_head).load(Ordering::Acquire) };
@@ -615,7 +620,7 @@ impl RingInner {
                     if submitted == 0 {
                         drop(sq_submit);
                         self.backoff_while_submitting();
-                        sq_submit = self.sq_submit.lock().unwrap();
+                        sq_submit = self.sq_submit.lock().unwrap_or_else(|e| e.into_inner());
                     }
                 }
                 Err(err) => {
@@ -626,7 +631,7 @@ impl RingInner {
                     if raw == Some(EBUSY) || raw == Some(EAGAIN) {
                         drop(sq_submit);
                         self.backoff_while_submitting();
-                        sq_submit = self.sq_submit.lock().unwrap();
+                        sq_submit = self.sq_submit.lock().unwrap_or_else(|e| e.into_inner());
                         continue;
                     }
                     // Strict lock order: `sq_submit` -> `sq`.
@@ -746,11 +751,12 @@ impl RingInner {
             }
             let next = {
                 let mut cq = if drain_all {
-                    self.cq.lock().unwrap()
+                    self.cq.lock().unwrap_or_else(|e| e.into_inner())
                 } else {
                     match self.cq.try_lock() {
                         Ok(guard) => guard,
-                        Err(_) => return processed > 0,
+                        Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner(),
+                        Err(std::sync::TryLockError::WouldBlock) => return processed > 0,
                     }
                 };
                 let mut head_to_store = None;
@@ -789,7 +795,9 @@ impl RingInner {
                 break;
             };
             processed += 1;
-            self.handle_cqe(user_data, res);
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.handle_cqe(user_data, res);
+            }));
         }
         processed > 0
     }
@@ -1105,7 +1113,7 @@ impl Device for IoUringDevice {
             .inner
             .segments
             .read()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .values()
             .cloned()
             .collect();
@@ -1117,7 +1125,11 @@ impl Device for IoUringDevice {
 
     fn truncate(&self, offset: u64, done: Box<dyn FnOnce(u64) + Send>) {
         let first_kept = offset >> self.inner.segment_bits;
-        let mut segments = self.inner.segments.write().unwrap();
+        let mut segments = self
+            .inner
+            .segments
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         let mut index = 0;
         while index < first_kept {
             segments.remove(&index);

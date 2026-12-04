@@ -146,7 +146,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         self.cpr_log_committed.store(false, Ordering::Release);
         self.epoch.reset_phase_finished();
         {
-            let mut run = self.cpr.lock().unwrap();
+            let mut run = self.cpr.lock().unwrap_or_else(|e| e.into_inner());
             *run = CprRun {
                 token,
                 index_meta: IndexMetadata {
@@ -221,7 +221,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 }
                 Action::CheckpointIndex => {
                     let (status, index_callback, on_rest) = {
-                        let mut run = self.cpr.lock().unwrap();
+                        let mut run = self.cpr.lock().unwrap_or_else(|e| e.into_inner());
                         let (status, index_callback) =
                             self.finish_index_checkpoint_locked(&mut run);
                         run.log_callback = None;
@@ -239,7 +239,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 }
                 _ => {
                     let (status, on_rest) = {
-                        let mut run = self.cpr.lock().unwrap();
+                        let mut run = self.cpr.lock().unwrap_or_else(|e| e.into_inner());
                         let locks = self
                             .checkpoint_locks
                             .swap(std::ptr::null_mut(), Ordering::AcqRel);
@@ -270,7 +270,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         if !self.state.compare_exchange(current, next) {
             return false;
         }
-        let mut run = self.cpr.lock().unwrap();
+        let mut run = self.cpr.lock().unwrap_or_else(|e| e.into_inner());
         if trace_enabled() {
             let elapsed = run.started.map(|t| t.elapsed()).unwrap_or_default();
             eprintln!("cpr {:?} -> {:?} at {elapsed:?}", current.phase, next.phase);
@@ -290,11 +290,17 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                     .start_async_direct_checkpoint(&ht, &ofb, resolve_opt)
                 {
                     Ok(Some(state)) => {
-                        self.cpr.lock().unwrap().async_index = Some(state);
+                        self.cpr
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .async_index = Some(state);
                         return true;
                     }
                     Err(err) => {
-                        self.cpr.lock().unwrap().index_result = Some(Err(err));
+                        self.cpr
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .index_result = Some(Err(err));
                         return true;
                     }
                     Ok(None) => {}
@@ -308,7 +314,10 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 resolve_opt,
                 self.hlog.is_direct_device(),
             );
-            self.cpr.lock().unwrap().index_result = Some(result);
+            self.cpr
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .index_result = Some(result);
             return true;
         }
         match next.phase {
@@ -441,13 +450,18 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     }
 
     pub(crate) fn register_session(&self, guid: Guid) {
-        self.cpr.lock().unwrap().log_meta.sessions.push(guid);
+        self.cpr
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .log_meta
+            .sessions
+            .push(guid);
     }
 
     /// Whether WAIT_FLUSH may finish: the log is durable up to the final
     /// address, or a flush failed and the checkpoint reports an I/O error.
     pub(crate) fn log_flushed(&self) -> bool {
-        let mut run = self.cpr.lock().unwrap();
+        let mut run = self.cpr.lock().unwrap_or_else(|e| e.into_inner());
         if self.hlog.flushed_until() >= run.log_meta.final_address {
             return true;
         }
@@ -460,20 +474,20 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
 
     pub(crate) fn persist_session(&self, record: SessionRecord) {
         let dir = {
-            let run = self.cpr.lock().unwrap();
+            let run = self.cpr.lock().unwrap_or_else(|e| e.into_inner());
             if run.failed {
                 return;
             }
             self.dirs.as_ref().expect("checkpoint dir").log(run.token)
         };
         if record.write(&dir).is_err() {
-            self.cpr.lock().unwrap().failed = true;
+            self.cpr.lock().unwrap_or_else(|e| e.into_inner()).failed = true;
         }
     }
 
     pub(crate) fn persistence_callback(&self, guid: Guid, serial: u64) {
         let (callback, session_callback, status) = {
-            let run = self.cpr.lock().unwrap();
+            let run = self.cpr.lock().unwrap_or_else(|e| e.into_inner());
             let status = if run.failed {
                 Status::IoError
             } else {
@@ -490,6 +504,105 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         }
         if let Some(callback) = session_callback {
             callback(guid, status, serial);
+        }
+    }
+
+    /// Advances any active state-machine barrier unblocked after a dropping or
+    /// unwinding session demotes its epoch slot out of the session set.
+    ///
+    /// `helper_slot` must already be demoted (`session == false`) and unprotected.
+    /// When zero active sessions remain, drives the in-flight action all the way
+    /// to `Phase::Rest` (catching any user callback panic to avoid `SIGABRT`
+    /// while unwinding) so callers such as F2's checkpoint worker never hang.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn advance_abandoned_barriers(&self, helper_slot: &super::epoch::SlotId) {
+        let mut spins = 0u32;
+        loop {
+            let current = self.state.load();
+            if current.phase == Phase::Rest {
+                return;
+            }
+            let phase_id = current.phase as u8;
+            let no_sessions = self.epoch.num_active_sessions() == 0;
+            if !self.epoch.all_sessions_finished(phase_id) {
+                return;
+            }
+            let move_next = || {
+                let _guard = self.epoch.scoped_protection(helper_slot);
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.global_move_to_next_state(current);
+                }));
+            };
+            match current.phase {
+                Phase::IndexCheckpoint => {
+                    let ready = {
+                        let _guard = self.epoch.scoped_protection(helper_slot);
+                        self.index_checkpoint_complete()
+                    };
+                    if ready {
+                        move_next();
+                        spins = 0;
+                        continue;
+                    }
+                }
+                Phase::WaitFlush => {
+                    if self.log_flushed() {
+                        move_next();
+                        spins = 0;
+                        continue;
+                    }
+                    self.hlog.try_complete_device();
+                }
+                Phase::PersistenceCallback => {
+                    if self.log_checkpoint_committed() {
+                        move_next();
+                        spins = 0;
+                        continue;
+                    }
+                }
+                Phase::GcInProgress => {
+                    if no_sessions {
+                        let _guard = self.epoch.scoped_protection(helper_slot);
+                        self.gc_collect_all();
+                    }
+                    move_next();
+                    spins = 0;
+                    continue;
+                }
+                Phase::GrowInProgress => {
+                    if no_sessions {
+                        let _guard = self.epoch.scoped_protection(helper_slot);
+                        self.grow_split_all();
+                    }
+                    move_next();
+                    spins = 0;
+                    continue;
+                }
+                Phase::PrepIndexCheckpoint
+                | Phase::Prepare
+                | Phase::InProgress
+                | Phase::WaitPending
+                | Phase::GcIoPending
+                | Phase::GrowPrepare => {
+                    move_next();
+                    spins = 0;
+                    continue;
+                }
+                Phase::Rest => return,
+            }
+            if !no_sessions {
+                return;
+            }
+            // Zero active sessions remain; bump epoch while unprotected so
+            // deferred actions (such as flush shift triggers) can complete.
+            self.epoch.bump_current_epoch();
+            if spins < 32 {
+                spins += 1;
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
         }
     }
 

@@ -63,7 +63,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         self.hlog.begin.monotonic_update(address);
         self.truncations.fetch_add(1, Ordering::AcqRel);
         self.epoch.reset_phase_finished();
-        *self.gc.lock().unwrap() = GcRun {
+        *self.gc.lock().unwrap_or_else(|e| e.into_inner()) = GcRun {
             begin: address,
             truncate_callback: truncated,
             complete_callback: complete,
@@ -77,7 +77,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     /// address is in flight any more, so release that storage.
     pub(crate) fn gc_truncate(&self) {
         let (begin, callback) = {
-            let mut run = self.gc.lock().unwrap();
+            let mut run = self.gc.lock().unwrap_or_else(|e| e.into_inner());
             (run.begin, run.truncate_callback.take())
         };
         self.hlog.truncate(
@@ -93,7 +93,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     /// Clears index chunks until none are left (FASTER `GarbageCollect`) and
     /// schedules epoch-safe reclamation of any emptied overflow buckets.
     pub(crate) fn gc_collect_all(&self) {
-        let begin = self.gc.lock().unwrap().begin;
+        let begin = self.gc.lock().unwrap_or_else(|e| e.into_inner()).begin;
         let chunks = self.index.chunks();
         let mut retired = super::index::RetiredBuckets::default();
         loop {
@@ -112,6 +112,10 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     }
 
     pub(crate) fn take_gc_complete_callback(&self) -> Option<GcCompleteCallback> {
-        self.gc.lock().unwrap().complete_callback.take()
+        self.gc
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .complete_callback
+            .take()
     }
 }

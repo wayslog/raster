@@ -7,7 +7,7 @@ use super::epoch::{LightEpoch, SlotId};
 use super::hlog::{Allocation, HybridLog, LogConfig};
 use super::index::{HashIndex, IndexStats};
 use super::kv::{DeleteContext, Key, KeyContext, ReadContext, RmwContext, UpsertContext, Value};
-use super::record::{Layout, Record, RecordInfo};
+use super::record::{Layout, Record, RecordInfo, ReservationGuard};
 use super::session::Session;
 use super::state::{
     AtomicSystemState, Phase, SystemState, is_next_record_version, record_matches_version,
@@ -499,7 +499,7 @@ impl<K: Key, V: Value> FasterKv<K, V> {
         let Some(policy) = self.auto_compaction_config else {
             return;
         };
-        let mut guard = self.background.lock().unwrap();
+        let mut guard = self.background.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_some() {
             return;
         }
@@ -517,7 +517,11 @@ impl<K: Key, V: Value> FasterKv<K, V> {
     /// Stops and joins any store-owned background compaction worker, releasing
     /// the `background` mutex before blocking on `join()`.
     pub(crate) fn stop_background_compaction(&self) -> bool {
-        let worker = self.background.lock().unwrap().take();
+        let worker = self
+            .background
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         let was_running = worker.is_some();
         drop(worker);
         was_running
@@ -1174,18 +1178,19 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         tombstone: bool,
     ) -> (Address, bool) {
         let value_size = ctx.value_size();
-        let (new_address, refreshed) = self.block_allocate_tracked(
-            slot_id,
-            Layout::<K, V>::size(ctx.key_size(), value_size) as u64,
-        );
+        let size = Layout::<K, V>::size(ctx.key_size(), value_size);
+        let (new_address, refreshed) = self.block_allocate_tracked(slot_id, size as u64);
         let record = self.record(new_address);
         let info = RecordInfo::new(previous, version, tombstone);
+        // SAFETY: freshly allocated and not yet published.
+        let guard = unsafe { ReservationGuard::new(record, size) };
         // SAFETY: freshly allocated and not yet published.
         unsafe {
             let value = record.initialize_key(ctx, value_size);
             ctx.put(value);
             record.publish(info);
         };
+        guard.disarm();
         (new_address, refreshed)
     }
 
@@ -1415,12 +1420,12 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     ) -> Address {
         let value_size =
             source.map_or_else(|| ctx.initial_value_size(), |old| ctx.copy_value_size(old));
-        let (new_address, _) = self.block_allocate_tracked(
-            slot_id,
-            Layout::<K, V>::size(ctx.key_size(), value_size) as u64,
-        );
+        let size = Layout::<K, V>::size(ctx.key_size(), value_size);
+        let (new_address, _) = self.block_allocate_tracked(slot_id, size as u64);
         let record = self.record(new_address);
         let info = RecordInfo::new(previous, version, false);
+        // SAFETY: freshly allocated and not yet published.
+        let guard = unsafe { ReservationGuard::new(record, size) };
         // SAFETY: freshly allocated and not yet published; `source` stays owned
         // by the caller for the duration of this call.
         unsafe {
@@ -1431,6 +1436,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             }
             record.publish(info);
         }
+        guard.disarm();
         new_address
     }
 
@@ -1448,12 +1454,12 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     ) -> bool {
         let value_size =
             source.map_or_else(|| ctx.initial_value_size(), |old| ctx.copy_value_size(old));
-        let (new_address, refreshed) = self.block_allocate_tracked(
-            slot_id,
-            Layout::<K, V>::size(ctx.key_size(), value_size) as u64,
-        );
+        let size = Layout::<K, V>::size(ctx.key_size(), value_size);
+        let (new_address, refreshed) = self.block_allocate_tracked(slot_id, size as u64);
         let record = self.record(new_address);
         let info = RecordInfo::new(previous, version, false);
+        // SAFETY: freshly allocated and not yet published.
+        let guard = unsafe { ReservationGuard::new(record, size) };
         // SAFETY: freshly allocated; the source remains owned by the caller.
         unsafe {
             let value = record.initialize_key(ctx, value_size);
@@ -1463,6 +1469,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             }
             record.publish(info);
         };
+        guard.disarm();
         if self.try_update_after_alloc(slot, new_address, refreshed, || ctx.key_hash()) {
             true
         } else {
@@ -1590,16 +1597,17 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 ctx.copy_value_size(unsafe { old.value() })
             },
         );
-        let (new_address, refreshed) = self.block_allocate_tracked(
-            slot_id,
-            Layout::<K, V>::size(ctx.key_size(), value_size) as u64,
-        );
+        let size = Layout::<K, V>::size(ctx.key_size(), value_size);
+        let (new_address, refreshed) = self.block_allocate_tracked(slot_id, size as u64);
         let record = self.record(new_address);
+        // SAFETY: freshly allocated and not yet published.
+        let guard = unsafe { ReservationGuard::new(record, size) };
         if source.is_some() && address < self.hlog.head.load() {
             // Allocation refreshed the epoch and evicted the source. Write a
             // valid size header so scans can skip this abandoned allocation.
             // SAFETY: freshly allocated and not yet published.
             unsafe { record.initialize_tombstone(info, ctx, value_size) };
+            guard.disarm();
             record.set_invalid();
             #[cfg(feature = "stats")]
             {
@@ -1616,6 +1624,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             }
             record.publish(info);
         };
+        guard.disarm();
         if self.try_update_after_alloc(slot, new_address, refreshed, || ctx.key_hash()) {
             Attempt::Done(Status::Ok)
         } else {
@@ -1676,14 +1685,15 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 return Outcome::Done(Status::NotFound);
             }
             let value_size = ctx.value_size().unwrap_or(size_of::<V>() as u32);
-            let (new_address, refreshed) = self.block_allocate_tracked(
-                slot_id,
-                Layout::<K, V>::size(ctx.key_size(), value_size) as u64,
-            );
+            let size = Layout::<K, V>::size(ctx.key_size(), value_size);
+            let (new_address, refreshed) = self.block_allocate_tracked(slot_id, size as u64);
             let record = self.record(new_address);
             let info = RecordInfo::new(entry, mode.version, true);
             // SAFETY: freshly allocated and not yet published.
+            let guard = unsafe { ReservationGuard::new(record, size) };
+            // SAFETY: freshly allocated and not yet published.
             unsafe { record.initialize_tombstone(info, ctx, value_size) };
+            guard.disarm();
             if self.try_update_after_alloc(slot, new_address, refreshed, || hash) {
                 return Outcome::Done(Status::Ok);
             }

@@ -126,7 +126,7 @@ impl F2CheckpointState {
         }
         self.runtime
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .pending_callbacks
             .contains_key(&guid)
     }
@@ -135,7 +135,7 @@ impl F2CheckpointState {
         if self.phase() != F2CheckpointPhase::ColdStoreCheckpoint {
             return None;
         }
-        let rt = self.runtime.lock().unwrap();
+        let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
         if rt.cold_status == StoreCheckpointStatus::Requested {
             rt.hot_checkpoint_ceiling
         } else {
@@ -147,24 +147,24 @@ impl F2CheckpointState {
         if self.phase() != F2CheckpointPhase::ColdStoreCheckpoint {
             return;
         }
-        let mut lazy = self.lazy_lock.lock().unwrap();
+        let mut lazy = self.lazy_lock.lock().unwrap_or_else(|e| e.into_inner());
         lazy.compaction_completed = true;
         self.lazy_cv.notify_all();
     }
 
     pub(super) fn wake_lazy_for_core_mut(&self) {
-        let mut lazy = self.lazy_lock.lock().unwrap();
+        let mut lazy = self.lazy_lock.lock().unwrap_or_else(|e| e.into_inner());
         lazy.skip_wait = true;
         self.lazy_cv.notify_all();
     }
 
     pub(super) fn clear_core_mut_wake(&self) {
-        let mut lazy = self.lazy_lock.lock().unwrap();
+        let mut lazy = self.lazy_lock.lock().unwrap_or_else(|e| e.into_inner());
         lazy.skip_wait = false;
     }
 
     pub(super) fn abort_lazy_for_drop(&self) {
-        let mut lazy = self.lazy_lock.lock().unwrap();
+        let mut lazy = self.lazy_lock.lock().unwrap_or_else(|e| e.into_inner());
         lazy.abort_wait = true;
         self.lazy_cv.notify_all();
     }
@@ -176,7 +176,7 @@ impl F2CheckpointState {
         if self.phase() == F2CheckpointPhase::Rest {
             return;
         }
-        let mut rt = self.runtime.lock().unwrap();
+        let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
         rt.abandoned_guids.insert(guid);
         if rt.pending_callbacks.remove(&guid).is_some()
             && matches!(
@@ -210,7 +210,7 @@ impl F2CheckpointState {
     #[inline(never)]
     fn heavy_enter_slow(&self, guid: Guid) {
         let delivery = {
-            let mut rt = self.runtime.lock().unwrap();
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             if matches!(
                 rt.cold_status,
                 StoreCheckpointStatus::Finished | StoreCheckpointStatus::Failed
@@ -228,7 +228,7 @@ impl F2CheckpointState {
         struct CallbackCompleteGuard<'a>(&'a F2CheckpointState);
         impl Drop for CallbackCompleteGuard<'_> {
             fn drop(&mut self) {
-                let mut rt = self.0.runtime.lock().unwrap();
+                let mut rt = self.0.runtime.lock().unwrap_or_else(|e| e.into_inner());
                 rt.callbacks_remaining = rt.callbacks_remaining.saturating_sub(1);
                 if rt.callbacks_remaining == 0 {
                     rt.callback = None;
@@ -888,12 +888,19 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
     }
 
     fn clear_in_flight_floors(&self, p: &Persistence) {
-        p.floors.write().unwrap().in_flight = [Address::MAX; 3];
+        p.floors
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .in_flight = [Address::MAX; 3];
         self.try_truncate_logs();
     }
 
     fn finish_run(&self, final_status: Status, fallback_guids: Option<Vec<Guid>>) {
-        let mut rt = self.checkpoint.runtime.lock().unwrap();
+        let mut rt = self
+            .checkpoint
+            .runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(guids) = fallback_guids {
             for guid in guids {
                 if !rt.abandoned_guids.contains(&guid) {
@@ -930,6 +937,50 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
 
     fn run_concurrent_checkpoint(
         self: Arc<Self>,
+        joint_token: Guid,
+        completed_snapshot: BTreeMap<Guid, u64>,
+        snapshot_seq: u64,
+        lazy_wait: Duration,
+    ) {
+        // Ensure any unexpected panic inside the background worker resets the
+        // F2 checkpoint state machine back to `Rest` and wakes waiters.
+        struct WorkerPanicGuard<'a, K: Key, V: Value> {
+            core: &'a F2KvCore<K, V>,
+            completed: bool,
+        }
+        impl<K: Key, V: Value> Drop for WorkerPanicGuard<'_, K, V> {
+            fn drop(&mut self) {
+                if !self.completed {
+                    if let Some(p) = self.core.persistent.as_ref() {
+                        self.core.clear_in_flight_floors(p);
+                    }
+                    let guids: Vec<Guid> = self
+                        .core
+                        .active_user_guids
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .iter()
+                        .copied()
+                        .collect();
+                    self.core.finish_run(Status::IoError, Some(guids));
+                }
+            }
+        }
+        let mut panic_guard = WorkerPanicGuard {
+            core: &self,
+            completed: false,
+        };
+        self.run_concurrent_checkpoint_body(
+            joint_token,
+            completed_snapshot,
+            snapshot_seq,
+            lazy_wait,
+        );
+        panic_guard.completed = true;
+    }
+
+    fn run_concurrent_checkpoint_body(
+        self: &Arc<Self>,
         joint_token: Guid,
         completed_snapshot: BTreeMap<Guid, u64>,
         snapshot_seq: u64,
@@ -1332,9 +1383,12 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
     }
 
     pub(super) fn checkpoint_floor(&self) -> [Address; 3] {
-        self.persistent
-            .as_ref()
-            .map_or([Address::MAX; 3], |p| p.floors.read().unwrap().effective())
+        self.persistent.as_ref().map_or([Address::MAX; 3], |p| {
+            p.floors
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .effective()
+        })
     }
 
     fn reclaim_retired_checkpoints(&self, catalog: &Catalog) {

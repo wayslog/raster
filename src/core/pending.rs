@@ -93,7 +93,8 @@ impl DiskRecord {
         }
         // SAFETY: the aligned buffer owns len bytes; subsequent access is staged.
         let record = unsafe { Record::<K, V>::from_ptr(self.buffer.as_mut_ptr()) };
-        if record.info().is_null() {
+        let info = record.info();
+        if info.is_null() || info.is_skip() {
             return Err(DiskError::Corruption);
         }
         // SAFETY: required_bytes accesses only headers present in len bytes.

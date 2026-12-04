@@ -53,7 +53,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             return false;
         }
         self.epoch.reset_phase_finished();
-        *self.grow.lock().unwrap() = GrowRun {
+        *self.grow.lock().unwrap_or_else(|e| e.into_inner()) = GrowRun {
             growth: Some(self.index.begin_growth()),
             callback,
         };
@@ -65,15 +65,18 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     /// Global work on entering GROW_IN_PROGRESS: no session uses the index
     /// until growth ends, so the new table can become current right away.
     pub(crate) fn grow_install(&self) {
-        let run = self.grow.lock().unwrap();
-        self.index
-            .install(run.growth.as_ref().expect("growth in progress"));
+        let run = self.grow.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(growth) = run.growth.as_ref() {
+            self.index.install(growth);
+        }
     }
 
     /// Splits chunks until none are left.
     pub(crate) fn grow_split_all(&self) {
-        let run = self.grow.lock().unwrap();
-        let growth = run.growth.as_ref().expect("growth in progress");
+        let run = self.grow.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(growth) = run.growth.as_ref() else {
+            return;
+        };
         let (old, new) = (growth.old() as *const _, growth.grown() as *const _);
         drop(run);
         // SAFETY: both tables live until the transition to REST, which needs
@@ -128,7 +131,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     /// Global work on returning to REST: retire the old table and extract the callback.
     pub(crate) fn grow_retire_and_take_callback(&self) -> (u64, Option<GrowCallback>) {
         let (growth, callback) = {
-            let mut run = self.grow.lock().unwrap();
+            let mut run = self.grow.lock().unwrap_or_else(|e| e.into_inner());
             (run.growth.take(), run.callback.take())
         };
         let buckets = self.index.buckets();

@@ -335,7 +335,7 @@ impl<K: Key, V: Value> ColdStore<K, V> {
             None,
             None,
             Some(Box::new(move |status| {
-                let mut guard = index_cb.0.lock().unwrap();
+                let mut guard = index_cb.0.lock().unwrap_or_else(|e| e.into_inner());
                 *guard = Some(status);
                 index_cb.1.notify_all();
             })),
@@ -346,7 +346,7 @@ impl<K: Key, V: Value> ColdStore<K, V> {
         let index_status = if let Some(mut driver) = index_driver {
             let status = loop {
                 driver.complete_pending(false);
-                if let Some(status) = *index_done.0.lock().unwrap() {
+                if let Some(status) = *index_done.0.lock().unwrap_or_else(|e| e.into_inner()) {
                     break status;
                 }
                 std::thread::yield_now();
@@ -354,9 +354,9 @@ impl<K: Key, V: Value> ColdStore<K, V> {
             drop(driver);
             status
         } else {
-            let mut guard = index_done.0.lock().unwrap();
+            let mut guard = index_done.0.lock().unwrap_or_else(|e| e.into_inner());
             while guard.is_none() {
-                guard = index_done.1.wait(guard).unwrap();
+                guard = index_done.1.wait(guard).unwrap_or_else(|e| e.into_inner());
             }
             guard.expect("cold index checkpoint completed")
         };
@@ -374,7 +374,7 @@ impl<K: Key, V: Value> ColdStore<K, V> {
             None,
             None,
             Some(Box::new(move |status| {
-                let mut guard = data_cb.0.lock().unwrap();
+                let mut guard = data_cb.0.lock().unwrap_or_else(|e| e.into_inner());
                 *guard = Some(status);
                 data_cb.1.notify_all();
             })),
@@ -386,7 +386,7 @@ impl<K: Key, V: Value> ColdStore<K, V> {
         let data_status = if let Some(mut driver) = data_driver {
             let status = loop {
                 driver.complete_pending(false);
-                if let Some(status) = *data_done.0.lock().unwrap() {
+                if let Some(status) = *data_done.0.lock().unwrap_or_else(|e| e.into_inner()) {
                     break status;
                 }
                 std::thread::yield_now();
@@ -394,9 +394,9 @@ impl<K: Key, V: Value> ColdStore<K, V> {
             drop(driver);
             status
         } else {
-            let mut guard = data_done.0.lock().unwrap();
+            let mut guard = data_done.0.lock().unwrap_or_else(|e| e.into_inner());
             while guard.is_none() {
-                guard = data_done.1.wait(guard).unwrap();
+                guard = data_done.1.wait(guard).unwrap_or_else(|e| e.into_inner());
             }
             guard.expect("cold data checkpoint completed")
         };
@@ -1670,8 +1670,25 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
             let index_done = self.with_index(|index| index.complete_pending(false));
             let ready = std::mem::take(&mut *self.ready.borrow_mut());
             let ran_ready = !ready.is_empty();
-            for resume in ready {
-                resume(self);
+            if ran_ready {
+                struct RestoreReady<K: Key, V: Value> {
+                    queue: Rc<RefCell<Vec<Continuation<K, V>>>>,
+                    remaining: std::vec::IntoIter<Continuation<K, V>>,
+                }
+                impl<K: Key, V: Value> Drop for RestoreReady<K, V> {
+                    fn drop(&mut self) {
+                        if self.remaining.len() > 0 {
+                            self.queue.borrow_mut().extend(&mut self.remaining);
+                        }
+                    }
+                }
+                let mut cursor = RestoreReady {
+                    queue: self.ready.clone(),
+                    remaining: ready.into_iter(),
+                };
+                for resume in cursor.remaining.by_ref() {
+                    resume(self);
+                }
             }
             let data_done = self.with_data(|data| data.complete_pending(false));
             if index_done
@@ -1704,7 +1721,12 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
 
 impl<K: Key, V: Value> Drop for ColdStoreSession<'_, K, V> {
     fn drop(&mut self) {
-        self.complete_pending(true);
+        if std::thread::panicking() {
+            self.ready.borrow_mut().clear();
+            self.pending_index_ops.borrow_mut().clear();
+        } else {
+            self.complete_pending(true);
+        }
     }
 }
 

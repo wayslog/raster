@@ -253,6 +253,15 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 }
                 break;
             }
+            let info = RecordInfo::from_word(header);
+            if info.is_skip() {
+                let skip = info.skip_size();
+                if skip < 8 || !skip.is_multiple_of(8) || offset + skip > bytes.len() {
+                    return Err(Status::Corruption);
+                }
+                offset += skip;
+                continue;
+            }
             // SAFETY: aligned page storage with a complete header at offset.
             let record = unsafe { Record::<K, V>::from_ptr(bytes.as_mut_ptr().add(offset)) };
             // SAFETY: required_bytes checks each header before inspecting it.
@@ -267,7 +276,6 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             if size < 8 || !size.is_multiple_of(8) || offset + size > bytes.len() {
                 return Err(Status::Corruption);
             }
-            let info = RecordInfo::from_word(header);
             let address = Address::new(page, offset as u64);
             if !self.valid_previous(info.previous(), address) {
                 return Err(Status::Corruption);
@@ -354,6 +362,15 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 }
                 return Ok(());
             }
+            let info = RecordInfo::from_word(header);
+            if info.is_skip() {
+                let skip = info.skip_size();
+                if skip < 8 || !skip.is_multiple_of(8) || offset + skip > bytes.len() {
+                    return Err(Status::Corruption);
+                }
+                offset += skip;
+                continue;
+            }
             // SAFETY: aligned mutable page slice with a complete header at `offset`.
             let record = unsafe { Record::<K, V>::from_ptr(bytes.as_mut_ptr().add(offset)) };
             // SAFETY: required_bytes checks each header before inspecting it.
@@ -368,7 +385,6 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             if size < 8 || !size.is_multiple_of(8) || offset + size > bytes.len() {
                 return Err(Status::Corruption);
             }
-            let info = RecordInfo::from_word(header);
             let address = Address::new(page, offset as u64);
             if !self.valid_previous(info.previous(), address) {
                 return Err(Status::Corruption);

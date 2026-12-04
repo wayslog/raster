@@ -249,22 +249,29 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             } else {
                 let work = CompactionWork::new(begin, until);
                 std::thread::scope(|scope| {
-                    for _ in 1..threads {
-                        let work = &work;
-                        scope.spawn(move || {
-                            if let Some(mut session) =
-                                self.start_session_inner(Guid::new(), 0, false)
-                                && let Err(status) = copy_pages_hot(&mut session, source, work)
-                            {
-                                work.fail(status);
-                            }
-                        });
-                    }
+                    let handles: Vec<_> = (1..threads)
+                        .map(|_| {
+                            let work = &work;
+                            scope.spawn(move || {
+                                if let Some(mut session) =
+                                    self.start_session_inner(Guid::new(), 0, false)
+                                    && let Err(status) = copy_pages_hot(&mut session, source, work)
+                                {
+                                    work.fail(status);
+                                }
+                            })
+                        })
+                        .collect();
                     if let Err(status) = copy_pages_hot(&mut session, source, &work) {
                         work.fail(status);
                     }
+                    for handle in handles {
+                        if handle.join().is_err() {
+                            work.fail(Status::Aborted);
+                        }
+                    }
                 });
-                if let Some(status) = *work.failure.lock().unwrap() {
+                if let Some(status) = *work.failure.lock().unwrap_or_else(|e| e.into_inner()) {
                     return Err(status);
                 }
             }
@@ -276,7 +283,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             if options.shift_begin {
                 let mut retired = crate::core::index::RetiredBuckets::default();
                 {
-                    let _cut = self.hot_cut.write().unwrap();
+                    let _cut = self.hot_cut.write().unwrap_or_else(|e| e.into_inner());
                     if until > source.inner.hlog.begin.load() {
                         // Bump truncations strictly before advancing `begin` so concurrent
                         // lookups that observed an old entry retry instead of returning NotFound.
@@ -314,21 +321,28 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             } else {
                 let work = CompactionWork::new(begin, until);
                 std::thread::scope(|scope| {
-                    for _ in 1..threads {
-                        let work = &work;
-                        scope.spawn(move || {
-                            if let Some(mut session) = self.cold.try_start_session()
-                                && let Err(status) = copy_pages_cold(&mut session, source, work)
-                            {
-                                work.fail(status);
-                            }
-                        });
-                    }
+                    let handles: Vec<_> = (1..threads)
+                        .map(|_| {
+                            let work = &work;
+                            scope.spawn(move || {
+                                if let Some(mut session) = self.cold.try_start_session()
+                                    && let Err(status) = copy_pages_cold(&mut session, source, work)
+                                {
+                                    work.fail(status);
+                                }
+                            })
+                        })
+                        .collect();
                     if let Err(status) = copy_pages_cold(&mut session, source, &work) {
                         work.fail(status);
                     }
+                    for handle in handles {
+                        if handle.join().is_err() {
+                            work.fail(Status::Aborted);
+                        }
+                    }
                 });
-                if let Some(status) = *work.failure.lock().unwrap() {
+                if let Some(status) = *work.failure.lock().unwrap_or_else(|e| e.into_inner()) {
                     return Err(status);
                 }
             }
