@@ -1,7 +1,6 @@
 //! Offline checkpoint inspection and CRC32C verification CLI for Raster.
 //!
-//! Usage:
-//!   raster-inspect [--json] <path>
+//! Usage: `raster-inspect [--json] <path>`
 
 use raster::core::checkpoint::{ArtifactReport, InspectReport, inspect_path};
 use std::env;

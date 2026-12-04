@@ -2403,6 +2403,18 @@ mod tests {
                 );
             }
         }
+        // Pre-seed enough expired entries in bucket 0 (with tags disjoint from
+        // churners' `10..=73` and `200..=201`) so at least one overflow bucket
+        // is guaranteed to exist before `gc_thread` begins reclaiming.
+        for i in 0..8u64 {
+            let tag = 300 + i;
+            let hash = tag << TAG_SHIFT;
+            assert!(
+                index
+                    .find_or_create(hash)
+                    .try_update(Address::new(1, 64 + i * 8))
+            );
+        }
 
         let gc_thread = {
             let index = index.clone();

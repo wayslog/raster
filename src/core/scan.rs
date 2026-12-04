@@ -267,7 +267,7 @@ unsafe fn decode_next_record<'p, K: Key, V: Value>(
         }
         if info.is_skip() {
             let skip = info.skip_size();
-            if skip < align || !skip.is_multiple_of(align) || cur + skip > valid_bytes {
+            if skip < align || !skip.is_multiple_of(align) || skip > valid_bytes - cur {
                 return DecodeStep::Corruption;
             }
             cur += skip;
@@ -288,7 +288,7 @@ unsafe fn decode_next_record<'p, K: Key, V: Value>(
         }
         // SAFETY: key and value headers were validated by `required_bytes`.
         let size = unsafe { record.size() } as usize;
-        if size < align || !size.is_multiple_of(align) || cur + size > valid_bytes {
+        if size < align || !size.is_multiple_of(align) || size > remaining {
             return DecodeStep::Corruption;
         }
         let address = base.add(cur as u64);
@@ -309,6 +309,40 @@ unsafe fn decode_next_record<'p, K: Key, V: Value>(
             size,
         });
     }
+}
+
+/// Pure in-memory page decoder used by fuzz targets and deterministic
+/// corruption smoke tests.
+pub(crate) fn fuzz_decode_page_bytes_with<K: Key, V: Value>(
+    raw: &[u8],
+    mut visit: impl FnMut(&ScannedRecord<'_, K, V>),
+) -> usize {
+    if raw.is_empty() {
+        return 0;
+    }
+    let mut buf = AlignedPageBuf::new();
+    let len = raw.len().min(1 << 20);
+    buf.ensure_capacity(len, 4096);
+    // SAFETY: `buf.ensure_capacity(len, 4096)` allocates at least `len` bytes
+    // aligned to >= 64 bytes (`Layout::<K, V>::RECORD_ALIGN <= 64`).
+    unsafe {
+        std::ptr::copy_nonoverlapping(raw.as_ptr(), buf.as_ptr(), len);
+    }
+    let mut offset = 0usize;
+    let mut count = 0usize;
+    let base = Address::new(1, 0);
+    while offset < len {
+        // SAFETY: `buf.as_ptr()` is 64-byte aligned with `len` initialized bytes
+        // and `offset` is advanced only by validated `RECORD_ALIGN` multiples.
+        match unsafe { decode_next_record::<K, V>(buf.as_ptr(), base, len, &mut offset) } {
+            DecodeStep::Record(rec) => {
+                visit(&rec);
+                count += 1;
+            }
+            DecodeStep::EndOfPage | DecodeStep::Corruption => break,
+        }
+    }
+    count
 }
 
 /// Pre-scans record `(offset, size)` pairs inside an initialized page buffer.

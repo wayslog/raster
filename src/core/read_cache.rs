@@ -115,7 +115,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         }
     }
 
-    /// Like [`FasterKv::skip_read_cache`], also invalidating the cache record
+    /// Like `FasterKvCore::skip_read_cache`, also invalidating the cache record
     /// if it holds `key`, before a writer replaces it (FASTER `SkipAndInvalidate`).
     #[inline(always)]
     pub(crate) fn skip_and_invalidate<C: KeyContext<K>>(&self, entry: Address, ctx: &C) -> Address {
