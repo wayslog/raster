@@ -74,10 +74,8 @@ impl CheckpointDirs {
         } else {
             self.root.as_path()
         };
-        if let Some(parent) = root.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            super::file_io::sync_dir(parent)?;
+        if root.parent().is_some() {
+            super::file_io::sync_dir(super::file_io::parent_dir(root))?;
         }
         super::file_io::sync_dir(root)?;
         for sub in ["index-checkpoints", "cpr-checkpoints"] {

@@ -119,7 +119,7 @@ pub(crate) fn sync_dir(path: &Path) -> io::Result<()> {
                 Err(err) if is_unsupported(&err) => Ok(()),
                 Err(err) => Err(err),
             },
-            Err(err) if err.kind() == io::ErrorKind::PermissionDenied && path.is_dir() => Ok(()),
+            Err(err) if is_unsupported(&err) && path.is_dir() => Ok(()),
             Err(err) => Err(err),
         }
     }

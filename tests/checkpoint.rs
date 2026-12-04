@@ -829,28 +829,30 @@ unsafe impl UpsertContext<u64, AtomicU64> for SyncOp {
 
 struct SyncTrackingDevice {
     inner: device::FileDevice,
-    writes: Arc<AtomicU64>,
+    max_written_end: Arc<AtomicU64>,
     syncs: Arc<AtomicU64>,
+    fail_write: Arc<AtomicBool>,
     fail_sync: Arc<AtomicBool>,
     log_info_path: Arc<Mutex<Option<std::path::PathBuf>>>,
     session_file_path: Arc<Mutex<Option<std::path::PathBuf>>>,
     saw_info_before_sync: Arc<AtomicBool>,
     saw_session_during_sync: Arc<AtomicBool>,
-    writes_at_sync: Arc<AtomicU64>,
+    max_written_at_sync: Arc<AtomicU64>,
 }
 
 impl SyncTrackingDevice {
     fn new(log_dir: std::path::PathBuf) -> Self {
         Self {
             inner: device::FileDevice::open(log_dir, 30, 2).unwrap(),
-            writes: Arc::new(AtomicU64::new(0)),
+            max_written_end: Arc::new(AtomicU64::new(0)),
             syncs: Arc::new(AtomicU64::new(0)),
+            fail_write: Arc::new(AtomicBool::new(false)),
             fail_sync: Arc::new(AtomicBool::new(false)),
             log_info_path: Arc::new(Mutex::new(None)),
             session_file_path: Arc::new(Mutex::new(None)),
             saw_info_before_sync: Arc::new(AtomicBool::new(false)),
             saw_session_during_sync: Arc::new(AtomicBool::new(false)),
-            writes_at_sync: Arc::new(AtomicU64::new(0)),
+            max_written_at_sync: Arc::new(AtomicU64::new(0)),
         }
     }
 }
@@ -863,7 +865,12 @@ impl Device for SyncTrackingDevice {
         len: usize,
         done: device::WriteCallback,
     ) {
-        let writes = self.writes.clone();
+        if self.fail_write.load(Ordering::SeqCst) {
+            done(Err(std::io::Error::other("injected write failure")));
+            return;
+        }
+        let max_written = self.max_written_end.clone();
+        let end = offset + len as u64;
         // SAFETY: forwarded directly to `FileDevice` with identical buffer invariants.
         unsafe {
             self.inner.write_async(
@@ -872,7 +879,7 @@ impl Device for SyncTrackingDevice {
                 len,
                 Box::new(move |res| {
                     if res.is_ok() {
-                        writes.fetch_add(len as u64, Ordering::SeqCst);
+                        max_written.fetch_max(end, Ordering::SeqCst);
                     }
                     done(res);
                 }),
@@ -885,8 +892,10 @@ impl Device for SyncTrackingDevice {
     }
 
     fn sync(&self) -> std::io::Result<()> {
-        self.writes_at_sync
-            .store(self.writes.load(Ordering::SeqCst), Ordering::SeqCst);
+        self.max_written_at_sync.store(
+            self.max_written_end.load(Ordering::SeqCst),
+            Ordering::SeqCst,
+        );
         if let Some(info) = self.log_info_path.lock().unwrap().as_ref()
             && info.exists()
         {
@@ -971,11 +980,15 @@ fn checkpoint_syncs_log_before_publishing_info_dat_and_rejects_sync_failure() {
     *dev.log_info_path.lock().unwrap() = Some(log_dir.join("info.dat"));
     *dev.session_file_path.lock().unwrap() = Some(log_dir.join(format!("{}.dat", session.guid())));
 
+    let expected_end_offset = store.hlog.device_offset(store.hlog.tail());
     while store.system_state().phase != Phase::Rest {
         session.complete_pending(false);
     }
     assert_eq!(*cb_status.lock().unwrap(), Some(Status::Ok));
-    assert!(dev.writes_at_sync.load(Ordering::SeqCst) > 0);
+    assert!(
+        dev.max_written_at_sync.load(Ordering::SeqCst) >= expected_end_offset,
+        "all hybrid log bytes up to final_address must be written before device.sync()"
+    );
     assert!(
         !dev.saw_info_before_sync.load(Ordering::SeqCst),
         "info.dat must not exist before device.sync() completes"
@@ -1016,10 +1029,38 @@ fn checkpoint_syncs_log_before_publishing_info_dat_and_rejects_sync_failure() {
         "info.dat must never be committed when device.sync() fails"
     );
 
+    // 3) Injecting a log-flush write failure must report Status::IoError and NEVER publish info.dat.
+    dev.fail_sync.store(false, Ordering::SeqCst);
+    dev.fail_write.store(true, Ordering::SeqCst);
+    let mut extra = SyncOp::new(999, 1000);
+    assert_eq!(session.upsert(&mut extra, 51), Status::Ok);
+    let flush_fail_status = Arc::new(Mutex::new(None));
+    let flush_fail_c = flush_fail_status.clone();
+    let flush_fail_token = store
+        .checkpoint(
+            None,
+            Some(Arc::new(move |status, _| {
+                *flush_fail_c.lock().unwrap() = Some(status);
+            })),
+        )
+        .unwrap();
+    let flush_fail_info = ckpt_dir
+        .join("cpr-checkpoints")
+        .join(flush_fail_token.to_string())
+        .join("info.dat");
+    while store.system_state().phase != Phase::Rest {
+        session.complete_pending(false);
+    }
+    assert_eq!(*flush_fail_status.lock().unwrap(), Some(Status::IoError));
+    assert!(
+        !flush_fail_info.exists(),
+        "info.dat must never be committed when hybrid log flush fails"
+    );
+
     drop(session);
     drop(store);
 
-    // 3) Reopen & recover the first checkpoint.
+    // 4) Reopen & recover the first checkpoint.
     let dev2 = Arc::new(SyncTrackingDevice::new(dir.join("log")));
     let mut reopened = Store::with_device(
         StoreConfig {

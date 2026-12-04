@@ -1348,9 +1348,7 @@ impl Table {
         if !overflow.is_empty() {
             ofb_out.write_all(&words_as_bytes(&overflow))?;
         }
-        if count > 0 {
-            ofb_out.sync_all()?;
-        }
+        ofb_out.sync_all()?;
         Ok(count)
     }
 
