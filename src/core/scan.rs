@@ -145,7 +145,9 @@ impl AlignedPageBuf {
         // Every reader only accesses `0..valid_bytes`, which is always written
         // via `copy_nonoverlapping` before the frame becomes readable.
         let new_ptr = unsafe { std::alloc::alloc(layout) };
-        assert!(!new_ptr.is_null(), "scan page buffer allocation failed");
+        if new_ptr.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
         self.dealloc();
         self.ptr = new_ptr;
         self.cap = target;

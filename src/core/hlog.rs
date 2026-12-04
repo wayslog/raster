@@ -38,6 +38,48 @@ impl Default for LogConfig {
     }
 }
 
+impl LogConfig {
+    /// Validates page geometry, frame ring capacity, and mutable fraction before
+    /// constructing a hybrid log.
+    pub fn validate(&self) -> std::io::Result<()> {
+        if !(12..=Address::OFFSET_BITS).contains(&self.page_bits) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "page_bits must be between 12 and {}, got {}",
+                    Address::OFFSET_BITS,
+                    self.page_bits
+                ),
+            ));
+        }
+        if self.memory_pages < 4
+            || self
+                .memory_pages
+                .checked_next_power_of_two()
+                .is_none_or(|n| n > Address::MAX_PAGE + 1)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "memory_pages must be between 4 and {}, got {}",
+                    Address::MAX_PAGE + 1,
+                    self.memory_pages
+                ),
+            ));
+        }
+        if !self.mutable_fraction.is_finite() || !(0.0..=1.0).contains(&self.mutable_fraction) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "mutable_fraction must be finite and in 0.0..=1.0, got {}",
+                    self.mutable_fraction
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
 pub(crate) enum Allocation {
     Ok(Address),
     /// The tail page is full; this caller must open `page + 1`.
@@ -667,7 +709,9 @@ impl HybridLogStorage {
         // SAFETY: `page_size` is a power of two >= 4096, so layout is non-zero
         // and validly aligned.
         let frame = unsafe { alloc_zeroed(layout) };
-        assert!(!frame.is_null(), "log page allocation failed");
+        if frame.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
         slot.store(frame, Ordering::Release);
         frame
     }
@@ -1207,7 +1251,7 @@ mod tests {
                     let slot = store.inner.epoch.reserve().unwrap();
                     store.inner.epoch.protect_and_drain(&slot);
                     ready.wait();
-                    let address = store.inner.block_allocate(&slot, page_size);
+                    let address = store.inner.block_allocate(&slot, page_size).unwrap();
                     store.inner.epoch.release(slot);
                     assert_eq!(address.offset(), 0);
                     address.page()

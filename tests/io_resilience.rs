@@ -1,0 +1,455 @@
+//! Integration tests for I/O error resilience, bounded segment FDs,
+//! O(delta) truncation, buffer-pool memory caps, and config validation (#41).
+
+use raster::core::device::{Device, FileDevice, ReadCallback, WriteCallback};
+use raster::core::{
+    AlignedBufferPool, DEFAULT_MAX_POOL_BYTES, DeleteContext, F2Config, F2Kv, FasterKv, KeyContext,
+    LogConfig, ReadCacheConfig, ReadContext, RmwContext, Status, StoreConfig, UpsertContext,
+    ValueSlot,
+};
+use std::io;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn temp_dir(name: &str) -> PathBuf {
+    let id = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "raster_io_resilience_{name}_{}_{id}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+#[derive(Clone)]
+struct KvOp {
+    key: u64,
+    value: u64,
+    out: Option<u64>,
+}
+
+impl KvOp {
+    fn new(key: u64, value: u64) -> Self {
+        Self {
+            key,
+            value,
+            out: None,
+        }
+    }
+}
+
+// SAFETY: `u64` is a fixed-size key with stable bytes.
+unsafe impl KeyContext<u64> for KvOp {
+    fn key(&self) -> &u64 {
+        &self.key
+    }
+}
+
+impl ReadContext<u64, AtomicU64> for KvOp {
+    fn get(&mut self, value: &AtomicU64) {
+        self.out = Some(value.load(Ordering::Relaxed));
+    }
+}
+
+// SAFETY: writes a complete `AtomicU64`.
+unsafe impl UpsertContext<u64, AtomicU64> for KvOp {
+    fn put(&mut self, slot: ValueSlot<'_, AtomicU64>) {
+        slot.write(AtomicU64::new(self.value));
+    }
+
+    fn put_atomic(&mut self, value: &AtomicU64) -> bool {
+        value.store(self.value, Ordering::Relaxed);
+        true
+    }
+}
+
+// SAFETY: writes a complete `AtomicU64`.
+unsafe impl RmwContext<u64, AtomicU64> for KvOp {
+    fn rmw_initial(&mut self, slot: ValueSlot<'_, AtomicU64>) {
+        slot.write(AtomicU64::new(self.value));
+    }
+
+    fn rmw_copy(&mut self, old: &AtomicU64, slot: ValueSlot<'_, AtomicU64>) {
+        slot.write(AtomicU64::new(old.load(Ordering::Relaxed) + self.value));
+    }
+
+    fn rmw_atomic(&mut self, value: &AtomicU64) -> bool {
+        value.fetch_add(self.value, Ordering::Relaxed);
+        true
+    }
+}
+
+// SAFETY: `KvOp` owns a complete `u64` key.
+unsafe impl DeleteContext<u64> for KvOp {}
+
+/// Custom device that fails every `write_async` once `fail_writes` is enabled,
+/// simulating ENOSPC / EIO during background page flushes.
+struct FailingWriteDevice {
+    fail_writes: Arc<AtomicBool>,
+    writes_attempted: Arc<AtomicU64>,
+}
+
+impl Device for FailingWriteDevice {
+    unsafe fn write_async(&self, _offset: u64, _data: *const u8, _len: usize, done: WriteCallback) {
+        self.writes_attempted.fetch_add(1, Ordering::Relaxed);
+        if self.fail_writes.load(Ordering::Acquire) {
+            done(Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                "injected ENOSPC",
+            )));
+        } else {
+            done(Ok(()));
+        }
+    }
+
+    fn read_async(&self, _offset: u64, len: usize, done: ReadCallback) {
+        done(Ok(vec![0u8; len]));
+    }
+
+    fn sync(&self) -> io::Result<()> {
+        if self.fail_writes.load(Ordering::Acquire) {
+            Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                "injected ENOSPC",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn truncate(&self, offset: u64, done: Box<dyn FnOnce(u64) + Send>) {
+        done(offset);
+    }
+}
+
+#[test]
+fn flush_failure_propagates_io_error_without_panicking() {
+    let fail_writes = Arc::new(AtomicBool::new(true));
+    let writes_attempted = Arc::new(AtomicU64::new(0));
+    let device = Arc::new(FailingWriteDevice {
+        fail_writes: Arc::clone(&fail_writes),
+        writes_attempted: Arc::clone(&writes_attempted),
+    });
+
+    // Small 4-page ring (4 KiB pages) so writing ~300 keys forces a page flush.
+    let store = FasterKv::<u64, AtomicU64>::with_device(
+        StoreConfig {
+            index_buckets: 1024,
+            log: LogConfig {
+                page_bits: 12,
+                memory_pages: 4,
+                mutable_fraction: 0.5,
+            },
+            ..StoreConfig::default()
+        },
+        device,
+    );
+
+    let mut session = store.start_session();
+    let mut saw_io_error = false;
+    let mut last_ok_key = 0u64;
+    for k in 1..=2000u64 {
+        let mut op = KvOp::new(k, k * 10);
+        let status = session.upsert(&mut op, k);
+        if status == Status::IoError {
+            saw_io_error = true;
+            break;
+        }
+        assert_eq!(
+            status,
+            Status::Ok,
+            "unexpected status at key {k}: {status:?}"
+        );
+        last_ok_key = k;
+    }
+
+    assert!(
+        saw_io_error,
+        "expected Status::IoError once page flush fails"
+    );
+    assert!(writes_attempted.load(Ordering::Relaxed) > 0);
+    assert!(last_ok_key > 0);
+
+    // Existing resident key written just before the flush failure remains readable.
+    let mut read = KvOp::new(last_ok_key, 0);
+    let rstatus = session.read(&mut read, 30_000);
+    assert_eq!(rstatus, Status::Ok);
+    assert_eq!(read.out, Some(last_ok_key * 10));
+
+    // Subsequent foreground writes (rmw on missing keys, delete on existing keys
+    // in the read-only region) that allocate must return Status::IoError rather
+    // than panicking.
+    let mut rmw_err = false;
+    let mut del_err = false;
+    for k in 10_000..10_500u64 {
+        let mut op = KvOp::new(k, 1);
+        if session.rmw(&mut op, k) == Status::IoError {
+            rmw_err = true;
+            break;
+        }
+    }
+    for k in 1..=last_ok_key {
+        let op = KvOp::new(k, 0);
+        if session.delete(&op, 20_000 + k) == Status::IoError {
+            del_err = true;
+            break;
+        }
+    }
+    assert!(
+        rmw_err,
+        "RMW allocation must return Status::IoError after flush failure"
+    );
+    assert!(
+        del_err,
+        "Delete tombstone allocation must return Status::IoError after flush failure"
+    );
+
+    // Compaction also fails cleanly instead of panicking.
+    let compact_until = store.tail_address();
+    let compact_res = session.compact(compact_until, false, 1, false);
+    assert!(
+        matches!(compact_res, Ok(_) | Err(Status::IoError)),
+        "compact must not panic; got {compact_res:?}"
+    );
+
+    drop(session);
+    drop(store);
+}
+
+#[test]
+fn file_device_caps_open_segments_and_preserves_data_across_reopen() {
+    let dir = temp_dir("fd_cap");
+    let segment_bits = 12; // 4 KiB per segment
+    let seg_size = 1u64 << segment_bits;
+    let max_open = 4usize;
+    let total_segments = 32u64;
+
+    {
+        let dev = FileDevice::open_with_options(&dir, segment_bits, 2, false, max_open).unwrap();
+        let mut buf = vec![0u8; 512];
+        for seg in 0..total_segments {
+            buf[..8].copy_from_slice(&seg.to_le_bytes());
+            buf[8..16].copy_from_slice(&(seg ^ 0xA5A5_5A5A_1234_5678).to_le_bytes());
+            let (tx, rx) = std::sync::mpsc::channel();
+            // SAFETY: `buf` stays alive and unmodified until `rx.recv()` completes.
+            unsafe {
+                dev.write_async(
+                    seg * seg_size,
+                    buf.as_ptr(),
+                    buf.len(),
+                    Box::new(move |res| {
+                        let _ = tx.send(res);
+                    }),
+                );
+            }
+            rx.recv().unwrap().unwrap();
+            assert!(
+                dev.cached_segments() <= max_open,
+                "open segments {} exceeded cap {}",
+                dev.cached_segments(),
+                max_open
+            );
+        }
+        dev.sync().unwrap();
+        assert!(dev.cached_segments() <= max_open);
+    }
+
+    // Reopen fresh device with the same small cap and verify all 32 segments.
+    {
+        let dev = FileDevice::open_with_options(&dir, segment_bits, 2, false, max_open).unwrap();
+        for seg in 0..total_segments {
+            let (tx, rx) = std::sync::mpsc::channel();
+            dev.read_async(
+                seg * seg_size,
+                512,
+                Box::new(move |res| {
+                    let _ = tx.send(res);
+                }),
+            );
+            let buf = rx.recv().unwrap().unwrap();
+            assert_eq!(buf.len(), 512);
+            assert_eq!(u64::from_le_bytes(buf[..8].try_into().unwrap()), seg);
+            assert_eq!(
+                u64::from_le_bytes(buf[8..16].try_into().unwrap()),
+                seg ^ 0xA5A5_5A5A_1234_5678
+            );
+            assert!(dev.cached_segments() <= max_open);
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn file_device_high_segment_truncate_is_incremental() {
+    let dir = temp_dir("high_truncate");
+    let segment_bits = 12; // 4 KiB segments
+    let seg_size = 1u64 << segment_bits;
+
+    let dev = FileDevice::open_with_options(&dir, segment_bits, 2, false, 8).unwrap();
+    let start = Instant::now();
+    let (tx, rx) = std::sync::mpsc::channel();
+    dev.truncate(
+        1_000_000 * seg_size,
+        Box::new(move |off| {
+            let _ = tx.send(off);
+        }),
+    );
+    assert_eq!(rx.recv().unwrap(), 1_000_000 * seg_size);
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "truncating at segment 1_000_000 took {:?}",
+        start.elapsed()
+    );
+    drop(dev);
+
+    // Seed high-index segments on disk and verify reopening removes them cleanly.
+    std::fs::write(dir.join("log.1000000"), vec![0u8; 512]).unwrap();
+    std::fs::write(dir.join("log.1000001"), vec![0u8; 512]).unwrap();
+    std::fs::write(dir.join("log.1000002"), vec![0u8; 512]).unwrap();
+
+    let dev = FileDevice::open_with_options(&dir, segment_bits, 2, false, 8).unwrap();
+    let start = Instant::now();
+    let (tx, rx) = std::sync::mpsc::channel();
+    dev.truncate(
+        1_000_002 * seg_size,
+        Box::new(move |off| {
+            let _ = tx.send(off);
+        }),
+    );
+    assert_eq!(rx.recv().unwrap(), 1_000_002 * seg_size);
+    assert!(start.elapsed() < Duration::from_secs(2));
+    assert!(!dir.join("log.1000000").exists());
+    assert!(!dir.join("log.1000001").exists());
+    assert!(dir.join("log.1000002").exists());
+
+    drop(dev);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn buffer_pool_default_and_custom_byte_caps_bound_memory() {
+    let pool = AlignedBufferPool::with_max_bytes(4 * 1024 * 1024);
+    let buffers: Vec<_> = (0..12).map(|_| pool.acquire(1024 * 1024)).collect();
+    drop(buffers);
+    assert!(pool.cached_bytes() <= 4 * 1024 * 1024);
+    assert_eq!(pool.total_pooled(), 4);
+
+    let default_pool = AlignedBufferPool::new();
+    let big: Vec<_> = (0..5)
+        .map(|_| default_pool.acquire(32 * 1024 * 1024))
+        .collect();
+    drop(big);
+    assert!(default_pool.cached_bytes() <= DEFAULT_MAX_POOL_BYTES);
+    assert_eq!(default_pool.total_pooled(), 2);
+}
+
+#[test]
+fn invalid_log_and_store_configs_return_invalid_input_without_panicking() {
+    let bad_logs = [
+        LogConfig {
+            page_bits: 11,
+            ..LogConfig::default()
+        },
+        LogConfig {
+            page_bits: 26,
+            ..LogConfig::default()
+        },
+        LogConfig {
+            memory_pages: 0,
+            ..LogConfig::default()
+        },
+        LogConfig {
+            memory_pages: 3,
+            ..LogConfig::default()
+        },
+        LogConfig {
+            memory_pages: (1 << 23) + 1,
+            ..LogConfig::default()
+        },
+        LogConfig {
+            mutable_fraction: -0.1,
+            ..LogConfig::default()
+        },
+        LogConfig {
+            mutable_fraction: 1.1,
+            ..LogConfig::default()
+        },
+        LogConfig {
+            mutable_fraction: f64::NAN,
+            ..LogConfig::default()
+        },
+    ];
+
+    for bad_log in bad_logs {
+        let res = FasterKv::<u64, AtomicU64>::open(StoreConfig {
+            index_buckets: 1024,
+            log: bad_log,
+            ..StoreConfig::default()
+        });
+        assert_eq!(
+            res.err().map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidInput),
+            "expected InvalidInput for {bad_log:?}"
+        );
+    }
+
+    // Invalid index_buckets.
+    for bad_buckets in [0u64, 3, 1000, 1u64 << 31] {
+        let res = FasterKv::<u64, AtomicU64>::open(StoreConfig {
+            index_buckets: bad_buckets,
+            log: LogConfig {
+                page_bits: 12,
+                memory_pages: 4,
+                ..LogConfig::default()
+            },
+            ..StoreConfig::default()
+        });
+        assert_eq!(
+            res.err().map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidInput),
+            "expected InvalidInput for index_buckets={bad_buckets}"
+        );
+    }
+
+    // Invalid read cache LogConfig.
+    let rc_res = FasterKv::<u64, AtomicU64>::open(StoreConfig {
+        index_buckets: 1024,
+        log: LogConfig {
+            page_bits: 12,
+            memory_pages: 4,
+            ..LogConfig::default()
+        },
+        read_cache: Some(ReadCacheConfig {
+            log: LogConfig {
+                page_bits: 10,
+                memory_pages: 4,
+                ..LogConfig::default()
+            },
+            pre_allocate: false,
+        }),
+        ..StoreConfig::default()
+    });
+    assert_eq!(
+        rc_res.err().map(|e| e.kind()),
+        Some(io::ErrorKind::InvalidInput)
+    );
+
+    // F2Kv::open validates all configs BEFORE creating directories on disk.
+    let f2_root = temp_dir("f2_invalid_cfg");
+    let mut cfg = F2Config::new(&f2_root);
+    cfg.hot_log.page_bits = 8;
+    let f2_res = F2Kv::<u64, AtomicU64>::open(cfg);
+    assert_eq!(
+        f2_res.err().map(|e| e.kind()),
+        Some(io::ErrorKind::InvalidInput)
+    );
+    assert!(
+        !f2_root.exists(),
+        "F2Kv::open must validate before creating directories on disk"
+    );
+}

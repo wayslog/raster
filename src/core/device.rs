@@ -3,12 +3,14 @@
 //! Devices run I/O asynchronously and invoke the completion callback on an I/O
 //! thread. Callbacks must only touch thread-safe state.
 use super::buffer_pool::AlignedBufferPool;
-use std::collections::HashMap;
+use super::file_io::{CachedSegment, SegmentCache};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
+
+pub use super::file_io::DEFAULT_MAX_OPEN_SEGMENTS;
 
 pub type WriteCallback = Box<dyn FnOnce(io::Result<()>) + Send>;
 pub type ReadCallback = Box<dyn FnOnce(io::Result<Vec<u8>>) + Send>;
@@ -93,10 +95,9 @@ pub struct FileDevice {
 }
 
 struct FileInner {
-    directory: PathBuf,
     direct: bool,
     segment_bits: u32,
-    segments: Mutex<HashMap<u64, Arc<File>>>,
+    segments: SegmentCache,
     pool: Arc<AlignedBufferPool>,
     #[cfg(feature = "stats")]
     io_stats: super::stats::IoStatsCounters,
@@ -148,6 +149,8 @@ pub struct DeviceOptions {
     pub io_backend: IoBackend,
     /// Maximum concurrent in-flight async reads per store (`0` disables throttling).
     pub max_pending_ios: usize,
+    /// Maximum open segment file descriptors retained per device (`0` uses [`DEFAULT_MAX_OPEN_SEGMENTS`]).
+    pub max_open_segments: usize,
 }
 
 impl Default for DeviceOptions {
@@ -159,25 +162,28 @@ impl Default for DeviceOptions {
             io_threads: 8,
             io_backend: IoBackend::ThreadPool,
             max_pending_ios: DEFAULT_MAX_PENDING_IOS,
+            max_open_segments: DEFAULT_MAX_OPEN_SEGMENTS,
         }
     }
 }
 
 pub(crate) fn open_device(dir: &Path, options: DeviceOptions) -> io::Result<Arc<dyn Device>> {
     match options.io_backend {
-        IoBackend::ThreadPool => Ok(Arc::new(FileDevice::open_with(
+        IoBackend::ThreadPool => Ok(Arc::new(FileDevice::open_with_options(
             dir,
             options.segment_bits,
             options.io_threads,
             options.direct,
+            options.max_open_segments,
         )?)),
         IoBackend::IoUring => {
             #[cfg(all(target_os = "linux", feature = "io_uring", not(miri)))]
             {
-                Ok(Arc::new(super::io_uring::IoUringDevice::open_with(
+                Ok(Arc::new(super::io_uring::IoUringDevice::open_with_options(
                     dir,
                     options.segment_bits,
                     options.direct,
+                    options.max_open_segments,
                 )?))
             }
             #[cfg(not(all(target_os = "linux", feature = "io_uring", not(miri))))]
@@ -211,13 +217,13 @@ pub(crate) fn validate_device_params(segment_bits: u32, io_threads: usize) -> io
 }
 
 impl FileInner {
-    fn segment(&self, index: u64) -> io::Result<Arc<File>> {
-        let mut segments = self.segments.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(file) = segments.get(&index) {
-            return Ok(file.clone());
-        }
+    fn open_segment_file(&self, path: &Path, create: bool) -> io::Result<File> {
         let mut options = OpenOptions::new();
-        options.read(true).write(true).create(true).truncate(false);
+        options
+            .read(true)
+            .write(true)
+            .create(create)
+            .truncate(false);
         #[cfg(target_os = "linux")]
         if self.direct {
             use std::os::unix::fs::OpenOptionsExt;
@@ -238,9 +244,12 @@ impl FileInner {
                 .custom_flags(FILE_FLAG_RANDOM_ACCESS)
                 .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
         }
-        let file = Arc::new(options.open(self.directory.join(format!("log.{index}")))?);
-        segments.insert(index, file.clone());
-        Ok(file)
+        options.open(path)
+    }
+
+    fn segment(&self, index: u64) -> io::Result<Arc<CachedSegment>> {
+        self.segments
+            .get_or_open(index, |path| self.open_segment_file(path, true))
     }
 
     /// Splits `[offset, offset + len)` at segment boundaries.
@@ -248,7 +257,7 @@ impl FileInner {
         &self,
         offset: u64,
         len: usize,
-        mut f: impl FnMut(&File, u64, usize, usize) -> io::Result<()>,
+        mut f: impl FnMut(&CachedSegment, u64, usize, usize) -> io::Result<()>,
     ) -> io::Result<()> {
         if offset.checked_add(len as u64).is_none() {
             return Err(io::Error::new(
@@ -262,8 +271,8 @@ impl FileInner {
             let at = offset + done as u64;
             let in_segment = at & (segment_size - 1);
             let piece = ((segment_size - in_segment) as usize).min(len - done);
-            let file = self.segment(at >> self.segment_bits)?;
-            f(&file, in_segment, done, piece)?;
+            let seg = self.segment(at >> self.segment_bits)?;
+            f(&seg, in_segment, done, piece)?;
             done += piece;
         }
         Ok(())
@@ -275,8 +284,8 @@ impl FileInner {
         }
         if !self.direct {
             let mut buffer = vec![0u8; len];
-            self.for_each_piece(offset, len, |file, at, from, piece| {
-                super::file_io::read_exact_at(file, &mut buffer[from..from + piece], at)
+            self.for_each_piece(offset, len, |seg, at, from, piece| {
+                super::file_io::read_exact_at(&seg.file, &mut buffer[from..from + piece], at)
             })?;
             #[cfg(feature = "stats")]
             self.io_stats.record_read(len as u64);
@@ -291,8 +300,12 @@ impl FileInner {
             })?;
         let total = (end - start) as usize;
         let mut aligned = self.pool.acquire(total);
-        self.for_each_piece(start, total, |file, at, from, piece| {
-            super::file_io::read_exact_at(file, &mut aligned.as_mut_slice()[from..from + piece], at)
+        self.for_each_piece(start, total, |seg, at, from, piece| {
+            super::file_io::read_exact_at(
+                &seg.file,
+                &mut aligned.as_mut_slice()[from..from + piece],
+                at,
+            )
         })?;
         #[cfg(feature = "stats")]
         self.io_stats.record_read(total as u64);
@@ -313,7 +326,9 @@ impl AlignedBuffer {
         let layout = std::alloc::Layout::from_size_align(len, align).expect("buffer layout");
         // SAFETY: `len` is a non-zero multiple of the sector size, and `align` is a power of two.
         let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
-        assert!(!ptr.is_null(), "read buffer allocation failed");
+        if ptr.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
         Self { ptr, layout }
     }
     pub(crate) fn len(&self) -> usize {
@@ -357,6 +372,24 @@ impl FileDevice {
         threads: usize,
         direct: bool,
     ) -> io::Result<Self> {
+        Self::open_with_options(
+            directory,
+            segment_bits,
+            threads,
+            direct,
+            DEFAULT_MAX_OPEN_SEGMENTS,
+        )
+    }
+
+    /// Opens a segmented file device with an explicit LRU cap on open segment
+    /// file descriptors (`0` uses [`DEFAULT_MAX_OPEN_SEGMENTS`]).
+    pub fn open_with_options(
+        directory: impl Into<PathBuf>,
+        segment_bits: u32,
+        threads: usize,
+        direct: bool,
+        max_open_segments: usize,
+    ) -> io::Result<Self> {
         let directory = directory.into();
         std::fs::create_dir_all(&directory)?;
         let requested_direct = direct && cfg!(any(target_os = "linux", all(windows, not(miri))));
@@ -374,13 +407,13 @@ impl FileDevice {
                 segment_bits,
                 threads,
                 effective_sector,
+                max_open_segments,
             )?;
             return Ok(Self {
                 inner: Arc::new(FileInner {
-                    directory,
                     direct: true,
                     segment_bits,
-                    segments: Mutex::new(HashMap::new()),
+                    segments: SegmentCache::new(directory, max_open_segments),
                     pool: AlignedBufferPool::new(),
                     #[cfg(feature = "stats")]
                     io_stats: super::stats::IoStatsCounters::default(),
@@ -423,10 +456,9 @@ impl FileDevice {
         };
         Ok(Self {
             inner: Arc::new(FileInner {
-                directory,
                 direct: actual_direct,
                 segment_bits,
-                segments: Mutex::new(HashMap::new()),
+                segments: SegmentCache::new(directory, max_open_segments),
                 pool: AlignedBufferPool::new(),
                 #[cfg(feature = "stats")]
                 io_stats: super::stats::IoStatsCounters::default(),
@@ -436,6 +468,15 @@ impl FileDevice {
             #[cfg(all(windows, not(miri)))]
             windows_iocp: None,
         })
+    }
+
+    /// Number of segment file descriptors currently retained in this device's LRU cache.
+    pub fn cached_segments(&self) -> usize {
+        #[cfg(all(windows, not(miri)))]
+        if let Some(iocp) = &self.windows_iocp {
+            return iocp.cached_segments();
+        }
+        self.inner.segments.cached_len()
     }
 
     /// Returns cumulative I/O transfer statistics for this device.
@@ -488,8 +529,9 @@ impl Device for FileDevice {
             let bytes = unsafe { std::slice::from_raw_parts(data, len) };
             let result = self
                 .inner
-                .for_each_piece(offset, len, |file, at, from, piece| {
-                    super::file_io::write_all_at(file, &bytes[from..from + piece], at)
+                .for_each_piece(offset, len, |seg, at, from, piece| {
+                    super::file_io::write_all_at(&seg.file, &bytes[from..from + piece], at)?;
+                    seg.finish_write()
                 });
             #[cfg(feature = "stats")]
             if result.is_ok() {
@@ -502,8 +544,9 @@ impl Device for FileDevice {
         self.submit(Box::new(move || {
             // SAFETY: the caller keeps the buffer valid until `done` runs.
             let bytes = unsafe { std::slice::from_raw_parts(data.get(), len) };
-            let result = inner.for_each_piece(offset, len, |file, at, from, piece| {
-                super::file_io::write_all_at(file, &bytes[from..from + piece], at)
+            let result = inner.for_each_piece(offset, len, |seg, at, from, piece| {
+                super::file_io::write_all_at(&seg.file, &bytes[from..from + piece], at)?;
+                seg.finish_write()
             });
             #[cfg(feature = "stats")]
             if result.is_ok() {
@@ -518,18 +561,9 @@ impl Device for FileDevice {
         if let Some(iocp) = &self.windows_iocp {
             return iocp.sync();
         }
-        let files: Vec<Arc<File>> = self
-            .inner
+        self.inner
             .segments
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .cloned()
-            .collect();
-        for segment in files {
-            segment.sync_all()?;
-        }
-        super::file_io::sync_dir(&self.inner.directory)
+            .sync(|path| self.inner.open_segment_file(path, false))
     }
 
     fn truncate(&self, offset: u64, done: Box<dyn FnOnce(u64) + Send>) {
@@ -539,18 +573,7 @@ impl Device for FileDevice {
             return;
         }
         let first_kept = offset >> self.inner.segment_bits;
-        let mut segments = self
-            .inner
-            .segments
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let mut index = 0;
-        while index < first_kept {
-            segments.remove(&index);
-            let _ = std::fs::remove_file(self.inner.directory.join(format!("log.{index}")));
-            index += 1;
-        }
-        drop(segments);
+        self.inner.segments.truncate(first_kept);
         done(first_kept << self.inner.segment_bits);
     }
 

@@ -56,13 +56,26 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         if rest.phase != Phase::Rest || rest.action != Action::None {
             return false;
         }
+        // Allocate the 2x table BEFORE transitioning `SystemState` so an OOM or
+        // bucket-limit failure leaves the store cleanly in `Phase::Rest`.
+        let Some(new_table) = self.index.try_allocate_grown_table() else {
+            return false;
+        };
         let started = rest.start(Action::GrowIndex);
         if !self.state.compare_exchange(rest, started) {
             return false;
         }
+        let growth = match self.index.attach_growth(new_table) {
+            Ok(growth) => growth,
+            Err(_) => {
+                // Current table size changed across a rare generation wrap; roll back cleanly.
+                self.state.store(rest);
+                return false;
+            }
+        };
         self.epoch.reset_phase_finished();
         *self.grow.lock().unwrap_or_else(|e| e.into_inner()) = GrowRun {
-            growth: Some(self.index.begin_growth()),
+            growth: Some(growth),
             task: Some(Arc::new(GrowTask {
                 next_chunk: AtomicU64::new(0),
                 active_workers: AtomicUsize::new(0),
@@ -193,5 +206,31 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 .bump_with_action(move || unsafe { growth.retire() });
         }
         (buckets, callback)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::index::Table;
+
+    #[test]
+    fn table_try_new_rejects_excessive_bucket_counts() {
+        assert!(Table::try_new(1u64 << 31).is_none());
+        assert!(Table::try_new(u64::MAX).is_none());
+    }
+
+    #[test]
+    fn grow_index_failure_preserves_rest_phase() {
+        let store = FasterKv::<u64, u64>::new(crate::core::StoreConfig {
+            index_buckets: 64,
+            ..crate::core::StoreConfig::default()
+        });
+        // Simulate a table already at the maximum supported bucket count so doubling fails.
+        store.inner.index.set_buckets_for_test(1u64 << 30);
+        assert!(!store.grow_index(None));
+        let st = store.inner.state.load();
+        assert_eq!(st.phase, Phase::Rest);
+        assert_eq!(st.action, Action::None);
     }
 }

@@ -47,6 +47,8 @@ pub struct StoreConfig {
     pub io_backend: super::device::IoBackend,
     /// Maximum concurrent in-flight async reads per store (`0` disables throttling).
     pub max_pending_ios: usize,
+    /// Maximum open segment file descriptors retained per device (`0` uses [`super::device::DEFAULT_MAX_OPEN_SEGMENTS`]).
+    pub max_open_segments: usize,
     pub read_cache: Option<super::read_cache::ReadCacheConfig>,
     /// Optional background compaction policy. When `Some`, background compaction
     /// starts automatically on `open` / `with_device` and stops cleanly on `Drop`.
@@ -70,6 +72,7 @@ impl Default for StoreConfig {
             io_threads: 8,
             io_backend: super::device::IoBackend::ThreadPool,
             max_pending_ios: super::device::DEFAULT_MAX_PENDING_IOS,
+            max_open_segments: super::device::DEFAULT_MAX_OPEN_SEGMENTS,
             read_cache: None,
             auto_compaction: None,
             log_size_budget: 0,
@@ -397,6 +400,16 @@ impl<K: Key, V: Value> FasterKv<K, V> {
     /// for an empty path. When `config.auto_compaction` is `Some`, starts
     /// background compaction automatically and stops it cleanly on `Drop`.
     pub fn open(config: StoreConfig) -> std::io::Result<Self> {
+        if !config.index_buckets.is_power_of_two() || config.index_buckets > i32::MAX as u64 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "index_buckets must be a power of two in 1..=i32::MAX",
+            ));
+        }
+        config.log.validate()?;
+        if let Some(ref cache) = config.read_cache {
+            cache.log.validate()?;
+        }
         super::device::validate_device_params(config.segment_bits, config.io_threads)?;
         if let Some(compaction) = config.auto_compaction {
             compaction.validate()?;
@@ -411,6 +424,7 @@ impl<K: Key, V: Value> FasterKv<K, V> {
                     io_threads: config.io_threads,
                     io_backend: config.io_backend,
                     max_pending_ios: config.max_pending_ios,
+                    max_open_segments: config.max_open_segments,
                 },
             )?,
             None => Arc::new(super::device::NullDevice),
@@ -712,28 +726,35 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     }
 
     #[cfg(test)]
-    pub(crate) fn block_allocate(&self, slot: &SlotId, size: u64) -> Address {
-        self.block_allocate_tracked(slot, size).0
+    pub(crate) fn block_allocate(&self, slot: &SlotId, size: u64) -> Result<Address, Status> {
+        self.block_allocate_tracked(slot, size)
+            .map(|(addr, _)| addr)
     }
 
-    /// Allocates `size` bytes from the hybrid log, returning `(address, refreshed)`
+    /// Allocates `size` bytes from the hybrid log, returning `Ok((address, refreshed))`
     /// where `refreshed` is true iff the session advanced its epoch while
     /// waiting for a log frame (in which case any previously located index
     /// `Slot` must not be dereferenced directly).
-    pub(crate) fn block_allocate_tracked(&self, slot: &SlotId, size: u64) -> (Address, bool) {
+    ///
+    /// Returns `Err(Status::IoError)` when an earlier log flush failed and no
+    /// frame can be freed to open the next page.
+    pub(crate) fn block_allocate_tracked(
+        &self,
+        slot: &SlotId,
+        size: u64,
+    ) -> Result<(Address, bool), Status> {
         let mut refreshed = false;
         loop {
             // SAFETY: the session retains its reserved epoch slot throughout
             // this synchronous call and cannot reserve concurrently with it.
             // Waiting for the closed page also avoids repeated rejected work.
             match unsafe { self.hlog.reserve_for_session(size) } {
-                Allocation::Ok(address) => return (address, refreshed),
+                Allocation::Ok(address) => return Ok((address, refreshed)),
                 Allocation::PageFull(page) | Allocation::Retry(page) => {
                     while !self.hlog.new_page(page) {
-                        assert!(
-                            !self.hlog.flush_failed(),
-                            "hybrid log flush failed; no frame can be freed for a new page"
-                        );
+                        if self.hlog.flush_failed() {
+                            return Err(Status::IoError);
+                        }
                         refreshed = true;
                         self.hlog.try_complete_device();
                         self.epoch.protect_and_drain(slot);
@@ -1138,7 +1159,10 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Attempt {
         let (new_address, refreshed) =
-            self.append_upsert_record_tracked(slot_id, ctx, previous, version, false);
+            match self.append_upsert_record_tracked(slot_id, ctx, previous, version, false) {
+                Ok(alloc) => alloc,
+                Err(status) => return Attempt::Done(status),
+            };
         if self.try_update_after_alloc(slot, new_address, refreshed, || ctx.key_hash()) {
             Attempt::Done(Status::Ok)
         } else {
@@ -1159,9 +1183,9 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         previous: Address,
         version: u32,
         tombstone: bool,
-    ) -> Address {
+    ) -> Result<Address, Status> {
         self.append_upsert_record_tracked(slot_id, ctx, previous, version, tombstone)
-            .0
+            .map(|(addr, _)| addr)
     }
 
     #[inline(always)]
@@ -1172,10 +1196,10 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         previous: Address,
         version: u32,
         tombstone: bool,
-    ) -> (Address, bool) {
+    ) -> Result<(Address, bool), Status> {
         let value_size = ctx.value_size();
         let size = Layout::<K, V>::size(ctx.key_size(), value_size);
-        let (new_address, refreshed) = self.block_allocate_tracked(slot_id, size as u64);
+        let (new_address, refreshed) = self.block_allocate_tracked(slot_id, size as u64)?;
         let record = self.record(new_address);
         let info = RecordInfo::new(previous, version, tombstone);
         // SAFETY: freshly allocated and not yet published.
@@ -1187,7 +1211,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             record.publish(info);
         };
         guard.disarm();
-        (new_address, refreshed)
+        Ok((new_address, refreshed))
     }
 
     #[inline(always)]
@@ -1334,7 +1358,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 Status::NotFound
             });
         }
-        if self.publish_rmw(
+        match self.publish_rmw(
             slot_id,
             ctx,
             slot,
@@ -1344,15 +1368,15 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             #[cfg(feature = "stats")]
             invalidations,
         ) {
-            Outcome::Done(Status::Ok)
-        } else {
-            self.internal_rmw::<CREATE, ABORT, C>(
+            Ok(true) => Outcome::Done(Status::Ok),
+            Ok(false) => self.internal_rmw::<CREATE, ABORT, C>(
                 slot_id,
                 ctx,
                 mode,
                 #[cfg(feature = "stats")]
                 invalidations,
-            )
+            ),
+            Err(status) => Outcome::Done(status),
         }
     }
 
@@ -1388,7 +1412,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             }
         }
         self.skip_and_invalidate(slot.entry.address(), ctx);
-        if self.publish_rmw(
+        match self.publish_rmw(
             slot_id,
             ctx,
             slot,
@@ -1398,9 +1422,9 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             #[cfg(feature = "stats")]
             invalidations,
         ) {
-            Outcome::Done(Status::Ok)
-        } else {
-            Outcome::Done(Status::Aborted)
+            Ok(true) => Outcome::Done(Status::Ok),
+            Ok(false) => Outcome::Done(Status::Aborted),
+            Err(status) => Outcome::Done(status),
         }
     }
 
@@ -1413,11 +1437,11 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         previous: Address,
         version: u32,
         source: Option<&V>,
-    ) -> Address {
+    ) -> Result<Address, Status> {
         let value_size =
             source.map_or_else(|| ctx.initial_value_size(), |old| ctx.copy_value_size(old));
         let size = Layout::<K, V>::size(ctx.key_size(), value_size);
-        let (new_address, _) = self.block_allocate_tracked(slot_id, size as u64);
+        let (new_address, _) = self.block_allocate_tracked(slot_id, size as u64)?;
         let record = self.record(new_address);
         let info = RecordInfo::new(previous, version, false);
         // SAFETY: freshly allocated and not yet published.
@@ -1433,7 +1457,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             record.publish(info);
         }
         guard.disarm();
-        new_address
+        Ok(new_address)
     }
 
     /// Appends from an owned source that cannot be evicted by allocation.
@@ -1447,11 +1471,11 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         version: u32,
         source: Option<&V>,
         #[cfg(feature = "stats")] invalidations: &mut u32,
-    ) -> bool {
+    ) -> Result<bool, Status> {
         let value_size =
             source.map_or_else(|| ctx.initial_value_size(), |old| ctx.copy_value_size(old));
         let size = Layout::<K, V>::size(ctx.key_size(), value_size);
-        let (new_address, refreshed) = self.block_allocate_tracked(slot_id, size as u64);
+        let (new_address, refreshed) = self.block_allocate_tracked(slot_id, size as u64)?;
         let record = self.record(new_address);
         let info = RecordInfo::new(previous, version, false);
         // SAFETY: freshly allocated and not yet published.
@@ -1467,14 +1491,14 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         };
         guard.disarm();
         if self.try_update_after_alloc(slot, new_address, refreshed, || ctx.key_hash()) {
-            true
+            Ok(true)
         } else {
             record.set_invalid();
             #[cfg(feature = "stats")]
             {
                 *invalidations = invalidations.saturating_add(1);
             }
-            false
+            Ok(false)
         }
     }
 
@@ -1594,7 +1618,10 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             },
         );
         let size = Layout::<K, V>::size(ctx.key_size(), value_size);
-        let (new_address, refreshed) = self.block_allocate_tracked(slot_id, size as u64);
+        let (new_address, refreshed) = match self.block_allocate_tracked(slot_id, size as u64) {
+            Ok(alloc) => alloc,
+            Err(status) => return Attempt::Done(status),
+        };
         let record = self.record(new_address);
         // SAFETY: freshly allocated and not yet published.
         let guard = unsafe { ReservationGuard::new(record, size) };
@@ -1682,7 +1709,10 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             }
             let value_size = ctx.value_size().unwrap_or(size_of::<V>() as u32);
             let size = Layout::<K, V>::size(ctx.key_size(), value_size);
-            let (new_address, refreshed) = self.block_allocate_tracked(slot_id, size as u64);
+            let (new_address, refreshed) = match self.block_allocate_tracked(slot_id, size as u64) {
+                Ok(alloc) => alloc,
+                Err(status) => return Outcome::Done(status),
+            };
             let record = self.record(new_address);
             let info = RecordInfo::new(entry, mode.version, true);
             // SAFETY: freshly allocated and not yet published.

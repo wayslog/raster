@@ -7,8 +7,7 @@
 
 use super::buffer_pool::{AlignedBufferPool, PooledAlignedBuffer};
 use super::device::{AlignedBuffer, ReadCallback, SECTOR, WriteCallback, validate_device_params};
-use super::file_io::{sync_dir, write_all_at};
-use std::collections::HashMap;
+use super::file_io::{CachedSegment, SegmentCache, write_all_at};
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -16,7 +15,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::thread::{JoinHandle, ThreadId};
 
 type Handle = *mut c_void;
@@ -242,7 +241,7 @@ struct IoOp {
     base_offset: u64,
     bytes_done: usize,
     piece_len: usize,
-    current_file: Option<Arc<File>>,
+    current_file: Option<Arc<CachedSegment>>,
     kind: OpKind,
 }
 
@@ -280,10 +279,9 @@ impl IoOp {
 }
 
 struct WindowsIocpInner {
-    directory: PathBuf,
     segment_bits: u32,
     effective_sector: u64,
-    segments: Mutex<HashMap<u64, Arc<File>>>,
+    segments: SegmentCache,
     pool: Arc<AlignedBufferPool>,
     in_flight: AtomicUsize,
     closing: AtomicBool,
@@ -294,29 +292,30 @@ struct WindowsIocpInner {
 }
 
 impl WindowsIocpInner {
-    fn segment(&self, index: u64) -> io::Result<Arc<File>> {
-        let mut segments = self.segments.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(file) = segments.get(&index) {
-            return Ok(file.clone());
-        }
-        let path = self.directory.join(format!("log.{index}"));
+    fn open_segment_file(&self, path: &Path, create: bool, bind_iocp: bool) -> io::Result<File> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
-            .create(true)
+            .create(create)
             .truncate(false)
             .custom_flags(FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING | FILE_FLAG_RANDOM_ACCESS)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
             .open(path)?;
-        // SAFETY: `file` is a valid overlapped handle and `self.iocp.0` is a
-        // live IOCP handle bound before exposing `file` in `self.segments`.
-        let bound = unsafe { CreateIoCompletionPort(file.as_raw_handle(), self.iocp.0, IO_KEY, 0) };
-        if bound.is_null() {
-            return Err(io::Error::last_os_error());
+        if bind_iocp {
+            // SAFETY: `file` is a valid overlapped handle and `self.iocp.0` is a
+            // live IOCP handle bound before exposing `file` in `self.segments`.
+            let bound =
+                unsafe { CreateIoCompletionPort(file.as_raw_handle(), self.iocp.0, IO_KEY, 0) };
+            if bound.is_null() {
+                return Err(io::Error::last_os_error());
+            }
         }
-        let file = Arc::new(file);
-        segments.insert(index, file.clone());
         Ok(file)
+    }
+
+    fn segment(&self, index: u64) -> io::Result<Arc<CachedSegment>> {
+        self.segments
+            .get_or_open(index, |path| self.open_segment_file(path, true, true))
     }
 
     fn fail_op(&self, mut op: Box<IoOp>, guard: InFlightGuard<'_>, err: io::Error) {
@@ -392,18 +391,18 @@ impl WindowsIocpInner {
             .min(remaining as u64)
             .min(MAX_WIN32_RW as u64) as usize;
 
-        let handle = if reuse_file && let Some(file) = op.current_file.as_ref() {
-            file.as_raw_handle()
+        let handle = if reuse_file && let Some(seg) = op.current_file.as_ref() {
+            seg.file.as_raw_handle()
         } else {
-            let file = match self.segment(seg_idx) {
-                Ok(file) => file,
+            let seg = match self.segment(seg_idx) {
+                Ok(seg) => seg,
                 Err(err) => {
                     self.fail_op(op, guard, err);
                     return;
                 }
             };
-            let handle = file.as_raw_handle();
-            op.current_file = Some(file);
+            let handle = seg.file.as_raw_handle();
+            op.current_file = Some(seg);
             handle
         };
 
@@ -555,10 +554,24 @@ impl WindowsIocpInner {
             let next_seg = (op.base_offset + op.bytes_done as u64) >> self.segment_bits;
             let same_segment = prev_seg == next_seg;
             if !same_segment {
+                if !op.is_read()
+                    && let Some(seg) = op.current_file.as_ref()
+                    && let Err(err) = seg.finish_write()
+                {
+                    self.fail_op(op, guard, err);
+                    return;
+                }
                 op.current_file = None;
             }
             self.submit_piece(op, guard, same_segment);
         } else {
+            if !op.is_read()
+                && let Some(seg) = op.current_file.as_ref()
+                && let Err(err) = seg.finish_write()
+            {
+                self.fail_op(op, guard, err);
+                return;
+            }
             self.succeed_op(op, guard);
         }
     }
@@ -677,6 +690,7 @@ impl WindowsIocpDevice {
         segment_bits: u32,
         threads: usize,
         effective_sector: u64,
+        max_open_segments: usize,
     ) -> io::Result<Self> {
         let worker_count = threads.max(1);
         validate_device_params(segment_bits, worker_count)?;
@@ -691,10 +705,9 @@ impl WindowsIocpDevice {
         }
 
         let inner = Arc::new(WindowsIocpInner {
-            directory,
             segment_bits,
             effective_sector,
-            segments: Mutex::new(HashMap::new()),
+            segments: SegmentCache::new(directory, max_open_segments),
             pool: AlignedBufferPool::new(),
             in_flight: AtomicUsize::new(0),
             closing: AtomicBool::new(false),
@@ -819,35 +832,19 @@ impl WindowsIocpDevice {
     }
 
     pub(crate) fn sync(&self) -> io::Result<()> {
-        let files: Vec<Arc<File>> = self
-            .inner
+        self.inner
             .segments
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .cloned()
-            .collect();
-        for segment in files {
-            segment.sync_all()?;
-        }
-        sync_dir(&self.inner.directory)
+            .sync(|path| self.inner.open_segment_file(path, false, false))
     }
 
     pub(crate) fn truncate(&self, offset: u64, done: Box<dyn FnOnce(u64) + Send>) {
         let first_kept = offset >> self.inner.segment_bits;
-        let mut segments = self
-            .inner
-            .segments
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let mut index = 0;
-        while index < first_kept {
-            segments.remove(&index);
-            let _ = std::fs::remove_file(self.inner.directory.join(format!("log.{index}")));
-            index += 1;
-        }
-        drop(segments);
+        self.inner.segments.truncate(first_kept);
         done(first_kept << self.inner.segment_bits);
+    }
+
+    pub(crate) fn cached_segments(&self) -> usize {
+        self.inner.segments.cached_len()
     }
 
     /// Returns `false`: dedicated `raster-iocp-*` worker threads continuously
@@ -882,11 +879,7 @@ impl Drop for WindowsIocpDevice {
             }
         }
         self.inner.closing.store(true, Ordering::Release);
-        self.inner
-            .segments
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .clear();
+        self.inner.segments.clear();
         for _ in 0..self.workers.len() {
             // SAFETY: `self.inner.iocp.0` remains valid until every worker exits
             // and drops its `Arc<WindowsIocpInner>`.

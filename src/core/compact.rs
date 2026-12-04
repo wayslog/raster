@@ -142,7 +142,10 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 };
             }
             let size = u32::try_from(request.words.len() * 8).expect("record size exceeds u32");
-            let (new_address, refreshed) = self.block_allocate_tracked(slot_id, size as u64);
+            let (new_address, refreshed) = match self.block_allocate_tracked(slot_id, size as u64) {
+                Ok(alloc) => alloc,
+                Err(status) => return Outcome::Done(status),
+            };
             let record = self.record(new_address);
             let info = RecordInfo::new(entry, mode.version, false);
             // SAFETY: freshly allocated and not yet published.

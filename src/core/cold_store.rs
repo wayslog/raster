@@ -96,6 +96,7 @@ impl<K: Key, V: Value> ColdStore<K, V> {
                 io_threads: data_options.io_threads,
                 io_backend: data_options.io_backend,
                 max_pending_ios: data_options.max_pending_ios,
+                max_open_segments: data_options.max_open_segments,
                 log: data_log,
                 ..StoreConfig::default()
             })?,
@@ -1202,7 +1203,11 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
             ColdIndexEntry::Published(address) => address,
             ColdIndexEntry::Empty | ColdIndexEntry::Reserved => Address::INVALID,
         };
-        let address = self.with_data(|data| data.append_cold_rmw_record(ctx, previous, source));
+        let address =
+            match self.with_data(|data| data.append_cold_rmw_record(ctx, previous, source)) {
+                Ok(address) => address,
+                Err(status) => return ControlFlow::Break(status),
+            };
         let ready = self.ready.clone();
         let mut pending = ctx.clone();
         #[cfg(feature = "stats")]
@@ -1560,7 +1565,11 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
                     ..
                 }
         );
-        let address = self.with_data(|data| data.append_cold_record(ctx, previous, tombstone));
+        let address = match self.with_data(|data| data.append_cold_record(ctx, previous, tombstone))
+        {
+            Ok(address) => address,
+            Err(status) => return ControlFlow::Break(status),
+        };
         let (op_id, callback) = self.index_op_callback();
         let result = self.with_index(|index| {
             index.update(

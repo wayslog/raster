@@ -38,7 +38,7 @@ pub(crate) mod windows_io;
 
 pub use address::Address;
 pub use auto_compact::{AutoCompaction, AutoCompactionConfig};
-pub use buffer_pool::{AlignedBufferPool, PooledAlignedBuffer};
+pub use buffer_pool::{AlignedBufferPool, DEFAULT_MAX_POOL_BYTES, PooledAlignedBuffer};
 pub use checkpoint::{CheckpointDirs, IndexMetadata, LogMetadata, SessionRecord};
 pub use cold_index::{
     ColdIndex, ColdIndexEntry, ColdIndexOutcome, ColdIndexResult, ColdIndexSession, ColdIndexUpdate,
@@ -48,7 +48,8 @@ pub use compact::CompactionResult;
 pub use config::ConfigError;
 pub use cpr::{IndexCallback, LogCallback};
 pub use device::{
-    DEFAULT_MAX_PENDING_IOS, Device, DeviceOptions, FileDevice, IoBackend, NullDevice,
+    DEFAULT_MAX_OPEN_SEGMENTS, DEFAULT_MAX_PENDING_IOS, Device, DeviceOptions, FileDevice,
+    IoBackend, NullDevice,
 };
 pub use epoch::MAX_SLOTS as MAX_SESSIONS;
 pub use f2::{
