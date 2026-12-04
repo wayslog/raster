@@ -817,7 +817,7 @@ fn io_stats_tracks_io_uring_device() {
                 continue;
             }
         }
-        let device = IoUringDevice::open_with(&dir.join("log"), 16, direct).unwrap();
+        let device = IoUringDevice::open_with(dir.join("log"), 16, direct).unwrap();
         let store = FasterKv::<u64, u64>::with_device(
             StoreConfig {
                 index_buckets: 64,
