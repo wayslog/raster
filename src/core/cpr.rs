@@ -571,9 +571,13 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                     }))
                     .unwrap_or_else(|_| {
                         let mut run = self.cpr.lock().unwrap_or_else(|e| e.into_inner());
-                        run.index_result =
-                            Some(Err(std::io::Error::other("index checkpoint poll panicked")));
-                        true
+                        if self.state.load() == current {
+                            run.index_result =
+                                Some(Err(std::io::Error::other("index checkpoint poll panicked")));
+                            true
+                        } else {
+                            false
+                        }
                     });
                     if ready {
                         move_next();
@@ -601,9 +605,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 Phase::GcInProgress => {
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let _guard = self.epoch.scoped_protection(helper_slot);
-                        if self.state.load() == current {
-                            self.gc_collect_all();
-                        }
+                        self.gc_collect_all_for(Some(current));
                     }));
                     move_next();
                     spins = 0;
@@ -612,9 +614,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 Phase::GrowInProgress => {
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let _guard = self.epoch.scoped_protection(helper_slot);
-                        if self.state.load() == current {
-                            self.grow_split_all();
-                        }
+                        self.grow_split_all_for(Some(current));
                     }));
                     move_next();
                     spins = 0;
