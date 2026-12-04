@@ -577,6 +577,16 @@ impl HybridLog {
         self.device.sync()
     }
 
+    #[cfg(feature = "stats")]
+    pub(crate) fn device_io_stats(&self) -> Option<super::stats::IoStats> {
+        self.device.io_stats()
+    }
+
+    #[cfg(feature = "stats")]
+    pub(crate) fn reset_device_io_stats(&self) {
+        self.device.reset_io_stats();
+    }
+
     /// Releases device storage below `begin` (FASTER `Truncate`).
     pub fn truncate(&self, begin: Address, done: Box<dyn FnOnce(u64) + Send>) {
         self.device.truncate(self.device_offset(begin), done);

@@ -46,6 +46,8 @@ pub(crate) struct ReadCache {
     pub log: HybridLog,
     /// Cache-log address below which eviction has unlinked every record.
     evicted_to: Mutex<Address>,
+    #[cfg(feature = "stats")]
+    stats: super::stats::ReadCacheStatsCounters,
 }
 
 impl ReadCache {
@@ -60,7 +62,29 @@ impl ReadCache {
         Self {
             log,
             evicted_to: Mutex::new(start),
+            #[cfg(feature = "stats")]
+            stats: super::stats::ReadCacheStatsCounters::default(),
         }
+    }
+
+    #[cfg(feature = "stats")]
+    pub(crate) fn enable_stats_collection(&self) {
+        self.stats.set_enabled(true);
+    }
+
+    #[cfg(feature = "stats")]
+    pub(crate) fn disable_stats_collection(&self) {
+        self.stats.set_enabled(false);
+    }
+
+    #[cfg(feature = "stats")]
+    pub(crate) fn stats(&self) -> super::stats::ReadCacheStats {
+        self.stats.snapshot()
+    }
+
+    #[cfg(feature = "stats")]
+    pub(crate) fn reset_stats(&self) {
+        self.stats.reset();
     }
 }
 
@@ -121,6 +145,9 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         slot: Slot<'_>,
         entry: Address,
     ) -> Result<Status, Address> {
+        let cache = self.cache();
+        #[cfg(feature = "stats")]
+        let collect = cache.stats.enabled();
         let record = self.cache_record(entry);
         let info = record.info();
         let previous = info.previous();
@@ -131,16 +158,28 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         // hot-log begin shifts and carry `Address::INVALID` when no hot chain exists.
         if !matches || info.invalid() || (!info.in_cold_hlog() && previous < self.hlog.begin.load())
         {
+            #[cfg(feature = "stats")]
+            if collect {
+                cache.stats.record_read(false);
+            }
             return Err(previous);
         }
         // SAFETY: as above; cache records are never updated in place.
         ctx.get(unsafe { record.value() });
-        let cache = self.cache();
-        if entry.read_cache_address() < cache.log.read_only.load()
-            && self.insert_cached(slot.entry.address(), &record, info.in_cold_hlog())
-        {
-            // Copied to the cache tail; this copy is now unreachable.
-            record.set_invalid();
+        #[cfg(feature = "stats")]
+        if collect {
+            cache.stats.record_read(true);
+        }
+        if entry.read_cache_address() < cache.log.read_only.load() {
+            let copied = self.insert_cached(slot.entry.address(), &record, info.in_cold_hlog());
+            #[cfg(feature = "stats")]
+            if collect {
+                cache.stats.record_copy_to_tail(copied);
+            }
+            if copied {
+                // Copied to the cache tail; this copy is now unreachable.
+                record.set_invalid();
+            }
         }
         Ok(Status::Ok)
     }
@@ -157,43 +196,54 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         let Some(cache) = self.read_cache.as_ref() else {
             return false;
         };
-        // SAFETY: `source` is a complete record.
-        let key = unsafe { source.key() };
-        let Some(slot) = self.index.find(key.hash()) else {
-            return false;
-        };
-        if slot.entry.address() != observed {
-            return false;
-        }
-        // Still linked, so a cache record at `observed` is not evicted yet.
-        let mut previous = self.skip_read_cache(observed);
-        if in_cold_hlog && previous != Address::INVALID && previous < self.hlog.begin.load() {
-            previous = Address::INVALID;
-        }
-        // SAFETY: the source is complete and immutable.
-        let size = unsafe { source.size() } as u64;
-        if size > cache.log.page_size() {
-            return false;
-        }
-        let address = match cache.log.allocate(size) {
-            Allocation::Ok(address) => address,
-            Allocation::PageFull(page) | Allocation::Retry(page) => {
-                cache
-                    .log
-                    .new_page_with(page, |from, to| self.evict_cached(from, to));
+        #[cfg(feature = "stats")]
+        let collect = cache.stats.enabled();
+        let ok = (|| {
+            // SAFETY: `source` is a complete record.
+            let key = unsafe { source.key() };
+            let Some(slot) = self.index.find(key.hash()) else {
+                return false;
+            };
+            if slot.entry.address() != observed {
                 return false;
             }
-        };
-        // SAFETY: the frame of a freshly allocated address is live.
-        let record = unsafe { Record::<K, V>::from_ptr(cache.log.get(address)) };
-        // SAFETY: freshly allocated and not yet linked.
-        unsafe { record.initialize_copy(RecordInfo::new_cached(previous, in_cold_hlog), source) };
-        if slot.try_update(address.to_read_cache()) {
-            true
-        } else {
-            record.set_invalid();
-            false
+            // Still linked, so a cache record at `observed` is not evicted yet.
+            let mut previous = self.skip_read_cache(observed);
+            if in_cold_hlog && previous != Address::INVALID && previous < self.hlog.begin.load() {
+                previous = Address::INVALID;
+            }
+            // SAFETY: the source is complete and immutable.
+            let size = unsafe { source.size() } as u64;
+            if size > cache.log.page_size() {
+                return false;
+            }
+            let address = match cache.log.allocate(size) {
+                Allocation::Ok(address) => address,
+                Allocation::PageFull(page) | Allocation::Retry(page) => {
+                    cache
+                        .log
+                        .new_page_with(page, |from, to| self.evict_cached(from, to));
+                    return false;
+                }
+            };
+            // SAFETY: the frame of a freshly allocated address is live.
+            let record = unsafe { Record::<K, V>::from_ptr(cache.log.get(address)) };
+            // SAFETY: freshly allocated and not yet linked.
+            unsafe {
+                record.initialize_copy(RecordInfo::new_cached(previous, in_cold_hlog), source)
+            };
+            if slot.try_update(address.to_read_cache()) {
+                true
+            } else {
+                record.set_invalid();
+                false
+            }
+        })();
+        #[cfg(feature = "stats")]
+        if collect {
+            cache.stats.record_try_insert(ok);
         }
+        ok
     }
 
     /// Caches a cold-store record (`in_cold_hlog = true`) in the hot read cache
@@ -217,67 +267,76 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         let Some(cache) = self.read_cache.as_ref() else {
             return false;
         };
-        let begin = self.hlog.begin.load();
-        if begin > orig_safe_read_only {
-            return false;
-        }
-        let hash = ctx.key_hash();
-        let current = self
-            .index
-            .find(hash)
-            .map_or(Address::INVALID, |slot| slot.entry.address());
-        if current != expected {
-            return false;
-        }
-        // Still linked under epoch protection, so a cache record at `expected`
-        // is not evicted yet.
-        let mut previous = self.skip_read_cache(expected);
-        if previous != Address::INVALID && previous < begin {
-            previous = Address::INVALID;
-        }
-        // SAFETY: `value` points to a complete, initialized `V` per contract.
-        let value_size = unsafe { (*value).size() };
-        let size = Layout::<K, V>::size(ctx.key_size(), value_size) as u64;
-        if size > cache.log.page_size() {
-            return false;
-        }
-        let address = match cache.log.allocate(size) {
-            Allocation::Ok(address) => address,
-            Allocation::PageFull(page) | Allocation::Retry(page) => {
-                cache
-                    .log
-                    .new_page_with(page, |from, to| self.evict_cached(from, to));
+        #[cfg(feature = "stats")]
+        let collect = cache.stats.enabled();
+        let ok = (|| {
+            let begin = self.hlog.begin.load();
+            if begin > orig_safe_read_only {
                 return false;
             }
-        };
-        // SAFETY: the frame of a freshly allocated address is live.
-        let record = unsafe { Record::<K, V>::from_ptr(cache.log.get(address)) };
-        // SAFETY: freshly allocated and unpublished; `ctx` writes a complete
-        // key and `value` holds `value_size` initialized bytes in a disjoint buffer.
-        unsafe {
-            let mut value_slot = record.initialize_key(ctx, value_size);
-            std::ptr::copy_nonoverlapping(
-                value.cast::<u8>(),
-                value_slot.as_mut_ptr().cast::<u8>(),
-                value_size as usize,
-            );
-            record.publish(RecordInfo::new_cached(previous, true));
-        }
-        let slot = if expected == Address::INVALID {
-            self.index.find_or_create(hash)
-        } else {
-            let Some(slot) = self.index.find(hash) else {
-                record.set_invalid();
+            let hash = ctx.key_hash();
+            let current = self
+                .index
+                .find(hash)
+                .map_or(Address::INVALID, |slot| slot.entry.address());
+            if current != expected {
                 return false;
+            }
+            // Still linked under epoch protection, so a cache record at `expected`
+            // is not evicted yet.
+            let mut previous = self.skip_read_cache(expected);
+            if previous != Address::INVALID && previous < begin {
+                previous = Address::INVALID;
+            }
+            // SAFETY: `value` points to a complete, initialized `V` per contract.
+            let value_size = unsafe { (*value).size() };
+            let size = Layout::<K, V>::size(ctx.key_size(), value_size) as u64;
+            if size > cache.log.page_size() {
+                return false;
+            }
+            let address = match cache.log.allocate(size) {
+                Allocation::Ok(address) => address,
+                Allocation::PageFull(page) | Allocation::Retry(page) => {
+                    cache
+                        .log
+                        .new_page_with(page, |from, to| self.evict_cached(from, to));
+                    return false;
+                }
             };
-            slot
-        };
-        if slot.entry.address() == expected && slot.try_update(address.to_read_cache()) {
-            true
-        } else {
-            record.set_invalid();
-            false
+            // SAFETY: the frame of a freshly allocated address is live.
+            let record = unsafe { Record::<K, V>::from_ptr(cache.log.get(address)) };
+            // SAFETY: freshly allocated and unpublished; `ctx` writes a complete
+            // key and `value` holds `value_size` initialized bytes in a disjoint buffer.
+            unsafe {
+                let mut value_slot = record.initialize_key(ctx, value_size);
+                std::ptr::copy_nonoverlapping(
+                    value.cast::<u8>(),
+                    value_slot.as_mut_ptr().cast::<u8>(),
+                    value_size as usize,
+                );
+                record.publish(RecordInfo::new_cached(previous, true));
+            }
+            let slot = if expected == Address::INVALID {
+                self.index.find_or_create(hash)
+            } else {
+                let Some(slot) = self.index.find(hash) else {
+                    record.set_invalid();
+                    return false;
+                };
+                slot
+            };
+            if slot.entry.address() == expected && slot.try_update(address.to_read_cache()) {
+                true
+            } else {
+                record.set_invalid();
+                false
+            }
+        })();
+        #[cfg(feature = "stats")]
+        if collect {
+            cache.stats.record_try_insert(ok);
         }
+        ok
     }
 
     /// Points every index entry that refers to a cache record in
@@ -304,6 +363,8 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 address = Address::new(address.page() + 1, 0);
                 continue;
             }
+            #[cfg(feature = "stats")]
+            cache.stats.record_evicted(info.invalid());
             // Invalid records may still be linked (a writer invalidates
             // before its own update), so unlink them as well.
             // SAFETY: records below the read-only boundary are complete.
@@ -779,5 +840,122 @@ mod tests {
         );
         assert_eq!(eager.hlog.allocated_frames(), 8);
         assert_eq!(eager.cache().log.allocated_frames(), 8);
+    }
+
+    #[cfg(feature = "stats")]
+    #[test]
+    fn read_cache_stats_track_insert_read_copy_to_tail_evict_and_toggle() {
+        let log = LogConfig {
+            page_bits: 12,
+            memory_pages: 4,
+            mutable_fraction: 0.5,
+        };
+        let store = FasterKv::<u64, u64>::with_read_cache(
+            StoreConfig {
+                index_buckets: 256,
+                log,
+                ..Default::default()
+            },
+            Arc::new(super::super::device::NullDevice),
+            ReadCacheConfig {
+                log,
+                pre_allocate: true,
+            },
+        );
+        let mut session = store.start_session();
+        let safe_ro = store.hlog.safe_read_only.load();
+        let val = 99u64;
+
+        // Failed try_insert (begin > orig_safe_read_only).
+        // SAFETY: `val` is initialized and `session` protects the epoch.
+        assert!(!unsafe {
+            store.insert_cold_cached(
+                &Scalar { key: 0, value: 0 },
+                &val,
+                Address::INVALID,
+                Address::INVALID,
+            )
+        });
+        // Successful try_insert.
+        // SAFETY: `val` is initialized and `session` protects the epoch.
+        assert!(unsafe {
+            store.insert_cold_cached(
+                &Scalar { key: 0, value: 0 },
+                &val,
+                Address::INVALID,
+                safe_ro,
+            )
+        });
+        let s = store.cache().stats();
+        assert_eq!(s.try_insert_calls, 2);
+        assert_eq!(s.try_insert_success_count, 1);
+
+        // Read hit without copy-to-tail.
+        let mut req = Scalar { key: 0, value: 0 };
+        assert_eq!(session.read(&mut req, 1), Status::Ok);
+        let s = store.cache().stats();
+        assert_eq!(s.read_calls, 1);
+        assert_eq!(s.read_success_count, 1);
+        assert_eq!(s.read_copy_to_tail_calls, 0);
+
+        // Advance cache until key 0 is in read-only region and triggers copy-to-tail + eviction.
+        let first_rc = store.index.find(0u64.hash()).unwrap().entry.address();
+        let mut next_key = 1u64;
+        while first_rc.read_cache_address() >= store.cache().log.read_only.load() {
+            let v = next_key + 1000;
+            // SAFETY: `v` is initialized and `session` protects the epoch.
+            let _ = unsafe {
+                store.insert_cold_cached(
+                    &Scalar {
+                        key: next_key,
+                        value: 0,
+                    },
+                    &v,
+                    Address::INVALID,
+                    safe_ro,
+                )
+            };
+            session.refresh();
+            next_key += 1;
+        }
+        assert_eq!(session.read(&mut req, 2), Status::Ok);
+        let s = store.cache().stats();
+        assert_eq!(s.read_calls, 2);
+        assert_eq!(s.read_success_count, 2);
+        assert_eq!(s.read_copy_to_tail_calls, 1);
+        assert_eq!(s.read_copy_to_tail_success_count, 1);
+
+        // Trigger eviction by continuing to fill cache.
+        while store.cache().stats().evicted_records_count == 0 {
+            let v = next_key + 1000;
+            // SAFETY: `v` is initialized and `session` protects the epoch.
+            let _ = unsafe {
+                store.insert_cold_cached(
+                    &Scalar {
+                        key: next_key,
+                        value: 0,
+                    },
+                    &v,
+                    Address::INVALID,
+                    safe_ro,
+                )
+            };
+            session.refresh();
+            next_key += 1;
+        }
+        let s = store.cache().stats();
+        assert!(s.evicted_records_count > 0);
+        assert!(s.evicted_records_invalid <= s.evicted_records_count);
+        assert!(s.try_insert_success_count <= s.try_insert_calls);
+
+        // Toggle off & reset.
+        store.cache().disable_stats_collection();
+        store.cache().reset_stats();
+        assert_eq!(session.read(&mut req, 3), Status::Ok);
+        assert_eq!(
+            store.cache().stats(),
+            super::super::stats::ReadCacheStats::default()
+        );
+        store.cache().enable_stats_collection();
     }
 }

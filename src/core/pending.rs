@@ -161,6 +161,7 @@ pub(crate) trait PendingOp<K: Key, V: Value> {
         mode: OpMode,
         record: Option<DiskRecord>,
         disk_pin: Option<DiskPin<'_>>,
+        #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Step;
     /// Re-runs an operation queued with `Step::RetryLater`.
     fn retry(
@@ -169,6 +170,7 @@ pub(crate) trait PendingOp<K: Key, V: Value> {
         slot: &SlotId,
         mode: OpMode,
         disk_pin: Option<DiskPin<'_>>,
+        #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Step;
 }
 
@@ -242,6 +244,7 @@ impl<K: Key, V: Value, C: ReadContext<K, V>, F: FnMut(&mut C, Status), const ABO
         mode: OpMode,
         mut disk: Option<DiskRecord>,
         _: Option<DiskPin<'_>>,
+        #[cfg(feature = "stats")] _: &mut u32,
     ) -> Step {
         let address = disk.as_ref().map_or(Address::INVALID, |disk| disk.address);
         let begin = self.cold_begin.unwrap_or_else(|| store.hlog.begin.load());
@@ -304,6 +307,7 @@ impl<K: Key, V: Value, C: ReadContext<K, V>, F: FnMut(&mut C, Status), const ABO
         _: &SlotId,
         mode: OpMode,
         disk_pin: Option<DiskPin<'_>>,
+        #[cfg(feature = "stats")] _: &mut u32,
     ) -> Step {
         loop {
             let truncations = store.truncations.load(Ordering::Acquire);
@@ -365,6 +369,7 @@ impl<
         mode: OpMode,
         mut disk: Option<DiskRecord>,
         disk_pin: Option<DiskPin<'_>>,
+        #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Step {
         let address = disk.as_ref().map_or(Address::INVALID, |disk| disk.address);
         let outcome = match lookup(store, &self.ctx, &mut disk, store.hlog.begin.load()) {
@@ -377,6 +382,8 @@ impl<
                     mode,
                     self.observed,
                     Some((value, tombstone)),
+                    #[cfg(feature = "stats")]
+                    invalidations,
                 )
             }
             Lookup::Missing => store.rmw_from_disk::<CREATE, ABORT, C>(
@@ -385,6 +392,8 @@ impl<
                 mode,
                 self.observed,
                 None,
+                #[cfg(feature = "stats")]
+                invalidations,
             ),
             Lookup::Previous(address) => {
                 return Step::Read {
@@ -408,7 +417,14 @@ impl<
             && !pin_for_disk(disk_pin, &store.hlog, address)
         {
             unlock_discarded_old_lock(store, self.ctx.key_hash(), marked, mode);
-            return self.retry(store, slot, mode, disk_pin);
+            return self.retry(
+                store,
+                slot,
+                mode,
+                disk_pin,
+                #[cfg(feature = "stats")]
+                invalidations,
+            );
         }
         self.step(outcome)
     }
@@ -419,9 +435,16 @@ impl<
         slot: &SlotId,
         mode: OpMode,
         disk_pin: Option<DiskPin<'_>>,
+        #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Step {
         loop {
-            let outcome = store.internal_rmw::<CREATE, ABORT, C>(slot, &mut self.ctx, mode);
+            let outcome = store.internal_rmw::<CREATE, ABORT, C>(
+                slot,
+                &mut self.ctx,
+                mode,
+                #[cfg(feature = "stats")]
+                invalidations,
+            );
             if let Outcome::Disk {
                 address, marked, ..
             } = outcome
@@ -477,6 +500,7 @@ impl<K: Key, V: Value, C: RmwContext<K, V>, F: FnMut(u64, Address, Address, &mut
         mode: OpMode,
         mut disk: Option<DiskRecord>,
         disk_pin: Option<DiskPin<'_>>,
+        #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Step {
         let address = disk.as_ref().map_or(Address::INVALID, |disk| disk.address);
         let outcome = match lookup(store, &self.ctx, &mut disk, store.hlog.begin.load()) {
@@ -489,6 +513,8 @@ impl<K: Key, V: Value, C: RmwContext<K, V>, F: FnMut(u64, Address, Address, &mut
                     mode,
                     self.observed,
                     Some((value, tombstone)),
+                    #[cfg(feature = "stats")]
+                    invalidations,
                 )
             }
             Lookup::Missing => store.rmw_from_disk::<false, true, C>(
@@ -497,6 +523,8 @@ impl<K: Key, V: Value, C: RmwContext<K, V>, F: FnMut(u64, Address, Address, &mut
                 mode,
                 self.observed,
                 None,
+                #[cfg(feature = "stats")]
+                invalidations,
             ),
             Lookup::Previous(address) => {
                 return Step::Read {
@@ -520,7 +548,14 @@ impl<K: Key, V: Value, C: RmwContext<K, V>, F: FnMut(u64, Address, Address, &mut
             && !pin_for_disk(disk_pin, &store.hlog, address)
         {
             unlock_discarded_old_lock(store, self.ctx.key_hash(), marked, mode);
-            return self.retry(store, slot, mode, disk_pin);
+            return self.retry(
+                store,
+                slot,
+                mode,
+                disk_pin,
+                #[cfg(feature = "stats")]
+                invalidations,
+            );
         }
         self.step(mode, outcome)
     }
@@ -531,6 +566,7 @@ impl<K: Key, V: Value, C: RmwContext<K, V>, F: FnMut(u64, Address, Address, &mut
         slot: &SlotId,
         mode: OpMode,
         disk_pin: Option<DiskPin<'_>>,
+        #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Step {
         loop {
             let hash = self.ctx.key_hash();
@@ -538,7 +574,13 @@ impl<K: Key, V: Value, C: RmwContext<K, V>, F: FnMut(u64, Address, Address, &mut
             self.head = store.index.find(hash).map_or(Address::INVALID, |s| {
                 store.skip_read_cache(s.entry.address())
             });
-            let outcome = store.internal_rmw::<false, true, C>(slot, &mut self.ctx, mode);
+            let outcome = store.internal_rmw::<false, true, C>(
+                slot,
+                &mut self.ctx,
+                mode,
+                #[cfg(feature = "stats")]
+                invalidations,
+            );
             if let Outcome::Disk {
                 address, marked, ..
             } = outcome
@@ -607,6 +649,7 @@ impl<K: Key, V: Value> PendingOp<K, V> for PendingExternal {
         _: OpMode,
         _: Option<DiskRecord>,
         _: Option<DiskPin<'_>>,
+        #[cfg(feature = "stats")] _: &mut u32,
     ) -> Step {
         unreachable!("external pending ops do not issue hot disk reads")
     }
@@ -617,6 +660,7 @@ impl<K: Key, V: Value> PendingOp<K, V> for PendingExternal {
         _: &SlotId,
         mode: OpMode,
         _: Option<DiskPin<'_>>,
+        #[cfg(feature = "stats")] _: &mut u32,
     ) -> Step {
         if let Some(callback) = self.on_retry.as_mut() {
             callback();
@@ -643,6 +687,7 @@ impl<K: Key, V: Value, C: UpsertContext<K, V>> PendingOp<K, V> for PendingUpsert
         _: OpMode,
         _: Option<DiskRecord>,
         _: Option<DiskPin<'_>>,
+        #[cfg(feature = "stats")] _: &mut u32,
     ) -> Step {
         unreachable!("blind upserts never read the device")
     }
@@ -653,8 +698,15 @@ impl<K: Key, V: Value, C: UpsertContext<K, V>> PendingOp<K, V> for PendingUpsert
         slot: &SlotId,
         mode: OpMode,
         _: Option<DiskPin<'_>>,
+        #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Step {
-        let outcome = store.internal_upsert(slot, &mut self.ctx, mode);
+        let outcome = store.internal_upsert(
+            slot,
+            &mut self.ctx,
+            mode,
+            #[cfg(feature = "stats")]
+            invalidations,
+        );
         Step::from_outcome::<K, V>(outcome, |status| self.ctx.on_complete(status))
     }
 }
@@ -677,6 +729,7 @@ impl<K: Key, V: Value, C: DeleteContext<K>, const FORCE: bool> PendingOp<K, V>
         _: OpMode,
         _: Option<DiskRecord>,
         _: Option<DiskPin<'_>>,
+        #[cfg(feature = "stats")] _: &mut u32,
     ) -> Step {
         unreachable!("deletes never read the device")
     }
@@ -687,8 +740,15 @@ impl<K: Key, V: Value, C: DeleteContext<K>, const FORCE: bool> PendingOp<K, V>
         slot: &SlotId,
         mode: OpMode,
         _: Option<DiskPin<'_>>,
+        #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Step {
-        let outcome = store.internal_delete::<FORCE, C>(slot, &self.ctx, mode);
+        let outcome = store.internal_delete::<FORCE, C>(
+            slot,
+            &self.ctx,
+            mode,
+            #[cfg(feature = "stats")]
+            invalidations,
+        );
         Step::from_outcome::<K, V>(outcome, |status| self.ctx.on_complete(status))
     }
 }

@@ -254,6 +254,8 @@ fn evicted_read_errors_complete_once() {
             },
             Arc::new(NullDevice),
         ),
+        #[cfg(feature = "stats")]
+        stats: Arc::default(),
     };
     let mut session = index.try_start_session().unwrap();
     assert_eq!(

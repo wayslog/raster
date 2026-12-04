@@ -12,6 +12,7 @@ path = "src/lib.rs"
 [features]
 default = []
 io_uring = []
+stats = []
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
