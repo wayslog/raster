@@ -86,7 +86,10 @@ impl fmt::Display for HashIndexOpStats {
             writeln!(
                 f,
                 "Status::Ok (%)\t: {:.2}",
-                pct(self.try_update_entry_success_count, self.try_update_entry_calls)
+                pct(
+                    self.try_update_entry_success_count,
+                    self.try_update_entry_calls
+                )
             )?;
         }
         writeln!(f, "UpdateEntry Calls\t: {}", self.update_entry_calls)
@@ -162,7 +165,11 @@ pub struct StoreStats {
 }
 
 impl StoreStats {
-    fn fmt_with_options(&self, f: &mut fmt::Formatter<'_>, include_hash_index: bool) -> fmt::Result {
+    fn fmt_with_options(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+        include_hash_index: bool,
+    ) -> fmt::Result {
         fmt_op_section(f, "==== READS ====", &self.reads, false, None)?;
         writeln!(f)?;
         fmt_op_section(f, "==== UPSERTS ====", &self.upserts, true, None)?;
@@ -254,7 +261,10 @@ impl fmt::Display for ColdIndexOpStats {
             writeln!(
                 f,
                 "Status::Ok (%)\t: {:.2}",
-                pct(self.try_update_entry_success_count, self.try_update_entry_calls)
+                pct(
+                    self.try_update_entry_success_count,
+                    self.try_update_entry_calls
+                )
             )?;
         }
         writeln!(f, "UpdateEntry Calls\t: {}\n", self.update_entry_calls)?;
@@ -952,11 +962,6 @@ impl ColdOpTracker {
             pending_started: Cell::new(false),
             finalized: Cell::new(false),
         }
-    }
-
-    #[inline]
-    pub(crate) fn kind(&self) -> StatsOpKind {
-        self.kind
     }
 
     #[inline]

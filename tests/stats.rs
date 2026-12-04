@@ -672,12 +672,12 @@ fn read_cache_stats_tracks_hits_misses_copy_to_tail_and_evictions() {
             log: LogConfig {
                 page_bits: 12,
                 memory_pages: 4,
-                mutable_fraction: 0.5,
+                mutable_fraction: 0.25,
             },
         },
     );
     let mut session = store.start_session();
-    for k in 0..1000u64 {
+    for k in 0..2000u64 {
         assert_eq!(
             session.upsert(&mut AtomicU64Op::new(k, k + 1), k + 1),
             Status::Ok
@@ -688,36 +688,40 @@ fn read_cache_stats_tracks_hits_misses_copy_to_tail_and_evictions() {
     // Read cold key 0 -> miss in RC, disk read inserts into RC.
     let mut op = AtomicU64Op::new(0, 0);
     let out = op.out.clone();
-    assert_eq!(session.read(&mut op, 1700), Status::Pending);
+    assert_eq!(session.read(&mut op, 2700), Status::Pending);
     assert!(session.complete_pending(true));
     assert_eq!(out.get(), Some((Status::Ok, 1)));
 
     // Read key 0 again -> RC hit!
     let mut hit = AtomicU64Op::new(0, 0);
-    assert_eq!(session.read(&mut hit, 1701), Status::Ok);
+    assert_eq!(session.read(&mut hit, 2701), Status::Ok);
     assert_eq!(hit.value, 1);
 
-    // Fill read cache to force evictions (both valid and invalidated), and exercise copy-to-tail.
+    // Invalidate key 0 in RC, then fill RC with >4 pages of cold reads to force
+    // evictions (both valid and invalidated) and populate the RC read-only window.
     assert_eq!(
-        session.upsert(&mut AtomicU64Op::new(0, 99), 1702),
+        session.upsert(&mut AtomicU64Op::new(0, 99), 2702),
         Status::Ok
     );
-    for k in 1..400u64 {
+    for k in 1..800u64 {
         let mut r = AtomicU64Op::new(k, 0);
-        if session.read(&mut r, 1800 + k) == Status::Pending {
+        if session.read(&mut r, 2800 + k) == Status::Pending {
             assert!(session.complete_pending(true));
         }
     }
-    // Re-read a key near the read-cache read-only region to trigger copy-to-tail.
-    let mut r_tail = AtomicU64Op::new(350, 0);
-    if session.read(&mut r_tail, 2300) == Status::Pending {
-        assert!(session.complete_pending(true));
+    // Re-read keys spanning the read-cache read-only region to trigger copy-to-tail.
+    for (idx, k) in (350..650u64).step_by(10).enumerate() {
+        let mut r_tail = AtomicU64Op::new(k, 0);
+        if session.read(&mut r_tail, 4000 + idx as u64) == Status::Pending {
+            assert!(session.complete_pending(true));
+        }
     }
 
     let rc: ReadCacheStats = store.read_cache_stats().unwrap();
     assert!(rc.read_calls >= 1);
     assert!(rc.read_success_count >= 1);
     assert!(rc.read_copy_to_tail_calls >= 1);
+    assert!(rc.read_copy_to_tail_success_count >= 1);
     assert!(rc.try_insert_calls >= 1);
     assert!(rc.try_insert_success_count >= 1);
     assert!(rc.evicted_records_count >= 1);
@@ -1119,7 +1123,7 @@ fn f2_stats_routing_cross_tier_rmw_compaction_and_read_cache() {
             log: LogConfig {
                 page_bits: 12,
                 memory_pages: 4,
-                mutable_fraction: 0.5,
+                mutable_fraction: 0.25,
             },
         },
     );
