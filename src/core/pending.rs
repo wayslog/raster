@@ -190,6 +190,7 @@ fn lookup<K: Key, V: Value, C: KeyContext<K>>(
     disk: &mut Option<DiskRecord>,
     begin: Address,
 ) -> Lookup<V> {
+    let current = disk.as_ref().map_or(Address::INVALID, |d| d.address);
     let record = match disk.as_mut() {
         None => return Lookup::Failed(Status::IoError),
         Some(disk) => match disk.record::<K, V>(store.hlog.page_size()) {
@@ -209,6 +210,9 @@ fn lookup<K: Key, V: Value, C: KeyContext<K>>(
         return Lookup::Found(value, info.tombstone());
     }
     let previous = info.previous();
+    if !store.valid_previous(previous, current) {
+        return Lookup::Failed(Status::Corruption);
+    }
     if previous >= begin {
         Lookup::Previous(previous)
     } else {

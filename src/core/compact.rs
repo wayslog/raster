@@ -121,7 +121,11 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 if request.key_equals(unsafe { record.key() }) {
                     return Outcome::Done(Status::Aborted);
                 }
-                address = record.info().previous();
+                let prev = record.info().previous();
+                if !self.valid_previous(prev, address) {
+                    return Outcome::Done(Status::Corruption);
+                }
+                address = prev;
             }
             if address < request.search_min {
                 // The source is not on the key's chain any more.
@@ -226,6 +230,10 @@ impl<K: Key, V: Value> PendingOp<K, V> for PendingCopy<K, V> {
             return Step::Done;
         }
         let previous = record.info().previous();
+        if !store.valid_previous(previous, disk.address) {
+            self.batch.failure.set(Some(Status::Corruption));
+            return Step::Done;
+        }
         if previous > self.search_min {
             return Step::Read {
                 address: previous,
@@ -263,12 +271,13 @@ impl<K: Key, V: Value> PendingOp<K, V> for PendingCopy<K, V> {
         let outcome = store.conditional_insert(slot, &self.request(), mode);
         match outcome {
             Outcome::Done(status) => {
+                if status != Status::Ok && status != Status::Aborted {
+                    self.batch.failure.set(Some(status));
+                }
                 #[cfg(feature = "stats")]
                 if self.track_stats && status == Status::Ok {
                     store.stats.record_ci_copied();
                 }
-                #[cfg(not(feature = "stats"))]
-                let _ = status;
                 Step::Done
             }
             Outcome::Disk {

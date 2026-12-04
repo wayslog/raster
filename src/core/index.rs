@@ -5,6 +5,7 @@
 //! publication is one CAS. Emptied overflow buckets are sealed, marked,
 //! unlinked during garbage collection, and freed after epoch reclamation.
 use super::address::Address;
+use super::checksum::{Crc32c, combine_part_crcs};
 use super::epoch::LightEpoch;
 use std::fs::File;
 use std::io::{self, Write};
@@ -17,12 +18,13 @@ use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 const ENTRIES: usize = 7;
 const TAG_SHIFT: u32 = 48;
 const TAG_MASK: u64 = (1 << 14) - 1;
+const RESERVED_BIT: u64 = 1 << 62;
 const TENTATIVE: u64 = 1 << 63;
 /// Sentinel written into every empty slot of an overflow bucket being retired
 /// so concurrent `find_or_create` cannot claim it via `CAS(0 -> tentative)`.
 /// Uses reserved bit 62 alongside `TENTATIVE` so `unused()` is false,
 /// `tentative()` is true, and it never equals any valid `Entry`.
-const RETIRED_SLOT: u64 = TENTATIVE | (1 << 62);
+const RETIRED_SLOT: u64 = TENTATIVE | RESERVED_BIT;
 /// Low-bit mark on 64-byte-aligned `Bucket::overflow` pointers indicating that
 /// the owning overflow bucket is logically deleted (no further appends).
 const MARKED: usize = 1;
@@ -725,6 +727,60 @@ impl Drop for UninitDirectBuf {
     }
 }
 
+/// Result of writing a hash-index checkpoint: total overflow buckets written
+/// plus combined per-part CRC32C digests for `ht.dat` (body) and `ofb.<p>.dat`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct IndexCheckpointSummary {
+    pub ofb_count: u64,
+    pub ht_crc: u32,
+    pub ofb_crc: u32,
+}
+
+/// Verification parameters enforced when loading an index checkpoint during
+/// recovery.
+pub(crate) struct CheckpointVerify<'a> {
+    pub expected_table_size: u64,
+    pub expected_ofb_count: u64,
+    pub expected_ht_crc: u32,
+    pub expected_ofb_crc: u32,
+    pub final_address: Address,
+    pub valid_record_boundary: &'a dyn Fn(Address) -> bool,
+}
+
+#[inline(always)]
+fn validate_loaded_entry(raw: u64, verify: Option<&CheckpointVerify<'_>>) -> io::Result<u64> {
+    let entry = Entry(raw);
+    if entry.unused() || entry.tentative() {
+        return Ok(0);
+    }
+    if let Some(v) = verify {
+        if raw & RESERVED_BIT != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "corrupt index entry reserved bit",
+            ));
+        }
+        let addr = entry.address();
+        if addr.in_read_cache() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "corrupt index entry points into read cache",
+            ));
+        }
+        if addr != Address::INVALID
+            && (addr < Address::new(0, super::hlog::FIRST_VALID_OFFSET)
+                || !(v.valid_record_boundary)(addr)
+                || addr >= v.final_address)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "corrupt index entry address out of bounds or unaligned",
+            ));
+        }
+    }
+    Ok(raw)
+}
+
 /// Incremental, zero-thread asynchronous `O_DIRECT` + `io_uring` index
 /// checkpoint state polled cooperatively from `FasterKvCore::index_checkpoint_complete`.
 ///
@@ -748,6 +804,10 @@ pub(crate) struct AsyncDirectIndexCheckpoint {
     ofb_count: u64,
     ofb_total: u64,
     overflow: Vec<u64>,
+    part_ht_crc: Crc32c,
+    part_ofb_crc: Crc32c,
+    ht_part_crcs: Vec<u32>,
+    ofb_part_crcs: Vec<u32>,
     fsync_submitted: bool,
 }
 
@@ -795,6 +855,10 @@ impl AsyncDirectIndexCheckpoint {
             ofb_count: 0,
             ofb_total: 0,
             overflow: Vec::new(),
+            part_ht_crc: Crc32c::new(),
+            part_ofb_crc: Crc32c::new(),
+            ht_part_crcs: Vec::with_capacity(parts),
+            ofb_part_crcs: Vec::with_capacity(parts),
             fsync_submitted: false,
         };
         state.fill_slots(table, resolve)?;
@@ -805,12 +869,16 @@ impl AsyncDirectIndexCheckpoint {
         &mut self,
         table: &Table,
         resolve: Option<Resolve<'_>>,
-    ) -> io::Result<Option<u64>> {
+    ) -> io::Result<Option<IndexCheckpointSummary>> {
         use std::os::unix::fs::FileExt;
         while let Some((done_id, res)) = self.writer.try_complete_one()? {
             if done_id == Self::FSYNC_SLOT_ID {
                 sync_parent_dirs(&self.ht_path, &self.ofb_path)?;
-                return Ok(Some(self.ofb_total));
+                return Ok(Some(IndexCheckpointSummary {
+                    ofb_count: self.ofb_total,
+                    ht_crc: combine_part_crcs(&self.ht_part_crcs),
+                    ofb_crc: combine_part_crcs(&self.ofb_part_crcs),
+                }));
             }
             if res == 0 {
                 return Err(io::Error::from(io::ErrorKind::WriteZero));
@@ -852,6 +920,8 @@ impl AsyncDirectIndexCheckpoint {
                 self.part_end = range.end;
                 self.ofb_count = 0;
                 self.overflow.clear();
+                self.part_ht_crc = Crc32c::new();
+                self.part_ofb_crc = Crc32c::new();
                 self.ofb_file = Some(ofb_out);
             }
             let chunk_end = (self.next_bucket + Self::DIRECT_CHUNK_BUCKETS).min(self.part_end);
@@ -866,7 +936,9 @@ impl AsyncDirectIndexCheckpoint {
                 &mut self.overflow,
             );
             // SAFETY: `encode_chunk_direct` initialized `0..byte_len`.
-            let ptr = unsafe { self.bufs[slot].as_slice_init(byte_len) }.as_ptr();
+            let slice = unsafe { self.bufs[slot].as_slice_init(byte_len) };
+            self.part_ht_crc.update(slice);
+            let ptr = slice.as_ptr();
             // SAFETY: `self.writer` is declared before `self.bufs` so drop drains
             // all in-flight writes before `self.bufs` is freed; `self.pending[slot]`
             // prevents reusing `self.bufs[slot]` until the matching CQE arrives.
@@ -880,17 +952,23 @@ impl AsyncDirectIndexCheckpoint {
             if self.overflow.len() >= Self::OFB_FLUSH_WORDS
                 && let Some(ofb_out) = self.ofb_file.as_mut()
             {
-                ofb_out.write_all(&words_as_bytes(&self.overflow))?;
+                let ofb_bytes = words_as_bytes(&self.overflow);
+                self.part_ofb_crc.update(&ofb_bytes);
+                ofb_out.write_all(&ofb_bytes)?;
                 self.overflow.clear();
             }
             if self.next_bucket >= self.part_end {
                 if let Some(mut ofb_out) = self.ofb_file.take() {
                     if !self.overflow.is_empty() {
-                        ofb_out.write_all(&words_as_bytes(&self.overflow))?;
+                        let ofb_bytes = words_as_bytes(&self.overflow);
+                        self.part_ofb_crc.update(&ofb_bytes);
+                        ofb_out.write_all(&ofb_bytes)?;
                         self.overflow.clear();
                     }
                     ofb_out.sync_all()?;
                 }
+                self.ht_part_crcs.push(self.part_ht_crc.finalize());
+                self.ofb_part_crcs.push(self.part_ofb_crc.finalize());
                 self.ofb_total += self.ofb_count;
                 self.part += 1;
             }
@@ -980,7 +1058,9 @@ impl Table {
     /// repair the difference. Read-cache entries are written as the log
     /// address behind them. Returns the number of overflow buckets written.
     pub fn write_checkpoint(&self, ht: &Path, ofb: &Path, resolve: Resolve<'_>) -> io::Result<u64> {
-        self.write_checkpoint_with_direct(ht, ofb, Some(resolve), false)
+        Ok(self
+            .write_checkpoint_with_direct(ht, ofb, Some(resolve), false)?
+            .ofb_count)
     }
 
     /// Writes a fuzzy checkpoint of the table, attempting `O_DIRECT` v2 sector-aligned
@@ -992,9 +1072,9 @@ impl Table {
         ofb: &Path,
         resolve: Option<Resolve<'_>>,
         direct: bool,
-    ) -> io::Result<u64> {
+    ) -> io::Result<IndexCheckpointSummary> {
         let parts = self.checkpoint_parts();
-        let total =
+        let summary =
             if direct && cfg!(all(target_os = "linux", not(miri))) && self.buckets.len() >= 64 {
                 if let Some(ht_file) = self.try_open_direct_v2(ht, parts)? {
                     self.write_checkpoint_v2_parts(&ht_file, ofb, parts, resolve)?
@@ -1005,7 +1085,7 @@ impl Table {
                 self.write_checkpoint_v1(ht, ofb, parts, resolve)?
             };
         sync_parent_dirs(ht, ofb)?;
-        Ok(total)
+        Ok(summary)
     }
 
     fn try_open_direct_v2(&self, ht: &Path, parts: usize) -> io::Result<Option<File>> {
@@ -1028,7 +1108,7 @@ impl Table {
         ofb: &Path,
         parts: usize,
         resolve: Option<Resolve<'_>>,
-    ) -> io::Result<u64> {
+    ) -> io::Result<IndexCheckpointSummary> {
         const DIRECT_CHUNK_BUCKETS: usize = 1 << 16;
         const OFB_FLUSH_WORDS: usize = (1 << 14) * 8;
         let part_len = self.buckets.len() / parts;
@@ -1053,12 +1133,16 @@ impl Table {
         let mut next_slot = 0usize;
 
         let mut total = 0u64;
+        let mut ht_part_crcs = Vec::with_capacity(parts);
+        let mut ofb_part_crcs = Vec::with_capacity(parts);
         for part in 0..parts {
             let mut ofb_out = File::create(Self::overflow_path(ofb, part))?;
             let range = self.part_range(part, parts);
             let mut overflow = Vec::new();
             let mut count = 0u64;
             let mut index = range.start;
+            let mut part_ht_crc = Crc32c::new();
+            let mut part_ofb_crc = Crc32c::new();
 
             for chunk in self.buckets[range].chunks(DIRECT_CHUNK_BUCKETS) {
                 let byte_len = chunk.len() * 64;
@@ -1098,7 +1182,9 @@ impl Table {
                         &mut overflow,
                     );
                     // SAFETY: `encode_chunk_direct` initialized `0..byte_len`.
-                    let ptr = unsafe { bufs[slot].as_slice_init(byte_len) }.as_ptr();
+                    let slice = unsafe { bufs[slot].as_slice_init(byte_len) };
+                    part_ht_crc.update(slice);
+                    let ptr = slice.as_ptr();
                     // SAFETY: `bufs` outlives `async_writer`, and we wait for `slot` before
                     // mutating `bufs[slot]` again; `DirectWriter::drop` drains on early error.
                     unsafe {
@@ -1116,6 +1202,7 @@ impl Table {
                     );
                     // SAFETY: `encode_chunk_direct` initialized `0..byte_len`.
                     let slice = unsafe { bufs[0].as_slice_init(byte_len) };
+                    part_ht_crc.update(slice);
                     super::file_io::write_all_at(ht, slice, offset)?;
                 }
 
@@ -1130,20 +1217,27 @@ impl Table {
                     );
                     // SAFETY: `encode_chunk_direct` initialized `0..byte_len`.
                     let slice = unsafe { bufs[0].as_slice_init(byte_len) };
+                    part_ht_crc.update(slice);
                     super::file_io::write_all_at(ht, slice, offset)?;
                 }
 
                 index += chunk.len();
                 if overflow.len() >= OFB_FLUSH_WORDS {
-                    ofb_out.write_all(&words_as_bytes(&overflow))?;
+                    let ofb_bytes = words_as_bytes(&overflow);
+                    part_ofb_crc.update(&ofb_bytes);
+                    ofb_out.write_all(&ofb_bytes)?;
                     overflow.clear();
                 }
             }
 
             if !overflow.is_empty() {
-                ofb_out.write_all(&words_as_bytes(&overflow))?;
+                let ofb_bytes = words_as_bytes(&overflow);
+                part_ofb_crc.update(&ofb_bytes);
+                ofb_out.write_all(&ofb_bytes)?;
             }
             ofb_out.sync_all()?;
+            ht_part_crcs.push(part_ht_crc.finalize());
+            ofb_part_crcs.push(part_ofb_crc.finalize());
             total += count;
         }
 
@@ -1177,7 +1271,11 @@ impl Table {
         drop(async_writer);
 
         ht.sync_all()?;
-        Ok(total)
+        Ok(IndexCheckpointSummary {
+            ofb_count: total,
+            ht_crc: combine_part_crcs(&ht_part_crcs),
+            ofb_crc: combine_part_crcs(&ofb_part_crcs),
+        })
     }
 
     fn write_checkpoint_v1(
@@ -1186,26 +1284,34 @@ impl Table {
         ofb: &Path,
         parts: usize,
         resolve: Option<Resolve<'_>>,
-    ) -> io::Result<u64> {
+    ) -> io::Result<IndexCheckpointSummary> {
         let ht_file = File::create(ht)?;
         let mut header = Vec::with_capacity(24);
         for word in [CHECKPOINT_MAGIC, self.buckets(), parts as u64] {
             header.extend_from_slice(&word.to_le_bytes());
         }
         super::file_io::write_all_at(&ht_file, &header, 0)?;
-        let total = (0..parts)
-            .map(|part| {
-                self.write_part_v1(
-                    &ht_file,
-                    &Self::overflow_path(ofb, part),
-                    part,
-                    parts,
-                    resolve,
-                )
-            })
-            .sum::<io::Result<u64>>()?;
+        let mut total = 0u64;
+        let mut ht_part_crcs = Vec::with_capacity(parts);
+        let mut ofb_part_crcs = Vec::with_capacity(parts);
+        for part in 0..parts {
+            let (count, ht_crc, ofb_crc) = self.write_part_v1(
+                &ht_file,
+                &Self::overflow_path(ofb, part),
+                part,
+                parts,
+                resolve,
+            )?;
+            total += count;
+            ht_part_crcs.push(ht_crc);
+            ofb_part_crcs.push(ofb_crc);
+        }
         ht_file.sync_all()?;
-        Ok(total)
+        Ok(IndexCheckpointSummary {
+            ofb_count: total,
+            ht_crc: combine_part_crcs(&ht_part_crcs),
+            ofb_crc: combine_part_crcs(&ofb_part_crcs),
+        })
     }
 
     fn checkpoint_parts(&self) -> usize {
@@ -1322,7 +1428,7 @@ impl Table {
         part: usize,
         parts: usize,
         resolve: Option<Resolve<'_>>,
-    ) -> io::Result<u64> {
+    ) -> io::Result<(u64, u32, u32)> {
         const BUFFERED_CHUNK_BUCKETS: usize = 1 << 14;
         const OFB_FLUSH_WORDS: usize = (1 << 14) * 8;
 
@@ -1332,29 +1438,46 @@ impl Table {
         let mut overflow = Vec::new();
         let mut count = 0u64;
         let mut index = range.start;
+        let mut part_ht_crc = Crc32c::new();
+        let mut part_ofb_crc = Crc32c::new();
         for chunk in self.buckets[range].chunks(BUFFERED_CHUNK_BUCKETS) {
             main.clear();
             for bucket in chunk {
                 let words = Self::collect_bucket_chain(bucket, resolve, &mut count, &mut overflow);
                 main.extend_from_slice(&words);
             }
-            super::file_io::write_all_at(ht, &words_as_bytes(&main), 24 + index as u64 * 64)?;
+            let main_bytes = words_as_bytes(&main);
+            part_ht_crc.update(&main_bytes);
+            super::file_io::write_all_at(ht, &main_bytes, 24 + index as u64 * 64)?;
             index += chunk.len();
             if overflow.len() >= OFB_FLUSH_WORDS {
-                ofb_out.write_all(&words_as_bytes(&overflow))?;
+                let ofb_bytes = words_as_bytes(&overflow);
+                part_ofb_crc.update(&ofb_bytes);
+                ofb_out.write_all(&ofb_bytes)?;
                 overflow.clear();
             }
         }
         if !overflow.is_empty() {
-            ofb_out.write_all(&words_as_bytes(&overflow))?;
+            let ofb_bytes = words_as_bytes(&overflow);
+            part_ofb_crc.update(&ofb_bytes);
+            ofb_out.write_all(&ofb_bytes)?;
         }
         ofb_out.sync_all()?;
-        Ok(count)
+        Ok((count, part_ht_crc.finalize(), part_ofb_crc.finalize()))
     }
 
     /// Loads a checkpoint written by [`Table::write_checkpoint`] into this
     /// empty table and clears tentative entries.
     pub fn read_checkpoint(&self, ht: &Path, ofb: &Path) -> io::Result<()> {
+        self.read_checkpoint_with_verify(ht, ofb, None)
+    }
+
+    pub(crate) fn read_checkpoint_with_verify(
+        &self,
+        ht: &Path,
+        ofb: &Path,
+        verify: Option<&CheckpointVerify<'_>>,
+    ) -> io::Result<()> {
         use std::io::Read;
         let invalid = |what: &str| io::Error::new(io::ErrorKind::InvalidData, what.to_string());
         let ht_path = ht;
@@ -1365,12 +1488,18 @@ impl Table {
             u64::from_le_bytes(bytes[i * 8..i * 8 + 8].try_into().expect("8 bytes"))
         };
         let magic = word(&header, 0);
-        if magic == CHECKPOINT_MAGIC_V2 {
+        let header_size = if magic == CHECKPOINT_MAGIC_V2 {
             let mut pad = [0u8; HEADER_SIZE_V2 - 24];
             ht.read_exact(&mut pad)?;
-        } else if magic != CHECKPOINT_MAGIC {
+            if pad.iter().any(|&b| b != 0) {
+                return Err(invalid("non-zero v2 index checkpoint header padding"));
+            }
+            HEADER_SIZE_V2 as u64
+        } else if magic == CHECKPOINT_MAGIC {
+            24u64
+        } else {
             return Err(invalid("not an index checkpoint"));
-        }
+        };
         if word(&header, 1) != self.buckets() {
             return Err(invalid("index checkpoint has a different bucket count"));
         }
@@ -1378,15 +1507,27 @@ impl Table {
         if parts == 0 || parts > self.buckets.len() {
             return Err(invalid("invalid index checkpoint part count"));
         }
-        let load_bytes = |bucket: &Bucket, bytes: &[u8]| -> bool {
+        let expected_len = self
+            .buckets()
+            .checked_mul(64)
+            .and_then(|n| n.checked_add(header_size))
+            .ok_or_else(|| invalid("index checkpoint size overflow"))?;
+        let actual_len = ht.metadata()?.len();
+        if actual_len < expected_len {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated index checkpoint",
+            ));
+        }
+        if actual_len > expected_len {
+            return Err(invalid("index checkpoint has trailing bytes"));
+        }
+        let load_bytes = |bucket: &Bucket, bytes: &[u8]| -> io::Result<bool> {
             for (i, atomic) in bucket.entries.iter().enumerate() {
-                let entry = Entry(word(bytes, i));
-                atomic.store(
-                    if entry.tentative() { 0 } else { entry.0 },
-                    Ordering::Relaxed,
-                );
+                let validated = validate_loaded_entry(word(bytes, i), verify)?;
+                atomic.store(validated, Ordering::Relaxed);
             }
-            word(bytes, ENTRIES) != 0
+            Ok(word(bytes, ENTRIES) != 0)
         };
         let open_ofb = |part: usize| -> io::Result<Option<io::BufReader<File>>> {
             let file = File::open(Self::overflow_path(ofb, part))?;
@@ -1397,6 +1538,9 @@ impl Table {
             }
         };
         let mut overflow = [0u8; 64];
+        let mut ht_part_crcs = Vec::with_capacity(parts);
+        let mut ofb_part_crcs = Vec::with_capacity(parts);
+        let mut ofb_total = 0u64;
 
         // On Linux, read v2 sector-aligned `ht.dat` using `O_DIRECT` in 4 MiB chunks
         // to avoid cold page-cache misses and double copies after direct checkpoints.
@@ -1415,6 +1559,8 @@ impl Table {
             let mut offset = HEADER_SIZE_V2 as u64;
             'parts: for part in 0..parts {
                 let mut ofb_reader = open_ofb(part)?;
+                let mut part_ht_crc = Crc32c::new();
+                let mut part_ofb_crc = Crc32c::new();
                 for buckets in
                     self.buckets[self.part_range(part, parts)].chunks(DIRECT_CHUNK_BUCKETS)
                 {
@@ -1431,6 +1577,7 @@ impl Table {
                         }
                         Err(err) => return Err(err),
                     }
+                    part_ht_crc.update(slice);
                     offset += byte_len as u64;
                     #[cfg(target_endian = "little")]
                     {
@@ -1438,11 +1585,8 @@ impl Table {
                         let words = direct_buf.as_u64_slice(buckets.len() * BUCKET_WORDS);
                         for (bucket, w) in buckets.iter().zip(words.as_chunks::<BUCKET_WORDS>().0) {
                             for (i, atomic) in bucket.entries.iter().enumerate() {
-                                let entry = Entry(w[i]);
-                                atomic.store(
-                                    if entry.tentative() { 0 } else { entry.0 },
-                                    Ordering::Relaxed,
-                                );
+                                let validated = validate_loaded_entry(w[i], verify)?;
+                                atomic.store(validated, Ordering::Relaxed);
                             }
                             let mut current = bucket;
                             let mut has_next = w[ENTRIES] != 0;
@@ -1453,10 +1597,12 @@ impl Table {
                                 reader
                                     .read_exact(&mut overflow)
                                     .map_err(|_| invalid("missing overflow bucket"))?;
+                                part_ofb_crc.update(&overflow);
+                                ofb_total += 1;
                                 current = self
                                     .append_bucket(current)
                                     .expect("checkpoint recovery runs without concurrent GC");
-                                has_next = load_bytes(current, &overflow);
+                                has_next = load_bytes(current, &overflow)?;
                             }
                         }
                     }
@@ -1464,7 +1610,7 @@ impl Table {
                     {
                         for (bucket, bytes) in buckets.iter().zip(slice.as_chunks::<64>().0) {
                             let mut current = bucket;
-                            let mut has_next = load_bytes(current, bytes);
+                            let mut has_next = load_bytes(current, bytes)?;
                             while has_next {
                                 let Some(reader) = ofb_reader.as_mut() else {
                                     return Err(invalid("missing overflow bucket"));
@@ -1472,30 +1618,51 @@ impl Table {
                                 reader
                                     .read_exact(&mut overflow)
                                     .map_err(|_| invalid("missing overflow bucket"))?;
+                                part_ofb_crc.update(&overflow);
+                                ofb_total += 1;
                                 current = self
                                     .append_bucket(current)
                                     .expect("checkpoint recovery runs without concurrent GC");
-                                has_next = load_bytes(current, &overflow);
+                                has_next = load_bytes(current, &overflow)?;
                             }
                         }
                     }
                 }
+                if let Some(reader) = ofb_reader.as_mut() {
+                    let mut extra = [0u8; 1];
+                    if reader.read(&mut extra)? != 0 {
+                        return Err(invalid("trailing bytes in overflow bucket file"));
+                    }
+                }
+                ht_part_crcs.push(part_ht_crc.finalize());
+                ofb_part_crcs.push(part_ofb_crc.finalize());
             }
             if !direct_failed {
-                return Ok(());
+                return Self::check_checkpoint_verify(
+                    verify,
+                    ofb_total,
+                    &ht_part_crcs,
+                    &ofb_part_crcs,
+                );
             }
+            ht_part_crcs.clear();
+            ofb_part_crcs.clear();
+            ofb_total = 0;
         }
 
         const CHUNK_BUCKETS: usize = 1 << 14;
         let mut chunk = vec![0u8; CHUNK_BUCKETS * 64];
         for part in 0..parts {
             let mut ofb_reader = open_ofb(part)?;
+            let mut part_ht_crc = Crc32c::new();
+            let mut part_ofb_crc = Crc32c::new();
             for buckets in self.buckets[self.part_range(part, parts)].chunks(CHUNK_BUCKETS) {
                 let bytes = &mut chunk[..buckets.len() * 64];
                 ht.read_exact(bytes)?;
+                part_ht_crc.update(bytes);
                 for (bucket, bytes) in buckets.iter().zip(bytes.as_chunks::<64>().0) {
                     let mut current = bucket;
-                    let mut has_next = load_bytes(current, bytes);
+                    let mut has_next = load_bytes(current, bytes)?;
                     while has_next {
                         let Some(reader) = ofb_reader.as_mut() else {
                             return Err(invalid("missing overflow bucket"));
@@ -1503,13 +1670,45 @@ impl Table {
                         reader
                             .read_exact(&mut overflow)
                             .map_err(|_| invalid("missing overflow bucket"))?;
+                        part_ofb_crc.update(&overflow);
+                        ofb_total += 1;
                         current = self
                             .append_bucket(current)
                             .expect("checkpoint recovery runs without concurrent GC");
-                        has_next = load_bytes(current, &overflow);
+                        has_next = load_bytes(current, &overflow)?;
                     }
                 }
             }
+            if let Some(reader) = ofb_reader.as_mut() {
+                let mut extra = [0u8; 1];
+                if reader.read(&mut extra)? != 0 {
+                    return Err(invalid("trailing bytes in overflow bucket file"));
+                }
+            }
+            ht_part_crcs.push(part_ht_crc.finalize());
+            ofb_part_crcs.push(part_ofb_crc.finalize());
+        }
+        Self::check_checkpoint_verify(verify, ofb_total, &ht_part_crcs, &ofb_part_crcs)
+    }
+
+    fn check_checkpoint_verify(
+        verify: Option<&CheckpointVerify<'_>>,
+        ofb_total: u64,
+        ht_part_crcs: &[u32],
+        ofb_part_crcs: &[u32],
+    ) -> io::Result<()> {
+        let Some(v) = verify else {
+            return Ok(());
+        };
+        let invalid = |what: &str| io::Error::new(io::ErrorKind::InvalidData, what.to_string());
+        if ofb_total != v.expected_ofb_count {
+            return Err(invalid("overflow bucket count mismatch"));
+        }
+        if combine_part_crcs(ht_part_crcs) != v.expected_ht_crc {
+            return Err(invalid("index ht.dat checksum mismatch"));
+        }
+        if combine_part_crcs(ofb_part_crcs) != v.expected_ofb_crc {
+            return Err(invalid("index ofb checksum mismatch"));
         }
         Ok(())
     }
@@ -1805,7 +2004,9 @@ impl HashIndex {
     }
 
     pub fn write_checkpoint(&self, ht: &Path, ofb: &Path, resolve: Resolve<'_>) -> io::Result<u64> {
-        self.write_checkpoint_with_direct(ht, ofb, Some(resolve), false)
+        Ok(self
+            .write_checkpoint_with_direct(ht, ofb, Some(resolve), false)?
+            .ofb_count)
     }
 
     pub(crate) fn write_checkpoint_with_direct(
@@ -1814,7 +2015,7 @@ impl HashIndex {
         ofb: &Path,
         resolve: Option<Resolve<'_>>,
         direct: bool,
-    ) -> io::Result<u64> {
+    ) -> io::Result<IndexCheckpointSummary> {
         self.table()
             .write_checkpoint_with_direct(ht, ofb, resolve, direct)
     }
@@ -1832,25 +2033,75 @@ impl HashIndex {
     /// Loads a checkpoint, first resizing the (empty) table to the
     /// checkpoint's bucket count. Only for recovery, before any session.
     pub fn read_checkpoint(&self, ht: &Path, ofb: &Path) -> io::Result<()> {
+        self.read_checkpoint_with_verify(ht, ofb, None)
+    }
+
+    pub(crate) fn read_checkpoint_verified(
+        &self,
+        ht: &Path,
+        ofb: &Path,
+        verify: &CheckpointVerify<'_>,
+    ) -> io::Result<()> {
+        self.read_checkpoint_with_verify(ht, ofb, Some(verify))
+    }
+
+    fn read_checkpoint_with_verify(
+        &self,
+        ht: &Path,
+        ofb: &Path,
+        verify: Option<&CheckpointVerify<'_>>,
+    ) -> io::Result<()> {
         use std::io::Read;
+        let invalid = |what: &str| io::Error::new(io::ErrorKind::InvalidData, what.to_string());
+        let mut file = File::open(ht)?;
         let mut header = [0u8; 24];
-        File::open(ht)?.read_exact(&mut header)?;
+        file.read_exact(&mut header)?;
         let magic = u64::from_le_bytes(header[0..8].try_into().expect("8 bytes"));
-        if magic != CHECKPOINT_MAGIC && magic != CHECKPOINT_MAGIC_V2 {
+        let header_size = if magic == CHECKPOINT_MAGIC_V2 {
+            let mut pad = [0u8; HEADER_SIZE_V2 - 24];
+            file.read_exact(&mut pad)?;
+            if pad.iter().any(|&b| b != 0) {
+                return Err(invalid("non-zero v2 index checkpoint header padding"));
+            }
+            HEADER_SIZE_V2 as u64
+        } else if magic == CHECKPOINT_MAGIC {
+            24u64
+        } else {
+            return Err(invalid("not an index checkpoint"));
+        };
+        let buckets = u64::from_le_bytes(header[8..16].try_into().expect("8 bytes"));
+        let parts = u64::from_le_bytes(header[16..24].try_into().expect("8 bytes"));
+        if let Some(v) = verify
+            && buckets != v.expected_table_size
+        {
+            return Err(invalid("index checkpoint table size mismatch"));
+        }
+        if !buckets.is_power_of_two() || parts == 0 || parts > buckets {
+            return Err(invalid("invalid index checkpoint header geometry"));
+        }
+        let expected_len = buckets
+            .checked_mul(64)
+            .and_then(|n| n.checked_add(header_size))
+            .ok_or_else(|| invalid("index checkpoint size overflow"))?;
+        let actual_len = file.metadata()?.len();
+        if actual_len < expected_len {
             return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "not an index checkpoint",
+                io::ErrorKind::UnexpectedEof,
+                "truncated index checkpoint",
             ));
         }
-        let buckets = u64::from_le_bytes(header[8..16].try_into().expect("8 bytes"));
-        if buckets != self.buckets() && buckets.is_power_of_two() {
+        if actual_len > expected_len {
+            return Err(invalid("index checkpoint has trailing bytes"));
+        }
+        drop(file);
+        if buckets != self.buckets() {
             let fresh = Box::into_raw(Box::new(Table::new(buckets)));
             let old = self.table.swap(fresh, Ordering::AcqRel);
             // SAFETY: recovery runs before any session, so nothing else
             // references the old table.
             drop(unsafe { Box::from_raw(old) });
         }
-        self.table().read_checkpoint(ht, ofb)
+        self.table().read_checkpoint_with_verify(ht, ofb, verify)
     }
 }
 
@@ -2339,7 +2590,7 @@ mod checkpoint_tests {
         ht: &Path,
         ofb: &Path,
         resolve: Resolve<'_>,
-    ) -> io::Result<u64> {
+    ) -> io::Result<IndexCheckpointSummary> {
         assert!(table.buckets.len() >= 64);
         let parts = table.checkpoint_parts();
         let ht_file = File::create(ht)?;
@@ -2347,9 +2598,9 @@ mod checkpoint_tests {
         let bytes = header.as_mut_slice(HEADER_SIZE_V2);
         fill_v2_header(bytes, table.buckets(), parts);
         crate::core::file_io::write_all_at(&ht_file, bytes, 0)?;
-        let total = table.write_checkpoint_v2_parts(&ht_file, ofb, parts, Some(resolve))?;
+        let summary = table.write_checkpoint_v2_parts(&ht_file, ofb, parts, Some(resolve))?;
         sync_parent_dirs(ht, ofb)?;
-        Ok(total)
+        Ok(summary)
     }
 
     #[test]
@@ -2369,7 +2620,8 @@ mod checkpoint_tests {
         assert_eq!(
             small
                 .write_checkpoint_with_direct(&ht_small, &ofb_small, None, true)
-                .unwrap(),
+                .unwrap()
+                .ofb_count,
             0
         );
         let header_bytes = std::fs::read(&ht_small).unwrap();
@@ -2413,10 +2665,10 @@ mod checkpoint_tests {
         };
 
         let (ht_direct, ofb_direct) = (dir.join("direct_ht.dat"), dir.join("direct_ofb.dat"));
-        let ofb_count = index
+        let summary = index
             .write_checkpoint_with_direct(&ht_direct, &ofb_direct, Some(&resolve), true)
             .unwrap();
-        assert!(ofb_count > 0);
+        assert!(summary.ofb_count > 0);
         let restored = HashIndex::new(8);
         restored.read_checkpoint(&ht_direct, &ofb_direct).unwrap();
         assert_eq!(restored.buckets(), 64);
@@ -2437,7 +2689,7 @@ mod checkpoint_tests {
         let (ht_v2, ofb_v2) = (dir.join("v2_ht.dat"), dir.join("v2_ofb.dat"));
         assert_eq!(
             write_table_v2_buffered(index.table(), &ht_v2, &ofb_v2, &resolve).unwrap(),
-            ofb_count
+            summary
         );
         let v2_bytes = std::fs::read(&ht_v2).unwrap();
         assert_eq!(v2_bytes.len(), HEADER_SIZE_V2 + 64 * 64);
@@ -2485,7 +2737,9 @@ mod checkpoint_tests {
         }
         let (ht, ofb) = (dir.join("ht.dat"), dir.join("ofb.dat"));
         assert_eq!(
-            write_table_v2_buffered(index.table(), &ht, &ofb, &|a| a).unwrap(),
+            write_table_v2_buffered(index.table(), &ht, &ofb, &|a| a)
+                .unwrap()
+                .ofb_count,
             4
         );
         assert_eq!(
@@ -2540,6 +2794,116 @@ mod checkpoint_tests {
         let err = small.read_checkpoint(&ht_bad, &ofb).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert_eq!(small.buckets(), 8);
+
+        // Valid magic with huge power-of-two bucket count on a small file must fail
+        // before resizing (no OOM).
+        let ht_huge = dir.join("huge_ht.dat");
+        let mut huge = Vec::with_capacity(24);
+        huge.extend_from_slice(&CHECKPOINT_MAGIC.to_le_bytes());
+        huge.extend_from_slice(&(1u64 << 50).to_le_bytes());
+        huge.extend_from_slice(&1u64.to_le_bytes());
+        std::fs::write(&ht_huge, &huge).unwrap();
+        let err = small.read_checkpoint(&ht_huge, &ofb).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(small.buckets(), 8);
+
+        // Non-zero byte in v2 header padding must be rejected.
+        let ht_pad = dir.join("bad_pad_ht.dat");
+        let mut bad_pad = vec![0u8; HEADER_SIZE_V2 + 64 * 64];
+        fill_v2_header(&mut bad_pad, 64, 1);
+        bad_pad[100] = 1;
+        std::fs::write(&ht_pad, &bad_pad).unwrap();
+        let err = HashIndex::new(64)
+            .read_checkpoint(&ht_pad, &ofb)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn read_checkpoint_verified_checks_entries_retired_slots_and_invalid_addr() {
+        let dir = std::env::temp_dir().join(format!(
+            "raster-index-verify-entries-{}",
+            super::super::guid::Guid::new()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let valid_boundary =
+            |a: Address| !a.in_read_cache() && a.offset() < 4096 && a.offset().is_multiple_of(8);
+        let final_address = Address::new(2, 128);
+
+        // Valid checkpoint containing: live address, non-tentative Address::INVALID
+        // (left by find_or_create before CAS), and RETIRED_SLOT (tentative + bit 62).
+        let index = HashIndex::new(4);
+        let live_hash = 1u64 << TAG_SHIFT;
+        let empty_hash = 2u64 << TAG_SHIFT;
+        assert!(
+            index
+                .find_or_create(live_hash)
+                .try_update(Address::new(1, 64))
+        );
+        let _ = index.find_or_create(empty_hash); // clears tentative, leaves Address::INVALID
+        index.table().buckets[0].entries[2].store(RETIRED_SLOT, Ordering::Release);
+
+        let (ht, ofb) = (dir.join("ht.dat"), dir.join("ofb.dat"));
+        let summary = index
+            .write_checkpoint_with_direct(&ht, &ofb, None, false)
+            .unwrap();
+        let verify = CheckpointVerify {
+            expected_table_size: 4,
+            expected_ofb_count: summary.ofb_count,
+            expected_ht_crc: summary.ht_crc,
+            expected_ofb_crc: summary.ofb_crc,
+            final_address,
+            valid_record_boundary: &valid_boundary,
+        };
+        let restored = HashIndex::new(4);
+        restored
+            .read_checkpoint_verified(&ht, &ofb, &verify)
+            .unwrap();
+        assert_eq!(
+            restored.find(live_hash).unwrap().entry.address(),
+            Address::new(1, 64)
+        );
+        assert_eq!(
+            restored.find(empty_hash).unwrap().entry.address(),
+            Address::INVALID
+        );
+        assert_eq!(
+            restored.table().buckets[0].entries[2].load(Ordering::Relaxed),
+            0
+        );
+
+        // Each corrupt non-tentative entry (even with a matching CRC) must be rejected.
+        let bad_entries = [
+            Entry::new(final_address, 3, false).0,       // == final_address
+            Entry::new(Address::new(1, 65), 3, false).0, // unaligned offset
+            Entry::new(Address::new(1, 64).to_read_cache(), 3, false).0, // read-cache bit
+            Entry::new(Address::new(1, 64), 3, false).0 | RESERVED_BIT, // reserved bit 62
+        ];
+        for (i, bad_word) in bad_entries.into_iter().enumerate() {
+            let bad_index = HashIndex::new(4);
+            bad_index.table().buckets[0].entries[0].store(bad_word, Ordering::Release);
+            let (bht, bofb) = (
+                dir.join(format!("bad_{i}_ht.dat")),
+                dir.join(format!("bad_{i}_ofb.dat")),
+            );
+            let bad_summary = bad_index
+                .write_checkpoint_with_direct(&bht, &bofb, None, false)
+                .unwrap();
+            let bad_verify = CheckpointVerify {
+                expected_table_size: 4,
+                expected_ofb_count: bad_summary.ofb_count,
+                expected_ht_crc: bad_summary.ht_crc,
+                expected_ofb_crc: bad_summary.ofb_crc,
+                final_address,
+                valid_record_boundary: &valid_boundary,
+            };
+            let err = HashIndex::new(4)
+                .read_checkpoint_verified(&bht, &bofb, &bad_verify)
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "bad entry case {i}");
+        }
 
         std::fs::remove_dir_all(dir).unwrap();
     }

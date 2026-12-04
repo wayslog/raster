@@ -20,8 +20,12 @@ impl RecordInfo {
 
     #[inline(always)]
     pub fn new(previous: Address, version: u32, tombstone: bool) -> Self {
-        let mut word =
-            previous.control() | ((version as u64 & Self::VERSION_MASK) << Self::VERSION_SHIFT);
+        // Set `FINAL` so a published main-log record never encodes to `0`
+        // (the unused-page-tail sentinel), even when `previous == INVALID` and
+        // `version % 8192 == 0`.
+        let mut word = Self::FINAL
+            | previous.control()
+            | ((version as u64 & Self::VERSION_MASK) << Self::VERSION_SHIFT);
         if tombstone {
             word |= Self::TOMBSTONE;
         }
@@ -337,7 +341,11 @@ mod tests {
         let info = RecordInfo::new(Address::new(3, 64), 5, true);
         assert_eq!(info.previous(), Address::new(3, 64));
         assert_eq!(info.version(), 5);
-        assert!(info.tombstone() && !info.invalid() && !info.is_final() && !info.in_cold_hlog());
+        assert!(info.tombstone() && !info.invalid() && info.is_final());
+        // Published records never collide with the all-zero unused tail sentinel,
+        // even when `previous == INVALID` and the 13-bit version wraps to 0.
+        assert!(!RecordInfo::new(Address::INVALID, 0, false).is_null());
+        assert!(!RecordInfo::new(Address::INVALID, 8192, false).is_null());
     }
 
     #[test]

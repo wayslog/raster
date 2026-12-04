@@ -5,7 +5,7 @@
 //! deferred operation retains its request, serial and logical addresses.
 
 use super::address::Address;
-use super::checkpoint::write_durable;
+use super::checkpoint::{read_cold_index_token, write_cold_index_token};
 use super::cold_index::{
     ColdIndex, ColdIndexEntry, ColdIndexOutcome, ColdIndexResult, ColdIndexSession, ColdIndexUpdate,
 };
@@ -151,11 +151,13 @@ impl<K: Key, V: Value> ColdStore<K, V> {
             .dirs
             .as_ref()
             .expect("cold data checkpoint directories");
-        let bytes = std::fs::read(dirs.index(data_token).join("cold-index-token"))
-            .map_err(|_| Status::IoError)?;
-        Ok(Guid(u128::from_le_bytes(
-            bytes.try_into().map_err(|_| Status::Corruption)?,
-        )))
+        read_cold_index_token(&dirs.index(data_token).join("cold-index-token")).map_err(|err| {
+            if err.kind() == io::ErrorKind::InvalidData {
+                Status::Corruption
+            } else {
+                Status::IoError
+            }
+        })
     }
 
     /// Cold data log size in bytes between begin and tail.
@@ -305,9 +307,9 @@ impl<K: Key, V: Value> ColdStore<K, V> {
             .dirs
             .as_ref()
             .expect("cold data checkpoint directories");
-        write_durable(
+        write_cold_index_token(
             &dirs.index(data_token).join("cold-index-token"),
-            &index_token.0.to_le_bytes(),
+            index_token,
         )
         .map_err(|_| Status::IoError)?;
         Ok(data_token)
@@ -407,9 +409,9 @@ impl<K: Key, V: Value> ColdStore<K, V> {
             return Err(data_status);
         }
 
-        if write_durable(
+        if write_cold_index_token(
             &dirs.index(data_token).join("cold-index-token"),
-            &index_token.0.to_le_bytes(),
+            index_token,
         )
         .is_err()
         {
@@ -1973,7 +1975,7 @@ mod tests {
             drop(session);
             let baseline = store.checkpoint().unwrap();
             let dirs = store.data.dirs.as_ref().unwrap();
-            let index_bytes = std::fs::read(dirs.index(baseline).join("cold-index-token")).unwrap();
+            let index_token = store.paired_index_token(baseline).unwrap();
             let cutoff = LogMetadata::read(&dirs.log(baseline))
                 .unwrap()
                 .final_address;
@@ -1990,11 +1992,8 @@ mod tests {
             let mut metadata = IndexMetadata::read(&index_dir).unwrap();
             metadata.checkpoint_start_address = cutoff;
             metadata.write(&index_dir).unwrap();
-            write_durable(&index_dir.join("cold-index-token"), &index_bytes).unwrap();
-            (
-                token,
-                Guid(u128::from_le_bytes(index_bytes.try_into().unwrap())),
-            )
+            write_cold_index_token(&index_dir.join("cold-index-token"), index_token).unwrap();
+            (token, index_token)
         };
 
         {
