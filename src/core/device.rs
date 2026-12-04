@@ -413,7 +413,7 @@ impl FileDevice {
                 inner: Arc::new(FileInner {
                     direct: true,
                     segment_bits,
-                    segments: SegmentCache::new(directory, max_open_segments),
+                    segments: SegmentCache::empty_stub(directory, max_open_segments),
                     pool: AlignedBufferPool::new(),
                     #[cfg(feature = "stats")]
                     io_stats: super::stats::IoStatsCounters::default(),

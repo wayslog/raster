@@ -78,6 +78,19 @@ impl<K: Key, V: Value> ColdStore<K, V> {
         data_log: LogConfig,
         data_options: DeviceOptions,
     ) -> io::Result<Self> {
+        if !index_buckets.is_power_of_two() || index_buckets > i32::MAX as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cold index bucket count must be a power of two below 2^31",
+            ));
+        }
+        index_log.validate()?;
+        super::device::validate_device_params(
+            index_options.segment_bits,
+            index_options.io_threads,
+        )?;
+        data_log.validate()?;
+        super::device::validate_device_params(data_options.segment_bits, data_options.io_threads)?;
         Ok(Self {
             index: ColdIndex::open_with_options(
                 &root.join("index"),
@@ -1794,6 +1807,26 @@ mod tests {
         }
     }
 
+    // SAFETY: Each RMW fully initializes a fixed-size value and declines
+    // in-place mutation of shared data.
+    unsafe impl RmwContext<u64, u64> for Request {
+        fn rmw_initial(&mut self, slot: ValueSlot<'_, u64>) {
+            slot.write(self.value);
+        }
+
+        fn rmw_copy(&mut self, old: &u64, slot: ValueSlot<'_, u64>) {
+            slot.write(old.wrapping_add(self.value));
+        }
+
+        fn rmw_atomic(&mut self, _: &u64) -> bool {
+            false
+        }
+
+        fn on_complete(&mut self, status: Status) {
+            ReadContext::on_complete(self, status);
+        }
+    }
+
     const SMALL_LOG: LogConfig = LogConfig {
         page_bits: 12,
         memory_pages: 4,
@@ -2150,5 +2183,118 @@ mod tests {
         drop(session);
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn data_flush_failure_propagates_io_error_across_cold_ops() {
+        use crate::core::device::{Device, ReadCallback, WriteCallback};
+
+        struct FailingDataWrite;
+        impl Device for FailingDataWrite {
+            unsafe fn write_async(
+                &self,
+                _offset: u64,
+                _data: *const u8,
+                _len: usize,
+                done: WriteCallback,
+            ) {
+                done(Err(io::Error::new(
+                    io::ErrorKind::StorageFull,
+                    "injected cold ENOSPC",
+                )));
+            }
+
+            fn read_async(&self, _offset: u64, len: usize, done: ReadCallback) {
+                done(Ok(vec![0u8; len]));
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("raster-cold-flush-err-{}", Guid::new()));
+        let store = ColdStore::<u64, u64> {
+            index: ColdIndex::open(&root.join("index"), 256, SMALL_LOG).unwrap(),
+            data: FasterKv::with_device(
+                StoreConfig {
+                    index_buckets: 1,
+                    log: SMALL_LOG,
+                    ..StoreConfig::default()
+                },
+                Arc::new(FailingDataWrite),
+            ),
+            ready: true,
+        };
+
+        let mut session = store.try_start_session().unwrap();
+        let mut saw_upsert_io_error = false;
+        let mut last_ok_key = 0u64;
+        for k in 1..=2000u64 {
+            let mut op = request(k, k * 10);
+            let status = session.upsert(&mut op, k);
+            let final_status = finish(&mut session, &op, status);
+            if final_status == Status::IoError {
+                saw_upsert_io_error = true;
+                break;
+            }
+            assert_eq!(final_status, Status::Ok);
+            last_ok_key = k;
+        }
+        assert!(
+            saw_upsert_io_error,
+            "cold upsert must propagate Status::IoError once data flush fails"
+        );
+        assert!(last_ok_key > 0);
+
+        // Resident key written before flush failure remains readable.
+        let mut read_op = request(last_ok_key, 0);
+        let rs = session.read(&mut read_op, 10_000);
+        assert_eq!(finish(&mut session, &read_op, rs), Status::Ok);
+        assert_eq!(
+            read_op
+                .completion
+                .get()
+                .map(|(_, v)| v)
+                .unwrap_or(read_op.value),
+            last_ok_key * 10
+        );
+
+        // Cold conditional_insert, rmw, and delete must all propagate Status::IoError.
+        let mut ci_err = false;
+        for k in 50_000..50_500u64 {
+            let mut op = request(k, k);
+            let st = session.conditional_insert(&mut op, ColdIndexEntry::Empty, k);
+            if finish(&mut session, &op, st) == Status::IoError {
+                ci_err = true;
+                break;
+            }
+        }
+        assert!(
+            ci_err,
+            "cold conditional_insert must return Status::IoError"
+        );
+
+        let mut rmw_err = false;
+        for k in 60_000..60_500u64 {
+            let mut op = request(k, 1);
+            let st = session.rmw(&mut op, k);
+            if finish(&mut session, &op, st) == Status::IoError {
+                rmw_err = true;
+                break;
+            }
+        }
+        assert!(rmw_err, "cold rmw must return Status::IoError");
+
+        let mut del_err = false;
+        for k in 1..=last_ok_key {
+            let op = request(k, 0);
+            let st = session.delete(&op, 70_000 + k, DeleteOptions::default());
+            if finish(&mut session, &op, st) == Status::IoError {
+                del_err = true;
+                break;
+            }
+        }
+        assert!(del_err, "cold delete must return Status::IoError");
+
+        drop(session);
+        drop(store);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

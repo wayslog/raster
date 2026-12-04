@@ -484,13 +484,6 @@ impl<K: Key, V: Value> F2Kv<K, V> {
     /// fresh/memory-hot stores, or after `recover()` succeeds) and stops cleanly
     /// on `Drop`.
     pub fn open(config: F2Config) -> io::Result<Self> {
-        if !config.hot_index_buckets.is_power_of_two() || config.hot_index_buckets > i32::MAX as u64
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid hot index bucket count",
-            ));
-        }
         validate_device_params(config.segment_bits, config.io_threads)?;
         if !config.hot_index_buckets.is_power_of_two() || config.hot_index_buckets > i32::MAX as u64
         {

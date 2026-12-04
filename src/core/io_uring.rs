@@ -1511,4 +1511,69 @@ mod tests {
         drop(device);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn io_uring_caps_open_segments_and_truncates_incrementally() {
+        if !io_uring_available() {
+            return;
+        }
+        let dir =
+            std::env::temp_dir().join(format!("raster-uring-cap-trunc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let seg_bits = 12; // 4 KiB segments
+        let seg_size = 1u64 << seg_bits;
+        let max_open = 4usize;
+
+        {
+            let dev = IoUringDevice::open_with_options(&dir, seg_bits, false, max_open).unwrap();
+            let mut buf = AlignedBuffer::new(512);
+            for seg in 0..16u64 {
+                buf.as_mut()[..8].copy_from_slice(&seg.to_le_bytes());
+                let (tx, rx) = mpsc::channel();
+                // SAFETY: `buf` stays alive and unmodified until `rx.recv()` completes.
+                unsafe {
+                    dev.write_async(
+                        seg * seg_size,
+                        buf.as_ptr(),
+                        512,
+                        Box::new(move |r| tx.send(r).unwrap()),
+                    );
+                }
+                rx.recv().unwrap().unwrap();
+                assert!(dev.cached_segments() <= max_open);
+            }
+            dev.sync().unwrap();
+            assert!(dev.cached_segments() <= max_open);
+
+            // High sparse truncate completes incrementally.
+            let start = std::time::Instant::now();
+            let (tx, rx) = mpsc::channel();
+            dev.truncate(
+                1_000_000 * seg_size,
+                Box::new(move |off| {
+                    let _ = tx.send(off);
+                }),
+            );
+            assert_eq!(rx.recv().unwrap(), 1_000_000 * seg_size);
+            assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        }
+
+        // Reopen and verify all segments above were unlinked and new high ones truncate.
+        std::fs::write(dir.join("log.1000000"), vec![0u8; 512]).unwrap();
+        std::fs::write(dir.join("log.1000001"), vec![0u8; 512]).unwrap();
+        let dev = IoUringDevice::open_with_options(&dir, seg_bits, false, max_open).unwrap();
+        let (tx, rx) = mpsc::channel();
+        dev.truncate(
+            1_000_001 * seg_size,
+            Box::new(move |off| {
+                let _ = tx.send(off);
+            }),
+        );
+        assert_eq!(rx.recv().unwrap(), 1_000_001 * seg_size);
+        assert!(!dir.join("log.1000000").exists());
+        assert!(dir.join("log.1000001").exists());
+
+        drop(dev);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

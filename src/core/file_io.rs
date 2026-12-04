@@ -54,7 +54,11 @@ pub(crate) struct SegmentCache {
 }
 
 fn parse_segment_name(name: &std::ffi::OsStr) -> Option<u64> {
-    name.to_str()?.strip_prefix("log.")?.parse::<u64>().ok()
+    let rest = name.to_str()?.strip_prefix("log.")?;
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    rest.parse::<u64>().ok()
 }
 
 fn scan_lowest_segment(directory: &Path) -> u64 {
@@ -73,6 +77,15 @@ fn scan_lowest_segment(directory: &Path) -> u64 {
 impl SegmentCache {
     pub(crate) fn new(directory: PathBuf, max_open_segments: usize) -> Self {
         let lowest = scan_lowest_segment(&directory);
+        Self::with_lowest(directory, max_open_segments, lowest)
+    }
+
+    #[cfg_attr(not(all(windows, not(miri))), allow(dead_code))]
+    pub(crate) fn empty_stub(directory: PathBuf, max_open_segments: usize) -> Self {
+        Self::with_lowest(directory, max_open_segments, u64::MAX)
+    }
+
+    fn with_lowest(directory: PathBuf, max_open_segments: usize, lowest: u64) -> Self {
         let max_open = if max_open_segments == 0 {
             DEFAULT_MAX_OPEN_SEGMENTS
         } else {
@@ -159,16 +172,22 @@ impl SegmentCache {
                 }
             }
             let _guard = EvictGuard(self);
-            if victim.file.sync_all().is_err() {
+            let idx = victim.index;
+            let failed = victim.file.sync_all().is_err();
+            // Drop the evicted handle before releasing `in_flight` so Windows
+            // does not leave a delete-pending handle open when `sync()` wakes.
+            drop(victim);
+            if failed {
                 let lowest = self.lowest_segment.load(Ordering::Acquire);
-                if lowest == u64::MAX || victim.index >= lowest {
+                if lowest == u64::MAX || idx >= lowest {
                     self.evict_sync
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .failed_segments
-                        .insert(victim.index);
+                        .insert(idx);
                 }
             }
+            return;
         }
         drop(victim);
     }
@@ -289,7 +308,12 @@ impl SegmentCache {
                         .failed_segments
                         .remove(&idx);
                 }
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                Err(err)
+                    if err.kind() == io::ErrorKind::NotFound || {
+                        let latest_lowest = self.lowest_segment.load(Ordering::Acquire);
+                        latest_lowest != u64::MAX && idx < latest_lowest
+                    } =>
+                {
                     self.evict_sync
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -555,5 +579,17 @@ mod tests {
         assert!(!dir.join("log.1005000").exists());
         assert!(dir.join("log.1005001").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_segment_name_accepts_only_unsigned_decimal_indices() {
+        use std::ffi::OsStr;
+        assert_eq!(parse_segment_name(OsStr::new("log.0")), Some(0));
+        assert_eq!(parse_segment_name(OsStr::new("log.42")), Some(42));
+        assert_eq!(parse_segment_name(OsStr::new("log.+1")), None);
+        assert_eq!(parse_segment_name(OsStr::new("log.-1")), None);
+        assert_eq!(parse_segment_name(OsStr::new("log.")), None);
+        assert_eq!(parse_segment_name(OsStr::new("log.1a")), None);
+        assert_eq!(parse_segment_name(OsStr::new("other.1")), None);
     }
 }

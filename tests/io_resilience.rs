@@ -1,11 +1,13 @@
 //! Integration tests for I/O error resilience, bounded segment FDs,
 //! O(delta) truncation, buffer-pool memory caps, and config validation (#41).
 
-use raster::core::device::{Device, FileDevice, ReadCallback, WriteCallback};
+use raster::core::device::{
+    DEFAULT_MAX_OPEN_SEGMENTS, Device, DeviceOptions, FileDevice, ReadCallback, WriteCallback,
+};
 use raster::core::{
-    AlignedBufferPool, DEFAULT_MAX_POOL_BYTES, DeleteContext, F2Config, F2Kv, FasterKv, KeyContext,
-    LogConfig, ReadCacheConfig, ReadContext, RmwContext, Status, StoreConfig, UpsertContext,
-    ValueSlot,
+    Address, AlignedBufferPool, ColdStore, DEFAULT_MAX_POOL_BYTES, DeleteContext, F2Config, F2Kv,
+    FasterKv, KeyContext, LogConfig, ReadCacheConfig, ReadContext, RmwContext, Status, StoreConfig,
+    UpsertContext, ValueSlot,
 };
 use std::io;
 use std::path::PathBuf;
@@ -208,12 +210,18 @@ fn flush_failure_propagates_io_error_without_panicking() {
         "Delete tombstone allocation must return Status::IoError after flush failure"
     );
 
-    // Compaction also fails cleanly instead of panicking.
+    // Compaction must fail with Status::IoError rather than panicking or
+    // silently succeeding when the read-only range is non-empty.
+    assert!(
+        store.safe_read_only_address() > store.begin_address(),
+        "expected non-empty read-only region before compaction"
+    );
     let compact_until = store.tail_address();
     let compact_res = session.compact(compact_until, false, 1, false);
-    assert!(
-        matches!(compact_res, Ok(_) | Err(Status::IoError)),
-        "compact must not panic; got {compact_res:?}"
+    assert_eq!(
+        compact_res,
+        Err(Status::IoError),
+        "compact must propagate Status::IoError on flush failure"
     );
 
     drop(session);
@@ -332,6 +340,170 @@ fn file_device_high_segment_truncate_is_incremental() {
 }
 
 #[test]
+fn file_device_direct_caps_open_segments_and_truncates() {
+    #[repr(align(4096))]
+    struct AlignedPage([u8; 4096]);
+
+    let dir = temp_dir("direct_fd_cap");
+    let segment_bits = 12; // 4 KiB segments
+    let seg_size = 1u64 << segment_bits;
+    let max_open = 4usize;
+    let total_segments = 16u64;
+
+    {
+        let mut page = AlignedPage([0u8; 4096]);
+        let dev = FileDevice::open_with_options(&dir, segment_bits, 2, true, max_open).unwrap();
+        for seg in 0..total_segments {
+            page.0[..8].copy_from_slice(&seg.to_le_bytes());
+            page.0[8..16].copy_from_slice(&(seg ^ 0x55AA_AA55_F00D_CAFE).to_le_bytes());
+            let (tx, rx) = std::sync::mpsc::channel();
+            // SAFETY: `page` stays alive and unmodified until `rx.recv()` completes.
+            unsafe {
+                dev.write_async(
+                    seg * seg_size,
+                    page.0.as_ptr(),
+                    page.0.len(),
+                    Box::new(move |res| {
+                        let _ = tx.send(res);
+                    }),
+                );
+            }
+            rx.recv().unwrap().unwrap();
+            assert!(dev.cached_segments() <= max_open);
+        }
+        dev.sync().unwrap();
+        assert!(dev.cached_segments() <= max_open);
+
+        // Verify all 16 segments survived LRU eviction + sync.
+        for seg in 0..total_segments {
+            let (tx, rx) = std::sync::mpsc::channel();
+            dev.read_async(
+                seg * seg_size,
+                512,
+                Box::new(move |res| {
+                    let _ = tx.send(res);
+                }),
+            );
+            let buf = rx.recv().unwrap().unwrap();
+            assert_eq!(u64::from_le_bytes(buf[..8].try_into().unwrap()), seg);
+            assert_eq!(
+                u64::from_le_bytes(buf[8..16].try_into().unwrap()),
+                seg ^ 0x55AA_AA55_F00D_CAFE
+            );
+            assert!(dev.cached_segments() <= max_open);
+        }
+
+        // Incremental high-segment truncate on direct device (Windows IOCP / Linux O_DIRECT).
+        let start = Instant::now();
+        let (tx, rx) = std::sync::mpsc::channel();
+        dev.truncate(
+            1_000_000 * seg_size,
+            Box::new(move |off| {
+                let _ = tx.send(off);
+            }),
+        );
+        assert_eq!(rx.recv().unwrap(), 1_000_000 * seg_size);
+        assert!(start.elapsed() < Duration::from_secs(2));
+        for seg in 0..total_segments {
+            assert!(!dir.join(format!("log.{seg}")).exists());
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn toml_and_stores_propagate_max_open_segments() {
+    let base_store_toml = r#"
+filepath = ""
+[hlog]
+in_mem_size_mb = 128
+[index]
+table_size = 1024
+"#;
+    let default_store = StoreConfig::from_toml_str(base_store_toml).unwrap();
+    assert_eq!(default_store.max_open_segments, DEFAULT_MAX_OPEN_SEGMENTS);
+
+    let custom_store =
+        StoreConfig::from_toml_str(&format!("max_open_segments = 16\n{base_store_toml}")).unwrap();
+    assert_eq!(custom_store.max_open_segments, 16);
+
+    let base_f2_toml = r#"
+[f2]
+filepath = "/tmp/f2_toml_test"
+[f2.hot]
+filepath = "hot"
+[f2.hot.hlog]
+in_mem_size_mb = 128
+[f2.hot.index]
+table_size = 1024
+[f2.cold]
+filepath = "cold"
+[f2.cold.hlog]
+in_mem_size_mb = 128
+[f2.cold.index]
+table_size = 1024
+in_mem_size_mb = 128
+"#;
+    let default_f2 = F2Config::from_toml_str(base_f2_toml).unwrap();
+    assert_eq!(default_f2.max_open_segments, DEFAULT_MAX_OPEN_SEGMENTS);
+
+    let custom_f2 =
+        F2Config::from_toml_str(&base_f2_toml.replace("[f2]\n", "[f2]\nmax_open_segments = 12\n"))
+            .unwrap();
+    assert_eq!(custom_f2.max_open_segments, 12);
+
+    // End-to-end FasterKv and F2Kv open with small segment_bits and max_open_segments.
+    let dir = temp_dir("store_fd_cap");
+    let store = FasterKv::<u64, AtomicU64>::open(StoreConfig {
+        index_buckets: 1024,
+        filepath: Some(dir.join("log")),
+        segment_bits: 12,
+        io_threads: 2,
+        max_open_segments: 4,
+        log: LogConfig {
+            page_bits: 12,
+            memory_pages: 4,
+            mutable_fraction: 0.5,
+        },
+        ..StoreConfig::default()
+    })
+    .unwrap();
+    let mut session = store.start_session();
+    for k in 1..=1000u64 {
+        let mut op = KvOp::new(k, k * 3);
+        assert_eq!(session.upsert(&mut op, k), Status::Ok);
+    }
+    drop(session);
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let f2_dir = temp_dir("f2_fd_cap");
+    let mut f2_cfg = F2Config::new(&f2_dir);
+    f2_cfg.hot_index_buckets = 256;
+    f2_cfg.cold_index_buckets = 256;
+    f2_cfg.segment_bits = 12;
+    f2_cfg.io_threads = 2;
+    f2_cfg.max_open_segments = 4;
+    f2_cfg.hot_log = LogConfig {
+        page_bits: 12,
+        memory_pages: 4,
+        mutable_fraction: 0.5,
+    };
+    f2_cfg.cold_log = f2_cfg.hot_log;
+    f2_cfg.cold_index_log = f2_cfg.hot_log;
+    let f2 = F2Kv::<u64, AtomicU64>::open(f2_cfg).unwrap();
+    let mut f2_session = f2.try_start_session().unwrap();
+    for k in 1..=500u64 {
+        let mut op = KvOp::new(k, k * 7);
+        assert_eq!(f2_session.upsert(&mut op, k), Status::Ok);
+    }
+    drop(f2_session);
+    drop(f2);
+    let _ = std::fs::remove_dir_all(&f2_dir);
+}
+
+#[test]
 fn buffer_pool_default_and_custom_byte_caps_bound_memory() {
     let pool = AlignedBufferPool::with_max_bytes(4 * 1024 * 1024);
     let buffers: Vec<_> = (0..12).map(|_| pool.acquire(1024 * 1024)).collect();
@@ -368,7 +540,7 @@ fn invalid_log_and_store_configs_return_invalid_input_without_panicking() {
             ..LogConfig::default()
         },
         LogConfig {
-            memory_pages: (1 << 23) + 1,
+            memory_pages: Address::MAX_PAGE + 2,
             ..LogConfig::default()
         },
         LogConfig {
@@ -439,17 +611,88 @@ fn invalid_log_and_store_configs_return_invalid_input_without_panicking() {
         Some(io::ErrorKind::InvalidInput)
     );
 
-    // F2Kv::open validates all configs BEFORE creating directories on disk.
-    let f2_root = temp_dir("f2_invalid_cfg");
-    let mut cfg = F2Config::new(&f2_root);
-    cfg.hot_log.page_bits = 8;
-    let f2_res = F2Kv::<u64, AtomicU64>::open(cfg);
+    // FasterKv::open validates BEFORE creating filepath directory on disk.
+    let store_dir = temp_dir("faster_invalid_cfg");
+    let bad_store = FasterKv::<u64, AtomicU64>::open(StoreConfig {
+        index_buckets: 1024,
+        filepath: Some(store_dir.join("log")),
+        log: LogConfig {
+            page_bits: 10,
+            memory_pages: 4,
+            ..LogConfig::default()
+        },
+        ..StoreConfig::default()
+    });
     assert_eq!(
-        f2_res.err().map(|e| e.kind()),
+        bad_store.err().map(|e| e.kind()),
         Some(io::ErrorKind::InvalidInput)
     );
     assert!(
-        !f2_root.exists(),
-        "F2Kv::open must validate before creating directories on disk"
+        !store_dir.exists(),
+        "FasterKv::open must validate before creating directories on disk"
+    );
+
+    // F2Kv::open validates all configs BEFORE creating directories on disk.
+    type F2Case = (&'static str, fn(&mut F2Config));
+    let f2_cases: [F2Case; 6] = [
+        ("hot_log", |c| c.hot_log.page_bits = 8),
+        ("cold_log", |c| c.cold_log.memory_pages = 2),
+        ("cold_index_log", |c| {
+            c.cold_index_log.mutable_fraction = 1.5;
+        }),
+        ("hot_read_cache", |c| {
+            c.hot_read_cache = Some(ReadCacheConfig {
+                log: LogConfig {
+                    page_bits: 9,
+                    memory_pages: 4,
+                    ..LogConfig::default()
+                },
+                pre_allocate: false,
+            });
+        }),
+        ("hot_index_buckets", |c| c.hot_index_buckets = 3),
+        ("cold_index_buckets", |c| c.cold_index_buckets = 0),
+    ];
+    for (label, mutate) in f2_cases {
+        let f2_root = temp_dir(&format!("f2_invalid_{label}"));
+        let mut cfg = F2Config::new(&f2_root);
+        mutate(&mut cfg);
+        let f2_res = F2Kv::<u64, AtomicU64>::open(cfg);
+        assert_eq!(
+            f2_res.err().map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidInput),
+            "expected InvalidInput for F2 case {label}"
+        );
+        assert!(
+            !f2_root.exists(),
+            "F2Kv::open ({label}) must validate before creating directories on disk"
+        );
+    }
+
+    // ColdStore::open_with_options validates data_log BEFORE creating <root>/index.
+    let cold_root = temp_dir("cold_invalid_data_log");
+    let cold_res = ColdStore::<u64, AtomicU64>::open_with_options(
+        &cold_root,
+        256,
+        LogConfig {
+            page_bits: 12,
+            memory_pages: 4,
+            ..LogConfig::default()
+        },
+        DeviceOptions::default(),
+        LogConfig {
+            page_bits: 10,
+            memory_pages: 4,
+            ..LogConfig::default()
+        },
+        DeviceOptions::default(),
+    );
+    assert_eq!(
+        cold_res.err().map(|e| e.kind()),
+        Some(io::ErrorKind::InvalidInput)
+    );
+    assert!(
+        !cold_root.exists(),
+        "ColdStore::open_with_options must validate data_log before creating directories"
     );
 }
