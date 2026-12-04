@@ -289,11 +289,14 @@ impl fmt::Display for ColdStoreStats {
     }
 }
 
-/// Statistics snapshot for `F2Kv` (hot store + cold store).
+/// Statistics snapshot for `F2Kv` (hot store + cold store + session history).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct F2Stats {
     pub hot: StoreStats,
     pub cold: ColdStoreStats,
+    /// Cumulative number of session serials evicted from F2 `SessionHistory`
+    /// due to `F2Config::max_completed_sessions`.
+    pub session_history_evictions: u64,
 }
 
 impl fmt::Display for F2Stats {
@@ -303,7 +306,12 @@ impl fmt::Display for F2Stats {
         writeln!(f, "**************** -------- ****************")?;
         writeln!(f, "\n**************** COLD LOG ****************")?;
         write!(f, "{}", self.cold)?;
-        writeln!(f, "**************** -------- ****************")
+        writeln!(f, "**************** -------- ****************")?;
+        writeln!(
+            f,
+            "Session History Evictions\t: {}",
+            self.session_history_evictions
+        )
     }
 }
 

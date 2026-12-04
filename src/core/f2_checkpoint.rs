@@ -23,8 +23,11 @@ use std::time::{Duration, Instant};
 
 const MAGIC: u64 = 0x5241_5354_4552_4632; // "RASTERF2"
 const FORMAT: u64 = 2;
-/// Maximum number of completed sessions retained per checkpoint epoch.
-pub(crate) const MAX_COMPLETED_SESSIONS: usize = 1024;
+/// Default maximum number of session serials retained per F2 checkpoint epoch.
+pub const DEFAULT_MAX_COMPLETED_SESSIONS: usize = 1024;
+/// Internal alias preserved for existing tests.
+#[cfg(test)]
+pub(crate) const MAX_COMPLETED_SESSIONS: usize = DEFAULT_MAX_COMPLETED_SESSIONS;
 /// Default lazy compaction wait window between hot and cold checkpoints
 /// (matching C++ FASTER's `kLazyCompactionMaxWait`).
 pub const DEFAULT_LAZY_COMPACTION_WAIT: Duration = Duration::from_secs(2);
@@ -281,6 +284,8 @@ pub struct F2Config {
     pub max_pending_ios: usize,
     /// Maximum number of segment file descriptors kept open per `FileDevice` (`0` uses [`DEFAULT_MAX_OPEN_SEGMENTS`]).
     pub max_open_segments: usize,
+    /// Maximum number of completed/un-resumed session serials retained per checkpoint epoch (`0` uses [`DEFAULT_MAX_COMPLETED_SESSIONS`]).
+    pub max_completed_sessions: usize,
     pub hot_read_cache: Option<ReadCacheConfig>,
     pub hot_compaction: Option<AutoCompactionConfig>,
     pub cold_compaction: Option<AutoCompactionConfig>,
@@ -306,6 +311,7 @@ impl F2Config {
             io_backend: IoBackend::ThreadPool,
             max_pending_ios: DEFAULT_MAX_PENDING_IOS,
             max_open_segments: DEFAULT_MAX_OPEN_SEGMENTS,
+            max_completed_sessions: DEFAULT_MAX_COMPLETED_SESSIONS,
             hot_read_cache: None,
             hot_compaction: None,
             cold_compaction: None,
@@ -361,23 +367,106 @@ pub(super) struct SessionHistory {
     order: VecDeque<(u64, Guid)>,
     next_seq: u64,
     max_completed: usize,
+    evicted_count: u64,
     pub(super) resumable: BTreeMap<Guid, u64>,
 }
 
 impl Default for SessionHistory {
     fn default() -> Self {
-        Self {
-            completed: BTreeMap::new(),
-            order: VecDeque::new(),
-            next_seq: 0,
-            max_completed: MAX_COMPLETED_SESSIONS,
-            resumable: BTreeMap::new(),
+        Self::with_max_completed(DEFAULT_MAX_COMPLETED_SESSIONS)
+    }
+}
+
+struct SessionSnapshot {
+    /// Completed sessions sorted by `seq` ascending (newest last).
+    completed: Vec<(u64, Guid, u64)>,
+    /// Un-resumed recovered sessions carried forward from prior recovery.
+    resumable: BTreeMap<Guid, u64>,
+    snapshot_seq: u64,
+    max_completed: usize,
+}
+
+struct MergedSessions {
+    sessions: BTreeMap<Guid, u64>,
+    remove_from_resumable: Vec<Guid>,
+    evicted: u64,
+}
+
+impl SessionSnapshot {
+    fn merge(&self, participating: impl IntoIterator<Item = (Guid, u64)>) -> MergedSessions {
+        let mut sessions = BTreeMap::new();
+        let mut superseded = HashSet::new();
+        let mut remove_from_resumable = Vec::new();
+        let mut evicted = 0u64;
+
+        // Priority 1: Active participating sessions are always persisted.
+        for (guid, serial) in participating {
+            sessions.insert(guid, serial);
+            superseded.insert(guid);
+            if self.resumable.contains_key(&guid) {
+                remove_from_resumable.push(guid);
+            }
+        }
+
+        // Priority 2: Recently completed sessions, newest `seq` first.
+        for &(_seq, guid, serial) in self.completed.iter().rev() {
+            if !superseded.insert(guid) {
+                continue;
+            }
+            if self.resumable.contains_key(&guid) {
+                remove_from_resumable.push(guid);
+            }
+            if sessions.len() < self.max_completed {
+                sessions.insert(guid, serial);
+            } else {
+                evicted = evicted.saturating_add(1);
+            }
+        }
+
+        // Priority 3: Un-resumed recovered sessions carried forward.
+        for (&guid, &serial) in &self.resumable {
+            if !superseded.insert(guid) {
+                continue;
+            }
+            if sessions.len() < self.max_completed {
+                sessions.insert(guid, serial);
+            } else {
+                evicted = evicted.saturating_add(1);
+                remove_from_resumable.push(guid);
+            }
+        }
+
+        MergedSessions {
+            sessions,
+            remove_from_resumable,
+            evicted,
         }
     }
 }
 
 impl SessionHistory {
+    fn with_max_completed(max_completed: usize) -> Self {
+        let limit = if max_completed == 0 {
+            DEFAULT_MAX_COMPLETED_SESSIONS
+        } else {
+            max_completed
+        };
+        Self {
+            completed: BTreeMap::new(),
+            order: VecDeque::new(),
+            next_seq: 0,
+            max_completed: limit,
+            evicted_count: 0,
+            resumable: BTreeMap::new(),
+        }
+    }
+
+    pub(super) fn evicted_count(&self) -> u64 {
+        self.evicted_count
+    }
+
     pub(super) fn record(&mut self, guid: Guid, serial: u64) {
+        self.resumable.remove(&guid);
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
         self.completed.insert(guid, (serial, seq));
@@ -392,6 +481,7 @@ impl SessionHistory {
                 .is_some_and(|&(_, current_seq)| current_seq == old_seq)
             {
                 self.completed.remove(&old_guid);
+                self.evicted_count = self.evicted_count.saturating_add(1);
             }
         }
         if self.order.len() > self.max_completed.saturating_mul(2) {
@@ -403,6 +493,7 @@ impl SessionHistory {
         }
     }
 
+    #[cfg(test)]
     fn snapshot_completed(&self) -> BTreeMap<Guid, u64> {
         self.completed
             .iter()
@@ -410,8 +501,19 @@ impl SessionHistory {
             .collect()
     }
 
-    fn snapshot_completed_with_seq(&self) -> (BTreeMap<Guid, u64>, u64) {
-        (self.snapshot_completed(), self.next_seq)
+    fn snapshot_for_checkpoint(&self) -> SessionSnapshot {
+        let mut completed: Vec<(u64, Guid, u64)> = self
+            .completed
+            .iter()
+            .map(|(&guid, &(serial, seq))| (seq, guid, serial))
+            .collect();
+        completed.sort_unstable_by_key(|&(seq, _, _)| seq);
+        SessionSnapshot {
+            completed,
+            resumable: self.resumable.clone(),
+            snapshot_seq: self.next_seq,
+            max_completed: self.max_completed,
+        }
     }
 
     fn clear_completed(&mut self) {
@@ -429,6 +531,18 @@ impl SessionHistory {
                     .get(&guid)
                     .is_some_and(|&(_, current_seq)| current_seq == seq)
         });
+    }
+
+    fn commit_checkpoint(&mut self, snapshot_seq: u64, merged: &MergedSessions, quiescent: bool) {
+        if quiescent {
+            self.clear_completed();
+        } else {
+            self.clear_completed_up_to(snapshot_seq);
+        }
+        for guid in &merged.remove_from_resumable {
+            self.resumable.remove(guid);
+        }
+        self.evicted_count = self.evicted_count.saturating_add(merged.evicted);
     }
 }
 
@@ -518,7 +632,9 @@ impl<K: Key, V: Value> F2Kv<K, V> {
             Some(hot_dir) => {
                 let persistence = Persistence {
                     root,
-                    sessions: Mutex::default(),
+                    sessions: Mutex::new(SessionHistory::with_max_completed(
+                        config.max_completed_sessions,
+                    )),
                     floors: RwLock::default(),
                     recovering: false,
                 };
@@ -664,7 +780,7 @@ impl<K: Key, V: Value> F2Kv<K, V> {
             .checkpoint_worker
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let (joint_token, completed_snapshot, snapshot_seq) = {
+        let (joint_token, session_snapshot) = {
             let _gate = self
                 .inner
                 .session_gate
@@ -678,11 +794,11 @@ impl<K: Key, V: Value> F2Kv<K, V> {
             if !self.inner.ready || self.inner.checkpoint.phase() != F2CheckpointPhase::Rest {
                 return Err(Status::Aborted);
             }
-            let (completed_snapshot, snapshot_seq) = p
+            let session_snapshot = p
                 .sessions
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .snapshot_completed_with_seq();
+                .snapshot_for_checkpoint();
             let joint_token = Guid::new();
             {
                 let mut rt = self
@@ -715,7 +831,7 @@ impl<K: Key, V: Value> F2Kv<K, V> {
                 F2CheckpointPhase::HotStoreCheckpoint as u8,
                 Ordering::Release,
             );
-            (joint_token, completed_snapshot, snapshot_seq)
+            (joint_token, session_snapshot)
         };
 
         // Join any already-finished worker handle from a prior concurrent checkpoint
@@ -729,12 +845,7 @@ impl<K: Key, V: Value> F2Kv<K, V> {
         match std::thread::Builder::new()
             .name("raster-f2-ckpt".into())
             .spawn(move || {
-                core.run_concurrent_checkpoint(
-                    joint_token,
-                    completed_snapshot,
-                    snapshot_seq,
-                    lazy_wait,
-                );
+                core.run_concurrent_checkpoint(joint_token, session_snapshot, lazy_wait);
             }) {
             Ok(handle) => {
                 *worker_guard = Some(handle);
@@ -886,15 +997,20 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
         let p = self.persistent.as_mut().ok_or(Status::InvalidArgument)?;
         let path = p.catalog();
         let old = Catalog::read(&path)?;
-        let hot_token = checkpoint_hot(&self.hot)?;
-        let cold_token = self.cold.checkpoint()?;
-        let cold_index_token = self.cold.paired_index_token(cold_token)?;
         let hot_dirs = self
             .hot
             .inner
             .dirs
             .as_ref()
             .expect("persistent hot directories");
+        let hot_token = checkpoint_hot(&self.hot)?;
+        let cold_token = match self.cold.checkpoint() {
+            Ok(tok) => tok,
+            Err(status) => {
+                remove_checkpoint_token(hot_dirs, hot_token);
+                return Err(status);
+            }
+        };
         let cold_dirs = self
             .cold
             .data_store()
@@ -902,25 +1018,63 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             .dirs
             .as_ref()
             .expect("persistent cold directories");
+        let cold_index_token = match self.cold.paired_index_token(cold_token) {
+            Ok(tok) => tok,
+            Err(status) => {
+                remove_checkpoint_token(hot_dirs, hot_token);
+                remove_checkpoint_token(cold_dirs, cold_token);
+                return Err(status);
+            }
+        };
         let cold_index = self.cold.cold_index();
-        let hot = Component::read(hot_dirs, &self.hot.inner.hlog, hot_token)?;
-        let cold = Component::read(cold_dirs, &self.cold.data_store().inner.hlog, cold_token)?;
-        let index = Component::read(
-            cold_index.checkpoint_dirs(),
-            cold_index.log(),
-            cold_index_token,
-        )?;
+        let index_dirs = cold_index.checkpoint_dirs();
+        let cleanup_all = || {
+            remove_checkpoint_token(hot_dirs, hot_token);
+            remove_checkpoint_token(cold_dirs, cold_token);
+            remove_checkpoint_token(index_dirs, cold_index_token);
+        };
+        let hot = match Component::read(hot_dirs, &self.hot.inner.hlog, hot_token) {
+            Ok(c) => c,
+            Err(status) => {
+                cleanup_all();
+                return Err(status);
+            }
+        };
+        let cold = match Component::read(cold_dirs, &self.cold.data_store().inner.hlog, cold_token)
+        {
+            Ok(c) => c,
+            Err(status) => {
+                cleanup_all();
+                return Err(status);
+            }
+        };
+        let index = match Component::read(index_dirs, cold_index.log(), cold_index_token) {
+            Ok(c) => c,
+            Err(status) => {
+                cleanup_all();
+                return Err(status);
+            }
+        };
         for (component, dirs, log) in [
             (hot, hot_dirs, &self.hot.inner.hlog),
             (cold, cold_dirs, &self.cold.data_store().inner.hlog),
-            (index, cold_index.checkpoint_dirs(), cold_index.log()),
+            (index, index_dirs, cold_index.log()),
         ] {
             if component.begin != log.begin.load() || component.end != log.tail() {
+                cleanup_all();
                 return Err(Status::Corruption);
             }
-            log.sync_device().map_err(|_| Status::IoError)?;
-            sync_checkpoint_dirs(dirs, &p.root).map_err(|_| Status::IoError)?;
+            if log.sync_device().is_err() || sync_checkpoint_dirs(dirs, &p.root).is_err() {
+                cleanup_all();
+                return Err(Status::IoError);
+            }
         }
+        let snapshot = p
+            .sessions
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot_for_checkpoint();
+        let merged = snapshot.merge(std::iter::empty());
         let token = Guid::new();
         let catalog = Catalog {
             current: Generation {
@@ -928,19 +1082,18 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
                 hot,
                 cold,
                 index,
-                sessions: p
-                    .sessions
-                    .get_mut()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .snapshot_completed(),
+                sessions: merged.sessions.clone(),
             },
             previous: old.map(|catalog| catalog.current),
         };
-        catalog.write(&path)?;
+        if let Err(status) = catalog.write(&path) {
+            cleanup_all();
+            return Err(status);
+        }
         p.sessions
             .get_mut()
             .unwrap_or_else(|e| e.into_inner())
-            .clear_completed();
+            .commit_checkpoint(snapshot.snapshot_seq, &merged, true);
         {
             let floors = p.floors.get_mut().unwrap_or_else(|e| e.into_inner());
             floors.retained = Some(RetainedFloor::from_catalog(&catalog));
@@ -1002,8 +1155,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
     fn run_concurrent_checkpoint(
         self: Arc<Self>,
         joint_token: Guid,
-        completed_snapshot: BTreeMap<Guid, u64>,
-        snapshot_seq: u64,
+        session_snapshot: SessionSnapshot,
         lazy_wait: Duration,
     ) {
         // Ensure any unexpected panic inside the background worker resets the
@@ -1034,20 +1186,14 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             core: &self,
             completed: false,
         };
-        self.run_concurrent_checkpoint_body(
-            joint_token,
-            completed_snapshot,
-            snapshot_seq,
-            lazy_wait,
-        );
+        self.run_concurrent_checkpoint_body(joint_token, session_snapshot, lazy_wait);
         panic_guard.completed = true;
     }
 
     fn run_concurrent_checkpoint_body(
         self: &Arc<Self>,
         joint_token: Guid,
-        completed_snapshot: BTreeMap<Guid, u64>,
-        snapshot_seq: u64,
+        session_snapshot: SessionSnapshot,
         lazy_wait: Duration,
     ) {
         let p = self
@@ -1340,17 +1486,14 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
                     return Err(status);
                 }
             };
-            let mut sessions = completed_snapshot;
-            for (guid, serial) in participating_sessions {
-                sessions.insert(guid, serial);
-            }
+            let merged = session_snapshot.merge(participating_sessions);
             let catalog = Catalog {
                 current: Generation {
                     token: joint_token,
                     hot: hot_component,
                     cold: cold_component,
                     index: index_component,
-                    sessions,
+                    sessions: merged.sessions.clone(),
                 },
                 previous: old.map(|catalog| catalog.current),
             };
@@ -1361,7 +1504,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             p.sessions
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .clear_completed_up_to(snapshot_seq);
+                .commit_checkpoint(session_snapshot.snapshot_seq, &merged, false);
             {
                 let mut floors = p.floors.write().unwrap_or_else(|e| e.into_inner());
                 floors.retained = Some(RetainedFloor::from_catalog(&catalog));
@@ -1517,34 +1660,16 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
 }
 
 fn remove_checkpoint_token(dirs: &CheckpointDirs, token: Guid) {
-    let _ = fs::remove_dir_all(dirs.index(token));
-    let _ = fs::remove_dir_all(dirs.log(token));
+    dirs.remove(token);
 }
 
 fn prune_checkpoint_dirs(dirs: &CheckpointDirs, current: Guid, previous: Option<Guid>) {
-    for child in ["index-checkpoints", "cpr-checkpoints"] {
-        let Ok(entries) = fs::read_dir(dirs.root.join(child)) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                continue;
-            }
-            let file_name = entry.file_name();
-            let Some(name) = file_name.to_str() else {
-                continue;
-            };
-            let Some(token) = Guid::parse(name) else {
-                continue;
-            };
-            if name != token.to_string() {
-                continue;
-            }
-            if token != current && previous != Some(token) {
-                let _ = fs::remove_dir_all(entry.path());
-            }
-        }
+    let mut keep = Vec::with_capacity(2);
+    keep.push(current);
+    if let Some(prev) = previous {
+        keep.push(prev);
     }
+    let _ = dirs.prune_except(&keep);
 }
 
 fn open_directories(config: &F2Config) -> io::Result<(PathBuf, Option<PathBuf>, PathBuf)> {
@@ -2412,6 +2537,47 @@ mod tests {
         assert!(history.completed.is_empty());
         assert!(history.order.is_empty());
         assert_eq!(history.next_seq, seq_before_clear);
+    }
+
+    #[test]
+    fn session_history_merge_priority_zero_default_and_rollback() {
+        // `0` falls back to DEFAULT_MAX_COMPLETED_SESSIONS.
+        let default_h = SessionHistory::with_max_completed(0);
+        assert_eq!(default_h.max_completed, DEFAULT_MAX_COMPLETED_SESSIONS);
+
+        let mut h = SessionHistory::with_max_completed(3);
+        let g_res1 = Guid::new();
+        let g_res2 = Guid::new();
+        let g_superseded = Guid::new();
+        let g_comp1 = Guid::new();
+        let g_comp2 = Guid::new();
+        let g_active = Guid::new();
+        h.resumable.insert(g_res1, 10);
+        h.resumable.insert(g_res2, 20);
+        h.resumable.insert(g_superseded, 30);
+        h.record(g_comp1, 40);
+        h.record(g_comp2, 50);
+
+        let snap = h.snapshot_for_checkpoint();
+        // Priority: participating (g_active, g_superseded) > newest completed (g_comp2) > older completed (g_comp1) > resumable (g_res1, g_res2).
+        let merged = snap.merge([(g_active, 60), (g_superseded, 99)]);
+        assert_eq!(merged.sessions.len(), 3);
+        assert_eq!(merged.sessions.get(&g_active), Some(&60));
+        assert_eq!(merged.sessions.get(&g_superseded), Some(&99));
+        assert_eq!(merged.sessions.get(&g_comp2), Some(&50));
+        // g_comp1, g_res1, g_res2 were evicted (3 total); g_superseded was superseded, NOT evicted.
+        assert_eq!(merged.evicted, 3);
+
+        // Before commit (simulating catalog.write failure): history stays completely untouched.
+        assert_eq!(h.evicted_count(), 0);
+        assert_eq!(h.resumable.len(), 3);
+        assert_eq!(h.completed.len(), 2);
+
+        // After commit: completed cleared, evicted & superseded resumable removed, eviction count updated.
+        h.commit_checkpoint(snap.snapshot_seq, &merged, false);
+        assert_eq!(h.evicted_count(), 3);
+        assert!(h.resumable.is_empty());
+        assert!(h.completed.is_empty());
     }
 
     #[derive(Clone)]

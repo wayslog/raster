@@ -70,6 +70,8 @@ struct F2Tables {
     max_pending_ios: usize,
     #[serde(default = "default_max_open_segments")]
     max_open_segments: usize,
+    #[serde(default = "default_max_completed_sessions")]
+    max_completed_sessions: usize,
     hot: HotTable,
     cold: ColdTable,
 }
@@ -198,6 +200,9 @@ fn default_max_pending_ios() -> usize {
 }
 fn default_max_open_segments() -> usize {
     DEFAULT_MAX_OPEN_SEGMENTS
+}
+fn default_max_completed_sessions() -> usize {
+    super::f2::DEFAULT_MAX_COMPLETED_SESSIONS
 }
 fn validate_device(segment_bits: u32, io_threads: usize) -> Result<(), ConfigError> {
     if !(MIN_SEGMENT_BITS..=MAX_SEGMENT_BITS).contains(&segment_bits) {
@@ -366,6 +371,7 @@ impl F2Config {
             io_backend,
             max_pending_ios,
             max_open_segments,
+            max_completed_sessions,
             hot,
             cold,
         } = file.f2;
@@ -414,6 +420,7 @@ impl F2Config {
             io_backend: io_backend.into(),
             max_pending_ios,
             max_open_segments,
+            max_completed_sessions,
             hot_read_cache: hot.read_cache,
             hot_compaction: hot.auto_compaction,
             cold_compaction: compaction_config(cold_log, cold.hlog.compaction)?,

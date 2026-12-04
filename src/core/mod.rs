@@ -53,8 +53,8 @@ pub use device::{
 };
 pub use epoch::MAX_SLOTS as MAX_SESSIONS;
 pub use f2::{
-    DEFAULT_LAZY_COMPACTION_WAIT, F2CheckpointPhase, F2CompactionOptions, F2Config,
-    F2IndexDistribution, F2Kv, F2Session,
+    DEFAULT_LAZY_COMPACTION_WAIT, DEFAULT_MAX_COMPLETED_SESSIONS, F2CheckpointPhase,
+    F2CompactionOptions, F2Config, F2IndexDistribution, F2Kv, F2Session,
 };
 pub use gc::{GcCompleteCallback, TruncateCallback};
 pub use grow::GrowCallback;

@@ -26,7 +26,9 @@ FASTER C++ 在 `f2.h` 中通过 `HotColdCheckpointState` 和后台状态线程�
 5. **恢复失败隔离（加载前可重试，加载后不可复写）**：在真正写入任何内存或日志状态之前，`recover` 校验 `!p.recovering`、`!self.ready`、`hot.hlog.recovery_ready()`、目录解析、目标 token 存在性、全部三份 `Component::verify` 及 `cold-index-token` 配对；该阶段失败保持 `p.recovering = false` 与 `phase = Rest`，允许修正后重试。一旦进入加载阶段（置 `p.recovering = true`、期间 `phase = Recover` 并在退出时由守卫复位 `Rest`），加载失败仍保持 `!self.ready` 与 `p.recovering = true`，后续 `recover` 返回 `Status::Aborted` 并拒绝会话创建，调用方必须重新 `F2Kv::open`。
 6. **重开门槛、单锁序与增量会话历史**：
    - 全局锁序严格遵循 `session_gate -> persistent.sessions -> checkpoint.runtime -> active_user_guids`；`F2Session::drop` 参与完在途检查点并在 `session_gate.read()` 下原子释放热/冷会话槽与写入 `SessionHistory`，杜绝检查点与会话销毁竞态。
-   - 并发检查点发布后仅清理 `seq < snapshot_seq` 的已完成会话，保留检查点期间结束的会话记录；单个检查点周期内上限仍为 `MAX_COMPLETED_SESSIONS = 1024`。
+   - 并发检查点发布后仅清理 `seq < snapshot_seq` 的已完成会话，保留检查点期间结束的记录。
+   - 未重连的已恢复会话随后续静默或并发检查点结转，按活跃 > 最新完成 > 未重连顺序受 `max_completed_sessions`（默认 `1024`）约束。
+   - 淘汰数由 `F2Kv::session_history_evictions()` 与 `F2Stats` 暴露，且不受 `reset_stats()` 清零。
 7. **压缩与检查点结果分离**：`compact_hot_with_checkpoint` / `compact_cold_with_checkpoint` 沿用单层 `CompactionResult` 语义；检查点失败（如目录写入 `IoError`）通过 `result.checkpoint = Some(Err(status))` 单独报告，不回滚已完成的迁移或压缩。
 
 ## 与 C++ `HotColdCheckpointState` 的差异
@@ -46,4 +48,4 @@ FASTER C++ 在 `f2.h` 中通过 `HotColdCheckpointState` 和后台状态线程�
 
 ## 验证
 
-`tests/f2_recovery.rs` 覆盖静默与并发非阻塞联合检查点全矩阵：多工作线程（2/4 线程）× `auto_compaction` × `lazy` × `hot_read_cache`、lazy 窗口内手动 `compact_hot`/`compact_cold` 与非页对齐 `checkpoint_start_address` 钳制、多线程并发 `upsert`/`rmw`/`delete`/`read` 跨检查点一致性、0 会话与 128 满槽并发检查点、并发冲突拒绝与热/冷故障隔离、检查点中途 `F2Session::drop` 与 lazy 窗口内 `F2Kv::drop`、以及 `LogCallback` 发生 panic 时的状态机恢复。
+`tests/f2_recovery.rs` 与 `tests/checkpoint_lifecycle.rs` 覆盖静默与并发非阻塞联合检查点全矩阵、未重连会话跨检查点结转与淘汰计数、以及单层/冷层失败目录清理与裁剪。

@@ -69,6 +69,11 @@ impl<K: Key, V: Value> FasterKv<K, V> {
 
     /// Resumes a recovered session and returns it with its persisted serial
     /// number: every operation up to that serial survived the checkpoint.
+    ///
+    /// Matches C++ FASTER single-store semantics: recovered tokens remain
+    /// available until resumed on this instance, and subsequent single-store
+    /// checkpoints persist only active participating sessions (use [`super::F2Kv`]
+    /// if un-resumed sessions must carry forward across joint checkpoints).
     pub fn continue_session(&self, guid: Guid) -> Option<(Session<'_, K, V>, u64)> {
         self.inner.continue_session(guid)
     }

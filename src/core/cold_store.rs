@@ -27,10 +27,21 @@ use std::path::Path;
 use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex};
 
+#[derive(Default)]
+struct InFlightColdCheckpoint {
+    index_token: Option<Guid>,
+    data_token: Option<Guid>,
+}
+
 pub struct ColdStore<K: Key, V: Value> {
     index: ColdIndex,
     data: FasterKv<K, V>,
     ready: bool,
+    /// Tracks tokens created during an in-flight two-phase checkpoint so
+    /// concurrent `prune_checkpoints_except` never deletes them between Phase 1,
+    /// Phase 2, and `write_cold_index_token`.
+    /// Lock order: `in_flight_ckpt -> FasterKv::checkpoint_dir_gate -> FasterKv::cpr`.
+    in_flight_ckpt: Mutex<InFlightColdCheckpoint>,
 }
 
 impl<K: Key, V: Value> ColdStore<K, V> {
@@ -114,6 +125,7 @@ impl<K: Key, V: Value> ColdStore<K, V> {
                 ..StoreConfig::default()
             })?,
             ready: true,
+            in_flight_ckpt: Mutex::default(),
         })
     }
 
@@ -148,6 +160,7 @@ impl<K: Key, V: Value> ColdStore<K, V> {
                 Arc::new(data_device),
             ),
             ready: true,
+            in_flight_ckpt: Mutex::default(),
         })
     }
 
@@ -283,6 +296,7 @@ impl<K: Key, V: Value> ColdStore<K, V> {
 
     /// Checkpoints the cold index and data log at a drained session boundary.
     /// The data token identifies the pair after both components are durable.
+    /// Automatically removes partially written checkpoint directories on failure.
     pub fn checkpoint(&mut self) -> Result<Guid, Status> {
         let mut session = self.try_start_session().ok_or(Status::Aborted)?;
         let index_status = Arc::new(Mutex::new(Status::Pending));
@@ -299,36 +313,91 @@ impl<K: Key, V: Value> ColdStore<K, V> {
         session.complete_pending(true);
         let status = *index_status.lock().unwrap_or_else(|e| e.into_inner());
         if status != Status::Ok {
+            self.index.checkpoint_dirs().remove(index_token);
             return Err(status);
         }
         let data_status = Arc::new(Mutex::new(Status::Pending));
         let completion = data_status.clone();
-        let data_token = self
-            .data
-            .checkpoint(
-                None,
-                Some(Arc::new(move |status, _| {
-                    *completion.lock().unwrap_or_else(|e| e.into_inner()) = status;
-                })),
-            )
-            .ok_or(Status::IoError)?;
+        let Some(data_token) = self.data.checkpoint(
+            None,
+            Some(Arc::new(move |status, _| {
+                *completion.lock().unwrap_or_else(|e| e.into_inner()) = status;
+            })),
+        ) else {
+            self.index.checkpoint_dirs().remove(index_token);
+            return Err(Status::IoError);
+        };
         session.complete_pending(true);
         let status = *data_status.lock().unwrap_or_else(|e| e.into_inner());
         if status != Status::Ok {
+            if let Some(dirs) = self.data.inner.dirs.as_ref() {
+                dirs.remove(data_token);
+            }
+            self.index.checkpoint_dirs().remove(index_token);
             return Err(status);
         }
-        let dirs = self
-            .data
-            .inner
-            .dirs
-            .as_ref()
-            .expect("cold data checkpoint directories");
-        write_cold_index_token(
+        let Some(dirs) = self.data.inner.dirs.as_ref() else {
+            self.index.checkpoint_dirs().remove(index_token);
+            return Err(Status::IoError);
+        };
+        if write_cold_index_token(
             &dirs.index(data_token).join("cold-index-token"),
             index_token,
         )
-        .map_err(|_| Status::IoError)?;
+        .is_err()
+        {
+            dirs.remove(data_token);
+            self.index.checkpoint_dirs().remove(index_token);
+            return Err(Status::IoError);
+        }
         Ok(data_token)
+    }
+
+    /// Prunes retired cold data and cold index checkpoint directories, keeping
+    /// every data token in `keep_data_tokens`, its paired cold-index token, and
+    /// any currently in-flight checkpoint.
+    ///
+    /// Returns the total number of unique checkpoint tokens removed across the
+    /// cold data and cold index checkpoint directories (`data_pruned + index_pruned`).
+    /// Returns `Err(InvalidData)` without pruning anything if an existing kept
+    /// data checkpoint directory is missing or has a corrupt `cold-index-token`.
+    pub fn prune_checkpoints_except(&self, keep_data_tokens: &[Guid]) -> io::Result<usize> {
+        let Some(data_dirs) = self.data.inner.dirs.as_ref() else {
+            return Ok(0);
+        };
+        let in_flight = self
+            .in_flight_ckpt
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut keep_data = Vec::with_capacity(keep_data_tokens.len() + 1);
+        keep_data.extend_from_slice(keep_data_tokens);
+        if let Some(tok) = in_flight.data_token {
+            keep_data.push(tok);
+        }
+        let mut keep_index = Vec::with_capacity(keep_data_tokens.len() + 1);
+        if let Some(tok) = in_flight.index_token {
+            keep_index.push(tok);
+        }
+        for &tok in keep_data_tokens {
+            if in_flight.data_token == Some(tok) {
+                continue;
+            }
+            let index_dir = data_dirs.index(tok);
+            if !index_dir.is_dir() && !data_dirs.log(tok).is_dir() {
+                continue;
+            }
+            let paired =
+                read_cold_index_token(&index_dir.join("cold-index-token")).map_err(|err| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("cannot resolve paired cold-index-token for {tok}: {err}"),
+                    )
+                })?;
+            keep_index.push(paired);
+        }
+        let data_pruned = self.data.prune_checkpoints_except(&keep_data)?;
+        let index_pruned = self.index.prune_checkpoints_except(&keep_index)?;
+        Ok(data_pruned + index_pruned)
     }
 
     /// Concurrently checkpoints the cold index and cold data log while active
@@ -336,26 +405,44 @@ impl<K: Key, V: Value> ColdStore<K, V> {
     /// session when an epoch slot is available, falling back to waiting on
     /// active user sessions when all `MAX_SLOTS` slots are occupied.
     pub(crate) fn checkpoint_concurrent(&self) -> Result<(Guid, Guid), Status> {
+        struct InFlightGuard<'a>(&'a Mutex<InFlightColdCheckpoint>);
+        impl Drop for InFlightGuard<'_> {
+            fn drop(&mut self) {
+                let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+                guard.index_token = None;
+                guard.data_token = None;
+            }
+        }
+        let _in_flight_guard = InFlightGuard(&self.in_flight_ckpt);
+
         let cleanup = |dirs: &super::checkpoint::CheckpointDirs, token: Guid| {
-            let _ = std::fs::remove_dir_all(dirs.index(token));
-            let _ = std::fs::remove_dir_all(dirs.log(token));
+            dirs.remove(token);
         };
 
         // Phase 1: ColdIndex concurrent CPR checkpoint.
         let index_done = Arc::new((Mutex::new(None::<Status>), Condvar::new()));
         let index_cb = index_done.clone();
         let index_driver = self.index.try_start_session();
-        let Some(index_token) = self.index.checkpoint_with_hooks(
-            None,
-            None,
-            Some(Box::new(move |status| {
-                let mut guard = index_cb.0.lock().unwrap_or_else(|e| e.into_inner());
-                *guard = Some(status);
-                index_cb.1.notify_all();
-            })),
-        ) else {
-            drop(index_driver);
-            return Err(Status::IoError);
+        let index_token = {
+            let mut in_flight = self
+                .in_flight_ckpt
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let Some(token) = self.index.checkpoint_with_hooks(
+                None,
+                None,
+                Some(Box::new(move |status| {
+                    let mut guard = index_cb.0.lock().unwrap_or_else(|e| e.into_inner());
+                    *guard = Some(status);
+                    index_cb.1.notify_all();
+                })),
+            ) else {
+                drop(in_flight);
+                drop(index_driver);
+                return Err(Status::IoError);
+            };
+            in_flight.index_token = Some(token);
+            token
         };
         let index_status = if let Some(mut driver) = index_driver {
             let status = loop {
@@ -375,7 +462,12 @@ impl<K: Key, V: Value> ColdStore<K, V> {
             guard.expect("cold index checkpoint completed")
         };
         if index_status != Status::Ok {
+            let mut in_flight = self
+                .in_flight_ckpt
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             cleanup(self.index.checkpoint_dirs(), index_token);
+            in_flight.index_token = None;
             return Err(index_status);
         }
 
@@ -383,19 +475,29 @@ impl<K: Key, V: Value> ColdStore<K, V> {
         let data_done = Arc::new((Mutex::new(None::<Status>), Condvar::new()));
         let data_cb = data_done.clone();
         let data_driver = self.data.try_start_session();
-        let Some(data_token) = self.data.inner.checkpoint_with_hooks(
-            None,
-            None,
-            None,
-            Some(Box::new(move |status| {
-                let mut guard = data_cb.0.lock().unwrap_or_else(|e| e.into_inner());
-                *guard = Some(status);
-                data_cb.1.notify_all();
-            })),
-        ) else {
-            drop(data_driver);
-            cleanup(self.index.checkpoint_dirs(), index_token);
-            return Err(Status::IoError);
+        let data_token = {
+            let mut in_flight = self
+                .in_flight_ckpt
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let Some(token) = self.data.inner.checkpoint_with_hooks(
+                None,
+                None,
+                None,
+                Some(Box::new(move |status| {
+                    let mut guard = data_cb.0.lock().unwrap_or_else(|e| e.into_inner());
+                    *guard = Some(status);
+                    data_cb.1.notify_all();
+                })),
+            ) else {
+                cleanup(self.index.checkpoint_dirs(), index_token);
+                in_flight.index_token = None;
+                drop(in_flight);
+                drop(data_driver);
+                return Err(Status::IoError);
+            };
+            in_flight.data_token = Some(token);
+            token
         };
         let data_status = if let Some(mut driver) = data_driver {
             let status = loop {
@@ -414,15 +516,21 @@ impl<K: Key, V: Value> ColdStore<K, V> {
             }
             guard.expect("cold data checkpoint completed")
         };
-        let dirs = self
-            .data
-            .inner
-            .dirs
-            .as_ref()
-            .expect("cold data checkpoint directories");
+        let mut in_flight = self
+            .in_flight_ckpt
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(dirs) = self.data.inner.dirs.as_ref() else {
+            cleanup(self.index.checkpoint_dirs(), index_token);
+            in_flight.index_token = None;
+            in_flight.data_token = None;
+            return Err(Status::IoError);
+        };
         if data_status != Status::Ok {
             cleanup(dirs, data_token);
             cleanup(self.index.checkpoint_dirs(), index_token);
+            in_flight.index_token = None;
+            in_flight.data_token = None;
             return Err(data_status);
         }
 
@@ -434,8 +542,12 @@ impl<K: Key, V: Value> ColdStore<K, V> {
         {
             cleanup(dirs, data_token);
             cleanup(self.index.checkpoint_dirs(), index_token);
+            in_flight.index_token = None;
+            in_flight.data_token = None;
             return Err(Status::IoError);
         }
+        in_flight.index_token = None;
+        in_flight.data_token = None;
         Ok((data_token, index_token))
     }
 
@@ -2128,6 +2240,7 @@ mod tests {
                     Arc::new(FaultyRead(short_read)),
                 ),
                 ready: true,
+                in_flight_ckpt: Mutex::default(),
             };
             let mut session = store.try_start_session().unwrap();
             let mut op = request(0, 97);
@@ -2221,6 +2334,7 @@ mod tests {
                 Arc::new(FailingDataWrite),
             ),
             ready: true,
+            in_flight_ckpt: Mutex::default(),
         };
 
         let mut session = store.try_start_session().unwrap();
@@ -2294,6 +2408,71 @@ mod tests {
         assert!(del_err, "cold delete must return Status::IoError");
 
         drop(session);
+        drop(store);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn standalone_checkpoint_failure_cleans_up_orphan_index_checkpoint_dir() {
+        use crate::core::device::{Device, ReadCallback, WriteCallback};
+
+        struct FailSyncDevice;
+        impl Device for FailSyncDevice {
+            unsafe fn write_async(
+                &self,
+                _offset: u64,
+                _data: *const u8,
+                _len: usize,
+                done: WriteCallback,
+            ) {
+                done(Ok(()));
+            }
+            fn read_async(&self, _offset: u64, len: usize, done: ReadCallback) {
+                done(Ok(vec![0u8; len]));
+            }
+            fn sync(&self) -> io::Result<()> {
+                Err(io::Error::other("injected cold data sync failure"))
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("raster-cold-ckpt-cleanup-{}", Guid::new()));
+        let mut store = ColdStore::<u64, u64> {
+            index: ColdIndex::open(&root.join("index"), 256, SMALL_LOG).unwrap(),
+            data: FasterKv::with_device(
+                StoreConfig {
+                    index_buckets: 1,
+                    checkpoint_dir: Some(root.join("data/checkpoints")),
+                    log: SMALL_LOG,
+                    ..StoreConfig::default()
+                },
+                Arc::new(FailSyncDevice),
+            ),
+            ready: true,
+            in_flight_ckpt: Mutex::default(),
+        };
+
+        {
+            let mut session = store.try_start_session().unwrap();
+            let mut op = request(1, 42);
+            let st = session.upsert(&mut op, 1);
+            assert_eq!(finish(&mut session, &op, st), Status::Ok);
+        }
+
+        // Phase 1 (ColdIndex) succeeds, Phase 2 (data sync) fails -> BOTH index and data
+        // checkpoint directories must be cleaned up with zero orphan token dirs remaining.
+        assert_eq!(store.checkpoint(), Err(Status::IoError));
+        for dir in [
+            root.join("index/checkpoints/index-checkpoints"),
+            root.join("index/checkpoints/cpr-checkpoints"),
+            root.join("data/checkpoints/index-checkpoints"),
+            root.join("data/checkpoints/cpr-checkpoints"),
+        ] {
+            let count = std::fs::read_dir(&dir)
+                .map(|it| it.flatten().count())
+                .unwrap_or(0);
+            assert_eq!(count, 0, "expected zero orphan checkpoint dirs in {dir:?}");
+        }
+
         drop(store);
         let _ = std::fs::remove_dir_all(root);
     }
