@@ -524,6 +524,7 @@ impl<K: Key, V: Value> FasterKv<K, V> {
         device: Arc<dyn super::device::Device>,
         read_cache: Option<super::read_cache::ReadCacheConfig>,
     ) -> Self {
+        let () = Layout::<K, V>::ALIGN_OK;
         if let Some(policy) = config.auto_compaction {
             policy
                 .validate()
@@ -532,15 +533,22 @@ impl<K: Key, V: Value> FasterKv<K, V> {
         let epoch = Arc::new(LightEpoch::with_user_slots(config.max_sessions));
         let auto_compaction_config = config.auto_compaction;
         let auto_budget = auto_compaction_config.map_or(0, |c| c.log_size_budget);
+        let record_align = Layout::<K, V>::RECORD_ALIGN as u64;
         let inner = Arc::new(FasterKvCore {
-            hlog: HybridLog::with_pre_allocate(
+            hlog: HybridLog::with_alignment(
                 config.log,
                 config.pre_allocate,
+                record_align,
                 epoch.clone(),
                 device,
             ),
-            read_cache: read_cache
-                .map(|config| Box::new(super::read_cache::ReadCache::new(config, epoch.clone()))),
+            read_cache: read_cache.map(|config| {
+                Box::new(super::read_cache::ReadCache::new(
+                    config,
+                    record_align,
+                    epoch.clone(),
+                ))
+            }),
             index: HashIndex::new(config.index_buckets),
             epoch,
             state: AtomicSystemState::new(SystemState::rest(1)),
@@ -783,7 +791,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         while address >= head {
             let record = self.record(address);
             // SAFETY: published records have initialized keys.
-            if ctx.key_equals(unsafe { record.key() }) {
+            if unsafe { ctx.key_equals_ptr(record.key_ptr()) } {
                 break;
             }
             let prev = record.info().previous();
@@ -1218,7 +1226,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         if gate == Gate::Normal && address >= read_only {
             let record = self.record(address);
             // SAFETY: published record in the mutable region.
-            if !record.info().tombstone() && ctx.put_atomic(unsafe { record.value() }) {
+            if !record.info().tombstone() && unsafe { ctx.put_atomic_ptr(record.value_ptr()) } {
                 return Attempt::Done(Status::Ok);
             }
         }
@@ -1398,13 +1406,21 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
 
     /// Continues an RMW whose source came from the device (`None` if the key
     /// was not found there). Restarts if a newer record was published meanwhile.
-    pub(crate) fn rmw_from_disk<const CREATE: bool, const ABORT: bool, C: RmwContext<K, V>>(
+    ///
+    /// # Safety
+    /// Any supplied `*const V` must be properly aligned and point to a complete,
+    /// initialized `V` that stays live for the duration of this call.
+    pub(crate) unsafe fn rmw_from_disk<
+        const CREATE: bool,
+        const ABORT: bool,
+        C: RmwContext<K, V>,
+    >(
         &self,
         slot_id: &SlotId,
         ctx: &mut C,
         mode: OpMode,
         observed: Address,
-        source: Option<(&V, bool)>,
+        source: Option<(*const V, bool)>,
         #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Outcome {
         let hash = ctx.key_hash();
@@ -1446,16 +1462,19 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 Status::NotFound
             });
         }
-        match self.publish_rmw(
-            slot_id,
-            ctx,
-            slot,
-            observed,
-            mode.version,
-            value,
-            #[cfg(feature = "stats")]
-            invalidations,
-        ) {
+        // SAFETY: caller guarantees `value` stays live and valid during this call.
+        match unsafe {
+            self.publish_rmw(
+                slot_id,
+                ctx,
+                slot,
+                observed,
+                mode.version,
+                value,
+                #[cfg(feature = "stats")]
+                invalidations,
+            )
+        } {
             Ok(true) => Outcome::Done(Status::Ok),
             Ok(false) => self.internal_rmw::<CREATE, ABORT, C>(
                 slot_id,
@@ -1470,13 +1489,17 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
 
     /// Publishes a routed RMW only against the hot chain it checked before
     /// falling back. Read-cache insertion and eviction preserve that chain.
-    pub(crate) fn insert_rmw_if_head<C: RmwContext<K, V>>(
+    ///
+    /// # Safety
+    /// Any supplied `*const V` must be properly aligned and point to a complete,
+    /// initialized `V` that stays live for the duration of this call.
+    pub(crate) unsafe fn insert_rmw_if_head<C: RmwContext<K, V>>(
         &self,
         slot_id: &SlotId,
         ctx: &mut C,
         mode: OpMode,
         expected: Address,
-        source: Option<&V>,
+        source: Option<*const V>,
         #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Outcome {
         let hash = ctx.key_hash();
@@ -1500,16 +1523,19 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             }
         }
         self.skip_and_invalidate(slot.entry.address(), ctx);
-        match self.publish_rmw(
-            slot_id,
-            ctx,
-            slot,
-            expected,
-            mode.version,
-            source,
-            #[cfg(feature = "stats")]
-            invalidations,
-        ) {
+        // SAFETY: caller guarantees `source` stays live and valid during this call.
+        match unsafe {
+            self.publish_rmw(
+                slot_id,
+                ctx,
+                slot,
+                expected,
+                mode.version,
+                source,
+                #[cfg(feature = "stats")]
+                invalidations,
+            )
+        } {
             Ok(true) => Outcome::Done(Status::Ok),
             Ok(false) => Outcome::Done(Status::Aborted),
             Err(status) => Outcome::Done(status),
@@ -1518,16 +1544,23 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
 
     /// Appends an RMW record directly to the log without touching the in-memory
     /// hash index; used by `ColdStore` where `ColdIndex` owns chain heads.
-    pub(crate) fn append_rmw_record<C: RmwContext<K, V>>(
+    ///
+    /// # Safety
+    /// Any supplied `*const V` must be properly aligned and point to a complete,
+    /// initialized `V` that stays live for the duration of this call.
+    pub(crate) unsafe fn append_rmw_record<C: RmwContext<K, V>>(
         &self,
         slot_id: &SlotId,
         ctx: &mut C,
         previous: Address,
         version: u32,
-        source: Option<&V>,
+        source: Option<*const V>,
     ) -> Result<Address, Status> {
-        let value_size =
-            source.map_or_else(|| ctx.initial_value_size(), |old| ctx.copy_value_size(old));
+        let value_size = source.map_or_else(
+            || ctx.initial_value_size(),
+            // SAFETY: caller guarantees `old` points to a complete, live `V`.
+            |old| unsafe { ctx.copy_value_size_ptr(old) },
+        );
         let size = Layout::<K, V>::size(ctx.key_size(), value_size);
         let (new_address, _) = self.block_allocate_tracked(slot_id, size as u64)?;
         let record = self.record(new_address);
@@ -1539,7 +1572,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         unsafe {
             let value = record.initialize_key(ctx, value_size);
             match source {
-                Some(old) => ctx.rmw_copy(old, value),
+                Some(old) => ctx.rmw_copy_ptr(old, value),
                 None => ctx.rmw_initial(value),
             }
             record.publish(info);
@@ -1550,18 +1583,21 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
 
     /// Appends from an owned source that cannot be evicted by allocation.
     #[allow(clippy::too_many_arguments)]
-    fn publish_rmw<C: RmwContext<K, V>>(
+    unsafe fn publish_rmw<C: RmwContext<K, V>>(
         &self,
         slot_id: &SlotId,
         ctx: &mut C,
         slot: super::index::Slot<'_>,
         previous: Address,
         version: u32,
-        source: Option<&V>,
+        source: Option<*const V>,
         #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Result<bool, Status> {
-        let value_size =
-            source.map_or_else(|| ctx.initial_value_size(), |old| ctx.copy_value_size(old));
+        let value_size = source.map_or_else(
+            || ctx.initial_value_size(),
+            // SAFETY: caller guarantees `old` points to a complete, live `V`.
+            |old| unsafe { ctx.copy_value_size_ptr(old) },
+        );
         let size = Layout::<K, V>::size(ctx.key_size(), value_size);
         let (new_address, refreshed) = self.block_allocate_tracked(slot_id, size as u64)?;
         let record = self.record(new_address);
@@ -1572,7 +1608,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         unsafe {
             let value = record.initialize_key(ctx, value_size);
             match source {
-                Some(old) => ctx.rmw_copy(old, value),
+                Some(old) => ctx.rmw_copy_ptr(old, value),
                 None => ctx.rmw_initial(value),
             }
             record.publish(info);
@@ -1628,13 +1664,13 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         while address >= head {
             let record = self.record(address);
             // SAFETY: published record protected by the session's epoch.
-            if ctx.key_equals(unsafe { record.key() }) {
+            if unsafe { ctx.key_equals_ptr(record.key_ptr()) } {
                 // Reuse the matching record instead of resolving its frame again.
                 if address >= read_only
                     && gate == Gate::Normal
                     && !record.info().tombstone()
                     // SAFETY: published record in the mutable region.
-                    && ctx.rmw_atomic(unsafe { record.value() })
+                    && unsafe { ctx.rmw_atomic_ptr(record.value_ptr()) }
                 {
                     return Attempt::Done(Status::Ok);
                 }
@@ -1702,7 +1738,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             || ctx.initial_value_size(),
             |old| {
                 // SAFETY: published source still protected before allocation.
-                ctx.copy_value_size(unsafe { old.value() })
+                unsafe { ctx.copy_value_size_ptr(old.value_ptr()) }
             },
         );
         let size = Layout::<K, V>::size(ctx.key_size(), value_size);
@@ -1730,7 +1766,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         unsafe {
             let value = record.initialize_key(ctx, value_size);
             match source {
-                Some(old) => ctx.rmw_copy(old.value(), value),
+                Some(old) => ctx.rmw_copy_ptr(old.value_ptr(), value),
                 None => ctx.rmw_initial(value),
             }
             record.publish(info);
@@ -2031,18 +2067,21 @@ mod tests {
                 holds_old: true,
                 ..prepare
             };
-            assert!(matches!(
-                store.inner.rmw_from_disk::<true, false, _>(
-                    &slot,
-                    &mut op,
-                    pending,
-                    observed,
-                    Some((&disk_value, false)),
-                    #[cfg(feature = "stats")]
-                    &mut 0,
-                ),
-                Outcome::Done(Status::Ok)
-            ));
+            let outcome = {
+                // SAFETY: `disk_value` stays live for the duration of `rmw_from_disk`.
+                unsafe {
+                    store.inner.rmw_from_disk::<true, false, _>(
+                        &slot,
+                        &mut op,
+                        pending,
+                        observed,
+                        Some((&disk_value as *const AtomicU64, false)),
+                        #[cfg(feature = "stats")]
+                        &mut 0,
+                    )
+                }
+            };
+            assert!(matches!(outcome, Outcome::Done(Status::Ok)));
             store.inner.locks().unwrap().unlock_old(hash);
         } else {
             drop(guard);

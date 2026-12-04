@@ -26,10 +26,13 @@ pub struct LogScanner<'a, K: Key, V: Value> {
     until: Address,
 }
 
-/// One page's worth of scanned records, copied out of the log.
+/// One page's worth of scanned records, copied out of the log into
+/// 64-byte-aligned storage preserving `SharedReadWrite` provenance.
 pub struct ScanPage<K, V> {
-    words: Vec<u64>,
-    /// Address of `words[0]`.
+    buf: AlignedPageBuf,
+    /// Number of valid initialized bytes in `buf` (padded to a multiple of 8).
+    valid_bytes: usize,
+    /// Address of byte 0 in `buf`.
     base: Address,
     error: Option<Status>,
     _types: PhantomData<(K, V)>,
@@ -74,6 +77,41 @@ impl<K, V> ScannedRecord<'_, K, V> {
     /// preserving `SharedReadWrite` provenance for interior-mutable values.
     pub(crate) fn raw_ptr(&self) -> (*const u64, usize) {
         (self.raw, self.size / 8)
+    }
+
+    /// Raw pointer to the inline key, preserving full-record provenance.
+    #[inline(always)]
+    pub(crate) fn key_ptr(&self) -> *const K {
+        // SAFETY: `self.raw` points to a validated, record-aligned header.
+        unsafe {
+            self.raw
+                .cast::<u8>()
+                .add(Layout::<K, V>::KEY_OFFSET)
+                .cast::<K>()
+        }
+    }
+
+    /// Raw pointer to the inline value (or `None` for tombstones), preserving
+    /// full-record provenance.
+    #[inline(always)]
+    pub(crate) fn value_ptr(&self) -> Option<*const V>
+    where
+        K: Key,
+    {
+        if self.info.tombstone() {
+            return None;
+        }
+        // SAFETY: `self.raw` retains full-record provenance; `K::size_ptr`
+        // reads only the initialized key header.
+        unsafe {
+            let key_size = K::size_ptr(self.key_ptr());
+            Some(
+                self.raw
+                    .cast::<u8>()
+                    .add(Layout::<K, V>::value_offset(key_size))
+                    .cast::<V>(),
+            )
+        }
     }
 
     /// Raw bytes for internal compaction of a privately owned scan page.
@@ -123,13 +161,16 @@ struct AlignedPageBuf {
 
 // SAFETY: `AlignedPageBuf` uniquely owns its heap allocation.
 unsafe impl Send for AlignedPageBuf {}
+// SAFETY: `AlignedPageBuf` has no interior mutability on its own; shared
+// references never mutate the buffer without external synchronization.
+unsafe impl Sync for AlignedPageBuf {}
 
 impl AlignedPageBuf {
     fn new() -> Self {
         Self {
             ptr: std::ptr::null_mut(),
             cap: 0,
-            align: 8,
+            align: 64,
         }
     }
 
@@ -137,8 +178,8 @@ impl AlignedPageBuf {
         if needed == 0 || self.cap >= needed {
             return;
         }
-        let target = needed.max(page_size).next_multiple_of(8);
-        let align = if target >= 4096 { 4096 } else { 8 };
+        let target = needed.max(page_size).next_multiple_of(64);
+        let align = if target >= 4096 { 4096 } else { 64 };
         let layout =
             std::alloc::Layout::from_size_align(target, align).expect("scan page buffer layout");
         // SAFETY: `target` is non-zero and `align` is a valid power of two.
@@ -198,6 +239,7 @@ unsafe fn decode_next_record<'p, K: Key, V: Value>(
     offset: &mut usize,
 ) -> DecodeStep<'p, K, V> {
     let min_size = Layout::<K, V>::min_io_size();
+    let align = Layout::<K, V>::RECORD_ALIGN;
     let mut cur = *offset;
     loop {
         if cur + 8 > valid_bytes {
@@ -210,7 +252,8 @@ unsafe fn decode_next_record<'p, K: Key, V: Value>(
             }
             return DecodeStep::EndOfPage;
         }
-        // SAFETY: `cur` is 8-byte aligned and at least 8 initialized bytes remain.
+        // SAFETY: `cur` is aligned to `Layout::<K, V>::RECORD_ALIGN` and at
+        // least 8 initialized bytes remain.
         let record = unsafe { Record::<K, V>::from_ptr(ptr.add(cur)) };
         let info = record.info();
         if info.is_null() {
@@ -224,7 +267,7 @@ unsafe fn decode_next_record<'p, K: Key, V: Value>(
         }
         if info.is_skip() {
             let skip = info.skip_size();
-            if skip < 8 || !skip.is_multiple_of(8) || cur + skip > valid_bytes {
+            if skip < align || !skip.is_multiple_of(align) || cur + skip > valid_bytes {
                 return DecodeStep::Corruption;
             }
             cur += skip;
@@ -245,17 +288,17 @@ unsafe fn decode_next_record<'p, K: Key, V: Value>(
         }
         // SAFETY: key and value headers were validated by `required_bytes`.
         let size = unsafe { record.size() } as usize;
-        if size < 8 || !size.is_multiple_of(8) || cur + size > valid_bytes {
+        if size < align || !size.is_multiple_of(align) || cur + size > valid_bytes {
             return DecodeStep::Corruption;
         }
         let address = base.add(cur as u64);
         *offset = cur + size;
         // SAFETY: a non-null, non-skip header means the record was fully written
         // before becoming read-only, and `ptr` remains live for `'p`.
-        let key = unsafe { &*(record.key() as *const K) };
+        let key = unsafe { &*record.key_ptr() };
         let value = (!info.tombstone()).then(|| {
             // SAFETY: as above.
-            unsafe { &*(record.value() as *const V) }
+            unsafe { &*record.value_ptr() }
         });
         return DecodeStep::Record(ScannedRecord {
             address,
@@ -428,20 +471,20 @@ impl<K: Key, V: Value> LogScanner<'_, K, V> {
         let slot = borrowed.or(self.slot.as_ref()).ok_or(Status::OutOfMemory)?;
         let (end, len) = page_slice(start, self.until, self.store.hlog.page_size());
         self.next = end;
-        let mut words = vec![0u64; len.div_ceil(8)];
+        let valid_bytes = len.next_multiple_of(8);
+        let mut buf = AlignedPageBuf::new();
+        buf.ensure_capacity(valid_bytes, valid_bytes);
         if borrowed.is_none() {
             self.store.epoch.protect_and_drain(slot);
         }
         if start >= self.store.hlog.head.load() {
-            // SAFETY: the range is resident and read-only, and our epoch
-            // protection keeps its frame from being reused while we copy.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    self.store.hlog.get(start),
-                    words.as_mut_ptr().cast(),
-                    len,
-                )
-            };
+            if len > 0 {
+                // SAFETY: the range is resident and read-only, and our epoch
+                // protection keeps its frame from being reused while we copy.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(self.store.hlog.get(start), buf.as_ptr(), len);
+                }
+            }
             if borrowed.is_none() {
                 self.store.epoch.unprotect(slot);
             }
@@ -460,13 +503,20 @@ impl<K: Key, V: Value> LogScanner<'_, K, V> {
             if bytes.len() != len {
                 return Err(Status::IoError);
             }
-            // SAFETY: `words` holds at least `len` bytes.
-            unsafe {
-                std::ptr::copy_nonoverlapping(bytes.as_ptr(), words.as_mut_ptr().cast(), len)
-            };
+            if len > 0 {
+                // SAFETY: `buf` holds at least `valid_bytes >= len` bytes.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.as_ptr(), len);
+                }
+            }
+        }
+        if valid_bytes > len {
+            // SAFETY: `buf` has capacity `>= valid_bytes`.
+            unsafe { std::ptr::write_bytes(buf.as_ptr().add(len), 0, valid_bytes - len) };
         }
         Ok(Some(ScanPage {
-            words,
+            buf,
+            valid_bytes,
             base: start,
             error: None,
             _types: PhantomData,
@@ -499,13 +549,13 @@ impl<K: Key, V: Value> ScanPage<K, V> {
     /// Records in this page in address order, including invalid ones. A null
     /// header marks the unused rest of the page.
     pub fn records(&mut self) -> impl Iterator<Item = ScannedRecord<'_, K, V>> {
-        let bytes = self.words.len() * 8;
+        let bytes = self.valid_bytes;
         let base = self.base;
-        let ptr = self.words.as_mut_ptr().cast::<u8>();
+        let ptr = self.buf.as_ptr();
         let mut offset = 0usize;
         let error = &mut self.error;
         std::iter::from_fn(move || {
-            // SAFETY: `ptr` is 8-byte aligned with SRW provenance over `bytes`
+            // SAFETY: `ptr` is 64-byte aligned with SRW provenance over `bytes`
             // initialized bytes owned by `self` for the iterator's lifetime.
             match unsafe { decode_next_record::<K, V>(ptr, base, bytes, &mut offset) } {
                 DecodeStep::Record(record) => Some(record),
@@ -521,13 +571,14 @@ impl<K: Key, V: Value> ScanPage<K, V> {
     /// Walks both published records and unwind-inserted skip records to check
     /// whether `until` falls on an exact entry boundary in this page.
     pub(crate) fn contains_record_boundary(&mut self, until: Address) -> Result<bool, Status> {
-        let valid_bytes = self.words.len() * 8;
+        let valid_bytes = self.valid_bytes;
         let base = self.base;
-        let ptr = self.words.as_mut_ptr().cast::<u8>();
+        let ptr = self.buf.as_ptr();
         let min_size = Layout::<K, V>::min_io_size();
+        let align = Layout::<K, V>::RECORD_ALIGN;
         let mut cur = 0usize;
         while cur + 8 <= valid_bytes {
-            // SAFETY: `cur` is 8-byte aligned and at least 8 initialized bytes remain.
+            // SAFETY: `cur` is aligned to `RECORD_ALIGN` and at least 8 initialized bytes remain.
             let record = unsafe { Record::<K, V>::from_ptr(ptr.add(cur)) };
             let info = record.info();
             if info.is_null() {
@@ -542,7 +593,7 @@ impl<K: Key, V: Value> ScanPage<K, V> {
             }
             let step = if info.is_skip() {
                 let skip = info.skip_size();
-                if skip < 8 || !skip.is_multiple_of(8) || cur + skip > valid_bytes {
+                if skip < align || !skip.is_multiple_of(align) || cur + skip > valid_bytes {
                     self.error = Some(Status::Corruption);
                     return Err(Status::Corruption);
                 }
@@ -567,7 +618,7 @@ impl<K: Key, V: Value> ScanPage<K, V> {
                 }
                 // SAFETY: key and value headers were validated by `required_bytes`.
                 let size = unsafe { record.size() } as usize;
-                if size < 8 || !size.is_multiple_of(8) || cur + size > valid_bytes {
+                if size < align || !size.is_multiple_of(align) || cur + size > valid_bytes {
                     self.error = Some(Status::Corruption);
                     return Err(Status::Corruption);
                 }
@@ -1357,10 +1408,10 @@ impl<K: Key, V: Value> ConcurrentLogPage<'_, K, V> {
         let record = unsafe { Record::<K, V>::from_ptr(ptr.add(offset)) };
         let info = record.info();
         // SAFETY: non-null validated record in an immutable page.
-        let key = unsafe { &*(record.key() as *const K) };
+        let key = unsafe { &*record.key_ptr() };
         let value = (!info.tombstone()).then(|| {
             // SAFETY: as above.
-            unsafe { &*(record.value() as *const V) }
+            unsafe { &*record.value_ptr() }
         });
         Some(ScannedRecord {
             address: data.base.add(offset as u64),

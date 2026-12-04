@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU32, AtomicU64};
 /// The fixed header must accept every bit pattern, contain no references or
 /// owned resources, and support bytewise relocation without destruction.
 /// `size` may inspect only the fixed header. For a complete key it reports the
-/// exact initialized allocation, at least size_of::<Self>(), and never changes.
+/// exact initialized allocation, at least `size_of::<Self>()`, and never changes.
 /// Hashing and equality must not modify a published key. Access to trailing
 /// bytes must be restricted to complete keys supplied by the engine.
 ///
@@ -41,6 +41,45 @@ pub unsafe trait Key: Eq + Sized + Send + Sync + 'static {
     }
     /// Low hash bits select the bucket; bits 48..62 select the tag.
     fn hash(&self) -> u64;
+
+    /// Raw-pointer size query preserving full-record provenance for inline
+    /// variable-length keys under Stacked/Tree Borrows.
+    ///
+    /// # Safety
+    /// `this` must be aligned for `Self` and point to a live, initialized
+    /// fixed key header.
+    #[doc(hidden)]
+    #[inline(always)]
+    unsafe fn size_ptr(this: *const Self) -> u32 {
+        // SAFETY: caller guarantees an aligned, initialized fixed header.
+        unsafe { (*this).size() }
+    }
+
+    /// Raw-pointer hash preserving full-record provenance for inline
+    /// variable-length keys under Stacked/Tree Borrows.
+    ///
+    /// # Safety
+    /// `this` must be aligned for `Self` and point to a complete, live,
+    /// initialized key allocation of `Self::size_ptr(this)` bytes.
+    #[doc(hidden)]
+    #[inline(always)]
+    unsafe fn hash_ptr(this: *const Self) -> u64 {
+        // SAFETY: caller guarantees a complete, aligned, initialized key.
+        unsafe { (*this).hash() }
+    }
+
+    /// Raw-pointer equality preserving full-record provenance for inline
+    /// variable-length keys under Stacked/Tree Borrows.
+    ///
+    /// # Safety
+    /// `lhs` and `rhs` must be aligned for `Self` and point to complete, live,
+    /// initialized key allocations.
+    #[doc(hidden)]
+    #[inline(always)]
+    unsafe fn eq_ptr(lhs: *const Self, rhs: *const Self) -> bool {
+        // SAFETY: caller guarantees complete, aligned, initialized keys.
+        unsafe { *lhs == *rhs }
+    }
 }
 
 /// An inline value with a fixed header and an optional trailing payload.
@@ -50,7 +89,7 @@ pub unsafe trait Key: Eq + Sized + Send + Sync + 'static {
 /// # Safety
 /// The fixed header must accept every bit pattern and contain no references or
 /// owned resources. `size` reads only that header and reports the immutable
-/// allocation size, at least size_of::<Self>(), for every initialized value.
+/// allocation size, at least `size_of::<Self>()`, for every initialized value.
 /// `initialize_empty` must initialize a valid value of exactly the supplied
 /// slot size, including all bytes later copied or read. All in-place mutation
 /// must preserve the allocation size and the type's validity invariants.
@@ -67,6 +106,18 @@ pub unsafe trait Value: Sized + Send + Sync + 'static {
     #[inline(always)]
     fn size(&self) -> u32 {
         size_of::<Self>() as u32
+    }
+    /// Raw-pointer size query preserving full-record provenance for inline
+    /// variable-length values under Stacked/Tree Borrows.
+    ///
+    /// # Safety
+    /// `this` must be aligned for `Self` and point to a live, initialized
+    /// fixed value header.
+    #[doc(hidden)]
+    #[inline(always)]
+    unsafe fn size_ptr(this: *const Self) -> u32 {
+        // SAFETY: caller guarantees an aligned, initialized fixed header.
+        unsafe { (*this).size() }
     }
     /// Initializes a valid value of exactly `slot.len()` bytes for a tombstone
     /// or abandoned allocation. Only its size will be inspected by the engine.
@@ -162,6 +213,18 @@ pub unsafe trait KeyContext<K: Key> {
     fn key_equals(&self, stored: &K) -> bool {
         stored == self.key()
     }
+    /// Raw-pointer key comparison preserving full-record provenance for inline
+    /// variable-length keys under Stacked/Tree Borrows.
+    ///
+    /// # Safety
+    /// `stored` must be aligned for `K` and point to a complete, live,
+    /// initialized key allocation.
+    #[doc(hidden)]
+    #[inline(always)]
+    unsafe fn key_equals_ptr(&self, stored: *const K) -> bool {
+        // SAFETY: caller guarantees a complete, aligned, initialized key.
+        unsafe { self.key_equals(&*stored) }
+    }
 }
 
 pub trait ReadContext<K: Key, V: Value>: KeyContext<K> {
@@ -211,6 +274,18 @@ pub unsafe trait UpsertContext<K: Key, V: Value>: KeyContext<K> {
     fn put(&mut self, slot: ValueSlot<'_, V>);
     /// Returns false if the existing allocation cannot hold the new value.
     fn put_atomic(&mut self, value: &V) -> bool;
+    /// Raw-pointer in-place atomic update preserving full-record provenance
+    /// for inline variable-length values under Stacked/Tree Borrows.
+    ///
+    /// # Safety
+    /// `value` must be aligned for `V` and point to a complete, live,
+    /// initialized value allocation in the mutable region.
+    #[doc(hidden)]
+    #[inline(always)]
+    unsafe fn put_atomic_ptr(&mut self, value: *const V) -> bool {
+        // SAFETY: caller guarantees a complete, aligned, live mutable value.
+        unsafe { self.put_atomic(&*value) }
+    }
     fn on_complete(&mut self, _status: crate::core::Status) {}
 }
 
@@ -246,6 +321,42 @@ pub unsafe trait RmwContext<K: Key, V: Value>: KeyContext<K> {
     fn rmw_initial(&mut self, slot: ValueSlot<'_, V>);
     fn rmw_copy(&mut self, old: &V, slot: ValueSlot<'_, V>);
     fn rmw_atomic(&mut self, value: &V) -> bool;
+    /// Raw-pointer copy-size query preserving full-record provenance for
+    /// inline variable-length values under Stacked/Tree Borrows.
+    ///
+    /// # Safety
+    /// `old` must be aligned for `V` and point to a complete, live,
+    /// initialized value allocation.
+    #[doc(hidden)]
+    #[inline(always)]
+    unsafe fn copy_value_size_ptr(&self, old: *const V) -> u32 {
+        // SAFETY: caller guarantees a complete, aligned, live value.
+        unsafe { self.copy_value_size(&*old) }
+    }
+    /// Raw-pointer copy-modify-write preserving full-record provenance for
+    /// inline variable-length values under Stacked/Tree Borrows.
+    ///
+    /// # Safety
+    /// `old` must be aligned for `V` and point to a complete, live,
+    /// initialized value allocation.
+    #[doc(hidden)]
+    #[inline(always)]
+    unsafe fn rmw_copy_ptr(&mut self, old: *const V, slot: ValueSlot<'_, V>) {
+        // SAFETY: caller guarantees a complete, aligned, live value.
+        unsafe { self.rmw_copy(&*old, slot) }
+    }
+    /// Raw-pointer in-place RMW preserving full-record provenance for inline
+    /// variable-length values under Stacked/Tree Borrows.
+    ///
+    /// # Safety
+    /// `value` must be aligned for `V` and point to a complete, live,
+    /// initialized value allocation in the mutable region.
+    #[doc(hidden)]
+    #[inline(always)]
+    unsafe fn rmw_atomic_ptr(&mut self, value: *const V) -> bool {
+        // SAFETY: caller guarantees a complete, aligned, live mutable value.
+        unsafe { self.rmw_atomic(&*value) }
+    }
     fn on_complete(&mut self, _status: crate::core::Status) {}
 }
 
@@ -284,20 +395,38 @@ macro_rules! values {
     })* };
 }
 values!(
-    u8, u16, u32, u64, usize, i8, i16, i32, i64, isize, f32, f64, AtomicU32, AtomicU64, AtomicI32,
-    AtomicI64
+    u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize, f32, f64, AtomicU32, AtomicU64,
+    AtomicI32, AtomicI64
 );
+
+// SAFETY: fixed-size byte arrays accept every bit pattern, own no resources,
+// and have a constant allocation size.
+unsafe impl<const N: usize> Value for [u8; N] {
+    #[inline(always)]
+    fn initialize_empty(mut slot: ValueSlot<'_, Self>) {
+        assert!(slot.len() as usize >= N);
+        if N > 0 {
+            // SAFETY: slot exclusively owns at least `N` writable bytes.
+            unsafe { std::ptr::write_bytes(slot.as_mut_ptr().cast::<u8>(), 0, N) };
+        }
+    }
+}
+
+#[inline(always)]
+fn fnv1a_bytes(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &byte in bytes {
+        hash = (hash ^ byte as u64).wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
 
 /// FNV-1a over little-endian bytes, matching the C++ benchmark key.
 // SAFETY: u64 accepts every bit pattern and has a fixed, relocatable layout.
 unsafe impl Key for u64 {
     #[inline(always)]
     fn hash(&self) -> u64 {
-        let mut hash = 0xcbf2_9ce4_8422_2325u64;
-        for byte in self.to_le_bytes() {
-            hash = (hash ^ byte as u64).wrapping_mul(0x0100_0000_01b3);
-        }
-        hash
+        fnv1a_bytes(&self.to_le_bytes())
     }
 }
 // SAFETY: u32 accepts every bit pattern and has a fixed, relocatable layout.
@@ -305,6 +434,29 @@ unsafe impl Key for u32 {
     #[inline(always)]
     fn hash(&self) -> u64 {
         (*self as u64).hash()
+    }
+}
+
+macro_rules! fnv_keys {
+    ($($ty:ty),*) => { $(
+        // SAFETY: primitive integers accept every bit pattern and have a fixed,
+        // relocatable layout with no resources.
+        unsafe impl Key for $ty {
+            #[inline(always)]
+            fn hash(&self) -> u64 {
+                fnv1a_bytes(&self.to_le_bytes())
+            }
+        }
+    )* };
+}
+fnv_keys!(u8, u16, usize, i8, i16, i32, i64, isize, u128, i128);
+
+// SAFETY: fixed-size byte arrays accept every bit pattern, own no resources,
+// and have a constant, relocatable layout.
+unsafe impl<const N: usize> Key for [u8; N] {
+    #[inline(always)]
+    fn hash(&self) -> u64 {
+        faster_hash(self)
     }
 }
 

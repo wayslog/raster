@@ -9,7 +9,7 @@ use super::address::Address;
 use super::epoch::SlotId;
 use super::kv::{Key, KeyContext, Value};
 use super::pending::{DiskError, DiskRecord, PendingOp, Step};
-use super::record::{Layout, RecordInfo, ReservationGuard};
+use super::record::{AlignedWords, Layout, RecordInfo, ReservationGuard};
 #[cfg(test)]
 use super::store::FasterKv;
 use super::store::{FasterKvCore, OpMode, Outcome, Status};
@@ -37,19 +37,53 @@ pub(crate) struct CopyRequest<'a, K, V> {
     pub search_min: Address,
 }
 
-// SAFETY: The borrowed scan record is complete and immutable; suspension
-// deep-copies its initialized words before the scanner can release it.
-unsafe impl<K: Key, V> KeyContext<K> for CopyRequest<'_, K, V> {
-    fn key(&self) -> &K {
-        // SAFETY: words contains a complete aligned record copied from a scan.
+impl<K, V> CopyRequest<'_, K, V> {
+    #[inline(always)]
+    fn key_ptr(&self) -> *const K {
+        // SAFETY: `words` is 64-byte aligned and holds a complete scanned record.
         unsafe {
-            &*self
-                .words
+            self.words
                 .as_ptr()
                 .cast::<u8>()
                 .add(Layout::<K, V>::KEY_OFFSET)
                 .cast::<K>()
         }
+    }
+}
+
+// SAFETY: The borrowed scan record is complete and immutable; suspension
+// deep-copies its initialized words into 64-byte-aligned storage before the
+// scanner can release it.
+unsafe impl<K: Key, V> KeyContext<K> for CopyRequest<'_, K, V> {
+    fn key(&self) -> &K {
+        // SAFETY: words contains a complete aligned record copied from a scan.
+        unsafe { &*self.key_ptr() }
+    }
+
+    fn key_hash(&self) -> u64 {
+        // SAFETY: `key_ptr` preserves full-record provenance over `self.words`.
+        unsafe { K::hash_ptr(self.key_ptr()) }
+    }
+
+    fn key_size(&self) -> u32 {
+        // SAFETY: `key_ptr` points to the initialized key header.
+        unsafe { K::size_ptr(self.key_ptr()) }
+    }
+
+    unsafe fn write_key(&self, dst: *mut K) {
+        // SAFETY: source and destination hold `key_size()` bytes and do not overlap.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                self.key_ptr().cast::<u8>(),
+                dst.cast::<u8>(),
+                self.key_size() as usize,
+            );
+        }
+    }
+
+    unsafe fn key_equals_ptr(&self, stored: *const K) -> bool {
+        // SAFETY: both pointers reference complete, aligned, initialized keys.
+        unsafe { K::eq_ptr(stored, self.key_ptr()) }
     }
 }
 
@@ -118,7 +152,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             while address > request.search_min && address >= head {
                 let record = self.record(address);
                 // SAFETY: published, in-memory record under epoch protection.
-                if request.key_equals(unsafe { record.key() }) {
+                if unsafe { request.key_equals_ptr(record.key_ptr()) } {
                     return Outcome::Done(Status::Aborted);
                 }
                 let prev = record.info().previous();
@@ -173,7 +207,7 @@ pub(crate) struct CopyBatch {
 }
 
 pub(crate) struct PendingCopy<K, V> {
-    pub words: Vec<u64>,
+    pub words: AlignedWords,
     pub search_min: Address,
     pub types: std::marker::PhantomData<(K, V)>,
     pub batch: std::rc::Rc<CopyBatch>,
@@ -192,7 +226,7 @@ impl<K, V> Drop for PendingCopy<K, V> {
 impl<K, V> PendingCopy<K, V> {
     fn request(&self) -> CopyRequest<'_, K, V> {
         CopyRequest {
-            words: &self.words,
+            words: self.words.as_words(),
             search_min: self.search_min,
             types: std::marker::PhantomData,
         }
@@ -232,7 +266,7 @@ impl<K: Key, V: Value> PendingOp<K, V> for PendingCopy<K, V> {
             }
         };
         // SAFETY: the record was fully written before it was flushed.
-        if record.info().is_null() || self.request().key_equals(unsafe { record.key() }) {
+        if record.info().is_null() || unsafe { self.request().key_equals_ptr(record.key_ptr()) } {
             return Step::Done;
         }
         let previous = record.info().previous();

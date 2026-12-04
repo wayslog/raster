@@ -9,7 +9,7 @@ use crate::core::cold_index::{ColdIndexEntry, ColdIndexOutcome, ColdIndexResult}
 use crate::core::cold_store::ColdStoreSession;
 use crate::core::maintenance::CompactionWork;
 use crate::core::pending::{DiskError, DiskRecord};
-use crate::core::record::{Layout, Record};
+use crate::core::record::{AlignedCellBlock, Layout, Record};
 use crate::core::scan::{LogBuffering, ScannedRecord};
 use crate::core::{CompactionResult, FasterKv, ValueSlot};
 use std::cell::{Cell, UnsafeCell};
@@ -392,23 +392,29 @@ fn migrate_hot_record<K: Key, V: Value>(
         return Ok(());
     }
     *serial += 1;
-    let hash = record.key.hash();
+    let key_ptr = record.key_ptr();
+    // SAFETY: `record` holds a complete, aligned, live scanned key.
+    let hash = unsafe { K::hash_ptr(key_ptr) };
     let origin = record.address;
     let head = session.with_hot(|hot| hot.rmw_head(hash));
-    if !is_live(session.hot(), record.key, origin, head)? {
+    // SAFETY: `key_ptr` stays valid for the duration of `is_live`.
+    if !unsafe { is_live(session.hot(), key_ptr, origin, head) }? {
         return Ok(());
     }
-    migrate_record(
-        session.cold_mut(),
-        hash,
-        record.key,
-        origin,
-        record.info.tombstone(),
-        record.raw_ptr(),
-        *serial,
-        true,
-        scratch,
-    )
+    // SAFETY: `key_ptr` stays valid while `record` is borrowed.
+    unsafe {
+        migrate_record(
+            session.cold_mut(),
+            hash,
+            key_ptr,
+            origin,
+            record.info.tombstone(),
+            record.raw_ptr(),
+            *serial,
+            true,
+            scratch,
+        )
+    }
 }
 
 fn migrate_cold_record<K: Key, V: Value>(
@@ -421,19 +427,24 @@ fn migrate_cold_record<K: Key, V: Value>(
         return Ok(());
     }
     *serial += 1;
-    let hash = record.key.hash();
+    let key_ptr = record.key_ptr();
+    // SAFETY: `record` holds a complete, aligned, live scanned key.
+    let hash = unsafe { K::hash_ptr(key_ptr) };
     let origin = record.address;
-    migrate_record(
-        cold,
-        hash,
-        record.key,
-        origin,
-        record.info.tombstone(),
-        record.raw_ptr(),
-        *serial,
-        false,
-        scratch,
-    )
+    // SAFETY: `key_ptr` stays valid while `record` is borrowed.
+    unsafe {
+        migrate_record(
+            cold,
+            hash,
+            key_ptr,
+            origin,
+            record.info.tombstone(),
+            record.raw_ptr(),
+            *serial,
+            false,
+            scratch,
+        )
+    }
 }
 
 fn copy_pages_hot_single<K: Key, V: Value>(
@@ -513,10 +524,10 @@ fn copy_pages_cold<K: Key, V: Value>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn migrate_record<K: Key, V: Value>(
+unsafe fn migrate_record<K: Key, V: Value>(
     cold: &mut ColdStoreSession<'_, K, V>,
     hash: u64,
-    key: &K,
+    key: *const K,
     origin: Address,
     tombstone: bool,
     raw_record: (*const u64, usize),
@@ -548,7 +559,8 @@ fn migrate_record<K: Key, V: Value>(
             let ColdIndexEntry::Published(head) = expected else {
                 return Ok(());
             };
-            if !is_live(cold.data_session(), key, origin, head)? {
+            // SAFETY: caller guarantees `key` stays live through this call.
+            if !unsafe { is_live(cold.data_session(), key, origin, head) }? {
                 return Ok(());
             }
         }
@@ -577,9 +589,9 @@ fn migrate_record<K: Key, V: Value>(
 /// Tests whether the source is reachable and no later record shadows it.
 /// The foreground may publish newer hot records after this check; those
 /// records stay above the cutoff and take precedence over the cold copy.
-fn is_live<K: Key, V: Value>(
+unsafe fn is_live<K: Key, V: Value>(
     session: &Session<'_, K, V>,
-    key: &K,
+    key: *const K,
     origin: Address,
     mut cursor: Address,
 ) -> Result<bool, Status> {
@@ -590,8 +602,8 @@ fn is_live<K: Key, V: Value>(
             let head = store.hlog.head.load();
             while cursor > origin && cursor >= head {
                 let record = store.record(cursor);
-                // SAFETY: The epoch protects the published record.
-                if unsafe { record.key() } == key {
+                // SAFETY: The epoch protects the published record; caller keeps `key` live.
+                if unsafe { K::eq_ptr(record.key_ptr(), key) } {
                     return Ok(false);
                 }
                 let prev = record.info().previous();
@@ -615,11 +627,11 @@ fn is_live<K: Key, V: Value>(
                 if bytes.len() != len {
                     return Err(Status::IoError);
                 }
-                let mut disk = DiskRecord::new(bytes, cursor);
+                let mut disk = DiskRecord::new_aligned(bytes, cursor, Layout::<K, V>::RECORD_ALIGN);
                 match disk.record::<K, V>(store.hlog.page_size()) {
                     Ok(record) => {
                         // SAFETY: The owned disk record has a validated key.
-                        if unsafe { record.key() } == key {
+                        if unsafe { K::eq_ptr(record.key_ptr(), key) } {
                             return Ok(false);
                         }
                         let prev = record.info().previous();
@@ -640,24 +652,31 @@ fn is_live<K: Key, V: Value>(
 
 enum MigrationWords {
     Borrowed(*const u64, usize),
-    Owned(Rc<[UnsafeCell<u64>]>),
+    Owned(Rc<[AlignedCellBlock]>),
 }
 
 impl Clone for MigrationWords {
     fn clone(&self) -> Self {
         match *self {
             Self::Borrowed(ptr, word_len) => {
-                let mut vec: Vec<UnsafeCell<u64>> = Vec::with_capacity(word_len);
-                // SAFETY: `UnsafeCell<u64>` has the exact layout of `u64`, `vec` owns
-                // `word_len * 8` writable bytes, and `ptr` points to `word_len * 8`
-                // aligned readable bytes of the live scan record without forming `&[u64]`.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        ptr.cast::<u8>(),
-                        vec.as_mut_ptr().cast::<u8>(),
-                        word_len * 8,
-                    );
-                    vec.set_len(word_len);
+                let blocks = word_len.div_ceil(8);
+                let mut vec: Vec<AlignedCellBlock> = Vec::with_capacity(blocks);
+                for _ in 0..blocks {
+                    vec.push(AlignedCellBlock(std::array::from_fn(|_| {
+                        UnsafeCell::new(0)
+                    })));
+                }
+                if word_len > 0 {
+                    // SAFETY: `AlignedCellBlock` is 64-byte aligned, owns `blocks * 64 >= word_len * 8`
+                    // writable bytes with `SharedReadWrite` provenance, and `ptr` points to
+                    // `word_len * 8` readable bytes of the live scan record without forming `&[u64]`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            ptr.cast::<u8>(),
+                            vec.as_mut_ptr().cast::<u8>(),
+                            word_len * 8,
+                        );
+                    }
                 }
                 Self::Owned(Rc::from(vec))
             }
@@ -686,12 +705,20 @@ impl<K: Key, V: Value> MigrationRecord<K, V> {
     fn as_ptr(&self) -> *mut u8 {
         match &self.words {
             MigrationWords::Borrowed(ptr, _) => ptr.cast_mut().cast::<u8>(),
-            MigrationWords::Owned(rc) => UnsafeCell::raw_get(rc.as_ptr()).cast::<u8>(),
+            MigrationWords::Owned(rc) => {
+                if rc.is_empty() {
+                    std::ptr::NonNull::<AlignedCellBlock>::dangling()
+                        .as_ptr()
+                        .cast::<u8>()
+                } else {
+                    UnsafeCell::raw_get(rc[0].0.as_ptr()).cast::<u8>()
+                }
+            }
         }
     }
 
     fn record(&self) -> Record<K, V> {
-        // SAFETY: `as_ptr()` yields an 8-byte-aligned pointer with `SharedReadWrite`
+        // SAFETY: `as_ptr()` yields a 64-byte-aligned pointer with `SharedReadWrite`
         // provenance over the complete borrowed or owned record allocation.
         unsafe { Record::from_ptr(self.as_ptr()) }
     }
@@ -701,18 +728,31 @@ impl<K: Key, V: Value> MigrationRecord<K, V> {
 unsafe impl<K: Key, V: Value> KeyContext<K> for MigrationRecord<K, V> {
     fn key(&self) -> &K {
         // SAFETY: The scan key lives as long as this context.
-        unsafe { &*self.as_ptr().add(Layout::<K, V>::KEY_OFFSET).cast() }
+        unsafe { &*self.record().key_ptr() }
+    }
+
+    fn key_hash(&self) -> u64 {
+        // SAFETY: `key_ptr` retains full-record provenance.
+        unsafe { K::hash_ptr(self.record().key_ptr()) }
+    }
+
+    fn key_size(&self) -> u32 {
+        // SAFETY: `key_ptr` points to the initialized key header.
+        unsafe { K::size_ptr(self.record().key_ptr()) }
+    }
+
+    unsafe fn key_equals_ptr(&self, stored: *const K) -> bool {
+        // SAFETY: both pointers reference complete, aligned, initialized keys.
+        unsafe { K::eq_ptr(stored, self.record().key_ptr()) }
     }
 
     unsafe fn write_key(&self, dst: *mut K) {
         // SAFETY: The raw allocation includes the entire key, and the caller
         // supplied a disjoint destination of that same size.
         unsafe {
-            std::ptr::copy_nonoverlapping(
-                self.as_ptr().add(Layout::<K, V>::KEY_OFFSET),
-                dst.cast::<u8>(),
-                self.key().size() as usize,
-            );
+            let key_ptr = self.record().key_ptr();
+            let size = K::size_ptr(key_ptr) as usize;
+            std::ptr::copy_nonoverlapping(key_ptr.cast::<u8>(), dst.cast::<u8>(), size);
         }
     }
 }
@@ -721,7 +761,7 @@ unsafe impl<K: Key, V: Value> KeyContext<K> for MigrationRecord<K, V> {
 unsafe impl<K: Key, V: Value> UpsertContext<K, V> for MigrationRecord<K, V> {
     fn value_size(&self) -> u32 {
         // SAFETY: The value header is part of the owned scan record.
-        unsafe { self.record().value().size() }
+        unsafe { V::size_ptr(self.record().value_ptr()) }
     }
 
     fn put(&mut self, mut slot: ValueSlot<'_, V>) {
