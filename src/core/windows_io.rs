@@ -563,7 +563,12 @@ impl WindowsIocpInner {
         }
     }
 
-    fn try_complete(&self) -> bool {
+    /// Non-blocking drain used ONLY when `WindowsIocpDevice::drop` runs
+    /// re-entrantly on one of its own IOCP worker threads. Non-worker threads
+    /// must never call `GetQueuedCompletionStatus`, because Windows NT attaches
+    /// the caller's `ETHREAD.Queue` to this `KQUEUE` and consumes a concurrency
+    /// slot while the caller executes in user mode, which can starve workers.
+    fn drain_worker_completions(&self) -> bool {
         const MAX_BATCH: usize = 64;
         let mut processed = 0usize;
         while processed < MAX_BATCH && !self.closing.load(Ordering::Acquire) {
@@ -669,15 +674,10 @@ impl WindowsIocpDevice {
         validate_device_params(segment_bits, worker_count)?;
 
         // SAFETY: `INVALID_HANDLE_VALUE` with a null existing port creates a
-        // new standalone I/O completion port.
-        let raw_iocp = unsafe {
-            CreateIoCompletionPort(
-                INVALID_HANDLE_VALUE,
-                std::ptr::null_mut(),
-                0,
-                worker_count as u32,
-            )
-        };
+        // new standalone I/O completion port (`0` allows up to system CPU count
+        // concurrent active workers).
+        let raw_iocp =
+            unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, std::ptr::null_mut(), 0, 0) };
         if raw_iocp.is_null() {
             return Err(io::Error::last_os_error());
         }
@@ -838,8 +838,12 @@ impl WindowsIocpDevice {
         done(first_kept << self.inner.segment_bits);
     }
 
+    /// Returns `false`: dedicated `raster-iocp-*` worker threads continuously
+    /// drain the completion port. Calling `GetQueuedCompletionStatus` from
+    /// arbitrary caller threads attaches their `ETHREAD.Queue` to the IOCP
+    /// `KQUEUE` and can starve workers when caller threads spin in user space.
     pub(crate) fn try_complete(&self) -> bool {
-        self.inner.try_complete()
+        false
     }
 
     #[cfg(feature = "stats")]
@@ -855,8 +859,13 @@ impl WindowsIocpDevice {
 
 impl Drop for WindowsIocpDevice {
     fn drop(&mut self) {
+        let current_tid = std::thread::current().id();
+        let on_worker = self
+            .workers
+            .iter()
+            .any(|worker| worker.tid.get().is_some_and(|&tid| tid == current_tid));
         while self.inner.in_flight.load(Ordering::Acquire) != 0 {
-            if !self.inner.try_complete() {
+            if !(on_worker && self.inner.drain_worker_completions()) {
                 std::thread::yield_now();
             }
         }
@@ -873,7 +882,6 @@ impl Drop for WindowsIocpDevice {
                 PostQueuedCompletionStatus(self.inner.iocp.0, 0, SHUTDOWN_KEY, std::ptr::null_mut())
             };
         }
-        let current_tid = std::thread::current().id();
         for worker in self.workers.drain(..) {
             let is_self = worker.tid.get().is_some_and(|&tid| tid == current_tid);
             if !is_self {

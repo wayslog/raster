@@ -600,7 +600,9 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                             "hybrid log flush failed; no frame can be freed for a new page"
                         );
                         refreshed = true;
+                        self.hlog.try_complete_device();
                         self.epoch.protect_and_drain(slot);
+                        std::thread::yield_now();
                     }
                 }
             }
