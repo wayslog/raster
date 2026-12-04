@@ -74,7 +74,7 @@ impl ReadContext<u64, Bytes> for Request {
 fn main() {
     let store = FasterKv::<u64, Bytes>::new(StoreConfig {
         index_buckets: 64,
-        log: raster::core::hlog::LogConfig {
+        log: raster::core::LogConfig {
             page_bits: 12,
             memory_pages: 8,
             mutable_fraction: 0.5,

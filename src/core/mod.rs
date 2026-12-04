@@ -1,23 +1,23 @@
 pub mod address;
 pub mod auto_compact;
 pub mod buffer_pool;
-pub mod checkpoint;
-pub mod checkpoint_locks;
+pub(crate) mod checkpoint;
+pub(crate) mod checkpoint_locks;
 pub(crate) mod checksum;
 pub mod cold_index;
 pub mod cold_store;
 mod compact;
 pub mod config;
-pub mod cpr;
+pub(crate) mod cpr;
 pub mod device;
-pub mod epoch;
+pub(crate) mod epoch;
 pub mod f2;
 pub(crate) mod file_io;
-pub mod gc;
-pub mod grow;
+pub(crate) mod gc;
+pub(crate) mod grow;
 pub mod guid;
-pub mod hlog;
-pub mod index;
+pub(crate) mod hlog;
+pub(crate) mod index;
 #[cfg(all(target_os = "linux", feature = "io_uring", not(miri)))]
 pub mod io_uring;
 pub mod kv;
@@ -25,20 +25,21 @@ mod maintenance;
 pub mod options;
 mod pending;
 pub mod read_cache;
-pub mod record;
+pub(crate) mod record;
 pub mod recovery;
 pub mod scan;
 pub mod session;
-pub mod state;
+pub(crate) mod state;
 #[cfg(feature = "stats")]
 pub mod stats;
-pub mod store;
+pub(crate) mod store;
 #[cfg(all(windows, not(miri)))]
 pub(crate) mod windows_io;
 
 pub use address::Address;
 pub use auto_compact::{AutoCompaction, AutoCompactionConfig};
 pub use buffer_pool::{AlignedBufferPool, PooledAlignedBuffer};
+pub use checkpoint::{CheckpointDirs, IndexMetadata, LogMetadata, SessionRecord};
 pub use cold_index::{
     ColdIndex, ColdIndexEntry, ColdIndexOutcome, ColdIndexResult, ColdIndexSession, ColdIndexUpdate,
 };
@@ -49,6 +50,7 @@ pub use cpr::{IndexCallback, LogCallback};
 pub use device::{
     DEFAULT_MAX_PENDING_IOS, Device, DeviceOptions, FileDevice, IoBackend, NullDevice,
 };
+pub use epoch::MAX_SLOTS as MAX_SESSIONS;
 pub use f2::{
     DEFAULT_LAZY_COMPACTION_WAIT, F2CheckpointPhase, F2CompactionOptions, F2Config,
     F2IndexDistribution, F2Kv, F2Session,
@@ -56,7 +58,7 @@ pub use f2::{
 pub use gc::{GcCompleteCallback, TruncateCallback};
 pub use grow::GrowCallback;
 pub use guid::Guid;
-pub use hlog::LogConfig;
+pub use hlog::{FIRST_VALID_OFFSET, LogConfig};
 pub use index::IndexStats;
 #[cfg(all(target_os = "linux", feature = "io_uring", not(miri)))]
 pub use io_uring::IoUringDevice;
@@ -66,6 +68,7 @@ pub use kv::{
 };
 pub use options::{DeleteOptions, ReadOptions, RmwOptions};
 pub use read_cache::ReadCacheConfig;
+pub use record::RecordInfo;
 pub use recovery::RecoveryInfo;
 pub use scan::{
     ConcurrentLogPage, ConcurrentLogPageIterator, ConcurrentLogWorker, LogBuffering,

@@ -2,7 +2,7 @@
 //! Usage: disk OP THREADS KEYS COUNT SAMPLE_STRIDE DIR [READ_CACHE_MB]
 mod bench_support;
 use bench_support::{Sample, Samples};
-use raster::core::hlog::LogConfig;
+use raster::core::LogConfig;
 use raster::core::*;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;

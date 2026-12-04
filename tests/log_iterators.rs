@@ -5,7 +5,6 @@ mod common;
 use common::varlen::{self as variable, TestDirectory};
 use raster::core::address::Address;
 use raster::core::device::{Device, FileDevice, ReadCallback, WriteCallback};
-use raster::core::hlog::{Allocation, LogConfig};
 use raster::core::*;
 use std::collections::BTreeMap;
 use std::io;
@@ -136,12 +135,12 @@ fn in_memory_record_iterators_match_cpp_scan_test() {
             Status::Ok
         );
     }
-    let end = store.hlog.tail();
-    store.hlog.shift_read_only_to(end);
-    while store.hlog.safe_read_only.load() < end {
+    let end = store.tail_address();
+    store.shift_read_only_to(end);
+    while store.safe_read_only_address() < end {
         session.refresh();
     }
-    let begin = store.hlog.begin.load();
+    let begin = store.begin_address();
 
     for mode in [
         LogBuffering::UnBuffered,
@@ -201,9 +200,9 @@ fn disk_and_memory_boundary_spans_match_log_scanner() {
             );
         }
     }
-    let head = store.hlog.head.load();
-    let until = store.hlog.safe_read_only.load();
-    assert!(head > store.hlog.begin.load(), "expected disk pages");
+    let head = store.head_address();
+    let until = store.safe_read_only_address();
+    assert!(head > store.begin_address(), "expected disk pages");
     assert!(until > head, "expected in-memory read-only pages");
 
     let expected = collect_via_scanner(&store, Address::new(0, 0), Address::MAX);
@@ -248,13 +247,13 @@ fn variable_length_records_and_tombstones_across_disk_and_memory() {
             Status::Ok
         );
     }
-    let end = store.hlog.tail();
-    store.hlog.shift_read_only_to(end);
-    while store.hlog.safe_read_only.load() < end {
+    let end = store.tail_address();
+    store.shift_read_only_to(end);
+    while store.safe_read_only_address() < end {
         session.refresh();
     }
-    let begin = store.hlog.begin.load();
-    assert!(store.hlog.head.load() > begin, "expected varlen disk spill");
+    let begin = store.begin_address();
+    assert!(store.head_address() > begin, "expected varlen disk spill");
 
     let mut expected = Vec::new();
     let mut scanner = store.scan(begin, end);
@@ -357,16 +356,16 @@ fn partial_tail_page_canonical_end_and_empty_ranges() {
                 Status::Ok
             );
         }
-        let end = store.hlog.tail();
+        let end = store.tail_address();
         assert_eq!(end.page(), 2);
         assert!(end.offset() > 0, "tail page must be partial");
-        store.hlog.shift_read_only_to(end);
-        while store.hlog.safe_read_only.load() < end {
+        store.shift_read_only_to(end);
+        while store.safe_read_only_address() < end {
             session.refresh();
         }
     }
-    let begin = store.hlog.begin.load();
-    let end = store.hlog.safe_read_only.load();
+    let begin = store.begin_address();
+    let end = store.safe_read_only_address();
 
     // 1. Canonical page end (page 1, offset 0) -> covers only page 0.
     let canon = Address::new(1, 0);
@@ -505,7 +504,7 @@ fn invalid_out_of_page_ranges_rejected_without_io() {
     }
 
     let device = Arc::new(ReadCounter::default());
-    let store = FasterKv::<u64, u64>::with_device(
+    let store = FasterKv::<u64, AtomicU64>::with_device(
         StoreConfig {
             index_buckets: 16,
             log: LogConfig {
@@ -517,19 +516,19 @@ fn invalid_out_of_page_ranges_rejected_without_io() {
         },
         device.clone(),
     );
-    assert!(matches!(store.hlog.allocate(4096 - 64), Allocation::Ok(_)));
-    store.hlog.shift_read_only_to(store.hlog.tail());
-    for _ in 0..8 {
-        loop {
-            match store.hlog.allocate(4096) {
-                Allocation::Ok(_) => break,
-                Allocation::PageFull(p) | Allocation::Retry(p) => {
-                    store.hlog.new_page(p);
-                }
-            }
+    {
+        let mut session = store.start_session();
+        let mut k = 0u64;
+        while store.head_address().page() == 0 {
+            assert_eq!(
+                session.upsert(&mut PutFixed { key: k, value: k }, k + 1),
+                Status::Ok
+            );
+            k += 1;
         }
     }
-    assert!(store.hlog.head.load().page() > 0);
+    store.shift_read_only_to(store.tail_address());
+    assert!(store.head_address().page() > 0);
 
     for (begin, until) in [
         (Address::new(0, 64), Address::new(0, 4097)),
@@ -586,14 +585,14 @@ fn truncated_and_shifted_begin_address_is_clamped() {
             Status::Ok
         );
     }
-    let safe_ro = store.hlog.safe_read_only.load();
+    let safe_ro = store.safe_read_only_address();
     assert!(safe_ro.page() >= 10, "expected >= 10 immutable pages");
 
     // 1. Shift begin to a page-aligned boundary past the first segment.
     let aligned_shift = Address::new(5, 0);
     assert!(store.shift_begin_address(aligned_shift, None, None));
     assert!(session.complete_pending(true));
-    assert_eq!(store.hlog.begin.load(), aligned_shift);
+    assert_eq!(store.begin_address(), aligned_shift);
 
     let expected_aligned = collect_via_scanner(&store, Address::new(0, 0), Address::MAX);
     assert!(!expected_aligned.is_empty());
@@ -621,7 +620,7 @@ fn truncated_and_shifted_begin_address_is_clamped() {
         .0;
     assert!(store.shift_begin_address(mid_page_addr, None, None));
     assert!(session.complete_pending(true));
-    assert_eq!(store.hlog.begin.load(), mid_page_addr);
+    assert_eq!(store.begin_address(), mid_page_addr);
 
     let expected_mid = collect_via_scanner(&store, Address::new(0, 0), Address::MAX);
     assert_eq!(expected_mid[0].0, mid_page_addr);
@@ -838,7 +837,7 @@ fn populate_disk_store(
 fn disk_io_error_surfaces_after_prior_valid_pages_without_hanging() {
     let device = Arc::new(AsyncInstrumentedDevice::new(12, 4, Duration::ZERO, Some(4)));
     let store = populate_disk_store(device, 2_500);
-    let head = store.hlog.head.load();
+    let head = store.head_address();
     assert!(head.page() >= 8, "expected page 4 on disk");
 
     // Ground truth for pages 0..4 (all before the failing page 4).
@@ -911,7 +910,7 @@ fn disk_io_error_surfaces_after_prior_valid_pages_without_hanging() {
 fn concurrent_stress_epoch_buffer_reuse_across_ring_sizes() {
     let device = Arc::new(AsyncInstrumentedDevice::new(12, 4, Duration::ZERO, None));
     let store = populate_disk_store(device, 6_500);
-    let until = store.hlog.safe_read_only.load();
+    let until = store.safe_read_only_address();
     assert!(
         until.page() >= 35,
         "expected >= 35 pages, got {}",
@@ -971,7 +970,7 @@ fn concurrent_stress_epoch_buffer_reuse_across_ring_sizes() {
 fn concurrent_iterator_does_not_deadlock_with_unrefreshed_session_on_same_thread() {
     let device = Arc::new(AsyncInstrumentedDevice::new(12, 2, Duration::ZERO, None));
     let store = populate_disk_store(device, 4_000);
-    let until = store.hlog.safe_read_only.load();
+    let until = store.safe_read_only_address();
     assert!(until.page() >= 20);
 
     // Keep a Session open on THIS thread without ever calling `refresh()`.
@@ -1040,7 +1039,7 @@ fn concurrent_eviction_and_writers_while_scanning() {
         // while the writer pushes head forward and flushes pages to disk.
         let mut passes = 0usize;
         while !done.load(Ordering::Acquire) || passes < 2 {
-            let until = store.hlog.safe_read_only.load();
+            let until = store.safe_read_only_address();
             let mut iter = store.scan_records(Address::new(0, 0), until, LogBuffering::DoublePage);
             let mut last = Address::default();
             while let Some(rec) = iter.next_record().unwrap() {
@@ -1076,7 +1075,7 @@ fn concurrent_eviction_and_writers_while_scanning() {
 fn concurrent_iterator_no_spurious_oom_when_head_is_ready() {
     let device = Arc::new(AsyncInstrumentedDevice::new(12, 2, Duration::ZERO, None));
     let store = populate_disk_store(device, 2_000);
-    let until = store.hlog.safe_read_only.load();
+    let until = store.safe_read_only_address();
     assert!(until.page() >= 6);
 
     // Construction prefetches pages 0..3 into the ring.
@@ -1128,7 +1127,7 @@ fn double_page_and_concurrent_overlap_disk_io_and_improve_throughput() {
     let delay = Duration::from_millis(15);
     let device = Arc::new(AsyncInstrumentedDevice::new(12, 4, delay, None));
     let store = populate_disk_store(device.clone(), 3_000);
-    let head = store.hlog.head.load();
+    let head = store.head_address();
     assert!(
         head.page() >= 12,
         "expected >= 12 disk pages, got {}",

@@ -290,7 +290,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     pub(crate) fn scan(&self, begin: Address, until: Address) -> LogScanner<'_, K, V> {
         let slot = self.epoch.reserve_helper();
         let begin = begin.max(self.hlog.begin.load());
-        let until = until.min(self.hlog.safe_read_only.load());
+        let until = until.min(self.hlog.safe_read_only());
         LogScanner {
             store: self,
             slot,
@@ -359,7 +359,7 @@ impl<K: Key, V: Value> LogScanner<'_, K, V> {
             store,
             slot: None,
             next: begin.max(store.hlog.begin.load()),
-            until: until.min(store.hlog.safe_read_only.load()),
+            until: until.min(store.hlog.safe_read_only()),
         }
     }
 
@@ -572,10 +572,10 @@ impl<'a, K: Key, V: Value> LogRecordIterator<'a, K, V> {
         until: Address,
         buffering: LogBuffering,
     ) -> Self {
-        let begin = begin.max(store.hlog.begin.load());
-        let until = until.min(store.hlog.safe_read_only.load());
+        let begin = begin.max(store.begin_address());
+        let until = until.min(store.safe_read_only_address());
         let initial_error = if begin < until
-            && (!store.hlog.valid_address(begin) || !store.hlog.valid_address(until))
+            && (!store.inner.hlog.valid_address(begin) || !store.inner.hlog.valid_address(until))
         {
             Some(Status::InvalidArgument)
         } else {
@@ -584,7 +584,7 @@ impl<'a, K: Key, V: Value> LogRecordIterator<'a, K, V> {
         let frame_count = buffering.frame_count();
         let frames = (0..frame_count).map(|_| RecordFrame::new()).collect();
         let slot = if begin < until && initial_error.is_none() {
-            store.epoch.reserve_helper()
+            store.inner.epoch.reserve_helper()
         } else {
             None
         };
@@ -697,16 +697,16 @@ impl<'a, K: Key, V: Value> LogRecordIterator<'a, K, V> {
             return Ok(());
         }
         if self.slot.is_none() {
-            self.slot = self.store.epoch.reserve_helper();
+            self.slot = self.store.inner.epoch.reserve_helper();
         }
         let slot = self.slot.as_ref().ok_or(Status::OutOfMemory)?;
         let start = self.next_issue;
-        let page_size = self.store.hlog.page_size();
+        let page_size = self.store.inner.hlog.page_size();
         let (end, len) = page_slice(start, self.until, page_size);
         self.next_issue = end;
 
-        self.store.epoch.protect_and_drain(slot);
-        if start >= self.store.hlog.head.load() {
+        self.store.inner.epoch.protect_and_drain(slot);
+        if start >= self.store.inner.hlog.head.load() {
             self.frames[idx]
                 .buf
                 .ensure_capacity(len, page_size as usize);
@@ -715,20 +715,21 @@ impl<'a, K: Key, V: Value> LogRecordIterator<'a, K, V> {
             // our exclusively owned `AlignedPageBuf`.
             unsafe {
                 std::ptr::copy_nonoverlapping(
-                    self.store.hlog.get(start),
+                    self.store.inner.hlog.get(start),
                     self.frames[idx].buf.as_ptr(),
                     len,
                 );
             }
-            self.store.epoch.unprotect(slot);
+            self.store.inner.epoch.unprotect(slot);
             self.frames[idx].state = FrameState::Ready {
                 base: start,
                 valid_bytes: len,
             };
         } else {
-            self.store.epoch.unprotect(slot);
+            self.store.inner.epoch.unprotect(slot);
             let (tx, rx) = mpsc::channel();
             self.store
+                .inner
                 .hlog
                 .read_async(start, len, Box::new(move |r| drop(tx.send(r))));
             self.frames[idx].state = FrameState::Pending {
@@ -753,7 +754,7 @@ impl<'a, K: Key, V: Value> LogRecordIterator<'a, K, V> {
                 return Err(Status::IoError);
             }
         };
-        let page_size = self.store.hlog.page_size() as usize;
+        let page_size = self.store.inner.hlog.page_size() as usize;
         self.frames[self.active].buf.ensure_capacity(len, page_size);
         // SAFETY: `buf` has capacity at least `len`, and `bytes.len() == len`.
         unsafe {
@@ -775,7 +776,7 @@ impl<'a, K: Key, V: Value> LogRecordIterator<'a, K, V> {
 impl<K: Key, V: Value> Drop for LogRecordIterator<'_, K, V> {
     fn drop(&mut self) {
         if let Some(slot) = self.slot.take() {
-            self.store.epoch.release(slot);
+            self.store.inner.epoch.release(slot);
         }
     }
 }
@@ -956,11 +957,11 @@ impl<'a, K: Key, V: Value> ConcurrentLogPageIterator<'a, K, V> {
         until: Address,
         num_pages: usize,
     ) -> Self {
-        let begin = begin.max(store.hlog.begin.load());
-        let until = until.min(store.hlog.safe_read_only.load());
+        let begin = begin.max(store.begin_address());
+        let until = until.min(store.safe_read_only_address());
         let num_pages = num_pages.clamp(1, Self::MAX_RING_PAGES);
         let initial_error = if begin < until
-            && (!store.hlog.valid_address(begin) || !store.hlog.valid_address(until))
+            && (!store.inner.hlog.valid_address(begin) || !store.inner.hlog.valid_address(until))
         {
             Some(Status::InvalidArgument)
         } else {
@@ -971,7 +972,7 @@ impl<'a, K: Key, V: Value> ConcurrentLogPageIterator<'a, K, V> {
             head_address: AtomicU64::new(begin.control()),
             tail_address: AtomicU64::new(begin.control()),
             until,
-            page_size: store.hlog.page_size(),
+            page_size: store.inner.hlog.page_size(),
             num_pages,
             initial_error,
             slots,
@@ -1317,7 +1318,7 @@ fn prefetch_next_pages<K: Key, V: Value>(
                 break;
             }
             if helper.is_none() {
-                match store.epoch.reserve_helper() {
+                match store.inner.epoch.reserve_helper() {
                     Some(slot_id) => helper = Some(slot_id),
                     None => {
                         result = Err(Status::OutOfMemory);
@@ -1333,35 +1334,39 @@ fn prefetch_next_pages<K: Key, V: Value>(
                 .store(next_tail.control(), Ordering::Release);
 
             let hslot = helper.as_ref().unwrap();
-            store.epoch.protect_and_drain(hslot);
-            if tail >= store.hlog.head.load() {
-                // SAFETY: `tail >= head` under `store.epoch` protection keeps
+            store.inner.epoch.protect_and_drain(hslot);
+            if tail >= store.inner.hlog.head.load() {
+                // SAFETY: `tail >= head` under `store.inner.epoch` protection keeps
                 // the frame resident and immutable; `slot` is exclusively owned
                 // in `PENDING(page)`.
                 unsafe {
                     let data = &mut *slot.data.get();
                     data.buf.ensure_capacity(len, state.page_size as usize);
-                    std::ptr::copy_nonoverlapping(store.hlog.get(tail), data.buf.as_ptr(), len);
+                    std::ptr::copy_nonoverlapping(
+                        store.inner.hlog.get(tail),
+                        data.buf.as_ptr(),
+                        len,
+                    );
                 }
-                store.epoch.unprotect(hslot);
+                store.inner.epoch.unprotect(hslot);
                 state.finish_page_ready(slot, tail, len);
                 any_ready = true;
             } else {
-                store.epoch.unprotect(hslot);
+                store.inner.epoch.unprotect(hslot);
                 disk_reads.push((tail, len));
             }
         }
     }
 
     if let Some(hslot) = helper {
-        store.epoch.release(hslot);
+        store.inner.epoch.release(hslot);
     }
     if any_ready {
         state.notify_waiters();
     }
     for (start, len) in disk_reads {
         let state_cb = Arc::clone(state);
-        store.hlog.read_async(
+        store.inner.hlog.read_async(
             start,
             len,
             Box::new(move |r| state_cb.on_page_read(start, len, r)),
@@ -1698,6 +1703,49 @@ mod tests {
         });
         for (k, h) in hits.iter().enumerate() {
             assert_eq!(h.load(Ordering::Relaxed), 1, "key {k} missed or duplicated");
+        }
+    }
+
+    #[test]
+    fn scan_preserves_clamping_empty_ranges_and_canonical_page_ends() {
+        use super::super::hlog::{Allocation, LogConfig};
+        let store = FasterKv::<u64, u64>::new(StoreConfig {
+            index_buckets: 16,
+            log: LogConfig {
+                page_bits: 12,
+                memory_pages: 4,
+                mutable_fraction: 0.5,
+            },
+            ..Default::default()
+        });
+        assert!(matches!(
+            store.inner.hlog.allocate(4096 - 64),
+            Allocation::Ok(_)
+        ));
+        assert!(store.inner.hlog.new_page(0));
+        assert!(matches!(store.inner.hlog.allocate(4096), Allocation::Ok(_)));
+        assert!(store.inner.hlog.new_page(1));
+        assert!(matches!(store.inner.hlog.allocate(24), Allocation::Ok(_)));
+        let end = store.tail_address();
+        store.shift_read_only_to(end);
+
+        let mut scanner = store.scan(Address::new(0, 0), Address::MAX);
+        assert_eq!(scanner.until(), end);
+        for base in [Address::new(0, 64), Address::new(1, 0), Address::new(2, 0)] {
+            let mut page = scanner.next_page().unwrap().unwrap();
+            assert_eq!(page.base(), base);
+            assert!(page.records().next().is_none());
+        }
+        assert!(scanner.next_page().unwrap().is_none());
+
+        let mut page = store.scan(Address::new(1, 0), Address::new(2, 0));
+        assert_eq!(
+            page.next_page().unwrap().unwrap().base(),
+            Address::new(1, 0)
+        );
+        assert!(page.next_page().unwrap().is_none());
+        for begin in [end, Address::new(3, 0)] {
+            assert!(store.scan(begin, end).next_page().unwrap().is_none());
         }
     }
 }

@@ -1,6 +1,6 @@
 //! Hash index growth, after FASTER's GrowIndex tests.
+use raster::core::LogConfig;
 use raster::core::device::FileDevice;
-use raster::core::hlog::LogConfig;
 use raster::core::*;
 use std::cell::Cell;
 use std::rc::Rc;
@@ -156,7 +156,7 @@ fn growth_under_concurrent_rmw_loses_no_update() {
             let g = &grown;
             if store.grow_index(None) {
                 let target = g.load(Ordering::SeqCst) + 1;
-                while store.system_state().phase != state::Phase::Rest {
+                while store.system_state().phase != Phase::Rest {
                     std::thread::yield_now();
                 }
                 g.store(target, Ordering::SeqCst);

@@ -832,24 +832,30 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
         let hot_token = checkpoint_hot(&self.hot)?;
         let cold_token = self.cold.checkpoint()?;
         let cold_index_token = self.cold.paired_index_token(cold_token)?;
-        let hot_dirs = self.hot.dirs.as_ref().expect("persistent hot directories");
+        let hot_dirs = self
+            .hot
+            .inner
+            .dirs
+            .as_ref()
+            .expect("persistent hot directories");
         let cold_dirs = self
             .cold
             .data_store()
+            .inner
             .dirs
             .as_ref()
             .expect("persistent cold directories");
         let cold_index = self.cold.cold_index();
-        let hot = Component::read(hot_dirs, &self.hot.hlog, hot_token)?;
-        let cold = Component::read(cold_dirs, &self.cold.data_store().hlog, cold_token)?;
+        let hot = Component::read(hot_dirs, &self.hot.inner.hlog, hot_token)?;
+        let cold = Component::read(cold_dirs, &self.cold.data_store().inner.hlog, cold_token)?;
         let index = Component::read(
             cold_index.checkpoint_dirs(),
             cold_index.log(),
             cold_index_token,
         )?;
         for (component, dirs, log) in [
-            (hot, hot_dirs, &self.hot.hlog),
-            (cold, cold_dirs, &self.cold.data_store().hlog),
+            (hot, hot_dirs, &self.hot.inner.hlog),
+            (cold, cold_dirs, &self.cold.data_store().inner.hlog),
             (index, cold_index.checkpoint_dirs(), cold_index.log()),
         ] {
             if component.begin != log.begin.load() || component.end != log.tail() {
@@ -933,10 +939,16 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             .persistent
             .as_ref()
             .expect("concurrent checkpoint requires persistent F2");
-        let hot_dirs = self.hot.dirs.as_ref().expect("persistent hot directories");
+        let hot_dirs = self
+            .hot
+            .inner
+            .dirs
+            .as_ref()
+            .expect("persistent hot directories");
         let cold_dirs = self
             .cold
             .data_store()
+            .inner
             .dirs
             .as_ref()
             .expect("persistent cold directories");
@@ -946,7 +958,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
         // starting the hot CPR checkpoint.
         let in_flight_hot_begin = {
             let _maint = self.maintenance.lock().unwrap();
-            let begin = self.hot.hlog.begin.load();
+            let begin = self.hot.begin_address();
             p.floors.write().unwrap().in_flight[0] = begin;
             begin
         };
@@ -1014,11 +1026,11 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
         }
 
         let (hot_component, hot_start) =
-            match Component::read_with_start(hot_dirs, &self.hot.hlog, hot_token) {
+            match Component::read_with_start(hot_dirs, &self.hot.inner.hlog, hot_token) {
                 Ok((comp, start))
                     if comp.begin == in_flight_hot_begin
                         && comp.begin <= comp.end
-                        && comp.end <= self.hot.hlog.tail() =>
+                        && comp.end <= self.hot.tail_address() =>
                 {
                     (comp, start)
                 }
@@ -1107,7 +1119,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
                 rt.cold_status = StoreCheckpointStatus::Active;
                 rt.hot_checkpoint_ceiling = None;
             }
-            let in_flight_cold_begin = self.cold.data_store().hlog.begin.load();
+            let in_flight_cold_begin = self.cold.data_store().begin_address();
             let in_flight_index_begin = self.cold.cold_index().log().begin.load();
             {
                 let mut floors = p.floors.write().unwrap();
@@ -1127,11 +1139,11 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
                 remove_checkpoint_token(index_dirs, index_token);
             };
             let cold_component =
-                match Component::read(cold_dirs, &self.cold.data_store().hlog, cold_token) {
+                match Component::read(cold_dirs, &self.cold.data_store().inner.hlog, cold_token) {
                     Ok(c)
                         if c.begin == in_flight_cold_begin
                             && c.begin <= c.end
-                            && c.end <= self.cold.data_store().hlog.tail() =>
+                            && c.end <= self.cold.data_store().tail_address() =>
                     {
                         c
                     }
@@ -1174,8 +1186,8 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
                 }
             }
             for (dirs, log) in [
-                (hot_dirs, &self.hot.hlog),
-                (cold_dirs, &self.cold.data_store().hlog),
+                (hot_dirs, &self.hot.inner.hlog),
+                (cold_dirs, &self.cold.data_store().inner.hlog),
                 (index_dirs, self.cold.cold_index().log()),
             ] {
                 if log.sync_device().is_err() || sync_checkpoint_dirs(dirs, &p.root).is_err() {
@@ -1250,18 +1262,24 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             catalog.current.clone()
         };
 
-        let hot_dirs = self.hot.dirs.as_ref().expect("persistent hot directories");
+        let hot_dirs = self
+            .hot
+            .inner
+            .dirs
+            .as_ref()
+            .expect("persistent hot directories");
         let cold_dirs = self
             .cold
             .data_store()
+            .inner
             .dirs
             .as_ref()
             .expect("persistent cold directories");
         let index_dirs = self.cold.cold_index().checkpoint_dirs();
-        generation.hot.verify(hot_dirs, &self.hot.hlog)?;
+        generation.hot.verify(hot_dirs, &self.hot.inner.hlog)?;
         generation
             .cold
-            .verify(cold_dirs, &self.cold.data_store().hlog)?;
+            .verify(cold_dirs, &self.cold.data_store().inner.hlog)?;
         generation
             .index
             .verify(index_dirs, self.cold.cold_index().log())?;
@@ -1320,10 +1338,16 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
     }
 
     fn reclaim_retired_checkpoints(&self, catalog: &Catalog) {
-        let hot_dirs = self.hot.dirs.as_ref().expect("persistent hot directories");
+        let hot_dirs = self
+            .hot
+            .inner
+            .dirs
+            .as_ref()
+            .expect("persistent hot directories");
         let cold_dirs = self
             .cold
             .data_store()
+            .inner
             .dirs
             .as_ref()
             .expect("persistent cold directories");
@@ -1837,10 +1861,10 @@ mod tests {
         let mut store = fixture.open();
         let previous = store.checkpoint().unwrap();
         let latest = store.checkpoint().unwrap();
-        let catalog = Catalog::read(&store.persistent.as_ref().unwrap().catalog())
+        let catalog = Catalog::read(&store.inner.persistent.as_ref().unwrap().catalog())
             .unwrap()
             .unwrap();
-        let cold_dir = store.cold.data_store().dirs.as_ref().unwrap();
+        let cold_dir = store.inner.cold.data_store().inner.dirs.as_ref().unwrap();
         crate::core::checkpoint::write_cold_index_token(
             &cold_dir
                 .index(catalog.current.cold.token)
@@ -1861,10 +1885,11 @@ mod tests {
         let fixture = Fixture::new();
         let mut store = fixture.open();
         let latest = store.checkpoint().unwrap();
-        let catalog = Catalog::read(&store.persistent.as_ref().unwrap().catalog())
+        let catalog = Catalog::read(&store.inner.persistent.as_ref().unwrap().catalog())
             .unwrap()
             .unwrap();
         let path = store
+            .inner
             .cold
             .cold_index()
             .checkpoint_dirs()
@@ -1983,7 +2008,7 @@ mod tests {
                 }
             }
             let cut = store.hot_compaction_limit();
-            if cut > store.hot.hlog.begin.load() {
+            if cut > store.inner.hot.inner.hlog.begin.load() {
                 let _ = store.compact_hot(cut, 2).unwrap();
             }
         }
@@ -2063,7 +2088,7 @@ mod tests {
                 }
             }
             let cut = store.hot_compaction_limit();
-            if cut > store.hot.hlog.begin.load() {
+            if cut > store.inner.hot.inner.hlog.begin.load() {
                 let _ = store.compact_hot(cut, 2).unwrap();
             }
         }
@@ -2096,13 +2121,13 @@ mod tests {
         let mut store = fixture.open();
 
         let first = store.checkpoint().unwrap();
-        let cat1 = Catalog::read(&store.persistent.as_ref().unwrap().catalog())
+        let cat1 = Catalog::read(&store.inner.persistent.as_ref().unwrap().catalog())
             .unwrap()
             .unwrap();
         let g1 = cat1.current;
 
         let second = store.checkpoint().unwrap();
-        let cat2 = Catalog::read(&store.persistent.as_ref().unwrap().catalog())
+        let cat2 = Catalog::read(&store.inner.persistent.as_ref().unwrap().catalog())
             .unwrap()
             .unwrap();
         let g2 = cat2.current;
@@ -2132,7 +2157,7 @@ mod tests {
         }
 
         let third = store.checkpoint().unwrap();
-        let cat3 = Catalog::read(&store.persistent.as_ref().unwrap().catalog())
+        let cat3 = Catalog::read(&store.inner.persistent.as_ref().unwrap().catalog())
             .unwrap()
             .unwrap();
         let g3 = cat3.current;
@@ -2363,7 +2388,7 @@ mod tests {
                 }
             }
             let cut = rc_store.hot_compaction_limit();
-            if cut > rc_store.hot.hlog.begin.load() {
+            if cut > rc_store.inner.hot.begin_address() {
                 let _ = rc_store.compact_hot(cut, 2).unwrap();
             }
         }
@@ -2420,13 +2445,20 @@ mod tests {
             ..F2Config::new(&lazy_root)
         })
         .unwrap();
-        assert_eq!(lazy.hot.hlog.allocated_frames(), 2);
+        assert_eq!(lazy.inner.hot.log_allocated_frames(), 2);
         assert_eq!(
-            lazy.hot.read_cache.as_ref().unwrap().log.allocated_frames(),
+            lazy.inner
+                .hot
+                .inner
+                .read_cache
+                .as_ref()
+                .unwrap()
+                .log
+                .allocated_frames(),
             2
         );
-        assert_eq!(lazy.cold.data_store().hlog.allocated_frames(), 2);
-        assert_eq!(lazy.cold.cold_index().log().allocated_frames(), 2);
+        assert_eq!(lazy.inner.cold.data_store().log_allocated_frames(), 2);
+        assert_eq!(lazy.inner.cold.cold_index().log().allocated_frames(), 2);
         drop(lazy);
         let _ = fs::remove_dir_all(&lazy_root);
 
@@ -2447,10 +2479,12 @@ mod tests {
             ..F2Config::new(&eager_root)
         })
         .unwrap();
-        assert_eq!(eager.hot.hlog.allocated_frames(), 8);
+        assert_eq!(eager.inner.hot.log_allocated_frames(), 8);
         assert_eq!(
             eager
+                .inner
                 .hot
+                .inner
                 .read_cache
                 .as_ref()
                 .unwrap()
@@ -2458,8 +2492,8 @@ mod tests {
                 .allocated_frames(),
             8
         );
-        assert_eq!(eager.cold.data_store().hlog.allocated_frames(), 8);
-        assert_eq!(eager.cold.cold_index().log().allocated_frames(), 8);
+        assert_eq!(eager.inner.cold.data_store().log_allocated_frames(), 8);
+        assert_eq!(eager.inner.cold.cold_index().log().allocated_frames(), 8);
         drop(eager);
         let _ = fs::remove_dir_all(&eager_root);
     }
@@ -2560,7 +2594,12 @@ mod tests {
 
             // Jump hot store version past 4096 / 8191 and run concurrent routed F2 RMWs
             // against cold-resident keys across two consecutive concurrent checkpoints.
-            store.hot.state.store(SystemState::rest(base_version));
+            store
+                .inner
+                .hot
+                .inner
+                .state
+                .store(SystemState::rest(base_version));
             let mut token = Guid(0);
             for step in 0..2u32 {
                 let mut s = store.start_session();
@@ -2581,7 +2620,7 @@ mod tests {
                 }
                 s.complete_pending(true);
                 assert_eq!(
-                    store.hot.system_state().version,
+                    store.inner.hot.system_state().version,
                     base_version.wrapping_add(step + 1)
                 );
             }
@@ -2590,7 +2629,7 @@ mod tests {
             let mut reopened = F2Kv::<u64, AtomicU64>::open(cfg()).unwrap();
             let _sessions = reopened.recover(token).unwrap();
             assert_eq!(
-                reopened.hot.system_state().version,
+                reopened.inner.hot.system_state().version,
                 base_version.wrapping_add(2)
             );
             let mut s = reopened.start_session();

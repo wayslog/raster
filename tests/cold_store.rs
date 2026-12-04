@@ -1,8 +1,8 @@
 mod common;
 
 use common::varlen::{TestDirectory, VarKey, VarRequest, VarValue};
+use raster::core::LogConfig;
 use raster::core::cold_store::ColdStore;
-use raster::core::hlog::LogConfig;
 use raster::core::{ReadContext, Status};
 
 #[test]

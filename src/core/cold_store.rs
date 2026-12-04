@@ -148,6 +148,7 @@ impl<K: Key, V: Value> ColdStore<K, V> {
     pub(crate) fn paired_index_token(&self, data_token: Guid) -> Result<Guid, Status> {
         let dirs = self
             .data
+            .inner
             .dirs
             .as_ref()
             .expect("cold data checkpoint directories");
@@ -304,6 +305,7 @@ impl<K: Key, V: Value> ColdStore<K, V> {
         }
         let dirs = self
             .data
+            .inner
             .dirs
             .as_ref()
             .expect("cold data checkpoint directories");
@@ -400,6 +402,7 @@ impl<K: Key, V: Value> ColdStore<K, V> {
         };
         let dirs = self
             .data
+            .inner
             .dirs
             .as_ref()
             .expect("cold data checkpoint directories");
@@ -1805,12 +1808,19 @@ mod tests {
         let address = {
             let mut data = store.data.start_session();
             assert_eq!(data.upsert(&mut request, 1), Status::Ok);
-            let address = store.data.index.find(0u64.hash()).unwrap().entry.address();
+            let address = store
+                .data
+                .inner
+                .index
+                .find(0u64.hash())
+                .unwrap()
+                .entry
+                .address();
             for key in 1..=1024 {
                 request.key = key;
                 assert_eq!(data.upsert(&mut request, key + 1), Status::Ok);
             }
-            assert!(address < store.data.hlog.head.load());
+            assert!(address < store.data.inner.hlog.head.load());
             address
         };
 
@@ -1875,7 +1885,7 @@ mod tests {
             let status = session.upsert(&mut other, serial);
             assert_eq!(finish(&mut session, &other, status), Status::Ok);
         }
-        assert!(store.data.hlog.head.load() > Address::new(0, 64));
+        assert!(store.data.inner.hlog.head.load() > Address::new(0, 64));
         let status = session.delete(&target, 1025, DeleteOptions::default());
         assert_eq!(status, Status::Pending);
         assert_eq!(finish(&mut session, &target, status), Status::Ok);
@@ -1974,7 +1984,7 @@ mod tests {
             }
             drop(session);
             let baseline = store.checkpoint().unwrap();
-            let dirs = store.data.dirs.as_ref().unwrap();
+            let dirs = store.data.inner.dirs.as_ref().unwrap();
             let index_token = store.paired_index_token(baseline).unwrap();
             let cutoff = LogMetadata::read(&dirs.log(baseline))
                 .unwrap()
@@ -1988,7 +1998,7 @@ mod tests {
             let token = store.checkpoint().unwrap();
 
             // Pair an earlier index cut with a later data-log checkpoint.
-            let index_dir = store.data.dirs.as_ref().unwrap().index(token);
+            let index_dir = store.data.inner.dirs.as_ref().unwrap().index(token);
             let mut metadata = IndexMetadata::read(&index_dir).unwrap();
             metadata.checkpoint_start_address = cutoff;
             metadata.write(&index_dir).unwrap();

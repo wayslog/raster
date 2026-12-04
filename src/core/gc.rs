@@ -52,7 +52,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         }
         if !self.hlog.valid_record_boundary(address)
             || address < self.hlog.begin.load()
-            || address > self.hlog.safe_read_only.load()
+            || address > self.hlog.safe_read_only()
         {
             return false;
         }

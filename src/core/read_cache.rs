@@ -43,7 +43,7 @@ impl Default for ReadCacheConfig {
 }
 
 pub(crate) struct ReadCache {
-    pub log: HybridLog,
+    pub(crate) log: HybridLog,
     /// Cache-log address below which eviction has unlinked every record.
     evicted_to: Mutex<Address>,
     #[cfg(feature = "stats")]
@@ -51,7 +51,7 @@ pub(crate) struct ReadCache {
 }
 
 impl ReadCache {
-    pub fn new(config: ReadCacheConfig, epoch: Arc<LightEpoch>) -> Self {
+    pub(crate) fn new(config: ReadCacheConfig, epoch: Arc<LightEpoch>) -> Self {
         let log = HybridLog::with_pre_allocate(
             config.log,
             config.pre_allocate,
@@ -445,11 +445,11 @@ mod tests {
         );
         let mut session = store.start_session();
         assert_eq!(session.upsert(&mut Put(0), 0), Status::Ok);
-        let address = store.index.find(0u64.hash()).unwrap().entry.address();
-        let record = store.record(address);
-        assert!(!store.insert_cached(address, &record, false));
+        let address = store.inner.index.find(0u64.hash()).unwrap().entry.address();
+        let record = store.inner.record(address);
+        assert!(!store.inner.insert_cached(address, &record, false));
         assert_eq!(
-            store.index.find(0u64.hash()).unwrap().entry.address(),
+            store.inner.index.find(0u64.hash()).unwrap().entry.address(),
             address
         );
         // SAFETY: the session protects the complete, unchanged record.
@@ -496,33 +496,33 @@ mod tests {
             },
         );
         let mut session = store.start_session();
-        let safe_ro = store.hlog.safe_read_only.load();
+        let safe_ro = store.inner.hlog.safe_read_only();
         // Reject when begin > orig_safe_read_only.
         let val = 99u64;
         // SAFETY: `val` is an initialized local `u64` and `session` protects the epoch.
         assert!(!unsafe {
-            store.insert_cold_cached(
+            store.inner.insert_cold_cached(
                 &Scalar { key: 0, value: 0 },
                 &val,
                 Address::INVALID,
                 Address::INVALID,
             )
         });
-        assert!(store.index.find(0u64.hash()).is_none());
+        assert!(store.inner.index.find(0u64.hash()).is_none());
 
         // Insert cold-cached key 0 with `previous == Address::INVALID`.
         // SAFETY: `val` is an initialized local `u64` and `session` protects the epoch.
         assert!(unsafe {
-            store.insert_cold_cached(
+            store.inner.insert_cold_cached(
                 &Scalar { key: 0, value: 0 },
                 &val,
                 Address::INVALID,
                 safe_ro,
             )
         });
-        let first_rc = store.index.find(0u64.hash()).unwrap().entry.address();
+        let first_rc = store.inner.index.find(0u64.hash()).unwrap().entry.address();
         assert!(first_rc.in_read_cache());
-        let first_info = store.cache_record(first_rc).info();
+        let first_info = store.inner.cache_record(first_rc).info();
         assert!(first_info.in_cold_hlog());
         assert_eq!(first_info.previous(), Address::INVALID);
 
@@ -532,11 +532,11 @@ mod tests {
 
         // Fill cache until key 0 falls into the cache's read-only region, then read to trigger CopyToTail.
         let mut next_key = 1u64;
-        while first_rc.read_cache_address() >= store.cache().log.read_only.load() {
+        while first_rc.read_cache_address() >= store.inner.cache().log.read_only.load() {
             let v = next_key + 1000;
             // SAFETY: `v` is an initialized local `u64` and `session` protects the epoch.
             let _ = unsafe {
-                store.insert_cold_cached(
+                store.inner.insert_cold_cached(
                     &Scalar {
                         key: next_key,
                         value: 0,
@@ -552,26 +552,27 @@ mod tests {
         req.value = 0;
         assert_eq!(session.read(&mut req, 2), Status::Ok);
         assert_eq!(req.value, 99);
-        let copied_rc = store.index.find(0u64.hash()).unwrap().entry.address();
+        let copied_rc = store.inner.index.find(0u64.hash()).unwrap().entry.address();
         assert!(copied_rc.in_read_cache());
         assert_ne!(copied_rc, first_rc);
-        let copied_info = store.cache_record(copied_rc).info();
+        let copied_info = store.inner.cache_record(copied_rc).info();
         assert!(copied_info.in_cold_hlog());
         assert_eq!(copied_info.previous(), Address::INVALID);
 
         // Continue filling cache to evict key 1; verify its slot is cleared to unused (not Address::INVALID).
         let evicted_key = 1u64;
         let evicted_rc = store
+            .inner
             .index
             .find(evicted_key.hash())
             .unwrap()
             .entry
             .address();
-        while evicted_rc.read_cache_address() >= store.cache().log.head.load() {
+        while evicted_rc.read_cache_address() >= store.inner.cache().log.head.load() {
             let v = next_key + 1000;
             // SAFETY: `v` is an initialized local `u64` and `session` protects the epoch.
             let _ = unsafe {
-                store.insert_cold_cached(
+                store.inner.insert_cold_cached(
                     &Scalar {
                         key: next_key,
                         value: 0,
@@ -584,7 +585,7 @@ mod tests {
             session.refresh();
             next_key += 1;
         }
-        assert!(store.index.find(evicted_key.hash()).is_none());
+        assert!(store.inner.index.find(evicted_key.hash()).is_none());
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -653,6 +654,7 @@ mod tests {
         };
         assert_eq!(session.upsert(&mut hot_op, 1), Status::Ok);
         let h2 = store
+            .inner
             .index
             .find(CollidingKey(2).hash())
             .unwrap()
@@ -660,12 +662,12 @@ mod tests {
             .address();
         assert!(!h2.in_read_cache());
 
-        let safe_ro = store.hlog.safe_read_only.load();
+        let safe_ro = store.inner.hlog.safe_read_only();
         let mut cold_only_val = 10u64;
         let mut colliding_cold_val = 111u64;
         // SAFETY: local initialized u64 values with valid mutable provenance; session protects epoch.
         assert!(unsafe {
-            store.insert_cold_cached(
+            store.inner.insert_cold_cached(
                 &CollidingOp {
                     key: CollidingKey(0),
                     value: 0,
@@ -677,7 +679,7 @@ mod tests {
         });
         // SAFETY: local initialized u64 value with valid mutable provenance; session protects epoch.
         assert!(unsafe {
-            store.insert_cold_cached(
+            store.inner.insert_cold_cached(
                 &CollidingOp {
                     key: CollidingKey(1),
                     value: 0,
@@ -689,6 +691,7 @@ mod tests {
         });
         assert!(
             store
+                .inner
                 .index
                 .find(CollidingKey(0).hash())
                 .unwrap()
@@ -698,6 +701,7 @@ mod tests {
         );
         assert!(
             store
+                .inner
                 .index
                 .find(CollidingKey(1).hash())
                 .unwrap()
@@ -708,11 +712,12 @@ mod tests {
 
         assert!(store.grow_index(None));
         assert!(session.complete_pending(true));
-        assert_eq!(store.index.buckets(), 4);
+        assert_eq!(store.inner.index.buckets(), 4);
         // Cold-only cached entry was dropped cleanly on grow.
-        assert!(store.index.find(CollidingKey(0).hash()).is_none());
+        assert!(store.inner.index.find(CollidingKey(0).hash()).is_none());
         // Colliding hot chain was preserved with read-cache entry unlinked back to h2.
         let after_grow = store
+            .inner
             .index
             .find(CollidingKey(2).hash())
             .unwrap()
@@ -783,7 +788,7 @@ mod tests {
                 size_of::<OddValue>(),
             );
         }
-        let safe_ro = store.hlog.safe_read_only.load();
+        let safe_ro = store.inner.hlog.safe_read_only();
         let mut req = OddRead {
             key: 7,
             out: OddValue([0; 13]),
@@ -791,7 +796,7 @@ mod tests {
         // SAFETY: `words` holds an aligned, initialized 13-byte `OddValue` with
         // mutable provenance; `session` protects the epoch.
         assert!(unsafe {
-            store.insert_cold_cached(
+            store.inner.insert_cold_cached(
                 &req,
                 words.as_mut_ptr().cast::<OddValue>(),
                 Address::INVALID,
@@ -822,8 +827,8 @@ mod tests {
                 pre_allocate: false,
             },
         );
-        assert_eq!(lazy.hlog.allocated_frames(), 2);
-        assert_eq!(lazy.cache().log.allocated_frames(), 2);
+        assert_eq!(lazy.inner.hlog.allocated_frames(), 2);
+        assert_eq!(lazy.inner.cache().log.allocated_frames(), 2);
 
         let eager = FasterKv::<u64, u64>::with_read_cache(
             StoreConfig {
@@ -838,8 +843,8 @@ mod tests {
                 pre_allocate: true,
             },
         );
-        assert_eq!(eager.hlog.allocated_frames(), 8);
-        assert_eq!(eager.cache().log.allocated_frames(), 8);
+        assert_eq!(eager.inner.hlog.allocated_frames(), 8);
+        assert_eq!(eager.inner.cache().log.allocated_frames(), 8);
     }
 
     #[cfg(feature = "stats")]
@@ -863,13 +868,13 @@ mod tests {
             },
         );
         let mut session = store.start_session();
-        let safe_ro = store.hlog.safe_read_only.load();
+        let safe_ro = store.inner.hlog.safe_read_only();
         let val = 99u64;
 
         // Failed try_insert (begin > orig_safe_read_only).
         // SAFETY: `val` is initialized and `session` protects the epoch.
         assert!(!unsafe {
-            store.insert_cold_cached(
+            store.inner.insert_cold_cached(
                 &Scalar { key: 0, value: 0 },
                 &val,
                 Address::INVALID,
@@ -879,33 +884,33 @@ mod tests {
         // Successful try_insert.
         // SAFETY: `val` is initialized and `session` protects the epoch.
         assert!(unsafe {
-            store.insert_cold_cached(
+            store.inner.insert_cold_cached(
                 &Scalar { key: 0, value: 0 },
                 &val,
                 Address::INVALID,
                 safe_ro,
             )
         });
-        let s = store.cache().stats();
+        let s = store.inner.cache().stats();
         assert_eq!(s.try_insert_calls, 2);
         assert_eq!(s.try_insert_success_count, 1);
 
         // Read hit without copy-to-tail.
         let mut req = Scalar { key: 0, value: 0 };
         assert_eq!(session.read(&mut req, 1), Status::Ok);
-        let s = store.cache().stats();
+        let s = store.inner.cache().stats();
         assert_eq!(s.read_calls, 1);
         assert_eq!(s.read_success_count, 1);
         assert_eq!(s.read_copy_to_tail_calls, 0);
 
         // Advance cache until key 0 is in read-only region and triggers copy-to-tail + eviction.
-        let first_rc = store.index.find(0u64.hash()).unwrap().entry.address();
+        let first_rc = store.inner.index.find(0u64.hash()).unwrap().entry.address();
         let mut next_key = 1u64;
-        while first_rc.read_cache_address() >= store.cache().log.read_only.load() {
+        while first_rc.read_cache_address() >= store.inner.cache().log.read_only.load() {
             let v = next_key + 1000;
             // SAFETY: `v` is initialized and `session` protects the epoch.
             let _ = unsafe {
-                store.insert_cold_cached(
+                store.inner.insert_cold_cached(
                     &Scalar {
                         key: next_key,
                         value: 0,
@@ -919,18 +924,18 @@ mod tests {
             next_key += 1;
         }
         assert_eq!(session.read(&mut req, 2), Status::Ok);
-        let s = store.cache().stats();
+        let s = store.inner.cache().stats();
         assert_eq!(s.read_calls, 2);
         assert_eq!(s.read_success_count, 2);
         assert_eq!(s.read_copy_to_tail_calls, 1);
         assert_eq!(s.read_copy_to_tail_success_count, 1);
 
         // Trigger eviction by continuing to fill cache.
-        while store.cache().stats().evicted_records_count == 0 {
+        while store.inner.cache().stats().evicted_records_count == 0 {
             let v = next_key + 1000;
             // SAFETY: `v` is initialized and `session` protects the epoch.
             let _ = unsafe {
-                store.insert_cold_cached(
+                store.inner.insert_cold_cached(
                     &Scalar {
                         key: next_key,
                         value: 0,
@@ -943,19 +948,19 @@ mod tests {
             session.refresh();
             next_key += 1;
         }
-        let s = store.cache().stats();
+        let s = store.inner.cache().stats();
         assert!(s.evicted_records_count > 0);
         assert!(s.evicted_records_invalid <= s.evicted_records_count);
         assert!(s.try_insert_success_count <= s.try_insert_calls);
 
         // Toggle off & reset.
-        store.cache().disable_stats_collection();
-        store.cache().reset_stats();
+        store.inner.cache().disable_stats_collection();
+        store.inner.cache().reset_stats();
         assert_eq!(session.read(&mut req, 3), Status::Ok);
         assert_eq!(
-            store.cache().stats(),
+            store.inner.cache().stats(),
             super::super::stats::ReadCacheStats::default()
         );
-        store.cache().enable_stats_collection();
+        store.inner.cache().enable_stats_collection();
     }
 }

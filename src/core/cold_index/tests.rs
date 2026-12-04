@@ -182,7 +182,7 @@ fn evicted_chunks_complete_updates_and_recover() {
             );
         }
         fill(&mut session);
-        assert!(index.store.hlog.head.load() > Address::new(0, FIRST_VALID_OFFSET));
+        assert!(index.store.inner.hlog.head.load() > Address::new(0, FIRST_VALID_OFFSET));
         assert_eq!(
             deferred_result(&mut session, |session, observed| {
                 session.lookup(0, 130, move |result| record_completion(&observed, result))
@@ -288,11 +288,11 @@ fn read_only_resident_chunk_is_copied_on_update() {
             Ok(ColdIndexOutcome::Entry(entry(offset)))
         );
     }
-    let tail = index.store.hlog.tail();
-    index.store.hlog.shift_read_only_to(tail);
+    let tail = index.store.inner.hlog.tail();
+    index.store.inner.hlog.shift_read_only_to(tail);
     session.refresh();
-    assert_eq!(index.store.hlog.safe_read_only.load(), tail);
-    assert!(index.store.hlog.head.load() < tail);
+    assert_eq!(index.store.safe_read_only_address(), tail);
+    assert!(index.store.inner.hlog.head.load() < tail);
     assert_eq!(
         session.update(
             0,
@@ -305,7 +305,7 @@ fn read_only_resident_chunk_is_copied_on_update() {
         ),
         Ok(ColdIndexOutcome::Entry(entry(80)))
     );
-    assert!(index.store.hlog.tail() > tail);
+    assert!(index.store.inner.hlog.tail() > tail);
     assert_eq!(
         session.lookup(other_slot, 3, immediate),
         Ok(ColdIndexOutcome::Entry(entry(72)))
@@ -318,9 +318,9 @@ fn reclaim_prefix_stops_at_the_earliest_live_chunk() {
     let index = ColdIndex::open(&dir.0, 256, LOG).unwrap();
     let mut session = index.try_start_session().unwrap();
     fill(&mut session);
-    let original = index.store.hlog.begin.load();
+    let original = index.store.inner.hlog.begin.load();
     index.reclaim_prefix();
-    assert_eq!(index.store.hlog.begin.load(), original);
+    assert_eq!(index.store.inner.hlog.begin.load(), original);
 
     for hash in 1..=128 {
         let completed = Rc::new(Cell::new(None));
@@ -341,10 +341,10 @@ fn reclaim_prefix_stops_at_the_earliest_live_chunk() {
         };
         assert_eq!(result, Ok(ColdIndexOutcome::Entry(entry(72))));
     }
-    let earliest = index.store.index.table().oldest_entry(Address::MAX);
+    let earliest = index.store.inner.index.table().oldest_entry(Address::MAX);
     assert!(earliest > original);
     index.reclaim_prefix();
-    assert_eq!(index.store.hlog.begin.load(), earliest);
+    assert_eq!(index.store.inner.hlog.begin.load(), earliest);
     assert_eq!(
         deferred_result(&mut session, |session, completed| {
             session.lookup(1, 258, move |result| record_completion(&completed, result))
@@ -363,13 +363,13 @@ fn compact_prefix_relocates_untouched_chunks_and_reclaims_inner_table() {
         Ok(ColdIndexOutcome::Entry(entry(64)))
     );
     fill(&mut session);
-    let original = index.store.hlog.begin.load();
-    assert!(index.store.hlog.safe_head.load().page() > 0);
+    let original = index.store.inner.hlog.begin.load();
+    assert!(index.store.safe_head_address().page() > 0);
 
     let new_begin = session.compact_prefix(2).unwrap();
     assert!(new_begin > original);
-    assert_eq!(index.store.hlog.begin.load(), new_begin);
-    assert!(index.store.index.table().oldest_entry(Address::MAX) >= new_begin);
+    assert_eq!(index.store.inner.hlog.begin.load(), new_begin);
+    assert!(index.store.inner.index.table().oldest_entry(Address::MAX) >= new_begin);
 
     let completed = Rc::new(Cell::new(None));
     let lookup = session.lookup(0, 200, {

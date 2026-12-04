@@ -1,8 +1,8 @@
 mod common;
 
 use common::varlen::{TestDirectory, VarKey, VarRequest, VarValue};
+use raster::core::LogConfig;
 use raster::core::f2::{F2Config, F2Kv, F2Session};
-use raster::core::hlog::LogConfig;
 use raster::core::{ReadContext, Status};
 
 type Store = F2Kv<VarKey, VarValue>;
@@ -662,7 +662,7 @@ fn concurrent_f2_zero_sessions_and_reopen() {
 
 #[test]
 fn concurrent_f2_full_128_slots_without_driver_session() {
-    use raster::core::epoch::MAX_SLOTS;
+    use raster::core::MAX_SESSIONS;
     use raster::core::{F2CheckpointPhase, LogCallback};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -671,10 +671,10 @@ fn concurrent_f2_full_128_slots_without_driver_session() {
     let cfg = config(&dir);
     let store = Store::open(cfg.clone()).unwrap();
 
-    // Occupy ALL MAX_SLOTS (128) epoch slots on hot and cold simultaneously.
-    let mut sessions: Vec<_> = (0..MAX_SLOTS)
+    // Occupy ALL MAX_SESSIONS (128) epoch slots on hot and cold simultaneously.
+    let mut sessions: Vec<_> = (0..MAX_SESSIONS)
         .map(|i| {
-            let mut s = store.try_start_session().expect("slot within MAX_SLOTS");
+            let mut s = store.try_start_session().expect("slot within MAX_SESSIONS");
             let mut req = VarRequest::<false>::new(i as u64, 73, 32);
             req.data.fill(i as u8);
             assert_eq!(s.upsert(&mut req, (i as u64) + 10), Status::Ok);
@@ -699,7 +699,7 @@ fn concurrent_f2_full_128_slots_without_driver_session() {
         }
         std::thread::yield_now();
     }
-    assert_eq!(callbacks.load(Ordering::Acquire), MAX_SLOTS);
+    assert_eq!(callbacks.load(Ordering::Acquire), MAX_SESSIONS);
     assert_eq!(store.wait_for_checkpoint(), Ok(()));
     assert_eq!(store.latest_checkpoint(), Ok(token));
     let guids: Vec<_> = sessions.iter().map(|s| (s.guid(), s.serial())).collect();
@@ -708,7 +708,7 @@ fn concurrent_f2_full_128_slots_without_driver_session() {
 
     let mut reopened = Store::open(cfg).unwrap();
     let recovered = reopened.recover(token).unwrap();
-    assert_eq!(recovered.len(), MAX_SLOTS);
+    assert_eq!(recovered.len(), MAX_SESSIONS);
     for (i, (guid, expected_serial)) in guids.into_iter().enumerate() {
         let (mut s, serial) = reopened.continue_session(guid).unwrap();
         assert_eq!(serial, expected_serial);
@@ -741,17 +741,17 @@ fn concurrent_f2_lazy_window_clamps_mid_page_hot_compaction_and_wakes_early() {
         }
         // Ensure hot tail is strictly mid-page (non-zero offset).
         let mut extra = 30u64;
-        while store.hot_store().hlog.tail().offset() == 0 {
+        while store.hot_store().tail_address().offset() == 0 {
             let mut req = VarRequest::<false>::new(extra, 73, 400);
             req.data.fill(11);
             assert_eq!(session.upsert(&mut req, extra + 1), Status::Ok);
             v1_keys.push(extra);
             extra += 1;
         }
-        assert!(store.hot_store().hlog.tail().page() >= 2);
-        assert!(store.hot_store().hlog.tail().offset() > 0);
+        assert!(store.hot_store().tail_address().page() >= 2);
+        assert!(store.hot_store().tail_address().offset() > 0);
     }
-    let tail_at_ckpt_start = store.hot_store().hlog.tail();
+    let tail_at_ckpt_start = store.hot_store().tail_address();
 
     // Keep an active session open across the checkpoint so it can write v+1
     // records during the lazy window (when new user sessions are gated out).
@@ -898,7 +898,7 @@ fn concurrent_f2_cold_compaction_runs_during_hot_checkpoint_and_lazy_window() {
     // Seed one more hot page and compact_hot during lazy window to wake lazy_cv early!
     let started = std::time::Instant::now();
     let hot_ro = store.hot_read_only_compaction_limit();
-    if hot_ro > store.hot_store().hlog.begin.load() {
+    if hot_ro > store.hot_store().begin_address() {
         let _ = store.compact_hot(hot_ro, 2).unwrap();
     }
     while store.checkpoint_phase() != F2CheckpointPhase::Rest {

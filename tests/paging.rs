@@ -1,6 +1,6 @@
 //! Larger-than-memory behavior, after FASTER `cc/test/paging_test.h`.
+use raster::core::LogConfig;
 use raster::core::device::FileDevice;
-use raster::core::hlog::LogConfig;
 use raster::core::*;
 use std::cell::Cell;
 use std::rc::Rc;
@@ -350,7 +350,6 @@ impl device::Device for ObservedDevice {
 #[test]
 fn variable_disk_read_expands_key_header_value_header_and_payload() {
     use common::varlen::VarKey;
-    use raster::core::record::Layout;
     let dir = TestDirectory::new("sector-boundary");
     let device = Arc::new(ObservedDevice {
         file: FileDevice::open(dir.0.join("log"), 16, 2).unwrap(),
@@ -359,7 +358,7 @@ fn variable_disk_read_expands_key_header_value_header_and_payload() {
     let store =
         FasterKv::<VarKey, VarValue>::with_device(variable::config(&dir, false), device.clone());
     let mut session = store.start_session();
-    let start = store.hlog.tail();
+    let start = store.tail_address();
     let mut op = VarRequest::new(0, 701, 713);
     assert_eq!(session.upsert(&mut op, 0), Status::Ok);
     for id in 1..400 {
@@ -368,10 +367,10 @@ fn variable_disk_read_expands_key_header_value_header_and_payload() {
             Status::Ok
         );
     }
-    assert!(start < store.hlog.head.load());
+    assert!(start < store.head_address());
     let (status, bytes, pending) = op.read(&mut session, 401);
     assert_eq!((status, bytes, pending), (Status::Ok, vec![88; 713], true));
-    let offset = store.hlog.device_offset(start);
+    let offset = store.log_device_offset(start);
     let reads: Vec<_> = device
         .reads
         .lock()
@@ -380,13 +379,11 @@ fn variable_disk_read_expands_key_header_value_header_and_payload() {
         .filter(|(at, _)| *at == offset)
         .map(|(_, len)| *len)
         .collect();
-    assert_eq!(
-        reads,
-        vec![
-            Layout::<VarKey, VarValue>::min_io_size(),
-            Layout::<VarKey, VarValue>::min_disk_value_size(op.key_size()),
-            Layout::<VarKey, VarValue>::disk_size(op.key_size(), VarValue::size_for(713)) as usize
-        ]
-    );
+    let val_align = align_of::<VarValue>();
+    let pad = |n: usize, a: usize| (n + a - 1) & !(a - 1);
+    let min_io = pad(8 + size_of::<VarKey>(), val_align) + size_of::<VarValue>();
+    let min_val = pad(8 + op.key_size() as usize, val_align) + size_of::<VarValue>();
+    let full_disk = pad(8 + op.key_size() as usize, val_align) + VarValue::size_for(713) as usize;
+    assert_eq!(reads, vec![min_io, min_val, full_disk]);
     assert!(offset / device::SECTOR < (offset + reads[2] as u64 - 1) / device::SECTOR);
 }

@@ -4,10 +4,10 @@
 mod common;
 
 use common::varlen::{TestDirectory, VarKey, VarRequest, VarValue};
+use raster::core::LogConfig;
 use raster::core::cold_store::ColdStore;
 use raster::core::device::FileDevice;
 use raster::core::f2::{F2Kv, F2Session};
-use raster::core::hlog::LogConfig;
 use raster::core::{
     DeleteContext, DeleteOptions, FasterKv, Key, KeyContext, ReadCacheConfig, ReadContext,
     ReadOptions, RmwContext, Session, Status, StoreConfig, UpsertContext, ValueSlot,
@@ -144,13 +144,13 @@ fn high_churn_shift_begin_address_reclaims_overflow_buckets() {
         "expected substantial overflow chain growth, got {peak_overflow}"
     );
 
-    let cut = store.hlog.tail();
+    let cut = store.tail_address();
     for k in CHURN_KEYS..CHURN_KEYS + RETAINED_KEYS {
         assert_eq!(session.upsert(&mut Op::new(k, k + 1), k), Status::Ok);
     }
-    let tail = store.hlog.tail();
-    store.hlog.shift_read_only_to(tail);
-    while store.hlog.safe_read_only.load() < tail {
+    let tail = store.tail_address();
+    store.shift_read_only_to(tail);
+    while store.safe_read_only_address() < tail {
         session.refresh();
     }
 
@@ -266,8 +266,8 @@ fn concurrent_high_churn_reads_writes_deletes_and_gc_reclaims_overflow_buckets()
             let mut session = store.start_session();
             ready.wait();
             while !stop.load(Ordering::Acquire) {
-                let safe_ro = store.hlog.safe_read_only.load();
-                let begin = store.hlog.begin.load();
+                let safe_ro = store.safe_read_only_address();
+                let begin = store.begin_address();
                 if safe_ro > begin && store.shift_begin_address(safe_ro, None, None) {
                     gc_runs.fetch_add(1, Ordering::AcqRel);
                 }
@@ -275,7 +275,7 @@ fn concurrent_high_churn_reads_writes_deletes_and_gc_reclaims_overflow_buckets()
                 session.refresh();
                 std::thread::yield_now();
             }
-            while store.system_state().phase != raster::core::state::Phase::Rest {
+            while store.system_state().phase != raster::core::Phase::Rest {
                 session.complete_pending(false);
                 session.refresh();
             }
@@ -290,9 +290,9 @@ fn concurrent_high_churn_reads_writes_deletes_and_gc_reclaims_overflow_buckets()
 
     // Final flush + GC + epoch drain must reclaim every overflow bucket.
     let mut session = store.start_session();
-    let tail = store.hlog.tail();
-    store.hlog.shift_read_only_to(tail);
-    while store.hlog.safe_read_only.load() < tail {
+    let tail = store.tail_address();
+    store.shift_read_only_to(tail);
+    while store.safe_read_only_address() < tail {
         session.refresh();
     }
     drive_gc_and_drain(&store, &mut session, tail);
@@ -349,7 +349,7 @@ fn single_store_delete_elides_sole_mutable_head_and_gc_reclaims_buckets() {
 
     // Even without shifting `begin` past the deleted mutable records, running GC
     // at the current `begin` reclaims all now-empty overflow buckets.
-    let current_begin = store.hlog.begin.load();
+    let current_begin = store.begin_address();
     drive_gc_and_drain(&store, &mut session, current_begin);
     let stats = store.index_stats().unwrap();
     assert_eq!(stats.overflow_buckets, 0);
@@ -502,7 +502,7 @@ fn single_store_delete_preserves_collision_chain_force_tombstone_and_read_cache(
     // Pad with unrelated keys so key 1 flushes to disk (`< head <= safe_read_only`).
     let mut serial = 1u64;
     let mut pad = 100u64;
-    while store_rc.hlog.head.load() <= store_rc.hlog.begin.load() {
+    while store_rc.head_address() <= store_rc.begin_address() {
         serial += 1;
         pad += 1;
         assert_eq!(
@@ -511,7 +511,7 @@ fn single_store_delete_preserves_collision_chain_force_tombstone_and_read_cache(
         );
         rc_session.refresh();
     }
-    let cut_after_k1 = store_rc.hlog.safe_read_only.load();
+    let cut_after_k1 = store_rc.safe_read_only_address();
     // Insert colliding key 2 in the mutable region (`>= read_only`, `previous = disk(key 1) < cut`).
     serial += 1;
     assert_eq!(

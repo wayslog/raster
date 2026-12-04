@@ -140,11 +140,6 @@ impl LightEpoch {
         self.current.0.load(Ordering::Acquire)
     }
 
-    #[inline]
-    pub fn safe_to_reclaim(&self) -> u64 {
-        self.safe_to_reclaim.0.load(Ordering::Acquire)
-    }
-
     /// Publishes the current epoch for this slot. The SeqCst store orders the
     /// publication before any later load of protected boundaries.
     #[inline]

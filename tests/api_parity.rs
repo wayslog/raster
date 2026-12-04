@@ -567,7 +567,7 @@ fn faster_kv_auto_started_compaction_lifecycle_and_drop_safety() {
     let token = {
         let store = FasterKv::<u64, AtomicU64>::open(cfg.clone()).unwrap();
         assert!(!store.hlog_max_size_reached());
-        let begin = store.hlog.begin.load();
+        let begin = store.begin_address();
 
         let mut session = store.start_session();
         let mut saw_max_reached = false;
@@ -586,15 +586,15 @@ fn faster_kv_auto_started_compaction_lifecycle_and_drop_safety() {
         }
         assert!(session.complete_pending(true));
         let deadline = Instant::now() + Duration::from_secs(5);
-        while store.hlog.begin.load() == begin && Instant::now() < deadline {
+        while store.begin_address() == begin && Instant::now() < deadline {
             session.refresh();
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(
-            store.hlog.begin.load() > begin,
+            store.begin_address() > begin,
             "auto-started compaction must advance begin without spawn_auto_compaction"
         );
-        assert!(saw_max_reached || store.hlog.begin.load() > begin);
+        assert!(saw_max_reached || store.begin_address() > begin);
         session.complete_pending_compactions();
         assert_eq!(read_faster(&mut session, 0, serial + 1), (Status::Ok, 7));
         let token = loop {
@@ -670,11 +670,11 @@ fn f2_auto_started_compaction_lifecycle_checkpoint_recover_and_drop_safety() {
         session.complete_pending_compactions();
     }
     let deadline = Instant::now() + Duration::from_secs(5);
-    while store.hot_store().hlog.begin.load().page() == 0 && Instant::now() < deadline {
+    while store.hot_store().begin_address().page() == 0 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(
-        store.hot_store().hlog.begin.load().page() > 0,
+        store.hot_store().begin_address().page() > 0,
         "F2 auto-started compaction must migrate hot pages automatically"
     );
     store.complete_pending_compactions();
@@ -758,20 +758,20 @@ fn f2_diagnostics_accessors_and_compaction_options() {
             Status::Ok
         );
     }
-    let tail = store.hot_store().hlog.tail();
-    store.hot_store().hlog.shift_read_only_to(tail);
+    let tail = store.hot_store().tail_address();
+    store.hot_store().shift_read_only_to(tail);
     while store.hot_read_only_compaction_limit() < tail {
         s1.refresh();
         std::thread::yield_now();
     }
     assert_eq!(
         store.hot_compaction_limit(),
-        store.hot_store().hlog.begin.load()
+        store.hot_store().begin_address()
     );
-    assert!(store.hot_read_only_compaction_limit() > store.hot_store().hlog.begin.load());
+    assert!(store.hot_read_only_compaction_limit() > store.hot_store().begin_address());
 
     // shift_begin: false copies live records to cold without advancing hot.hlog.begin.
-    let begin_before = store.hot_store().hlog.begin.load();
+    let begin_before = store.hot_store().begin_address();
     let no_shift = store
         .compact_hot_with_options(
             tail,
@@ -818,7 +818,7 @@ fn f2_diagnostics_accessors_and_compaction_options() {
         );
     }
     let hot_cut = store.hot_compaction_limit();
-    if hot_cut > store.hot_store().hlog.begin.load() {
+    if hot_cut > store.hot_store().begin_address() {
         let _ = store.compact_hot(hot_cut, 2).unwrap();
     }
     let cold_limit = store.cold_read_only_compaction_limit();
@@ -921,18 +921,18 @@ in_mem_size_mb = 128
             Status::Ok
         );
     }
-    let tail = store.hot_store().hlog.tail();
-    store.hot_store().hlog.shift_read_only_to(tail);
+    let tail = store.hot_store().tail_address();
+    store.hot_store().shift_read_only_to(tail);
     while store.hot_read_only_compaction_limit() < tail {
         session.refresh();
         std::thread::yield_now();
     }
     let deadline = Instant::now() + Duration::from_secs(5);
-    while store.hot_store().hlog.begin.load().page() == 0 && Instant::now() < deadline {
+    while store.hot_store().begin_address().page() == 0 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(
-        store.hot_store().hlog.begin.load().page() > 0,
+        store.hot_store().begin_address().page() > 0,
         "memory-only hot auto-compaction must migrate up to safe_read_only"
     );
     store.complete_pending_compactions();

@@ -1,10 +1,10 @@
 //! Buffered / O_DIRECT F2 benchmark paired with tools/performance/f2.cc.
 mod bench_support;
+use raster::core::LogConfig;
 use raster::core::address::Address;
-use raster::core::checkpoint::{CheckpointDirs, LogMetadata};
 use raster::core::cold_store::ColdStore;
 use raster::core::f2::{F2Config, F2Kv};
-use raster::core::hlog::LogConfig;
+use raster::core::{CheckpointDirs, LogMetadata};
 use raster::core::{
     DeviceOptions, FasterKv, Key, KeyContext, ReadContext, RmwContext, Status, StoreConfig,
     UpsertContext, Value, ValueSlot,

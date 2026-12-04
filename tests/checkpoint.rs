@@ -1,6 +1,6 @@
 //! CPR checkpoints and recovery, after FASTER `cc/test/recovery_test.h`.
-use raster::core::hlog::LogConfig;
-use raster::core::state::Phase;
+use raster::core::LogConfig;
+use raster::core::Phase;
 use raster::core::*;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -370,7 +370,7 @@ fn dump_key(
     serials: &[u64],
     keys: u64,
 ) {
-    use raster::core::checkpoint::{CheckpointDirs, IndexMetadata, LogMetadata};
+    use raster::core::{CheckpointDirs, IndexMetadata, LogMetadata};
     let dirs = CheckpointDirs {
         root: dir.join("checkpoints"),
     };
@@ -693,108 +693,6 @@ fn direct_checkpoint_round_trip_with_overflow_and_read_cache() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-#[test]
-fn index_checkpoint_v1_v2_compat_and_header_validation() {
-    use raster::core::index::HashIndex;
-
-    const MAGIC_V1: u64 = 0x5241_5354_4552_4854;
-    const MAGIC_V2: u64 = 0x5241_5354_4552_4832;
-    const HEADER_V2: usize = 4096;
-
-    let dir = temp_dir("ckpt-v1-v2-compat");
-    let index = HashIndex::new(64);
-    let live_rc = Address::new(1, 64).to_read_cache();
-    let live_log = Address::new(4, 128);
-    let cold_rc = Address::new(1, 192).to_read_cache();
-
-    for tag in 0..20u64 {
-        let hash = (tag << 48) | 5;
-        assert!(
-            index
-                .find_or_create(hash)
-                .try_update(Address::new(2, 64 + tag * 24))
-        );
-    }
-    let live_rc_hash = (30u64 << 48) | 5;
-    let cold_rc_hash = (31u64 << 48) | 5;
-    assert!(index.find_or_create(live_rc_hash).try_update(live_rc));
-    assert!(index.find_or_create(cold_rc_hash).try_update(cold_rc));
-
-    let (ht_v1, ofb) = (dir.join("v1_ht.dat"), dir.join("ofb.dat"));
-    let ofb_count = index
-        .write_checkpoint(&ht_v1, &ofb, &|addr| {
-            if addr == live_rc {
-                live_log
-            } else if addr == cold_rc {
-                Address::INVALID
-            } else {
-                addr
-            }
-        })
-        .unwrap();
-    assert!(ofb_count > 0);
-
-    // v1 backwards compatibility check.
-    let v1_bytes = std::fs::read(&ht_v1).unwrap();
-    assert_eq!(
-        u64::from_le_bytes(v1_bytes[..8].try_into().unwrap()),
-        MAGIC_V1
-    );
-    let restored_v1 = HashIndex::new(8);
-    restored_v1.read_checkpoint(&ht_v1, &ofb).unwrap();
-    assert_eq!(restored_v1.buckets(), 64);
-    assert_eq!(
-        restored_v1.find(live_rc_hash).unwrap().entry.address(),
-        live_log
-    );
-    assert!(restored_v1.find(cold_rc_hash).is_none());
-
-    // Construct a v2 checkpoint image (4096-byte header + main buckets) and verify recovery.
-    let ht_v2 = dir.join("v2_ht.dat");
-    let mut v2_bytes = vec![0u8; HEADER_V2 + v1_bytes.len() - 24];
-    v2_bytes[0..8].copy_from_slice(&MAGIC_V2.to_le_bytes());
-    v2_bytes[8..24].copy_from_slice(&v1_bytes[8..24]);
-    v2_bytes[HEADER_V2..].copy_from_slice(&v1_bytes[24..]);
-    std::fs::write(&ht_v2, &v2_bytes).unwrap();
-
-    let restored_v2 = HashIndex::new(4);
-    restored_v2.read_checkpoint(&ht_v2, &ofb).unwrap();
-    assert_eq!(restored_v2.buckets(), 64);
-    for tag in 0..20u64 {
-        assert_eq!(
-            restored_v2.find((tag << 48) | 5).unwrap().entry.address(),
-            Address::new(2, 64 + tag * 24)
-        );
-    }
-    assert_eq!(
-        restored_v2.find(live_rc_hash).unwrap().entry.address(),
-        live_log
-    );
-    assert!(restored_v2.find(cold_rc_hash).is_none());
-
-    // Truncated v2 header must fail immediately.
-    let ht_trunc = dir.join("trunc_v2_ht.dat");
-    std::fs::write(&ht_trunc, &v2_bytes[..512]).unwrap();
-    let trunc_err = HashIndex::new(64)
-        .read_checkpoint(&ht_trunc, &ofb)
-        .unwrap_err();
-    assert_eq!(trunc_err.kind(), std::io::ErrorKind::UnexpectedEof);
-
-    // Invalid magic must fail before resizing the table to a bogus bucket count.
-    let ht_bad = dir.join("bad_magic_ht.dat");
-    let mut bad = [0u8; 24];
-    bad[0..8].copy_from_slice(&0xDEAD_BEEF_DEAD_BEEFu64.to_le_bytes());
-    bad[8..16].copy_from_slice(&(1u64 << 50).to_le_bytes());
-    bad[16..24].copy_from_slice(&1u64.to_le_bytes());
-    std::fs::write(&ht_bad, bad).unwrap();
-    let untouched = HashIndex::new(8);
-    let bad_err = untouched.read_checkpoint(&ht_bad, &ofb).unwrap_err();
-    assert_eq!(bad_err.kind(), std::io::ErrorKind::InvalidData);
-    assert_eq!(untouched.buckets(), 8);
-
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
 #[derive(Clone)]
 struct SyncOp {
     key: u64,
@@ -980,7 +878,7 @@ fn checkpoint_syncs_log_before_publishing_info_dat_and_rejects_sync_failure() {
     *dev.log_info_path.lock().unwrap() = Some(log_dir.join("info.dat"));
     *dev.session_file_path.lock().unwrap() = Some(log_dir.join(format!("{}.dat", session.guid())));
 
-    let expected_end_offset = store.hlog.device_offset(store.hlog.tail());
+    let expected_end_offset = store.log_device_offset(store.tail_address());
     while store.system_state().phase != Phase::Rest {
         session.complete_pending(false);
     }

@@ -38,7 +38,7 @@ impl Default for LogConfig {
     }
 }
 
-pub enum Allocation {
+pub(crate) enum Allocation {
     Ok(Address),
     /// The tail page is full; this caller must open `page + 1`.
     PageFull(u64),
@@ -50,48 +50,30 @@ pub enum Allocation {
 struct Padded<T>(T);
 
 /// An address-ordered log with epoch-protected page storage.
-/// Raw recovery writes and boundary resets are internal operations.
-///
-/// ```compile_fail
-/// use raster::core::hlog::HybridLog;
-/// fn overwrite(log: &mut HybridLog) {
-///     log.load_page(0, &[0; 64]);
-/// }
-/// ```
-///
-/// ```compile_fail
-/// use raster::core::{address::Address, hlog::HybridLog};
-/// fn reset(log: &mut HybridLog) {
-///     let start = Address::new(0, 64);
-///     log.recovery_reset(start, start, start);
-/// }
-/// ```
-pub struct HybridLog {
+pub(crate) struct HybridLog {
     /// Inline pointer to `frame_mask + 1` atomic frame slots owned by `storage`.
     frames: NonNull<AtomicPtr<u8>>,
     frame_mask: u64,
     page_size: u64,
     mutable_pages: u64,
     tail: Padded<AtomicU64>,
-    pub begin: AtomicAddress,
-    pub head: AtomicAddress,
-    pub read_only: AtomicAddress,
+    pub(crate) begin: AtomicAddress,
+    pub(crate) head: AtomicAddress,
+    pub(crate) read_only: AtomicAddress,
     page_bits: u32,
-    storage: Arc<HybridLogStorage>,
+    pub(crate) storage: Arc<HybridLogStorage>,
     epoch: Arc<LightEpoch>,
     device: Arc<dyn Device>,
 }
 
 /// Page ownership and completion state shared with deferred work.
 ///
-/// This type is exposed only to preserve access to the log boundaries through
-/// `HybridLog`. Deferred actions update safe boundaries and flush completion
-/// after the handle may have moved or been dropped. Hot fields stay in the
-/// handle; its inline frame table pointer aliases the atomic frame table owned
-/// here. This storage owns neither the epoch nor the device, avoiding cycles
-/// through their queued work.
-#[doc(hidden)]
-pub struct HybridLogStorage {
+/// Deferred actions update safe boundaries and flush completion after the
+/// handle may have moved or been dropped. Hot fields stay in the handle; its
+/// inline frame table pointer aliases the atomic frame table owned here. This
+/// storage owns neither the epoch nor the device, avoiding cycles through their
+/// queued work.
+pub(crate) struct HybridLogStorage {
     /// Owned heap slice of `frame_mask + 1` atomic frame pointers created via
     /// `Box::into_raw` and freed in `Drop`. Stored as a raw pointer rather than
     /// `Box` so `Arc::get_mut` during recovery never retags the table aliased by
@@ -99,9 +81,9 @@ pub struct HybridLogStorage {
     frames: NonNull<AtomicPtr<u8>>,
     frame_mask: u64,
     page_size: u64,
-    pub safe_head: AtomicAddress,
-    pub safe_read_only: AtomicAddress,
-    pub flushed_until: AtomicAddress,
+    pub(crate) safe_head: AtomicAddress,
+    pub(crate) safe_read_only: AtomicAddress,
+    pub(crate) flushed_until: AtomicAddress,
     page_bits: u32,
     /// Completed flush ranges (start -> end control words) not yet merged
     /// into `flushed_until`. Flushes are rare, so a lock is fine here.
@@ -137,25 +119,17 @@ unsafe impl Send for HybridLog {}
 // tail are atomic, and the frame table and page geometry are immutable.
 unsafe impl Sync for HybridLog {}
 
-impl std::ops::Deref for HybridLog {
-    type Target = HybridLogStorage;
-
-    #[inline(always)]
-    fn deref(&self) -> &Self::Target {
-        &self.storage
-    }
-}
-
 impl HybridLog {
     /// Creates a hybrid log with lazy frame allocation (`pre_allocate = false`).
-    pub fn new(config: LogConfig, epoch: Arc<LightEpoch>, device: Arc<dyn Device>) -> Self {
+    #[cfg(test)]
+    pub(crate) fn new(config: LogConfig, epoch: Arc<LightEpoch>, device: Arc<dyn Device>) -> Self {
         Self::with_pre_allocate(config, false, epoch, device)
     }
 
     /// Creates a hybrid log, allocating all frames upfront when `pre_allocate`
     /// is true or allocating pages 0 and 1 initially and remaining frames
     /// lazily as pages open or recover.
-    pub fn with_pre_allocate(
+    pub(crate) fn with_pre_allocate(
         config: LogConfig,
         pre_allocate: bool,
         epoch: Arc<LightEpoch>,
@@ -219,8 +193,23 @@ impl HybridLog {
     }
 
     #[inline(always)]
-    pub fn page_size(&self) -> u64 {
+    pub(crate) fn page_size(&self) -> u64 {
         self.page_size
+    }
+
+    #[inline(always)]
+    pub(crate) fn safe_head(&self) -> Address {
+        self.storage.safe_head.load()
+    }
+
+    #[inline(always)]
+    pub(crate) fn safe_read_only(&self) -> Address {
+        self.storage.safe_read_only.load()
+    }
+
+    #[inline(always)]
+    pub(crate) fn flushed_until(&self) -> Address {
+        self.storage.flushed_until.load()
     }
 
     #[inline(always)]
@@ -234,7 +223,7 @@ impl HybridLog {
     /// an in-page offset and epoch protection after checking `address >= head`;
     /// the frame then stays valid until the next refresh.
     #[inline(always)]
-    pub fn get(&self, address: Address) -> *mut u8 {
+    pub(crate) fn get(&self, address: Address) -> *mut u8 {
         let idx = (address.page() & self.frame_mask) as usize;
         // SAFETY: `self.frames` points to `self.frame_mask + 1` initialized
         // `AtomicPtr<u8>` slots owned by `self.storage`, so `idx` is in bounds.
@@ -254,7 +243,7 @@ impl HybridLog {
     /// keeps record loads after the hint without declaring that the hint
     /// modifies unrelated context memory.
     #[inline(always)]
-    pub fn prefetch_for_write(&self, address: Address) {
+    pub(crate) fn prefetch_for_write(&self, address: Address) {
         let ptr = self.get(address);
         #[cfg(all(target_arch = "x86_64", not(miri)))]
         // SAFETY: PREFETCHW only hints the cache and never faults; it decodes
@@ -275,7 +264,7 @@ impl HybridLog {
     #[inline]
     /// Current tail. A full tail page reads as the start of the next page, so
     /// every position has a single representation.
-    pub fn tail(&self) -> Address {
+    pub(crate) fn tail(&self) -> Address {
         let word = self.tail.0.load(Ordering::Acquire);
         let page = word >> TAIL_OFFSET_BITS;
         let offset = word & ((1 << TAIL_OFFSET_BITS) - 1);
@@ -288,7 +277,7 @@ impl HybridLog {
 
     /// Reserves `size` bytes (a multiple of 8) at the tail.
     #[inline]
-    pub fn allocate(&self, size: u64) -> Allocation {
+    pub(crate) fn allocate(&self, size: u64) -> Allocation {
         assert!(
             size.is_multiple_of(8) && size <= self.page_size,
             "record exceeds log page size or is unaligned"
@@ -376,19 +365,23 @@ impl HybridLog {
 
     /// Opens `old_page + 1` once its frame is free. Returns false if the
     /// caller must refresh its epoch and try again.
-    pub fn new_page(&self, old_page: u64) -> bool {
+    pub(crate) fn new_page(&self, old_page: u64) -> bool {
         self.new_page_with(old_page, |_, _| {})
     }
 
     /// [`HybridLog::new_page`] that calls `before_evict(from, to)` before the
     /// head moves from `from` to `to`, so the read cache can unlink records
     /// in the closing pages first. Idempotent for a page already opened.
-    pub fn new_page_with(&self, old_page: u64, before_evict: impl Fn(Address, Address)) -> bool {
+    pub(crate) fn new_page_with(
+        &self,
+        old_page: u64,
+        before_evict: impl Fn(Address, Address),
+    ) -> bool {
         let new_page = old_page
             .checked_add(1)
             .filter(|&page| page <= Address::MAX_PAGE)
             .expect("hybrid log address space exhausted");
-        if new_page >= self.safe_head.load().page() + self.frames() {
+        if new_page >= self.safe_head().page() + self.frames() {
             self.shift_boundaries(old_page, &before_evict);
             return false;
         }
@@ -428,7 +421,7 @@ impl HybridLog {
         ));
         let frames = self.frames();
         let desired = Address::new((tail_page + 2).saturating_sub(frames), 0);
-        let head = desired.min(self.flushed_until.load());
+        let head = desired.min(self.flushed_until());
         let current = self.head.load();
         if head > current {
             before_evict(current, head);
@@ -458,12 +451,12 @@ impl HybridLog {
 impl HybridLog {
     /// Number of in-memory page frames.
     #[inline(always)]
-    pub fn frames(&self) -> u64 {
+    pub(crate) fn frames(&self) -> u64 {
         self.frame_mask + 1
     }
 
     /// Number of page frames currently backed by allocated memory.
-    pub fn allocated_frames(&self) -> u64 {
+    pub(crate) fn allocated_frames(&self) -> u64 {
         (0..self.frames())
             .filter(|&page| {
                 !self
@@ -483,10 +476,10 @@ impl HybridLog {
             || [
                 &self.begin,
                 &self.head,
-                &self.safe_head,
+                &self.storage.safe_head,
                 &self.read_only,
-                &self.safe_read_only,
-                &self.flushed_until,
+                &self.storage.safe_read_only,
+                &self.storage.flushed_until,
             ]
             .iter()
             .any(|boundary| boundary.load() != start)
@@ -562,7 +555,7 @@ impl HybridLog {
     ///
     /// # Safety
     /// See [`Device::write_async`].
-    pub unsafe fn write_async(
+    pub(crate) unsafe fn write_async(
         &self,
         offset: u64,
         data: *const u8,
@@ -588,18 +581,23 @@ impl HybridLog {
     }
 
     /// Releases device storage below `begin` (FASTER `Truncate`).
-    pub fn truncate(&self, begin: Address, done: Box<dyn FnOnce(u64) + Send>) {
+    pub(crate) fn truncate(&self, begin: Address, done: Box<dyn FnOnce(u64) + Send>) {
         self.device.truncate(self.device_offset(begin), done);
     }
 
     /// Byte offset of `address` on the device.
     #[inline(always)]
-    pub fn device_offset(&self, address: Address) -> u64 {
+    pub(crate) fn device_offset(&self, address: Address) -> u64 {
         (address.page() << self.page_bits) | address.offset()
     }
 
     /// Reads `len` bytes at `address` from the device.
-    pub fn read_async(&self, address: Address, len: usize, done: super::device::ReadCallback) {
+    pub(crate) fn read_async(
+        &self,
+        address: Address,
+        len: usize,
+        done: super::device::ReadCallback,
+    ) {
         self.device
             .read_async(self.device_offset(address), len, done);
     }
@@ -617,7 +615,7 @@ impl HybridLog {
     /// Before changing state, if the offset is outside the configured page,
     /// the address carries a cache tag, or it is beyond the current tail.
     /// A page-end boundary must use offset zero on the following page.
-    pub fn shift_read_only_to(&self, address: Address) {
+    pub(crate) fn shift_read_only_to(&self, address: Address) {
         assert!(
             self.valid_address(address) && address <= self.tail(),
             "read-only boundary must be within the configured log page and tail"
@@ -794,14 +792,14 @@ impl HybridLog {
     /// Whether a flush write has failed. `flushed_until` then stops below the
     /// failed range, so checkpoints report an I/O error and allocations that
     /// need the head to pass it cannot proceed.
-    pub fn flush_failed(&self) -> bool {
-        self.flush_failed.load(Ordering::Acquire)
+    pub(crate) fn flush_failed(&self) -> bool {
+        self.storage.flush_failed.load(Ordering::Acquire)
     }
 }
 
 impl Drop for HybridLog {
     fn drop(&mut self) {
-        while self.pending_flushes.load(Ordering::Acquire) != 0 {
+        while self.storage.pending_flushes.load(Ordering::Acquire) != 0 {
             if !self.device.try_complete() {
                 std::thread::yield_now();
             }
@@ -874,7 +872,7 @@ mod tests {
                         "rollover stalled: {frames} frames, {fraction} mutable"
                     );
                 }
-                assert!(log.safe_head.load().page() > frames);
+                assert!(log.safe_head().page() > frames);
                 epoch.release(slot);
             }
         }
@@ -970,7 +968,7 @@ mod tests {
             assert!(reset.is_err());
             assert_eq!(log.tail(), tail);
             assert_eq!(log.read_only.load(), tail);
-            assert_eq!(log.flushed_until.load(), begin);
+            assert_eq!(log.flushed_until(), begin);
             // SAFETY: the page is resident and initialized; neither rejected
             // recovery operation may modify it while the flush owns it.
             assert_eq!(unsafe { *log.get(begin) }, 0);
@@ -978,7 +976,7 @@ mod tests {
             assert!(device.0.lock().unwrap().is_some());
         }
         device.0.lock().unwrap().take().unwrap()(Ok(()));
-        assert_eq!(log.flushed_until.load(), tail);
+        assert_eq!(log.flushed_until(), tail);
         epoch.release(slot);
         // Once both the action and callback have released their references,
         // the internal helper can access the exclusively owned storage.
@@ -1114,36 +1112,37 @@ mod tests {
             Arc::new(crate::core::device::NullDevice),
         );
         let occupied: Vec<_> = (0..MAX_SLOTS - 1)
-            .map(|_| store.epoch.reserve_helper().unwrap())
+            .map(|_| store.inner.epoch.reserve_helper().unwrap())
             .collect();
-        let slot = store.epoch.reserve().unwrap();
-        store.epoch.protect(&slot);
-        let page_size = store.hlog.page_size();
+        let slot = store.inner.epoch.reserve().unwrap();
+        store.inner.epoch.protect(&slot);
+        let page_size = store.inner.hlog.page_size();
         let closed = (3 << TAIL_OFFSET_BITS) | (2 * page_size);
-        store.hlog.tail.0.store(closed, Ordering::Release);
+        store.inner.hlog.tail.0.store(closed, Ordering::Release);
         // The old protection keeps this action queued until block_allocate
         // refreshes while waiting for the closed page's frame to become free.
         store
+            .inner
             .epoch
             .bump_with_action(|| panic!("injected page wait failure"));
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            store.block_allocate(&slot, page_size)
+            store.inner.block_allocate(&slot, page_size)
         }));
-        store.epoch.release(slot);
+        store.inner.epoch.release(slot);
         assert!(result.is_err());
-        assert_eq!(store.hlog.tail.0.load(Ordering::Acquire), closed);
+        assert_eq!(store.inner.hlog.tail.0.load(Ordering::Acquire), closed);
 
         // Every other slot is still occupied, so this must reuse the slot
         // released after unwinding. No rejected size may survive its reuse.
-        let reused = store.epoch.reserve().unwrap();
+        let reused = store.inner.epoch.reserve().unwrap();
         // SAFETY: this exclusively owned slot makes only one reservation.
-        let allocation = unsafe { store.hlog.reserve_for_session(page_size) };
-        store.epoch.release(reused);
+        let allocation = unsafe { store.inner.hlog.reserve_for_session(page_size) };
+        store.inner.epoch.release(reused);
         for slot in occupied {
-            store.epoch.release(slot);
+            store.inner.epoch.release(slot);
         }
         assert!(matches!(allocation, Allocation::Retry(3)));
-        assert_eq!(store.hlog.tail.0.load(Ordering::Acquire), closed);
+        assert_eq!(store.inner.hlog.tail.0.load(Ordering::Acquire), closed);
     }
 
     #[test]
@@ -1164,18 +1163,18 @@ mod tests {
             },
             Arc::new(crate::core::device::NullDevice),
         );
-        let pin = store.epoch.reserve().unwrap();
-        store.epoch.protect_and_drain(&pin);
-        let page_size = store.hlog.page_size();
+        let pin = store.inner.epoch.reserve().unwrap();
+        store.inner.epoch.protect_and_drain(&pin);
+        let page_size = store.inner.hlog.page_size();
         for page in 0..4 {
-            let tail = store.hlog.tail();
+            let tail = store.inner.hlog.tail();
             assert_eq!(tail.page(), page);
             assert!(matches!(
-                store.hlog.allocate(page_size - tail.offset()),
+                store.inner.hlog.allocate(page_size - tail.offset()),
                 Allocation::Ok(_)
             ));
             if page < 3 {
-                assert!(store.hlog.new_page(page));
+                assert!(store.inner.hlog.new_page(page));
             }
         }
         let ready = std::sync::Barrier::new(WRITERS + 1);
@@ -1185,36 +1184,39 @@ mod tests {
             let mut workers = Vec::new();
             for _ in 0..WRITERS {
                 workers.push(scope.spawn(|| {
-                    let slot = store.epoch.reserve().unwrap();
-                    store.epoch.protect_and_drain(&slot);
+                    let slot = store.inner.epoch.reserve().unwrap();
+                    store.inner.epoch.protect_and_drain(&slot);
                     ready.wait();
-                    let address = store.block_allocate(&slot, page_size);
-                    store.epoch.release(slot);
+                    let address = store.inner.block_allocate(&slot, page_size);
+                    store.inner.epoch.release(slot);
                     assert_eq!(address.offset(), 0);
                     address.page()
                 }));
             }
             ready.wait();
             let deadline = Instant::now() + Duration::from_secs(5);
-            while store.hlog.tail.0.load(Ordering::Acquire) < minimum && Instant::now() < deadline {
+            while store.inner.hlog.tail.0.load(Ordering::Acquire) < minimum
+                && Instant::now() < deadline
+            {
                 std::thread::yield_now();
             }
             // Later arrivals can temporarily reserve before cancelling. The
             // invariant is the participant bound, not a constant closed offset.
             let mut observed = Vec::with_capacity(1002);
-            observed.push(store.hlog.tail.0.load(Ordering::Acquire));
+            observed.push(store.inner.hlog.tail.0.load(Ordering::Acquire));
             for _ in 0..1000 {
-                observed.push(store.hlog.tail.0.load(Ordering::Acquire));
+                observed.push(store.inner.hlog.tail.0.load(Ordering::Acquire));
                 std::thread::yield_now();
             }
             let mut public_retries = true;
             for _ in 0..100 {
-                public_retries &= matches!(store.hlog.allocate(page_size), Allocation::Retry(3));
+                public_retries &=
+                    matches!(store.inner.hlog.allocate(page_size), Allocation::Retry(3));
             }
-            observed.push(store.hlog.tail.0.load(Ordering::Acquire));
+            observed.push(store.inner.hlog.tail.0.load(Ordering::Acquire));
             // Always release the old reader before checking the verdict, so
             // even a red run can drain the allocation threads and retain output.
-            store.epoch.release(pin);
+            store.inner.epoch.release(pin);
             let pages: std::collections::BTreeSet<_> = workers
                 .into_iter()
                 .map(|worker| worker.join().unwrap())
@@ -1350,11 +1352,11 @@ mod flush_tests {
         assert_ne!(target.offset() % SECTOR, 0);
         log.shift_read_only_to(target);
         let started = std::time::Instant::now();
-        while log.flushed_until.load() < target {
+        while log.flushed_until() < target {
             epoch.protect_and_drain(&slot);
             assert!(started.elapsed().as_secs() < 10, "flush did not complete");
         }
-        assert_eq!(log.flushed_until.load(), target);
+        assert_eq!(log.flushed_until(), target);
         let begin = Address::new(0, FIRST_VALID_OFFSET);
         let len = (log.device_offset(target) - log.device_offset(begin)) as usize;
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1374,5 +1376,330 @@ mod flush_tests {
         drop(log);
         drop(device);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[derive(Default)]
+    struct DeferredWrites {
+        pending: std::sync::Mutex<Vec<super::super::device::WriteCallback>>,
+        writes: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Device for DeferredWrites {
+        unsafe fn write_async(
+            &self,
+            _: u64,
+            _: *const u8,
+            _: usize,
+            done: super::super::device::WriteCallback,
+        ) {
+            self.writes.fetch_add(1, Ordering::Relaxed);
+            self.pending.lock().unwrap().push(done);
+        }
+
+        fn read_async(&self, _: u64, _: usize, done: super::super::device::ReadCallback) {
+            done(Err(std::io::Error::other("write-only test device")));
+        }
+    }
+
+    impl DeferredWrites {
+        fn complete_with(&self, result: impl Fn() -> std::io::Result<()>) {
+            let pending = std::mem::take(&mut *self.pending.lock().unwrap());
+            for done in pending {
+                done(result());
+            }
+        }
+    }
+
+    fn small_log_config() -> LogConfig {
+        LogConfig {
+            page_bits: 12,
+            memory_pages: 4,
+            mutable_fraction: 0.5,
+        }
+    }
+
+    #[test]
+    fn deferred_epoch_action_survives_dropped_log_handle() {
+        let epoch = Arc::new(LightEpoch::new());
+        let slot = epoch.reserve().unwrap();
+        epoch.protect(&slot);
+        let log = Box::new(HybridLog::new(
+            small_log_config(),
+            epoch.clone(),
+            Arc::new(super::super::device::NullDevice),
+        ));
+        let _ = log.allocate(24);
+        log.shift_read_only_to(log.tail());
+        drop(log);
+        epoch.protect_and_drain(&slot);
+        epoch.release(slot);
+    }
+
+    #[test]
+    fn pending_flush_survives_moving_the_log_handle() {
+        fn begin_flush(device: Arc<DeferredWrites>) -> HybridLog {
+            let log = HybridLog::new(small_log_config(), Arc::new(LightEpoch::new()), device);
+            let _ = log.allocate(448);
+            log.shift_read_only_to(log.tail());
+            log
+        }
+        let device = Arc::new(DeferredWrites::default());
+        let log = Box::new(begin_flush(device.clone()));
+        assert_eq!(device.writes.load(Ordering::Relaxed), 1);
+        device.complete_with(|| Ok(()));
+        assert_eq!(log.flushed_until(), Address::new(0, 512));
+    }
+
+    #[test]
+    fn asynchronous_flush_failure_releases_pending_writes() {
+        let device = Arc::new(DeferredWrites::default());
+        let log = HybridLog::new(
+            small_log_config(),
+            Arc::new(LightEpoch::new()),
+            device.clone(),
+        );
+        let _ = log.allocate(448);
+        log.shift_read_only_to(log.tail());
+        let _ = log.allocate(512);
+        log.shift_read_only_to(log.tail());
+        assert_eq!(device.writes.load(Ordering::Relaxed), 2);
+        assert!(!log.flush_failed());
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                device.complete_with(|| Err(std::io::Error::other("injected async write failure")));
+            });
+        });
+        assert!(log.flush_failed());
+        assert_eq!(log.flushed_until(), Address::new(0, 64));
+        drop(log);
+    }
+
+    #[test]
+    fn out_of_page_pointer_is_safe_to_compute_without_dereferencing() {
+        let log = HybridLog::new(
+            small_log_config(),
+            Arc::new(LightEpoch::new()),
+            Arc::new(super::super::device::NullDevice),
+        );
+        let base = log.get(Address::new(0, 0));
+        assert_eq!(log.get(Address::new(0, 8192)), base.wrapping_add(8192));
+    }
+
+    #[test]
+    fn invalid_read_only_boundaries_are_rejected_before_publication() {
+        let epoch = Arc::new(LightEpoch::new());
+        let slot = epoch.reserve().unwrap();
+        epoch.protect(&slot);
+        let device = Arc::new(DeferredWrites::default());
+        let log = HybridLog::new(small_log_config(), epoch.clone(), device.clone());
+        let _ = log.allocate(4096 - 64);
+        assert!(log.new_page(0));
+        let _ = log.allocate(512);
+        let tail = log.tail();
+        assert_eq!(tail, Address::new(1, 512));
+        let before = (
+            log.read_only.load(),
+            log.safe_read_only(),
+            log.flushed_until(),
+        );
+        let before_epoch = epoch.current_epoch();
+        for address in [
+            Address::new(0, 4097),
+            Address::new(0, 4096),
+            Address::new(1, 520),
+            Address::new(2, 0),
+            tail.to_read_cache(),
+        ] {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                log.shift_read_only_to(address);
+            }));
+            assert!(
+                result.is_err(),
+                "invalid read-only boundary was accepted: {address:?}"
+            );
+            assert_eq!(
+                (
+                    log.read_only.load(),
+                    log.safe_read_only(),
+                    log.flushed_until()
+                ),
+                before
+            );
+            assert_eq!(epoch.current_epoch(), before_epoch);
+            assert_eq!(log.tail(), tail);
+            assert_eq!(device.writes.load(Ordering::Relaxed), 0);
+        }
+        epoch.release(slot);
+    }
+
+    #[test]
+    fn progressive_page_rollover_allocates_k_plus_two_and_wraps_cleanly() {
+        let epoch = Arc::new(LightEpoch::new());
+        let log = HybridLog::with_pre_allocate(
+            LogConfig {
+                page_bits: 12,
+                memory_pages: 8,
+                mutable_fraction: 0.5,
+            },
+            false,
+            epoch.clone(),
+            Arc::new(super::super::device::NullDevice),
+        );
+        let slot = epoch.reserve().unwrap();
+        epoch.protect(&slot);
+
+        assert_eq!(log.allocated_frames(), 2);
+        let first = match log.allocate(log.page_size() - FIRST_VALID_OFFSET) {
+            Allocation::Ok(addr) => addr,
+            _ => panic!("expected page 0 allocation"),
+        };
+        assert_eq!(first, Address::new(0, FIRST_VALID_OFFSET));
+        assert_eq!(log.allocated_frames(), 2);
+
+        for page in 0..20u64 {
+            match log.allocate(64) {
+                Allocation::PageFull(full) => {
+                    assert_eq!(full, page);
+                    while !log.new_page(full) {
+                        epoch.protect_and_drain(&slot);
+                    }
+                }
+                _ => panic!("expected page {page} to be full"),
+            }
+            let expected_frames = (page + 3).min(log.frames());
+            assert_eq!(log.allocated_frames(), expected_frames);
+
+            let addr = match log.allocate(log.page_size()) {
+                Allocation::Ok(addr) => addr,
+                _ => panic!("expected full-page allocation on page {}", page + 1),
+            };
+            assert_eq!(addr, Address::new(page + 1, 0));
+            // SAFETY: `addr` is freshly allocated and exclusively owned by this test.
+            unsafe {
+                let slice = std::slice::from_raw_parts_mut(log.get(addr), log.page_size() as usize);
+                assert!(slice.iter().all(|&b| b == 0));
+                slice.fill(((page + 1) % 251) as u8 + 1);
+            }
+            epoch.protect_and_drain(&slot);
+        }
+
+        assert_eq!(log.allocated_frames(), 8);
+        assert!(log.safe_head().page() >= 12);
+        epoch.release(slot);
+    }
+
+    #[test]
+    fn hybrid_log_partial_sector_pooled_flush_adr0003_safety() {
+        struct MemDevice {
+            storage: Arc<std::sync::Mutex<Vec<u8>>>,
+            defer: std::sync::atomic::AtomicBool,
+            pending: std::sync::Mutex<Vec<Box<dyn FnOnce() + Send>>>,
+        }
+        impl MemDevice {
+            fn new() -> Arc<Self> {
+                Arc::new(Self {
+                    storage: Arc::new(std::sync::Mutex::new(Vec::new())),
+                    defer: std::sync::atomic::AtomicBool::new(false),
+                    pending: std::sync::Mutex::new(Vec::new()),
+                })
+            }
+            fn complete_all(&self) {
+                let jobs = std::mem::take(&mut *self.pending.lock().unwrap());
+                for job in jobs {
+                    job();
+                }
+            }
+        }
+        impl Device for MemDevice {
+            unsafe fn write_async(
+                &self,
+                offset: u64,
+                data: *const u8,
+                len: usize,
+                done: super::super::device::WriteCallback,
+            ) {
+                let off = offset as usize;
+                if self.defer.load(Ordering::Acquire) {
+                    struct RawPtr(*const u8);
+                    // SAFETY: Caller guarantees `data..data+len` remains valid until `done` runs.
+                    unsafe impl Send for RawPtr {}
+                    impl RawPtr {
+                        fn get(&self) -> *const u8 {
+                            self.0
+                        }
+                    }
+                    let ptr = RawPtr(data);
+                    let storage = self.storage.clone();
+                    self.pending.lock().unwrap().push(Box::new(move || {
+                        // SAFETY: `ptr.get()..ptr.get()+len` stays valid until `done` runs.
+                        let slice = unsafe { std::slice::from_raw_parts(ptr.get(), len) };
+                        let mut guard = storage.lock().unwrap();
+                        if guard.len() < off + len {
+                            guard.resize(off + len, 0);
+                        }
+                        guard[off..off + len].copy_from_slice(slice);
+                        done(Ok(()));
+                    }));
+                } else {
+                    // SAFETY: Caller guarantees `data..data+len` is valid for this write.
+                    let slice = unsafe { std::slice::from_raw_parts(data, len) };
+                    let mut guard = self.storage.lock().unwrap();
+                    if guard.len() < off + len {
+                        guard.resize(off + len, 0);
+                    }
+                    guard[off..off + len].copy_from_slice(slice);
+                    done(Ok(()));
+                }
+            }
+            fn read_async(&self, _: u64, _: usize, done: super::super::device::ReadCallback) {
+                done(Err(std::io::Error::other("write-only")));
+            }
+        }
+
+        let device = MemDevice::new();
+        let epoch = Arc::new(LightEpoch::new());
+        let log = HybridLog::new(small_log_config(), epoch.clone(), device.clone());
+        let slot = epoch.reserve().unwrap();
+        epoch.protect(&slot);
+
+        let Allocation::Ok(addr) = log.allocate(128) else {
+            panic!("expected allocation on page 0");
+        };
+        // SAFETY: freshly allocated 128 bytes on page 0.
+        unsafe { std::ptr::write_bytes(log.get(addr), 0xAB, 128) };
+        log.shift_read_only_to(log.tail());
+        epoch.protect_and_drain(&slot);
+        assert!(log.flushed_until() >= log.tail());
+
+        device.defer.store(true, Ordering::Release);
+        let dev_completer = device.clone();
+        let completer = std::thread::spawn(move || {
+            while dev_completer.pending.lock().unwrap().is_empty() {
+                std::thread::yield_now();
+            }
+            dev_completer.complete_all();
+        });
+
+        let Allocation::Ok(addr2) = log.allocate(64) else {
+            panic!("expected second allocation on page 0");
+        };
+        // SAFETY: freshly allocated 64 bytes on page 0.
+        unsafe { std::ptr::write_bytes(log.get(addr2), 0x55, 64) };
+        let tail2 = log.tail();
+        log.shift_read_only_to(tail2);
+        epoch.protect_and_drain(&slot);
+        completer.join().unwrap();
+        assert!(log.flushed_until() >= tail2);
+
+        let storage = device.storage.lock().unwrap();
+        let tail_offset = tail2.offset() as usize;
+        assert!(
+            storage[tail_offset..SECTOR as usize]
+                .iter()
+                .all(|&b| b == 0)
+        );
+
+        epoch.release(slot);
+        drop(log);
     }
 }

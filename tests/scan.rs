@@ -1,7 +1,6 @@
 //! Log scans over disk and memory, after FASTER `cc/test/*scan*`.
 use raster::core::address::Address;
 use raster::core::device::FileDevice;
-use raster::core::hlog::LogConfig;
 use raster::core::*;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -9,7 +8,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[test]
 fn scan_rejects_out_of_page_ranges_before_reading_memory_or_disk() {
     use raster::core::device::{Device, ReadCallback, WriteCallback};
-    use raster::core::hlog::Allocation;
 
     #[derive(Default)]
     struct ReadCounter(AtomicU64);
@@ -26,7 +24,7 @@ fn scan_rejects_out_of_page_ranges_before_reading_memory_or_disk() {
     }
 
     let device = Arc::new(ReadCounter::default());
-    let store = FasterKv::<u64, u64>::with_device(
+    let store = FasterKv::<u64, AtomicU64>::with_device(
         StoreConfig {
             index_buckets: 16,
             log: LogConfig {
@@ -38,21 +36,31 @@ fn scan_rejects_out_of_page_ranges_before_reading_memory_or_disk() {
         },
         device.clone(),
     );
-    assert!(matches!(store.hlog.allocate(4096 - 64), Allocation::Ok(_)));
-    store.hlog.shift_read_only_to(store.hlog.tail());
+    let mut next_key = 0u64;
+    {
+        let mut session = store.start_session();
+        // Fill past page 0 so `safe_read_only >= Address::new(1, 0)` and
+        // out-of-page offsets like `(0, 4097)` are not clamped away.
+        while store.tail_address().page() < 1 {
+            assert_eq!(
+                session.upsert(&mut Put { key: next_key }, next_key + 1),
+                Status::Ok
+            );
+            next_key += 1;
+        }
+    }
+    store.shift_read_only_to(store.tail_address());
     for on_disk in [false, true] {
         if on_disk {
-            for _ in 0..8 {
-                loop {
-                    match store.hlog.allocate(4096) {
-                        Allocation::Ok(_) => break,
-                        Allocation::PageFull(page) | Allocation::Retry(page) => {
-                            store.hlog.new_page(page);
-                        }
-                    }
-                }
+            let mut session = store.start_session();
+            while store.head_address().page() == 0 {
+                assert_eq!(
+                    session.upsert(&mut Put { key: next_key }, next_key + 1),
+                    Status::Ok
+                );
+                next_key += 1;
             }
-            assert!(store.hlog.head.load().page() > 0);
+            assert!(store.head_address().page() > 0);
         }
         for (begin, until) in [
             (Address::new(0, 64), Address::new(0, 4097)),
@@ -69,47 +77,6 @@ fn scan_rejects_out_of_page_ranges_before_reading_memory_or_disk() {
             }
         }
         assert_eq!(device.0.load(Ordering::Relaxed), 0);
-    }
-}
-
-#[test]
-fn scan_preserves_clamping_empty_ranges_and_canonical_page_ends() {
-    use raster::core::hlog::Allocation;
-
-    let store = FasterKv::<u64, u64>::new(StoreConfig {
-        index_buckets: 16,
-        log: LogConfig {
-            page_bits: 12,
-            memory_pages: 4,
-            mutable_fraction: 0.5,
-        },
-        ..Default::default()
-    });
-    assert!(matches!(store.hlog.allocate(4096 - 64), Allocation::Ok(_)));
-    assert!(store.hlog.new_page(0));
-    assert!(matches!(store.hlog.allocate(4096), Allocation::Ok(_)));
-    assert!(store.hlog.new_page(1));
-    assert!(matches!(store.hlog.allocate(24), Allocation::Ok(_)));
-    let end = store.hlog.tail();
-    store.hlog.shift_read_only_to(end);
-
-    let mut scanner = store.scan(Address::new(0, 0), Address::MAX);
-    assert_eq!(scanner.until(), end);
-    for base in [Address::new(0, 64), Address::new(1, 0), Address::new(2, 0)] {
-        let mut page = scanner.next_page().unwrap().unwrap();
-        assert_eq!(page.base(), base);
-        assert!(page.records().next().is_none());
-    }
-    assert!(scanner.next_page().unwrap().is_none());
-
-    let mut page = store.scan(Address::new(1, 0), Address::new(2, 0));
-    assert_eq!(
-        page.next_page().unwrap().unwrap().base(),
-        Address::new(1, 0)
-    );
-    assert!(page.next_page().unwrap().is_none());
-    for begin in [end, Address::new(3, 0)] {
-        assert!(store.scan(begin, end).next_page().unwrap().is_none());
     }
 }
 
@@ -166,7 +133,7 @@ fn scan_returns_every_immutable_record_in_address_order() {
             assert_eq!(session.upsert(&mut Put { key }, key), Status::Ok);
         }
     }
-    let head = store.hlog.head.load();
+    let head = store.head_address();
     let mut scanner = store.scan(Address::new(0, 0), Address::MAX);
     let until = scanner.until();
     assert!(until > head, "scan covers memory as well as disk");
@@ -213,12 +180,12 @@ fn scan_variable_records_and_tombstones_in_address_order() {
             Status::Ok
         );
     }
-    let end = store.hlog.tail();
-    store.hlog.shift_read_only_to(end);
-    while store.hlog.safe_read_only.load() < end {
+    let end = store.tail_address();
+    store.shift_read_only_to(end);
+    while store.safe_read_only_address() < end {
         session.refresh();
     }
-    let mut scanner = store.scan(store.hlog.begin.load(), end);
+    let mut scanner = store.scan(store.begin_address(), end);
     let (mut records, mut tombstones, mut last) = (0, 0, Address::INVALID);
     while let Some(mut page) = scanner.next_page().unwrap() {
         for record in page.records() {
