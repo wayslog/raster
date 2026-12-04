@@ -101,6 +101,9 @@ pub(crate) struct FasterKvCore<K: Key, V: Value> {
     /// Number of begin-address shifts; pending reads retry if it changes.
     pub(crate) truncations: std::sync::atomic::AtomicU64,
     pub(crate) dirs: Option<CheckpointDirs>,
+    /// Serializes checkpoint directory creation, failure cleanup, and pruning
+    /// (lock order: `checkpoint_dir_gate -> cpr`; never touched on hot path).
+    pub(crate) checkpoint_dir_gate: std::sync::Mutex<()>,
     /// Persisted serial numbers of recovered sessions, by session GUID.
     pub(crate) continue_tokens: std::sync::Mutex<std::collections::HashMap<super::guid::Guid, u64>>,
     pub(crate) maintenance: Box<super::maintenance::Maintenance>,
@@ -432,6 +435,14 @@ impl<K: Key, V: Value> FasterKv<K, V> {
         Ok(Self::with_device(config, device))
     }
 
+    /// Prunes retired checkpoint directories under `checkpoint_dir`, keeping
+    /// every token listed in `keep` as well as any currently in-flight
+    /// checkpoint. Returns the number of unique checkpoint tokens removed, or
+    /// `Ok(0)` for memory-only stores without a `checkpoint_dir`.
+    pub fn prune_checkpoints_except(&self, keep: &[super::guid::Guid]) -> std::io::Result<usize> {
+        self.inner.prune_checkpoints_except(keep)
+    }
+
     pub fn new(config: StoreConfig) -> Self {
         Self::with_device(config, Arc::new(super::device::NullDevice))
     }
@@ -481,6 +492,7 @@ impl<K: Key, V: Value> FasterKv<K, V> {
             grow: Default::default(),
             truncations: Default::default(),
             dirs: config.checkpoint_dir.map(|root| CheckpointDirs { root }),
+            checkpoint_dir_gate: std::sync::Mutex::new(()),
             continue_tokens: Default::default(),
             maintenance: Box::new(super::maintenance::Maintenance::new(config.log_size_budget)),
             active_guids: Default::default(),

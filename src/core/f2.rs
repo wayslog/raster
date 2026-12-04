@@ -26,7 +26,9 @@ mod checkpoint;
 #[path = "f2_compact.rs"]
 mod compaction;
 
-pub use checkpoint::{DEFAULT_LAZY_COMPACTION_WAIT, F2CheckpointPhase, F2Config};
+pub use checkpoint::{
+    DEFAULT_LAZY_COMPACTION_WAIT, DEFAULT_MAX_COMPLETED_SESSIONS, F2CheckpointPhase, F2Config,
+};
 pub use compaction::F2CompactionOptions;
 
 /// Index chain-head bucket histograms for both layers of an `F2Kv` store.
@@ -377,11 +379,25 @@ impl<K: Key, V: Value> F2Kv<K, V> {
         self.inner.hot.stats_collection_enabled()
     }
 
+    /// Cumulative number of completed or un-resumed session serial entries
+    /// evicted from `SessionHistory` due to `F2Config::max_completed_sessions`.
+    /// Always available (independent of `--features stats` and not cleared by
+    /// `reset_stats()`).
+    pub fn session_history_evictions(&self) -> u64 {
+        self.inner.persistent.as_ref().map_or(0, |p| {
+            p.sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .evicted_count()
+        })
+    }
+
     #[cfg(feature = "stats")]
     pub fn stats(&self) -> super::stats::F2Stats {
         super::stats::F2Stats {
             hot: self.inner.hot.stats(),
             cold: self.inner.cold.stats(),
+            session_history_evictions: self.session_history_evictions(),
         }
     }
 

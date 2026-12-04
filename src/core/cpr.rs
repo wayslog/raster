@@ -129,12 +129,25 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         if rest.phase != Phase::Rest || rest.action != Action::None {
             return None;
         }
+        let need_index = matches!(action, Action::CheckpointFull | Action::CheckpointIndex);
+        let need_log = matches!(action, Action::CheckpointFull | Action::CheckpointHybridLog);
+        // Serialize directory creation + `cpr.token` installation against
+        // `prune_checkpoints_except` (lock order: `checkpoint_dir_gate -> cpr`).
+        let _dir_gate = self
+            .checkpoint_dir_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rest = self.state.load();
+        if rest.phase != Phase::Rest || rest.action != Action::None {
+            return None;
+        }
         let started = rest.start(action);
         if !self.state.compare_exchange(rest, started) {
             return None;
         }
         let token = Guid::new();
-        if dirs.create(token).is_err() {
+        if dirs.create_for(token, need_index, need_log).is_err() {
+            dirs.remove_for(token, need_index, need_log);
             self.state.store(rest);
             return None;
         }
@@ -170,6 +183,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 ..Default::default()
             };
         }
+        drop(_dir_gate);
         if action != Action::CheckpointIndex {
             let locks = Box::into_raw(Box::new(CheckpointLocks::new(self.index.buckets())));
             self.checkpoint_locks.store(locks, Ordering::Release);
@@ -220,15 +234,25 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                     }
                 }
                 Action::CheckpointIndex => {
-                    let (status, index_callback, on_rest) = {
+                    let (token, status, index_callback, on_rest) = {
                         let mut run = self.cpr.lock().unwrap_or_else(|e| e.into_inner());
+                        let token = run.token;
                         let (status, index_callback) =
                             self.finish_index_checkpoint_locked(&mut run);
                         run.log_callback = None;
                         run.session_log_callback = None;
                         let on_rest = run.on_rest.take();
-                        (status, index_callback, on_rest)
+                        (token, status, index_callback, on_rest)
                     };
+                    if status != Status::Ok
+                        && let Some(dirs) = self.dirs.as_ref()
+                    {
+                        let _dir_gate = self
+                            .checkpoint_dir_gate
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        dirs.remove_for(token, true, false);
+                    }
                     self.state.store(next);
                     if let Some(callback) = index_callback {
                         callback(status);
@@ -238,8 +262,9 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                     }
                 }
                 _ => {
-                    let (status, on_rest) = {
+                    let (token, status, on_rest) = {
                         let mut run = self.cpr.lock().unwrap_or_else(|e| e.into_inner());
+                        let token = run.token;
                         let locks = self
                             .checkpoint_locks
                             .swap(std::ptr::null_mut(), Ordering::AcqRel);
@@ -257,8 +282,17 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                             Status::Ok
                         };
                         let on_rest = run.on_rest.take();
-                        (status, on_rest)
+                        (token, status, on_rest)
                     };
+                    if status != Status::Ok
+                        && let Some(dirs) = self.dirs.as_ref()
+                    {
+                        let _dir_gate = self
+                            .checkpoint_dir_gate
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        dirs.remove_for(token, current.action == Action::CheckpointFull, true);
+                    }
                     self.state.store(next);
                     if let Some(on_rest) = on_rest {
                         on_rest(status);
@@ -442,6 +476,35 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     }
 
     #[inline]
+    /// Prunes retired checkpoint directories under `self.dirs`, keeping `keep`
+    /// plus any in-flight checkpoint token (protected via `checkpoint_dir_gate`).
+    pub(crate) fn prune_checkpoints_except(&self, keep: &[Guid]) -> std::io::Result<usize> {
+        let Some(dirs) = self.dirs.as_ref() else {
+            return Ok(0);
+        };
+        let _dir_gate = self
+            .checkpoint_dir_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let state = self.state.load();
+        let active_token = if matches!(
+            state.action,
+            Action::CheckpointFull | Action::CheckpointIndex | Action::CheckpointHybridLog
+        ) {
+            Some(self.cpr.lock().unwrap_or_else(|e| e.into_inner()).token)
+        } else {
+            None
+        };
+        if let Some(token) = active_token {
+            let mut effective = Vec::with_capacity(keep.len() + 1);
+            effective.extend_from_slice(keep);
+            effective.push(token);
+            dirs.prune_except(&effective)
+        } else {
+            dirs.prune_except(keep)
+        }
+    }
+
     pub(crate) fn log_checkpoint_committed(&self) -> bool {
         self.cpr_log_committed.load(Ordering::Acquire)
     }

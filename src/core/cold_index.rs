@@ -177,6 +177,13 @@ impl ColdIndex {
             .expect("cold index checkpoint directories")
     }
 
+    /// Prunes retired cold-index checkpoint directories, keeping `keep` and any
+    /// currently in-flight checkpoint. Returns the number of unique checkpoint
+    /// tokens removed.
+    pub fn prune_checkpoints_except(&self, keep: &[Guid]) -> io::Result<usize> {
+        self.store.prune_checkpoints_except(keep)
+    }
+
     pub(crate) fn log(&self) -> &super::hlog::HybridLog {
         &self.store.inner.hlog
     }
