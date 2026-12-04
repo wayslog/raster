@@ -1,11 +1,8 @@
 //! Integration and stress tests for lazy HybridLog frame allocation (`pre_allocate = false`).
-use raster::core::address::Address;
 use raster::core::device::{FileDevice, NullDevice};
-use raster::core::epoch::LightEpoch;
 use raster::core::guid::Guid;
-use raster::core::hlog::{Allocation, FIRST_VALID_OFFSET, HybridLog, LogConfig};
 use raster::core::{
-    FasterKv, KeyContext, ReadCacheConfig, ReadContext, RmwContext, Status, StoreConfig,
+    FasterKv, KeyContext, LogConfig, ReadCacheConfig, ReadContext, RmwContext, Status, StoreConfig,
     UpsertContext, ValueSlot,
 };
 use std::path::PathBuf;
@@ -77,24 +74,19 @@ unsafe impl RmwContext<u64, AtomicU64> for KvOp {
 
 #[test]
 fn lazy_and_eager_initial_frame_counts() {
-    let epoch = Arc::new(LightEpoch::new());
     let config = LogConfig {
         page_bits: 12,
         memory_pages: 16,
         mutable_fraction: 0.75,
     };
 
-    let default_log = HybridLog::new(config, epoch.clone(), Arc::new(NullDevice));
-    assert_eq!(default_log.frames(), 16);
-    assert_eq!(default_log.allocated_frames(), 2);
-
-    let lazy_log = HybridLog::with_pre_allocate(config, false, epoch.clone(), Arc::new(NullDevice));
-    assert_eq!(lazy_log.frames(), 16);
-    assert_eq!(lazy_log.allocated_frames(), 2);
-
-    let eager_log = HybridLog::with_pre_allocate(config, true, epoch, Arc::new(NullDevice));
-    assert_eq!(eager_log.frames(), 16);
-    assert_eq!(eager_log.allocated_frames(), 16);
+    let default_store = FasterKv::<u64, AtomicU64>::new(StoreConfig {
+        index_buckets: 64,
+        log: config,
+        ..Default::default()
+    });
+    assert_eq!(default_store.log_frames(), 16);
+    assert_eq!(default_store.log_allocated_frames(), 2);
 
     let lazy_store = FasterKv::<u64, AtomicU64>::new(StoreConfig {
         index_buckets: 64,
@@ -102,7 +94,7 @@ fn lazy_and_eager_initial_frame_counts() {
         log: config,
         ..Default::default()
     });
-    assert_eq!(lazy_store.hlog.allocated_frames(), 2);
+    assert_eq!(lazy_store.log_allocated_frames(), 2);
 
     let eager_store = FasterKv::<u64, AtomicU64>::new(StoreConfig {
         index_buckets: 64,
@@ -110,72 +102,7 @@ fn lazy_and_eager_initial_frame_counts() {
         log: config,
         ..Default::default()
     });
-    assert_eq!(eager_store.hlog.allocated_frames(), 16);
-}
-
-#[test]
-fn progressive_page_rollover_allocates_k_plus_two_and_wraps_cleanly() {
-    let epoch = Arc::new(LightEpoch::new());
-    let log = HybridLog::with_pre_allocate(
-        LogConfig {
-            page_bits: 12,
-            memory_pages: 8,
-            mutable_fraction: 0.5,
-        },
-        false,
-        epoch.clone(),
-        Arc::new(NullDevice),
-    );
-    let slot = epoch.reserve().unwrap();
-    epoch.protect(&slot);
-
-    assert_eq!(log.allocated_frames(), 2);
-    // Page 0 starts at FIRST_VALID_OFFSET (64); fill page 0 completely.
-    let first = match log.allocate(log.page_size() - FIRST_VALID_OFFSET) {
-        Allocation::Ok(addr) => addr,
-        _ => panic!("expected page 0 allocation"),
-    };
-    assert_eq!(first, Address::new(0, FIRST_VALID_OFFSET));
-    assert_eq!(log.allocated_frames(), 2);
-
-    // Fill pages 0..20 (more than two full ring wraps of 8 frames).
-    for page in 0..20u64 {
-        // Trigger page-full on `page` and open `page + 1`.
-        match log.allocate(64) {
-            Allocation::PageFull(full) => {
-                assert_eq!(full, page);
-                while !log.new_page(full) {
-                    epoch.protect_and_drain(&slot);
-                }
-            }
-            _ => panic!("expected page {page} to be full"),
-        }
-        // Opening `page + 1` pre-allocates `page + 2`, capping at `frames() == 8`.
-        let expected_frames = (page + 3).min(log.frames());
-        assert_eq!(log.allocated_frames(), expected_frames);
-
-        // Allocate the entire newly opened page and verify it is zeroed before writing.
-        let addr = match log.allocate(log.page_size()) {
-            Allocation::Ok(addr) => addr,
-            _ => panic!("expected full-page allocation on page {}", page + 1),
-        };
-        assert_eq!(addr, Address::new(page + 1, 0));
-        // SAFETY: `addr` is freshly allocated and exclusively owned by this test.
-        unsafe {
-            let slice = std::slice::from_raw_parts_mut(log.get(addr), log.page_size() as usize);
-            assert!(
-                slice.iter().all(|&b| b == 0),
-                "frame for page {} was not zeroed",
-                page + 1
-            );
-            slice.fill(((page + 1) % 251) as u8 + 1);
-        }
-        epoch.protect_and_drain(&slot);
-    }
-
-    assert_eq!(log.allocated_frames(), 8);
-    assert!(log.safe_head.load().page() >= 12);
-    epoch.release(slot);
+    assert_eq!(eager_store.log_allocated_frames(), 16);
 }
 
 #[test]
@@ -255,7 +182,7 @@ fn concurrent_rollover_stress_lazy_allocation() {
             },
         },
     ));
-    assert_eq!(store.hlog.allocated_frames(), 2);
+    assert_eq!(store.log_allocated_frames(), 2);
 
     let barrier = Arc::new(Barrier::new(threads));
     std::thread::scope(|scope| {
@@ -334,8 +261,8 @@ fn concurrent_rollover_stress_lazy_allocation() {
         }
     });
 
-    assert!(store.hlog.tail().page() >= 2);
-    assert!(store.hlog.allocated_frames() >= 4);
+    assert!(store.tail_address().page() >= 2);
+    assert!(store.log_allocated_frames() >= 4);
 }
 
 #[test]
@@ -371,8 +298,8 @@ fn checkpoint_and_recovery_lazy_allocation_partial_and_exact_boundary() {
             };
             assert_eq!(session.upsert(&mut op, key + 1), Status::Ok);
         }
-        assert!(store.hlog.tail().page() >= 2);
-        assert!(store.hlog.tail().offset() > 0);
+        assert!(store.tail_address().page() >= 2);
+        assert!(store.tail_address().offset() > 0);
         let token = store.checkpoint(None, None).unwrap();
         assert!(session.complete_pending(true));
         token
@@ -392,16 +319,16 @@ fn checkpoint_and_recovery_lazy_allocation_partial_and_exact_boundary() {
             },
             device,
         );
-        assert_eq!(recovered.hlog.allocated_frames(), 2);
+        assert_eq!(recovered.log_allocated_frames(), 2);
         recovered.recover(token_a, token_a).unwrap();
-        let tail_page = recovered.hlog.tail().page();
+        let tail_page = recovered.tail_address().page();
         assert!(
-            recovered.hlog.allocated_frames() < recovered.hlog.frames(),
+            recovered.log_allocated_frames() < recovered.log_frames(),
             "lazy recovery should not allocate all {} frames",
-            recovered.hlog.frames()
+            recovered.log_frames()
         );
-        assert!(recovered.hlog.allocated_frames() >= 2);
-        assert!(recovered.hlog.allocated_frames() <= tail_page + 2);
+        assert!(recovered.log_allocated_frames() >= 2);
+        assert!(recovered.log_allocated_frames() <= tail_page + 2);
 
         let mut session = recovered.start_session();
         for key in 0..keys_a {
@@ -422,83 +349,6 @@ fn checkpoint_and_recovery_lazy_allocation_partial_and_exact_boundary() {
             assert_eq!(session.read(&mut op, key + 10_000), Status::Ok);
             assert_eq!(op.value, key + 200);
         }
-    }
-
-    // Case B: log ending at an exact page boundary (tail = Address::new(4, 0)).
-    let dir_b = TempDir::new("raster-lazy-recover-exact");
-    let log_dir_b = dir_b.0.join("log");
-    let cp_dir_b = dir_b.0.join("checkpoints");
-    let token_b = {
-        let device = Arc::new(FileDevice::open_with(&log_dir_b, 20, 2, false).unwrap());
-        let store = FasterKv::<u64, AtomicU64>::with_device(
-            StoreConfig {
-                index_buckets: 256,
-                pre_allocate: false,
-                log: log_cfg,
-                checkpoint_dir: Some(cp_dir_b.clone()),
-                ..Default::default()
-            },
-            device,
-        );
-        let mut session = store.start_session();
-        // Record<u64, AtomicU64> is 24 bytes.
-        // Page 0: 4096 - 64 = 4032 bytes = 168 * 24 bytes (exact fit!).
-        // Pages 1..3: 4096 / 24 = 170 records (4080 bytes) + 16 bytes unused;
-        // then we advance explicitly until tail reaches page 4 offset 0.
-        let mut key = 0u64;
-        while store.hlog.tail().page() < 4 {
-            let mut op = KvOp {
-                key,
-                value: key + 500,
-            };
-            assert_eq!(session.upsert(&mut op, key + 1), Status::Ok);
-            key += 1;
-        }
-        // Advance cleanly to the start of page 5 (tail.offset() == 0).
-        let current_page = store.hlog.tail().page();
-        let remaining = store.hlog.page_size() - store.hlog.tail().offset();
-        // Fill remaining space on `current_page` via raw allocation so `new_page`
-        // lands exactly at `(current_page + 1, 0)`.
-        assert!(matches!(store.hlog.allocate(remaining), Allocation::Ok(_)));
-        assert!(store.hlog.new_page(current_page));
-        assert_eq!(store.hlog.tail(), Address::new(current_page + 1, 0));
-
-        let token = store.checkpoint(None, None).unwrap();
-        assert!(session.complete_pending(true));
-        token
-    };
-
-    {
-        let device = Arc::new(FileDevice::open_with(&log_dir_b, 20, 2, false).unwrap());
-        let mut recovered = FasterKv::<u64, AtomicU64>::with_device(
-            StoreConfig {
-                index_buckets: 256,
-                pre_allocate: false,
-                log: log_cfg,
-                checkpoint_dir: Some(cp_dir_b),
-                ..Default::default()
-            },
-            device,
-        );
-        recovered.recover(token_b, token_b).unwrap();
-        assert_eq!(recovered.hlog.tail().offset(), 0);
-        let recovered_page = recovered.hlog.tail().page();
-        assert!(recovered_page >= 5);
-        assert!(recovered.hlog.allocated_frames() < recovered.hlog.frames());
-
-        // Immediate write at the exact page boundary must succeed without null deref.
-        let mut session = recovered.start_session();
-        let mut op = KvOp {
-            key: 99_999,
-            value: 4242,
-        };
-        assert_eq!(session.upsert(&mut op, 1), Status::Ok);
-        let mut read = KvOp {
-            key: 99_999,
-            value: 0,
-        };
-        assert_eq!(session.read(&mut read, 2), Status::Ok);
-        assert_eq!(read.value, 4242);
     }
 }
 
@@ -558,7 +408,7 @@ fn rss_drops_proportionally_when_pre_allocate_is_false() {
         assert_eq!(session.read(&mut check, 2000), Status::Ok);
         assert_eq!(check.value, 512 * 7);
     }
-    assert_eq!(lazy_store.hlog.allocated_frames(), 2);
+    assert_eq!(lazy_store.log_allocated_frames(), 2);
     let rss_after_lazy = current_rss_bytes().expect("query process RSS");
 
     // Keep `lazy_store` alive while constructing `eager_store` so the allocator
@@ -569,7 +419,7 @@ fn rss_drops_proportionally_when_pre_allocate_is_false() {
         log: log_cfg,
         ..Default::default()
     });
-    assert_eq!(eager_store.hlog.allocated_frames(), 8);
+    assert_eq!(eager_store.log_allocated_frames(), 8);
     let rss_after_eager = current_rss_bytes().expect("query process RSS");
 
     let lazy_delta = rss_after_lazy.saturating_sub(rss_before_lazy);

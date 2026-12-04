@@ -85,7 +85,7 @@ impl AutoCompactionConfig {
     }
 
     pub(crate) fn cutoff<K: Key, V: Value>(&self, store: &FasterKvCore<K, V>) -> Option<Address> {
-        self.cutoff_with_limit(store, store.hlog.safe_head.load())
+        self.cutoff_with_limit(store, store.hlog.safe_head())
     }
 
     pub(crate) fn cutoff_with_limit<K: Key, V: Value>(
@@ -242,7 +242,11 @@ impl<K: Key, V: Value> FasterKv<K, V> {
     }
 
     /// Compacts once if the log exceeds the trigger size; returns whether it did.
+    /// Returns `false` if `config` is invalid.
     pub fn auto_compact_once(&self, config: &AutoCompactionConfig) -> bool {
+        if config.validate().is_err() {
+            return false;
+        }
         self.inner.auto_compact_once(config)
     }
 }

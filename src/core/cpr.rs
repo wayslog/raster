@@ -448,7 +448,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     /// address, or a flush failed and the checkpoint reports an I/O error.
     pub(crate) fn log_flushed(&self) -> bool {
         let mut run = self.cpr.lock().unwrap();
-        if self.hlog.flushed_until.load() >= run.log_meta.final_address {
+        if self.hlog.flushed_until() >= run.log_meta.final_address {
             return true;
         }
         if self.hlog.flush_failed() {

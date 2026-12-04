@@ -1,9 +1,9 @@
 mod common;
 
 use common::varlen::{TestDirectory, VarKey, VarRequest, VarValue};
+use raster::core::LogConfig;
 use raster::core::cold_store::ColdStore;
 use raster::core::f2::{F2Kv, F2Session};
-use raster::core::hlog::LogConfig;
 use raster::core::{DeleteOptions, FasterKv, ReadCacheConfig, ReadContext, Status, StoreConfig};
 
 type Store = F2Kv<VarKey, VarValue>;
@@ -204,8 +204,8 @@ fn disk_hot_tombstones_stop_reads_and_seed_rmw_from_absence() {
 mod inline_value {
     use super::TestDirectory;
     use raster::core::{
-        FasterKv, KeyContext, RmwContext, Status, StoreConfig, UpsertContext, Value, ValueSlot,
-        cold_store::ColdStore, f2::F2Kv, hlog::LogConfig,
+        FasterKv, KeyContext, LogConfig, RmwContext, Status, StoreConfig, UpsertContext, Value,
+        ValueSlot, cold_store::ColdStore, f2::F2Kv,
     };
 
     struct Inline(u64);
@@ -422,7 +422,7 @@ fn failed_migration_keeps_the_source_boundary_and_can_retry() {
         },
         device.clone(),
     );
-    let begin = hot.hlog.begin.load();
+    let begin = hot.begin_address();
     let store = F2Kv::new(hot, ColdStore::open(&dir.0, 256, log, log).unwrap());
     let mut session = store.try_start_session().unwrap();
     for key in 0..128 {
@@ -1370,8 +1370,8 @@ fn multi_worker_concurrent_ops_with_explicit_hot_and_cold_compaction() {
 
 mod atomic_migration {
     use super::TestDirectory;
+    use raster::core::LogConfig;
     use raster::core::f2::{F2Config, F2Kv, F2Session};
-    use raster::core::hlog::LogConfig;
     use raster::core::{
         DeleteContext, Key, KeyContext, ReadContext, Status, UpsertContext, Value, ValueSlot,
     };

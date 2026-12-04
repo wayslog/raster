@@ -4,8 +4,8 @@
 //! Values start at key and every RMW adds 1, so after recovery the sum of all
 //! values must equal sum(keys) + sum(persisted serial numbers).
 mod bench_support;
+use raster::core::LogConfig;
 use raster::core::guid::Guid;
-use raster::core::hlog::LogConfig;
 use raster::core::*;
 use std::cell::Cell;
 use std::rc::Rc;

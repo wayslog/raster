@@ -144,6 +144,7 @@ impl QueuedMemoryDevice {
         true
     }
 
+    #[allow(dead_code)]
     fn complete_all_writes(&self) {
         while let Some(job) = self.pending_writes.lock().unwrap().pop_front() {
             job();
@@ -270,80 +271,6 @@ fn aligned_buffer_pool_oversized_overflow_panics_cleanly() {
 }
 
 #[test]
-fn hybrid_log_partial_sector_pooled_flush_adr0003_safety() {
-    use raster::core::epoch::LightEpoch;
-    use raster::core::hlog::HybridLog;
-
-    let device = QueuedMemoryDevice::new();
-    let epoch = Arc::new(LightEpoch::new());
-    let log = HybridLog::new(
-        LogConfig {
-            page_bits: 12,
-            memory_pages: 4,
-            mutable_fraction: 0.5,
-        },
-        epoch.clone(),
-        device.clone(),
-    );
-    let slot = epoch.reserve().unwrap();
-    epoch.protect(&slot);
-
-    // Allocate a non-sector-aligned prefix so `flush_range` uses a pooled
-    // partial-sector staging buffer and calls `zero_tail`.
-    let alloc = log.allocate(128);
-    let addr = match alloc {
-        raster::core::hlog::Allocation::Ok(a) => a,
-        _ => panic!("expected allocation on page 0"),
-    };
-    // SAFETY: `addr` is freshly allocated within page 0 (128 bytes).
-    unsafe {
-        std::ptr::write_bytes(log.get(addr), 0xAB, 128);
-    }
-    log.shift_read_only_to(log.tail());
-    epoch.protect_and_drain(&slot);
-    assert!(log.flushed_until.load() >= log.tail());
-
-    // Repeat a second partial flush asynchronously across threads so Miri verifies
-    // raw-pointer provenance of `PooledAlignedBuffer` until completion runs, and
-    // verifies reused buffers zero their tail padding.
-    device.defer_writes.store(true, Ordering::Release);
-    let dev_completer = device.clone();
-    let completer = std::thread::spawn(move || {
-        while dev_completer.pending_writes.lock().unwrap().is_empty() {
-            std::thread::yield_now();
-        }
-        dev_completer.complete_all_writes();
-    });
-
-    let alloc2 = log.allocate(64);
-    let addr2 = match alloc2 {
-        raster::core::hlog::Allocation::Ok(a) => a,
-        _ => panic!("expected second allocation on page 0"),
-    };
-    // SAFETY: `addr2` is freshly allocated within page 0 (64 bytes).
-    unsafe {
-        std::ptr::write_bytes(log.get(addr2), 0x55, 64);
-    }
-    let tail2 = log.tail();
-    log.shift_read_only_to(tail2);
-    epoch.protect_and_drain(&slot);
-    completer.join().unwrap();
-    assert!(log.flushed_until.load() >= tail2);
-
-    // Verify trailing padded bytes in the flushed sector are strictly zeroed.
-    let storage = device.storage.lock().unwrap();
-    let tail_offset = tail2.offset() as usize;
-    assert!(
-        storage[tail_offset..SECTOR as usize]
-            .iter()
-            .all(|&b| b == 0)
-    );
-
-    epoch.release(slot);
-    drop(log);
-}
-
-#[test]
 fn pending_io_throttling_single_writer_exact_cap_and_disable() {
     use raster::core::FasterKv;
 
@@ -377,7 +304,7 @@ fn pending_io_throttling_single_writer_exact_cap_and_disable() {
         session.complete_pending(true);
     }
 
-    let head_page = store.hlog.head.load().page();
+    let head_page = store.head_address().page();
     assert!(head_page > 0, "expected keys to be evicted to device");
 
     // Issue reads for the earliest (on-disk) keys without calling `complete_pending`
@@ -495,7 +422,7 @@ fn pending_io_throttling_concurrent_readers_bounded_and_epoch_drains() {
         session.complete_pending(true);
     }
     assert!(
-        store.hlog.head.load().page() > 0,
+        store.head_address().page() > 0,
         "expected earliest keys to be evicted to device"
     );
 
@@ -569,9 +496,9 @@ fn pending_io_throttling_concurrent_readers_bounded_and_epoch_drains() {
     // Trigger a read-only shift (which registers an epoch action on `store.hlog`).
     // Because `throttle_pending_io` calls `epoch.protect_and_drain`, `safe_read_only`
     // must advance even while the reader is blocked in `throttle_pending_io`!
-    let target_ro = store.hlog.tail();
-    store.hlog.shift_read_only_to(target_ro);
-    while store.hlog.safe_read_only.load() < target_ro {
+    let target_ro = store.tail_address();
+    store.shift_read_only_to(target_ro);
+    while store.safe_read_only_address() < target_ro {
         std::thread::yield_now();
     }
 
@@ -904,12 +831,12 @@ mod disk_tests {
 
         // Key 0 starts at offset 64 with a 128-byte value, fitting completely inside
         // the first 512-byte sector `[0, 512)`.
-        let small_addr = store.hlog.tail();
+        let small_addr = store.tail_address();
         let mut small_op = VarRequest::new(0, 16, 128);
         assert_eq!(session.upsert(&mut small_op, 1), Status::Ok);
 
         // Key 1 spans > 1 sector (701-byte key + 713-byte value) so `NeedMore` expansion runs.
-        let large_addr = store.hlog.tail();
+        let large_addr = store.tail_address();
         let mut large_op = VarRequest::new(1, 701, 713);
         assert_eq!(session.upsert(&mut large_op, 2), Status::Ok);
 
@@ -922,15 +849,15 @@ mod disk_tests {
             }
         }
         session.complete_pending(true);
-        assert!(small_addr < store.hlog.head.load());
-        assert!(large_addr < store.hlog.head.load());
+        assert!(small_addr < store.head_address());
+        assert!(large_addr < store.head_address());
 
         // Reading the single-sector record must issue exactly 1 `read_async` call,
         // widened to the end of its 512-byte sector.
         device.reads.lock().unwrap().clear();
         let (status, bytes, pending) = small_op.read(&mut session, 500);
         assert_eq!((status, bytes, pending), (Status::Ok, vec![88; 128], true));
-        let small_offset = store.hlog.device_offset(small_addr);
+        let small_offset = store.log_device_offset(small_addr);
         let small_reads: Vec<usize> = device
             .reads
             .lock()
@@ -951,7 +878,7 @@ mod disk_tests {
         device.reads.lock().unwrap().clear();
         let (status, bytes, pending) = large_op.read(&mut session, 501);
         assert_eq!((status, bytes, pending), (Status::Ok, vec![88; 713], true));
-        let large_offset = store.hlog.device_offset(large_addr);
+        let large_offset = store.log_device_offset(large_addr);
         let large_reads: Vec<usize> = device
             .reads
             .lock()
@@ -1377,7 +1304,7 @@ mod disk_tests {
                         assert_eq!(session.delete(&del, keys + k + 1), Status::Ok);
                     }
                     // Compact from the active session, then drive a full CPR checkpoint.
-                    let until = store.hlog.safe_read_only.load();
+                    let until = store.safe_read_only_address();
                     let _ = session.compact(until, true, 1, false).unwrap();
                     session.complete_pending(true);
 

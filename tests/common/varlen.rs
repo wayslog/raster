@@ -312,7 +312,7 @@ pub fn config(dir: &TestDirectory, resident: bool) -> StoreConfig {
         read_cache: None,
         auto_compaction: None,
         log_size_budget: 0,
-        log: raster::core::hlog::LogConfig {
+        log: raster::core::LogConfig {
             page_bits: 12,
             memory_pages: if resident { 2048 } else { 8 },
             mutable_fraction: 0.5,
@@ -331,7 +331,7 @@ pub fn store(dir: &TestDirectory, resident: bool, cache: bool) -> VarStore {
             device,
             ReadCacheConfig {
                 pre_allocate: true,
-                log: raster::core::hlog::LogConfig {
+                log: raster::core::LogConfig {
                     page_bits: 12,
                     memory_pages: 4,
                     mutable_fraction: 0.5,

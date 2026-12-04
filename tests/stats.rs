@@ -1,12 +1,12 @@
 #![cfg(feature = "stats")]
 
+use raster::core::LogConfig;
 use raster::core::address::Address;
 use raster::core::cold_index::{ColdIndex, ColdIndexEntry, ColdIndexOutcome, ColdIndexUpdate};
 use raster::core::cold_store::ColdStore;
 use raster::core::device::{Device, FileDevice, ReadCallback, WriteCallback};
 use raster::core::f2::F2Kv;
 use raster::core::guid::Guid;
-use raster::core::hlog::LogConfig;
 use raster::core::stats::{
     ColdIndexOpStats, ColdStoreStats, F2Stats, HashIndexOpStats, IoStats, OpStats, PER_REQ_BUCKETS,
     ReadCacheStats, StoreStats,
@@ -289,7 +289,7 @@ fn sync_and_pending_ops_and_multi_hop_iops() {
         }
     }
     session.refresh();
-    assert!(store.hlog.head.load() > Address::new(0, 64));
+    assert!(store.head_address() > Address::new(0, 64));
 
     // Read chain_keys[2] (head -> 1 hop), chain_keys[1] (2 hops), chain_keys[0] (3 hops).
     for (expected_hops, &k) in [
@@ -426,8 +426,8 @@ fn conditional_inserts_sync_and_pending_copied_vs_aborted() {
         );
     }
     session.refresh();
-    let until = store.hlog.safe_read_only.load();
-    assert!(until > store.hlog.begin.load());
+    let until = store.safe_read_only_address();
+    assert!(until > store.begin_address());
     let _ = session.compact(until, false, 1, false).unwrap();
 
     let s1 = store.stats();
@@ -469,7 +469,7 @@ fn conditional_inserts_sync_and_pending_copied_vs_aborted() {
             Status::Ok
         );
     }
-    assert!(store2.hlog.head.load() >= Address::new(2, 0));
+    assert!(store2.head_address() >= Address::new(2, 0));
     // Compact only page 0 `[begin, Address::new(1, 0))`: checking keys[0] must read
     // keys[1] from page 1 on disk -> PendingCopy!
     let _ = s.compact(Address::new(1, 0), false, 1, false).unwrap();

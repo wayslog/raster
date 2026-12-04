@@ -1,7 +1,7 @@
 //! Compaction benchmark paired with tools/performance/compact.cc.
 //! Usage: compact THREADS KEYS DIR
 mod bench_support;
-use raster::core::hlog::LogConfig;
+use raster::core::LogConfig;
 use raster::core::*;
 use std::cell::Cell;
 use std::rc::Rc;
@@ -93,8 +93,8 @@ fn main() {
         }
     }
     session.complete_pending(true);
-    let begin = store.hlog.begin.load();
-    let until = store.hlog.safe_read_only.load();
+    let begin = store.begin_address();
+    let until = store.safe_read_only_address();
     let size_before = store.log_size();
     let started = Instant::now();
     let result = session
@@ -118,7 +118,7 @@ fn main() {
     let expected = keys * (keys - 1) / 2 + keys.div_ceil(2);
     println!(
         "{{\"engine\":\"rust\",\"threads\":{threads},\"keys\":{keys},\"compact_ns\":{compact_ns},\"compacted_bytes\":{},\"size_before\":{size_before},\"size_after\":{size_after},\"sum\":{},\"expected\":{expected}}}",
-        store.hlog.device_offset(until) - store.hlog.device_offset(begin),
+        store.log_device_offset(until) - store.log_device_offset(begin),
         sum.get()
     );
     assert_eq!(sum.get(), expected);

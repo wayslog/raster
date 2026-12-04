@@ -175,8 +175,7 @@ impl ReclaimTracker {
 /// Shared core state of an `F2Kv` store, held in an `Arc` so store-owned
 /// background compaction and concurrent checkpoint workers can reference it
 /// without `Arc` cycles.
-#[doc(hidden)]
-pub struct F2KvCore<K: Key, V: Value> {
+pub(crate) struct F2KvCore<K: Key, V: Value> {
     pub(super) hot: FasterKv<K, V>,
     pub(super) cold: ColdStore<K, V>,
     pub(super) maintenance: Mutex<()>,
@@ -201,15 +200,6 @@ pub struct F2Kv<K: Key, V: Value> {
     pub(super) checkpoint_worker: Mutex<Option<JoinHandle<()>>>,
 }
 
-impl<K: Key, V: Value> std::ops::Deref for F2Kv<K, V> {
-    type Target = F2KvCore<K, V>;
-
-    #[inline(always)]
-    fn deref(&self) -> &Self::Target {
-        &self.inner
-    }
-}
-
 impl<K: Key, V: Value> Drop for F2Kv<K, V> {
     fn drop(&mut self) {
         self.stop_background_compaction();
@@ -227,7 +217,7 @@ impl<K: Key, V: Value> F2Kv<K, V> {
     /// coordinates hot-to-cold migration and joint checkpoints exclusively.
     pub fn new(hot: FasterKv<K, V>, cold: ColdStore<K, V>) -> Self {
         hot.stop_background_compaction();
-        let hot_budget = hot.maintenance.budget;
+        let hot_budget = hot.inner.maintenance.budget;
         Self {
             inner: Arc::new(F2KvCore {
                 hot,
@@ -599,14 +589,14 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
         let min_pins = self.reclaim.min_pins();
         let floor = self.checkpoint_floor();
         let logs = [
-            &self.hot.hlog,
-            &self.cold.data_store().hlog,
+            &self.hot.inner.hlog,
+            &self.cold.data_store().inner.hlog,
             self.cold.cold_index().log(),
         ];
         let mut all_caught_up = true;
         for (i, log) in logs.into_iter().enumerate() {
             let desired_before_flush = log.begin.load().min(floor[i]);
-            let desired = desired_before_flush.min(log.flushed_until.load());
+            let desired = desired_before_flush.min(log.flushed_until());
             let safe_target = desired.min(min_pins[i]);
             if safe_target > last_truncated[i] {
                 log.truncate(safe_target, Box::new(|_| {}));
@@ -880,7 +870,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
                 // `safe_read_only` must precede `raw_head`, and both must
                 // precede `read_configured`, so no unpublished writer can
                 // sneak past the ABA boundary before being observed.
-                let safe_read_only = hot.store().hlog.safe_read_only.load();
+                let safe_read_only = hot.store().hlog.safe_read_only();
                 let expected = hot.raw_head(ctx.key_hash());
                 HotReadSnapshot {
                     safe_read_only,

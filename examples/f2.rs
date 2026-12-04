@@ -1,6 +1,6 @@
 //! Opens a persistent F2 store and increments a counter across checkpoints.
+use raster::core::LogConfig;
 use raster::core::f2::{F2Config, F2Kv};
-use raster::core::hlog::LogConfig;
 use raster::core::{KeyContext, ReadContext, RmwContext, Status, ValueSlot};
 use std::sync::atomic::{AtomicU64, Ordering};
 

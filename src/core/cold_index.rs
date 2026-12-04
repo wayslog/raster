@@ -170,13 +170,14 @@ impl ColdIndex {
 
     pub(crate) fn checkpoint_dirs(&self) -> &super::checkpoint::CheckpointDirs {
         self.store
+            .inner
             .dirs
             .as_ref()
             .expect("cold index checkpoint directories")
     }
 
     pub(crate) fn log(&self) -> &super::hlog::HybridLog {
-        &self.store.hlog
+        &self.store.inner.hlog
     }
 
     /// Number of asynchronous read I/Os currently in flight on the cold index.
@@ -187,15 +188,15 @@ impl ColdIndex {
     /// Advances only past blocks no longer referenced by the in-memory index.
     #[cfg(test)]
     pub(crate) fn reclaim_prefix(&self) {
-        let head = self.store.hlog.safe_head.load();
-        let begin = self.store.index.table().oldest_entry(head);
-        self.store.hlog.begin.monotonic_update(begin);
+        let head = self.store.inner.hlog.safe_head();
+        let begin = self.store.inner.index.table().oldest_entry(head);
+        self.store.inner.hlog.begin.monotonic_update(begin);
     }
 
     pub fn try_start_session(&self) -> Option<ColdIndexSession<'_>> {
         Some(ColdIndexSession {
             session: self.store.try_start_session()?,
-            mask: self.store.index.buckets() - 1,
+            mask: self.store.inner.index.buckets() - 1,
             #[cfg(feature = "stats")]
             stats: self.cold_stats().clone(),
         })
@@ -206,7 +207,7 @@ impl ColdIndex {
         Some((
             ColdIndexSession {
                 session,
-                mask: self.store.index.buckets() - 1,
+                mask: self.store.inner.index.buckets() - 1,
                 #[cfg(feature = "stats")]
                 stats: self.cold_stats().clone(),
             },
@@ -339,7 +340,7 @@ impl<'a> ColdIndexSession<'a> {
         );
         let store = self.session.store();
         let begin = store.hlog.begin.load();
-        let until = store.hlog.safe_head.load().max(begin);
+        let until = store.hlog.safe_head().max(begin);
         if until == begin {
             return Ok(begin);
         }

@@ -1,7 +1,7 @@
 //! Log truncation with ShiftBeginAddress, after FASTER's GC tests.
+use raster::core::LogConfig;
 use raster::core::address::Address;
 use raster::core::device::FileDevice;
-use raster::core::hlog::LogConfig;
 use raster::core::*;
 use std::cell::Cell;
 use std::rc::Rc;
@@ -88,13 +88,13 @@ fn checkpoint_after_truncation(retained: u64) {
     for key in 0..KEYS {
         assert_eq!(session.upsert(&mut Op::new(key, key), key), Status::Ok);
     }
-    let cut = store.hlog.tail();
+    let cut = store.tail_address();
     for key in KEYS..KEYS + retained {
         assert_eq!(session.upsert(&mut Op::new(key, key), key), Status::Ok);
     }
-    let tail = store.hlog.tail();
-    store.hlog.shift_read_only_to(tail);
-    while store.hlog.safe_read_only.load() < tail {
+    let tail = store.tail_address();
+    store.shift_read_only_to(tail);
+    while store.safe_read_only_address() < tail {
         session.refresh();
     }
     let truncated = Arc::new(AtomicU64::new(0));
@@ -127,8 +127,8 @@ fn checkpoint_after_truncation(retained: u64) {
     recovered
         .recover(token, token)
         .expect("valid checkpoint after GC");
-    assert_eq!(recovered.hlog.begin.load(), cut);
-    assert_eq!(recovered.hlog.tail(), tail);
+    assert_eq!(recovered.begin_address(), cut);
+    assert_eq!(recovered.tail_address(), tail);
     let mut session = recovered.start_session();
     assert_eq!(read(&mut session, 0, 0).0, Status::NotFound);
     for key in KEYS..KEYS + retained {
@@ -167,17 +167,17 @@ fn shift_begin_address_rejects_invalid_record_boundaries() {
     for key in 0..512 {
         assert_eq!(session.upsert(&mut Op::new(key, key), key), Status::Ok);
     }
-    let tail = store.hlog.tail();
-    store.hlog.shift_read_only_to(tail);
-    while store.hlog.safe_read_only.load() < tail {
+    let tail = store.tail_address();
+    store.shift_read_only_to(tail);
+    while store.safe_read_only_address() < tail {
         session.refresh();
     }
-    let begin = store.hlog.begin.load();
+    let begin = store.begin_address();
     for invalid in [Address::new(0, 65), Address::new(0, 4096)] {
         assert!(invalid > begin && invalid < tail);
         assert!(!store.shift_begin_address(invalid, None, None));
-        assert_eq!(store.hlog.begin.load(), begin);
-        assert_eq!(store.system_state().action, state::Action::None);
+        assert_eq!(store.begin_address(), begin);
+        assert_eq!(store.system_state().action, Action::None);
     }
 }
 
@@ -209,7 +209,7 @@ fn shift_begin_address_truncates_segments_and_index() {
     for key in 0..KEYS {
         assert_eq!(session.upsert(&mut Op::new(key, 1), key), Status::Ok);
     }
-    let cut = store.hlog.tail();
+    let cut = store.tail_address();
     for key in 0..KEYS / 2 {
         assert_eq!(session.upsert(&mut Op::new(key, 2), KEYS + key), Status::Ok);
     }
@@ -218,7 +218,7 @@ fn shift_begin_address_truncates_segments_and_index() {
     let completed = Arc::new(AtomicUsize::new(0));
     let (t, c) = (truncated.clone(), completed.clone());
     assert!(
-        !store.shift_begin_address(store.hlog.tail(), None, None),
+        !store.shift_begin_address(store.tail_address(), None, None),
         "beyond read-only"
     );
     assert!(store.shift_begin_address(
@@ -231,7 +231,7 @@ fn shift_begin_address_truncates_segments_and_index() {
     assert!(session.complete_pending(true));
     assert_eq!(completed.load(Ordering::SeqCst), 1);
     let offset = truncated.lock().unwrap().expect("truncate callback ran");
-    assert!(offset > 0 && offset <= store.hlog.device_offset(cut));
+    assert!(offset > 0 && offset <= store.log_device_offset(cut));
     assert!(!dir.join("log.0").exists(), "first segment removed");
 
     let mut found = 0;
@@ -290,12 +290,12 @@ fn gc_completes_while_sessions_keep_writing() {
         for key in 0..THREADS * KEYS {
             assert_eq!(session.upsert(&mut Op::new(key, 0), key), Status::Ok);
             if [THREADS * KEYS / 3, THREADS * KEYS * 2 / 3, THREADS * KEYS].contains(&(key + 1)) {
-                cutoffs.push(store.hlog.tail());
+                cutoffs.push(store.tail_address());
             }
         }
         let end = *cutoffs.last().unwrap();
-        store.hlog.shift_read_only_to(end);
-        while store.hlog.safe_read_only.load() < end {
+        store.shift_read_only_to(end);
+        while store.safe_read_only_address() < end {
             session.refresh();
         }
     }

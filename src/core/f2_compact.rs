@@ -41,24 +41,24 @@ impl Default for F2CompactionOptions {
 impl<K: Key, V: Value> F2Kv<K, V> {
     /// The end of the disk-evicted hot prefix eligible for migration (`safe_head`).
     pub fn hot_compaction_limit(&self) -> Address {
-        self.inner.hot.hlog.safe_head.load()
+        self.inner.hot.safe_head_address()
     }
 
     /// The end of the disk-evicted cold prefix eligible for compaction (`safe_head`).
     pub fn cold_compaction_limit(&self) -> Address {
-        self.inner.cold.data_store().hlog.safe_head.load()
+        self.inner.cold.data_store().safe_head_address()
     }
 
     /// The end of the immutable hot prefix eligible for migration (`safe_read_only`),
     /// including in-memory read-only pages.
     pub fn hot_read_only_compaction_limit(&self) -> Address {
-        self.inner.hot.hlog.safe_read_only.load()
+        self.inner.hot.safe_read_only_address()
     }
 
     /// The end of the immutable cold prefix eligible for compaction (`safe_read_only`),
     /// including in-memory read-only pages.
     pub fn cold_read_only_compaction_limit(&self) -> Address {
-        self.inner.cold.data_store().hlog.safe_read_only.load()
+        self.inner.cold.data_store().safe_read_only_address()
     }
 
     /// Copies the live hot prefix to cold storage (including tombstones) and
@@ -168,9 +168,9 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             self.cold.data_store()
         };
         let limit = if hot_source && self.hot_memory_only {
-            source.hlog.safe_read_only.load()
+            source.safe_read_only_address()
         } else {
-            source.hlog.safe_head.load()
+            source.safe_head_address()
         };
         if let Some(until) = config.cutoff_with_limit(&source.inner, limit) {
             let _scheduled = ScheduledGuard::enter(&self.compaction_scheduled);
@@ -203,8 +203,8 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
         } else {
             self.cold.data_store()
         };
-        let begin = source.hlog.begin.load();
-        let mut until = until.min(source.hlog.safe_read_only.load());
+        let begin = source.begin_address();
+        let mut until = until.min(source.safe_read_only_address());
         let mut clamped_by_checkpoint = false;
         if hot_source
             && let Some(ceiling) = self.checkpoint.hot_compaction_ceiling()
@@ -277,17 +277,17 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
                 let mut retired = crate::core::index::RetiredBuckets::default();
                 {
                     let _cut = self.hot_cut.write().unwrap();
-                    if until > source.hlog.begin.load() {
+                    if until > source.inner.hlog.begin.load() {
                         // Bump truncations strictly before advancing `begin` so concurrent
                         // lookups that observed an old entry retry instead of returning NotFound.
-                        source.truncations.fetch_add(1, Ordering::AcqRel);
-                        if source.hlog.begin.monotonic_update(until) {
+                        source.inner.truncations.fetch_add(1, Ordering::AcqRel);
+                        if source.inner.hlog.begin.monotonic_update(until) {
                             session.with_hot(|_| {
-                                for chunk in 0..source.index.chunks() {
-                                    source.index.garbage_collect_chunk(
+                                for chunk in 0..source.inner.index.chunks() {
+                                    source.inner.index.garbage_collect_chunk(
                                         chunk,
                                         until,
-                                        &|entry| source.skip_read_cache(entry),
+                                        &|entry| source.inner.skip_read_cache(entry),
                                         &mut retired,
                                     );
                                 }
@@ -295,7 +295,10 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
                         }
                     }
                 }
-                source.index.retire_buckets(&source.epoch, retired);
+                source
+                    .inner
+                    .index
+                    .retire_buckets(&source.inner.epoch, retired);
                 self.try_truncate_logs();
             }
         } else {
@@ -333,7 +336,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             session.compact_index_prefix(threads)?;
 
             if options.shift_begin {
-                source.hlog.begin.monotonic_update(until);
+                source.inner.hlog.begin.monotonic_update(until);
                 self.try_truncate_logs();
             }
         }
@@ -341,7 +344,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
         self.checkpoint.notify_compaction_done();
         Ok(CompactionResult {
             until,
-            begin_address: source.hlog.begin.load(),
+            begin_address: source.begin_address(),
             checkpoint: None,
         })
     }

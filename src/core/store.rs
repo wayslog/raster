@@ -82,10 +82,9 @@ impl Default for StoreConfig {
 /// Shared core state of a `FasterKv` store, held in an `Arc` so store-owned
 /// background compaction can reference it via `Weak` without `Arc` cycles or
 /// pinning the outer handle.
-#[doc(hidden)]
-pub struct FasterKvCore<K: Key, V: Value> {
+pub(crate) struct FasterKvCore<K: Key, V: Value> {
     // Declared before `epoch` so the log drops while pending actions are inert.
-    pub hlog: HybridLog,
+    pub(crate) hlog: HybridLog,
     /// Boxed so that a store without a read cache keeps its hot fields packed.
     pub(crate) read_cache: Option<Box<super::read_cache::ReadCache>>,
     pub(crate) index: HashIndex,
@@ -127,19 +126,44 @@ pub struct FasterKvCore<K: Key, V: Value> {
     _types: PhantomData<Types<K, V>>,
 }
 
+/// Concurrent hybrid-log key-value store.
+///
+/// Internal hybrid-log boundary atomics and low-level allocation/truncation
+/// primitives are sealed from external safe code:
+///
+/// ```compile_fail
+/// use raster::core::{Address, FasterKv, StoreConfig};
+/// let store = FasterKv::<u64, u64>::new(StoreConfig::default());
+/// store.hlog.head.store(Address::new(0, 0));
+/// ```
+///
+/// ```compile_fail
+/// use raster::core::{Address, FasterKv, StoreConfig};
+/// let store = FasterKv::<u64, u64>::new(StoreConfig::default());
+/// store.hlog.safe_head.store(Address::MAX);
+/// ```
+///
+/// ```compile_fail
+/// use raster::core::{Address, FasterKv, StoreConfig};
+/// let store = FasterKv::<u64, u64>::new(StoreConfig::default());
+/// store.hlog.read_only.store(Address::new(0, 64));
+/// ```
+///
+/// ```compile_fail
+/// use raster::core::{Address, FasterKv, StoreConfig};
+/// let store = FasterKv::<u64, u64>::new(StoreConfig::default());
+/// store.hlog.flushed_until.store(Address::MAX);
+/// ```
+///
+/// ```compile_fail
+/// use raster::core::{Address, FasterKv, StoreConfig};
+/// let store = FasterKv::<u64, u64>::new(StoreConfig::default());
+/// store.hlog.truncate(Address::new(1, 0), Box::new(|_| {}));
+/// ```
 pub struct FasterKv<K: Key, V: Value> {
     pub(crate) inner: Arc<FasterKvCore<K, V>>,
     background: std::sync::Mutex<Option<super::auto_compact::AutoCompaction>>,
     pub(crate) auto_compaction_config: Option<super::auto_compact::AutoCompactionConfig>,
-}
-
-impl<K: Key, V: Value> std::ops::Deref for FasterKv<K, V> {
-    type Target = FasterKvCore<K, V>;
-
-    #[inline(always)]
-    fn deref(&self) -> &Self::Target {
-        &self.inner
-    }
 }
 
 impl<K: Key, V: Value> Drop for FasterKv<K, V> {
@@ -184,6 +208,91 @@ pub(crate) enum Outcome {
 }
 
 impl<K: Key, V: Value> FasterKv<K, V> {
+    /// Current logical begin address of the hybrid log.
+    #[inline]
+    pub fn begin_address(&self) -> Address {
+        self.inner.hlog.begin.load()
+    }
+
+    /// Current logical head address (start of the in-memory region).
+    #[inline]
+    pub fn head_address(&self) -> Address {
+        self.inner.hlog.head.load()
+    }
+
+    /// Epoch-safe head address below which all frames have been reclaimed.
+    #[inline]
+    pub fn safe_head_address(&self) -> Address {
+        self.inner.hlog.safe_head()
+    }
+
+    /// Current read-only boundary address (start of the mutable region).
+    #[inline]
+    pub fn read_only_address(&self) -> Address {
+        self.inner.hlog.read_only.load()
+    }
+
+    /// Epoch-safe read-only boundary address (immutable for all sessions).
+    #[inline]
+    pub fn safe_read_only_address(&self) -> Address {
+        self.inner.hlog.safe_read_only()
+    }
+
+    /// Highest address flushed durably to the backing device.
+    #[inline]
+    pub fn flushed_until_address(&self) -> Address {
+        self.inner.hlog.flushed_until()
+    }
+
+    /// Current logical tail address of the hybrid log.
+    #[inline]
+    pub fn tail_address(&self) -> Address {
+        self.inner.hlog.tail()
+    }
+
+    /// Configured hybrid-log page size in bytes.
+    #[inline]
+    pub fn log_page_size(&self) -> u64 {
+        self.inner.hlog.page_size()
+    }
+
+    /// Total number of in-memory hybrid-log page frame slots.
+    #[inline]
+    pub fn log_frames(&self) -> u64 {
+        self.inner.hlog.frames()
+    }
+
+    /// Number of hybrid-log frames currently backed by allocated memory.
+    #[inline]
+    pub fn log_allocated_frames(&self) -> u64 {
+        self.inner.hlog.allocated_frames()
+    }
+
+    /// Byte offset of `address` on the backing log device.
+    #[inline]
+    pub fn log_device_offset(&self, address: Address) -> u64 {
+        self.inner.hlog.device_offset(address)
+    }
+
+    /// Whether a hybrid-log flush write has failed.
+    #[inline]
+    pub fn flush_failed(&self) -> bool {
+        self.inner.hlog.flush_failed()
+    }
+
+    /// Monotonically advances the read-only boundary to `address` and schedules
+    /// an epoch-safe flush of the newly read-only range.
+    ///
+    /// Pass a valid record boundary (such as [`Self::tail_address`] or a page
+    /// boundary) when pairing this call with compaction, GC, or log scanning.
+    ///
+    /// # Panics
+    /// Panics if `address` is outside the configured page geometry, carries a
+    /// read-cache tag, or exceeds [`Self::tail_address`].
+    pub fn shift_read_only_to(&self, address: Address) {
+        self.inner.hlog.shift_read_only_to(address);
+    }
+
     /// Active user sessions; internal scanner helpers are excluded.
     pub fn num_active_sessions(&self) -> usize {
         self.inner.num_active_sessions()
@@ -201,18 +310,18 @@ impl<K: Key, V: Value> FasterKv<K, V> {
     /// advancement, or `safe_read_only` will not advance past newly marked
     /// read-only pages.
     pub fn wait_for_flushes(&self) -> Result<(), Status> {
-        let target = self.hlog.read_only.load();
+        let target = self.inner.hlog.read_only.load();
         loop {
-            if self.hlog.flush_failed() {
+            if self.inner.hlog.flush_failed() {
                 return Err(Status::IoError);
             }
-            if self.hlog.safe_read_only.load() < target {
-                self.epoch.bump_current_epoch();
+            if self.inner.hlog.safe_read_only() < target {
+                self.inner.epoch.bump_current_epoch();
             }
-            if self.hlog.flushed_until.load() >= target {
+            if self.inner.hlog.flushed_until() >= target {
                 return Ok(());
             }
-            self.hlog.try_complete_device();
+            self.inner.hlog.try_complete_device();
             std::thread::yield_now();
         }
     }
@@ -860,7 +969,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             // use the inline boundary without following shared flush state;
             // the fuzzy region still needs the epoch-safe boundary.
             let atomic =
-                address >= self.hlog.read_only.load() || address >= self.hlog.safe_read_only.load();
+                address >= self.hlog.read_only.load() || address >= self.hlog.safe_read_only();
             // SAFETY: The complete published value stays live under the epoch.
             unsafe { ctx.get_from_log(record.value_ptr(), atomic) };
             Outcome::Done(Status::Ok)
@@ -1424,7 +1533,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             address = prev;
         }
         if address < read_only {
-            if address >= self.hlog.safe_read_only.load() {
+            if address >= self.hlog.safe_read_only() {
                 // Fuzzy region: another session may still update in place, so a
                 // copy could lose its update. Retry once safe_read_only advances.
                 return match self.mark_pending(mode, hash, guard) {
@@ -1729,8 +1838,8 @@ mod tests {
             },
             ..StoreConfig::default()
         });
-        let slot = store.epoch.reserve_helper().unwrap();
-        store.epoch.protect_and_drain(&slot);
+        let slot = store.inner.epoch.reserve_helper().unwrap();
+        store.inner.epoch.protect_and_drain(&slot);
         let mut op = Increment(0);
         let hash = op.key_hash();
         let rest = OpMode {
@@ -1740,7 +1849,7 @@ mod tests {
             holds_old: false,
         };
         assert!(matches!(
-            store.internal_rmw::<true, false, _>(
+            store.inner.internal_rmw::<true, false, _>(
                 &slot,
                 &mut op,
                 rest,
@@ -1750,12 +1859,14 @@ mod tests {
             Outcome::Done(Status::Ok)
         ));
         let locks = Box::into_raw(Box::new(CheckpointLocks::new(64)));
-        store.checkpoint_locks.store(locks, Ordering::Release);
+        store.inner.checkpoint_locks.store(locks, Ordering::Release);
 
         // Pause the old request after its index/version snapshot. The new
         // request then publishes under the new-side lock and releases it.
-        let observed = store.index.find(hash).unwrap().entry.address();
-        let snapshot_version = store.latest_version(observed, store.hlog.head.load());
+        let observed = store.inner.index.find(hash).unwrap().entry.address();
+        let snapshot_version = store
+            .inner
+            .latest_version(observed, store.inner.hlog.head.load());
         assert_eq!(snapshot_version, EntryVersion::Resident(1));
         let new = OpMode {
             phase: Phase::InProgress,
@@ -1764,7 +1875,7 @@ mod tests {
             holds_old: false,
         };
         assert!(matches!(
-            store.internal_rmw::<true, false, _>(
+            store.inner.internal_rmw::<true, false, _>(
                 &slot,
                 &mut op,
                 new,
@@ -1773,9 +1884,11 @@ mod tests {
             ),
             Outcome::Done(Status::Ok)
         ));
-        let newest = store.index.find(hash).unwrap().entry.address();
+        let newest = store.inner.index.find(hash).unwrap().entry.address();
         assert_eq!(
-            store.latest_version(newest, store.hlog.head.load()),
+            store
+                .inner
+                .latest_version(newest, store.inner.hlog.head.load()),
             EntryVersion::Resident(2)
         );
         let prepare = OpMode {
@@ -1784,18 +1897,18 @@ mod tests {
             version: 1,
             holds_old: false,
         };
-        let (gate, guard) = store.cpr_gate(prepare, hash, snapshot_version);
+        let (gate, guard) = store.inner.cpr_gate(prepare, hash, snapshot_version);
         if gate == Gate::Normal {
             // This is the real disk-completion path after the stale request
             // retains an old-side lock. A changed index restarts the RMW.
-            assert_eq!(store.mark_pending(prepare, hash, guard), Some(true));
+            assert_eq!(store.inner.mark_pending(prepare, hash, guard), Some(true));
             let disk_value = AtomicU64::new(1);
             let pending = OpMode {
                 holds_old: true,
                 ..prepare
             };
             assert!(matches!(
-                store.rmw_from_disk::<true, false, _>(
+                store.inner.rmw_from_disk::<true, false, _>(
                     &slot,
                     &mut op,
                     pending,
@@ -1806,20 +1919,21 @@ mod tests {
                 ),
                 Outcome::Done(Status::Ok)
             ));
-            store.locks().unwrap().unlock_old(hash);
+            store.inner.locks().unwrap().unlock_old(hash);
         } else {
             drop(guard);
         }
         // SAFETY: Both initialized records remain protected by the helper slot.
-        let old_value = unsafe { store.record(observed).value().load(Ordering::Relaxed) };
+        let old_value = unsafe { store.inner.record(observed).value().load(Ordering::Relaxed) };
         // SAFETY: The new initialized record has the same epoch protection.
-        let new_value = unsafe { store.record(newest).value().load(Ordering::Relaxed) };
+        let new_value = unsafe { store.inner.record(newest).value().load(Ordering::Relaxed) };
         store
+            .inner
             .checkpoint_locks
             .store(std::ptr::null_mut(), Ordering::Release);
         // SAFETY: No operation retains a lock and this test owns the allocation.
         unsafe { drop(Box::from_raw(locks)) };
-        store.epoch.release(slot);
+        store.inner.epoch.release(slot);
         assert_eq!(
             gate,
             Gate::Shift,
@@ -1840,8 +1954,8 @@ mod tests {
             },
             ..StoreConfig::default()
         });
-        let slot_id = store.epoch.reserve_helper().unwrap();
-        store.epoch.protect_and_drain(&slot_id);
+        let slot_id = store.inner.epoch.reserve_helper().unwrap();
+        store.inner.epoch.protect_and_drain(&slot_id);
 
         // 14 distinct tags in 1 primary bucket => primary (tags 0..7) + 1 overflow bucket (tags 7..14).
         // Tags 0..7 live at page 5; tags 7..14 expire below page 3.
@@ -1852,45 +1966,55 @@ mod tests {
             } else {
                 Address::new(1, 64 + tag * 8)
             };
-            assert!(store.index.find_or_create(hash).try_update(addr));
+            assert!(store.inner.index.find_or_create(hash).try_update(addr));
         }
-        assert_eq!(store.index.overflow_bucket_count(), 1);
+        assert_eq!(store.inner.index.overflow_bucket_count(), 1);
 
         let hash_live = 0u64 << 48;
         let hash_expired = 10u64 << 48;
-        let slot_live = store.index.find(hash_live).unwrap();
-        let slot_expired = store.index.find(hash_expired).unwrap();
+        let slot_live = store.inner.index.find(hash_live).unwrap();
+        let slot_expired = store.inner.index.find(hash_expired).unwrap();
 
         // Reclaim the overflow bucket containing `slot_expired` and drain the epoch
         // so the underlying `Bucket` allocation is physically freed.
         let mut retired = super::super::index::RetiredBuckets::default();
         store
+            .inner
             .index
             .garbage_collect_chunk(0, Address::new(3, 0), &|a| a, &mut retired);
         assert_eq!(retired.len(), 1);
-        store.index.retire_buckets(&store.epoch, retired);
-        store.epoch.protect_and_drain(&slot_id);
-        let stats = store.index.stats();
+        store
+            .inner
+            .index
+            .retire_buckets(&store.inner.epoch, retired);
+        store.inner.epoch.protect_and_drain(&slot_id);
+        let stats = store.inner.index.stats();
         assert_eq!(stats.overflow_buckets, 0);
         assert_eq!(stats.pending_reclaim_overflow_buckets, 0);
         assert_eq!(stats.reclaimed_overflow_buckets, 1);
 
         // `slot_expired` points into the freed overflow bucket; with `refreshed = true`,
         // `try_update_after_alloc` must not dereference it and must return `false`.
-        assert!(
-            !store
-                .try_update_after_alloc(slot_expired, Address::new(6, 64), true, || hash_expired,)
-        );
-        assert!(store.index.find(hash_expired).is_none());
+        assert!(!store.inner.try_update_after_alloc(
+            slot_expired,
+            Address::new(6, 64),
+            true,
+            || hash_expired,
+        ));
+        assert!(store.inner.index.find(hash_expired).is_none());
 
         // `slot_live` is still present with its expected entry; re-resolving succeeds.
-        assert!(store.try_update_after_alloc(slot_live, Address::new(6, 128), true, || hash_live));
+        assert!(
+            store
+                .inner
+                .try_update_after_alloc(slot_live, Address::new(6, 128), true, || hash_live)
+        );
         assert_eq!(
-            store.index.find(hash_live).unwrap().entry.address(),
+            store.inner.index.find(hash_live).unwrap().entry.address(),
             Address::new(6, 128)
         );
 
-        store.epoch.release(slot_id);
+        store.inner.epoch.release(slot_id);
     }
 
     #[test]
@@ -1904,8 +2028,8 @@ mod tests {
             },
             ..StoreConfig::default()
         });
-        let slot = store.epoch.reserve_helper().unwrap();
-        store.epoch.protect_and_drain(&slot);
+        let slot = store.inner.epoch.reserve_helper().unwrap();
+        store.inner.epoch.protect_and_drain(&slot);
 
         // Write a resident key at version 1 (older than 4096 and 8191 checkpoints later).
         let mut old_key_op = Increment(11);
@@ -1917,7 +2041,7 @@ mod tests {
             holds_old: false,
         };
         assert!(matches!(
-            store.internal_rmw::<true, false, _>(
+            store.inner.internal_rmw::<true, false, _>(
                 &slot,
                 &mut old_key_op,
                 rest_v1,
@@ -1926,14 +2050,14 @@ mod tests {
             ),
             Outcome::Done(Status::Ok)
         ));
-        let old_addr = store.index.find(old_hash).unwrap().entry.address();
+        let old_addr = store.inner.index.find(old_hash).unwrap().entry.address();
 
         // Advance `cpr_start_tail` past the old record, simulating a later checkpoint start.
-        let prepare_tail = store.hlog.tail();
-        store.cpr_start_tail.store(prepare_tail);
+        let prepare_tail = store.inner.hlog.tail();
+        store.inner.cpr_start_tail.store(prepare_tail);
 
         let locks = Box::into_raw(Box::new(CheckpointLocks::new(64)));
-        store.checkpoint_locks.store(locks, Ordering::Release);
+        store.inner.checkpoint_locks.store(locks, Ordering::Release);
 
         let missing_hash = Increment(99).key_hash();
         for v in [4095u32, 4096, 4097, 4098, 8191, 8192, 8193, u32::MAX] {
@@ -1961,20 +2085,22 @@ mod tests {
             // must classify as `EntryVersion::Prior`, never trigger spurious `Shift` in
             // PREPARE, and always enforce `CheckpointLocks` + `ForceRcu` in IN_PROGRESS / WAIT_PENDING.
             for (hash, entry) in [(missing_hash, Address::INVALID), (old_hash, old_addr)] {
-                let latest = store.latest_version(entry, store.hlog.head.load());
+                let latest = store
+                    .inner
+                    .latest_version(entry, store.inner.hlog.head.load());
                 assert_eq!(latest, EntryVersion::Prior, "v={v}");
 
-                let (gate, old_guard) = store.cpr_gate(prepare, hash, latest);
+                let (gate, old_guard) = store.inner.cpr_gate(prepare, hash, latest);
                 assert_eq!(gate, Gate::Normal, "PREPARE must not shift at v={v}");
 
                 // While old_lock is held by `old_guard`, v+1 writers must RetryLater.
-                let (ip_gate, _) = store.cpr_gate(in_progress, hash, latest);
+                let (ip_gate, _) = store.inner.cpr_gate(in_progress, hash, latest);
                 assert_eq!(
                     ip_gate,
                     Gate::RetryLater,
                     "IN_PROGRESS must respect old_lock at v={v}"
                 );
-                let (wp_gate, _) = store.cpr_gate(wait_pending, hash, latest);
+                let (wp_gate, _) = store.inner.cpr_gate(wait_pending, hash, latest);
                 assert_eq!(
                     wp_gate,
                     Gate::RetryLater,
@@ -1983,14 +2109,14 @@ mod tests {
 
                 // Releasing old_guard lets v+1 proceed with ForceRcu (never in-place).
                 drop(old_guard);
-                let (ip_gate, new_guard) = store.cpr_gate(in_progress, hash, latest);
+                let (ip_gate, new_guard) = store.inner.cpr_gate(in_progress, hash, latest);
                 assert_eq!(
                     ip_gate,
                     Gate::ForceRcu,
                     "IN_PROGRESS must ForceRcu at v={v}"
                 );
                 drop(new_guard);
-                let (wp_gate, _) = store.cpr_gate(wait_pending, hash, latest);
+                let (wp_gate, _) = store.inner.cpr_gate(wait_pending, hash, latest);
                 assert_eq!(
                     wp_gate,
                     Gate::ForceRcu,
@@ -2000,34 +2126,43 @@ mod tests {
 
             // Evicted in-checkpoint entry does NOT shift while global state is still in
             // PREPARE (no v+1 writer can exist yet), and shifts once global state reaches IN_PROGRESS.
-            store.state.store(SystemState {
+            store.inner.state.store(SystemState {
                 action: crate::core::state::Action::CheckpointFull,
                 phase: Phase::Prepare,
                 version: v,
                 generation: 1,
             });
-            assert!(!store.entry_requires_shift(EntryVersion::Evicted, v));
-            store.state.store(SystemState {
+            assert!(!store.inner.entry_requires_shift(EntryVersion::Evicted, v));
+            store.inner.state.store(SystemState {
                 action: crate::core::state::Action::CheckpointFull,
                 phase: Phase::InProgress,
                 version: v_next,
                 generation: 1,
             });
-            assert!(store.entry_requires_shift(EntryVersion::Evicted, v));
+            assert!(store.inner.entry_requires_shift(EntryVersion::Evicted, v));
             assert!(EntryVersion::Evicted.is_older_than(v_next));
             // In-checkpoint entry stamped with v vs v+1 matches exact dual-version semantics.
-            assert!(!store.entry_requires_shift(EntryVersion::Resident(v & 0x1FFF), v));
-            assert!(store.entry_requires_shift(EntryVersion::Resident(v_next & 0x1FFF), v));
+            assert!(
+                !store
+                    .inner
+                    .entry_requires_shift(EntryVersion::Resident(v & 0x1FFF), v)
+            );
+            assert!(
+                store
+                    .inner
+                    .entry_requires_shift(EntryVersion::Resident(v_next & 0x1FFF), v)
+            );
             assert!(EntryVersion::Resident(v & 0x1FFF).is_older_than(v_next));
             assert!(!EntryVersion::Resident(v_next & 0x1FFF).is_older_than(v_next));
         }
-        store.state.store(SystemState::rest(1));
+        store.inner.state.store(SystemState::rest(1));
 
         store
+            .inner
             .checkpoint_locks
             .store(std::ptr::null_mut(), Ordering::Release);
         // SAFETY: No operation retains a lock and this test owns the allocation.
         unsafe { drop(Box::from_raw(locks)) };
-        store.epoch.release(slot);
+        store.inner.epoch.release(slot);
     }
 }

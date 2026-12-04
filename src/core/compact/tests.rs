@@ -96,13 +96,19 @@ impl crate::core::device::Device for BytesDevice {
 #[test]
 fn prepare_copy_transfers_old_lock_to_pending() {
     let store = store("prepare-copy");
-    let slot = store.epoch.reserve_helper().unwrap();
-    store.epoch.protect_and_drain(&slot);
+    let slot = store.inner.epoch.reserve_helper().unwrap();
+    store.inner.epoch.protect_and_drain(&slot);
     let key = 7u64;
     let source = Address::new(0, 64);
     let newer = Address::new(0, 88);
-    assert!(store.index.find_or_create(key.hash()).try_update(newer));
-    store.hlog.head.store(Address::new(1, 0));
+    assert!(
+        store
+            .inner
+            .index
+            .find_or_create(key.hash())
+            .try_update(newer)
+    );
+    store.inner.hlog.head.store(Address::new(1, 0));
     store.checkpoint_hybrid_log(None).unwrap();
     let state = store.system_state();
     assert_eq!(state.phase, Phase::Prepare);
@@ -112,7 +118,7 @@ fn prepare_copy_transfers_old_lock_to_pending() {
         types: std::marker::PhantomData,
         search_min: source,
     };
-    let result = store.conditional_insert(
+    let result = store.inner.conditional_insert(
         &slot,
         &request,
         OpMode {
@@ -123,7 +129,7 @@ fn prepare_copy_transfers_old_lock_to_pending() {
         },
     );
     let marked = matches!(result, Outcome::Disk { marked: true, .. });
-    let locks = store.locks().unwrap();
+    let locks = store.inner.locks().unwrap();
     let old_locked = locks.old_locked(key.hash());
     let new_allowed = locks.try_lock_new(key.hash());
     if new_allowed {
@@ -132,7 +138,7 @@ fn prepare_copy_transfers_old_lock_to_pending() {
     if old_locked {
         locks.unlock_old(key.hash());
     }
-    store.epoch.release(slot);
+    store.inner.epoch.release(slot);
     assert!(
         marked,
         "a PREPARE copy must keep its old-side lock while pending"
@@ -165,9 +171,9 @@ fn assistance_during_checkpoint(exhausted: bool) {
     let returned_early = std::thread::scope(|scope| {
         let mut blocker = store.start_session();
         assert_eq!(blocker.upsert(&mut Put(0), 0), Status::Ok);
-        let until = store.hlog.tail();
-        store.hlog.shift_read_only_to(until);
-        while store.hlog.safe_read_only.load() < until {
+        let until = store.inner.hlog.tail();
+        store.inner.hlog.shift_read_only_to(until);
+        while store.inner.hlog.safe_read_only() < until {
             blocker.refresh();
         }
         let worker_store = &store;
@@ -181,8 +187,8 @@ fn assistance_during_checkpoint(exhausted: bool) {
             writer.complete_pending(true);
         });
         ready_rx.recv().unwrap();
-        let begin = store.hlog.begin.load();
-        *store.maintenance.work.lock().unwrap() = Some(Arc::new(CompactionWork::new(
+        let begin = store.inner.hlog.begin.load();
+        *store.inner.maintenance.work.lock().unwrap() = Some(Arc::new(CompactionWork::new(
             begin,
             if exhausted { begin } else { until },
         )));
@@ -200,7 +206,7 @@ fn assistance_during_checkpoint(exhausted: bool) {
         }
         drop(blocker);
         worker.join().unwrap();
-        store.maintenance.work.lock().unwrap().take();
+        store.inner.maintenance.work.lock().unwrap().take();
         early
     });
     assert_eq!(returned_early.unwrap(), Status::Ok);
@@ -234,14 +240,14 @@ fn assistance_does_not_complete_user_requests() {
     for key in 0..600 {
         assert_eq!(writer.upsert(&mut Put(key), key), Status::Ok);
     }
-    let until = store.hlog.tail();
-    store.hlog.shift_read_only_to(until);
-    while store.hlog.safe_read_only.load() < until {
+    let until = store.inner.hlog.tail();
+    store.inner.hlog.shift_read_only_to(until);
+    while store.inner.hlog.safe_read_only() < until {
         writer.refresh();
     }
     // Keep a completed device read queued while enough real records are
     // available to hit copy_pages' periodic completion call.
-    store.hlog.head.store(until);
+    store.inner.hlog.head.store(until);
     let completed = std::rc::Rc::new(std::cell::Cell::new(false));
     let mut read = Read {
         key: 0,
@@ -249,8 +255,9 @@ fn assistance_does_not_complete_user_requests() {
         ..Default::default()
     };
     assert_eq!(writer.read(&mut read, 600), Status::Pending);
-    let begin = store.hlog.begin.load();
-    *store.maintenance.work.lock().unwrap() = Some(Arc::new(CompactionWork::new(begin, until)));
+    let begin = store.inner.hlog.begin.load();
+    *store.inner.maintenance.work.lock().unwrap() =
+        Some(Arc::new(CompactionWork::new(begin, until)));
     assert_eq!(writer.upsert(&mut Put(1000), 601), Status::Ok);
     assert!(
         !completed.get(),
@@ -309,7 +316,7 @@ fn prepare_pending_copy_and_new_version_writer_finish_checkpoint() {
         Arc::new(BytesDevice::default()),
     );
     let mut copier = store.start_session();
-    let source = store.hlog.tail();
+    let source = store.inner.hlog.tail();
     assert_eq!(
         copier.upsert(&mut CollidingPut(CollidingKey(0)), 0),
         Status::Ok
@@ -318,10 +325,10 @@ fn prepare_pending_copy_and_new_version_writer_finish_checkpoint() {
         copier.upsert(&mut CollidingPut(CollidingKey(1)), 1),
         Status::Ok
     );
-    let observed = store.index.find(0).unwrap().entry.address();
-    let until = store.hlog.tail();
-    store.hlog.shift_read_only_to(until);
-    while store.hlog.safe_read_only.load() < until {
+    let observed = store.inner.index.find(0).unwrap().entry.address();
+    let until = store.inner.hlog.tail();
+    store.inner.hlog.shift_read_only_to(until);
+    while store.inner.hlog.safe_read_only() < until {
         copier.refresh();
     }
     let words = {
@@ -332,7 +339,7 @@ fn prepare_pending_copy_and_new_version_writer_finish_checkpoint() {
         // shared nor mutated while copying the record.
         unsafe { record.raw_words() }.to_vec()
     };
-    store.hlog.head.store(until);
+    store.inner.hlog.head.store(until);
     let mut writer = store.start_session();
     store.checkpoint_hybrid_log(None).unwrap();
     copier.refresh();
@@ -371,7 +378,7 @@ fn prepare_pending_copy_and_new_version_writer_finish_checkpoint() {
     if !finished {
         // Restore the old chain only to release both sessions after a red run;
         // the verdict above still records the original checkpoint livelock.
-        assert!(store.index.find(0).unwrap().try_update(observed));
+        assert!(store.inner.index.find(0).unwrap().try_update(observed));
         while store.system_state().phase != Phase::Rest {
             copier.complete_pending(false);
             writer.complete_pending(false);
@@ -390,20 +397,20 @@ fn assistance_uses_existing_epoch_protection_when_slots_are_full() {
     let store = store("full-slots-assistance");
     let mut writer = store.start_session();
     assert_eq!(writer.upsert(&mut Put(0), 0), Status::Ok);
-    let until = store.hlog.tail();
-    store.hlog.shift_read_only_to(until);
-    while store.hlog.safe_read_only.load() < until {
+    let until = store.inner.hlog.tail();
+    store.inner.hlog.shift_read_only_to(until);
+    while store.inner.hlog.safe_read_only() < until {
         writer.refresh();
     }
     let _others: Vec<_> = (1..crate::core::epoch::MAX_SLOTS)
         .map(|_| store.start_session())
         .collect();
-    *store.maintenance.work.lock().unwrap() = Some(Arc::new(CompactionWork::new(
-        store.hlog.begin.load(),
+    *store.inner.maintenance.work.lock().unwrap() = Some(Arc::new(CompactionWork::new(
+        store.inner.hlog.begin.load(),
         until,
     )));
     assert_eq!(writer.upsert(&mut Put(1), 1), Status::Ok);
-    let active = store.maintenance.work.lock().unwrap().take().unwrap();
+    let active = store.inner.maintenance.work.lock().unwrap().take().unwrap();
     assert_eq!(*active.failure.lock().unwrap(), None);
     assert_eq!(active.assistants.load(Ordering::Acquire), 0);
 }
@@ -423,15 +430,15 @@ fn compaction_falls_back_to_coordinator_when_sessions_are_full() {
     let store = store("full-slots-coordinator");
     let mut coordinator = store.start_session();
     assert_eq!(coordinator.upsert(&mut Put(0), 0), Status::Ok);
-    let until = store.hlog.tail();
-    store.hlog.shift_read_only_to(until);
-    while store.hlog.safe_read_only.load() < until {
+    let until = store.inner.hlog.tail();
+    store.inner.hlog.shift_read_only_to(until);
+    while store.inner.hlog.safe_read_only() < until {
         coordinator.refresh();
     }
     let mut others: Vec<_> = (1..crate::core::epoch::MAX_SLOTS)
         .map(|_| store.start_session())
         .collect();
-    let mut scan = store.scan(store.hlog.begin.load(), until);
+    let mut scan = store.scan(store.inner.hlog.begin.load(), until);
     assert!(matches!(scan.next_page(), Err(Status::OutOfMemory)));
     assert_eq!(
         coordinator.compact(until, false, 4, false).unwrap().until,
@@ -474,7 +481,7 @@ fn short_device_read_finishes_without_reissuing_the_same_prefix() {
     let store = store_with_device("short-device-read", device.clone());
     let mut session = store.start_session();
     assert_eq!(session.upsert(&mut Put(0), 0), Status::Ok);
-    store.hlog.head.store(store.hlog.tail());
+    store.inner.hlog.head.store(store.inner.hlog.tail());
     let completed = std::rc::Rc::new(std::cell::Cell::new(false));
     let mut read = Read {
         key: 0,
@@ -495,20 +502,20 @@ fn short_device_read_finishes_without_reissuing_the_same_prefix() {
 #[test]
 fn checkpoint_start_failure_reports_completed_compaction() {
     let store = store("checkpoint-start-failure");
-    let root = &store.dirs.as_ref().unwrap().root;
+    let root = &store.inner.dirs.as_ref().unwrap().root;
     let _ = std::fs::remove_dir_all(root);
     std::fs::write(root, b"block checkpoint directories").unwrap();
     let mut session = store.start_session();
     assert_eq!(session.upsert(&mut Put(0), 0), Status::Ok);
-    let until = store.hlog.tail();
-    store.hlog.shift_read_only_to(until);
-    while store.hlog.safe_read_only.load() < until {
+    let until = store.inner.hlog.tail();
+    store.inner.hlog.shift_read_only_to(until);
+    while store.inner.hlog.safe_read_only() < until {
         session.refresh();
     }
     let result = session.compact(until, true, 1, true);
     std::fs::remove_file(root).unwrap();
     assert_eq!(
-        store.hlog.begin.load(),
+        store.inner.hlog.begin.load(),
         until,
         "truncation already happened"
     );
@@ -530,9 +537,9 @@ fn checkpoint_callback_failure_preserves_compaction_progress() {
     );
     let mut blocker = store.start_session();
     assert_eq!(blocker.upsert(&mut Put(0), 0), Status::Ok);
-    let until = store.hlog.tail();
-    store.hlog.shift_read_only_to(until);
-    while store.hlog.safe_read_only.load() < until {
+    let until = store.inner.hlog.tail();
+    store.inner.hlog.shift_read_only_to(until);
+    while store.inner.hlog.safe_read_only() < until {
         blocker.refresh();
     }
     let done = std::sync::atomic::AtomicBool::new(false);
@@ -558,8 +565,14 @@ fn checkpoint_callback_failure_preserves_compaction_progress() {
                     Phase::PrepIndexCheckpoint | Phase::IndexCheckpoint | Phase::Prepare
                 )
             {
-                let token = store.cpr.lock().unwrap().token;
-                let path = store.dirs.as_ref().unwrap().log(token).join("info.dat");
+                let token = store.inner.cpr.lock().unwrap().token;
+                let path = store
+                    .inner
+                    .dirs
+                    .as_ref()
+                    .unwrap()
+                    .log(token)
+                    .join("info.dat");
                 std::fs::create_dir_all(path).unwrap();
                 injected = true;
             }
@@ -581,7 +594,7 @@ fn checkpoint_callback_failure_preserves_compaction_progress() {
     assert_eq!(progress.until, until);
     assert_eq!(progress.begin_address, until);
     assert_eq!(progress.checkpoint, Some(Err(Status::IoError)));
-    assert_eq!(store.hlog.begin.load(), until);
+    assert_eq!(store.inner.hlog.begin.load(), until);
 }
 
 #[test]
@@ -590,14 +603,14 @@ fn compaction_rejects_partial_record_boundary_before_copying() {
     let mut session = store.start_session();
     assert_eq!(session.upsert(&mut Put(0), 0), Status::Ok);
     assert_eq!(session.upsert(&mut Put(1), 1), Status::Ok);
-    let begin = store.hlog.begin.load();
-    let tail = store.hlog.tail();
-    store.hlog.shift_read_only_to(tail);
-    while store.hlog.safe_read_only.load() < tail {
+    let begin = store.inner.hlog.begin.load();
+    let tail = store.inner.hlog.tail();
+    store.inner.hlog.shift_read_only_to(tail);
+    while store.inner.hlog.safe_read_only() < tail {
         session.refresh();
     }
     let result = session.compact(begin.add(40), true, 1, false);
     assert_eq!(result, Err(Status::InvalidArgument));
-    assert_eq!(store.hlog.begin.load(), begin);
-    assert_eq!(store.hlog.tail(), tail);
+    assert_eq!(store.inner.hlog.begin.load(), begin);
+    assert_eq!(store.inner.hlog.tail(), tail);
 }

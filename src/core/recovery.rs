@@ -40,7 +40,7 @@ impl<K: Key, V: Value> FasterKv<K, V> {
     /// ```compile_fail
     /// use raster::core::{FasterKv, StoreConfig, guid::Guid};
     /// let mut store = FasterKv::<u64, u64>::new(StoreConfig::default());
-    /// let scanner = store.scan(store.hlog.begin.load(), store.hlog.tail());
+    /// let scanner = store.scan(store.begin_address(), store.tail_address());
     /// let _ = store.recover(Guid::new(), Guid::new());
     /// drop(scanner);
     /// ```
@@ -473,9 +473,9 @@ mod tests {
         );
         for tail in [Address::new(32, 0), Address::new(32, 72)] {
             assert_eq!(store.core_mut().restore_hybrid_log(tail, tail), Ok(()));
-            assert_eq!(store.hlog.begin.load(), tail);
-            assert_eq!(store.hlog.head.load(), tail);
-            assert_eq!(store.hlog.tail(), tail);
+            assert_eq!(store.inner.hlog.begin.load(), tail);
+            assert_eq!(store.inner.hlog.head.load(), tail);
+            assert_eq!(store.inner.hlog.tail(), tail);
         }
         assert_eq!(device.0.load(Ordering::Relaxed), 0);
         assert_eq!(
@@ -501,17 +501,21 @@ mod tests {
             ..StoreConfig::default()
         });
         // An action that has started but not yet left REST.
-        store.state.store(SystemState::rest(1).start(Action::Gc));
+        store
+            .inner
+            .state
+            .store(SystemState::rest(1).start(Action::Gc));
         assert_eq!(
             store.recover(Guid::new(), Guid::new()).err(),
             Some(Status::Aborted)
         );
         // Recovery itself stays in REST while it loads the log.
         store
+            .inner
             .state
             .store(SystemState::rest(1).start(Action::Recover));
         assert!(store.try_start_session().is_none());
-        store.state.store(SystemState::rest(1));
+        store.inner.state.store(SystemState::rest(1));
         assert!(store.try_start_session().is_some());
     }
 
@@ -536,7 +540,7 @@ mod tests {
                 Some(Status::IoError)
             );
         }
-        let _ = store.hlog.allocate(8);
+        let _ = store.inner.hlog.allocate(8);
         assert_eq!(
             store.recover(Guid::new(), Guid::new()).err(),
             Some(Status::Aborted)
@@ -544,13 +548,13 @@ mod tests {
 
         for reset in [false, true] {
             let mut store = FasterKv::<u64, u64>::new(config.clone());
-            let start = store.hlog.tail();
+            let start = store.inner.hlog.tail();
             if reset {
                 store.core_mut().hlog.recovery_reset(start, start, start);
             } else {
                 store.core_mut().hlog.load_page(0, &[0; 64]);
             }
-            assert_eq!(store.hlog.tail(), start);
+            assert_eq!(store.inner.hlog.tail(), start);
             assert_eq!(
                 store.recover(Guid::new(), Guid::new()).err(),
                 Some(Status::Aborted)
@@ -611,7 +615,7 @@ mod tests {
             );
             assert_eq!(store.recover(token, token).err(), Some(Status::Corruption));
             assert_eq!(device.0.load(Ordering::Relaxed), 0);
-            assert_eq!(store.hlog.tail(), Address::new(0, 64));
+            assert_eq!(store.inner.hlog.tail(), Address::new(0, 64));
         }
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -673,7 +677,7 @@ mod tests {
             );
             assert_eq!(store.recover(token, token).err(), Some(Status::IoError));
             assert_eq!(device.0.load(Ordering::Relaxed), 1);
-            assert_eq!(store.index.find(1).unwrap().entry.address(), begin);
+            assert_eq!(store.inner.index.find(1).unwrap().entry.address(), begin);
             assert!(store.try_start_session().is_none());
             assert_eq!(store.recover(token, token).err(), Some(Status::Aborted));
             assert_eq!(device.0.load(Ordering::Relaxed), 1);
@@ -751,7 +755,7 @@ mod tests {
                 }
                 // Advance the store's version to `start_version` as if thousands of
                 // prior checkpoints completed.
-                store.state.store(SystemState::rest(start_version));
+                store.inner.state.store(SystemState::rest(start_version));
                 let mut s1 = store.start_session();
                 let mut s2 = store.start_session();
                 let mut op_v = PutGet {
@@ -915,13 +919,14 @@ mod tests {
                 s.complete_pending(true);
             }
             assert!(
-                store.hlog.head.load() > Address::new(0, crate::core::hlog::FIRST_VALID_OFFSET),
+                store.inner.hlog.head.load()
+                    > Address::new(0, crate::core::hlog::FIRST_VALID_OFFSET),
                 "early keys must be paged to disk"
             );
 
             // Jump to `base_version` and execute 3 consecutive checkpoints:
             // 4095 -> 4096 -> 4097 -> 4098 and 8191 -> 8192 -> 8193 -> 8194.
-            store.state.store(SystemState::rest(base_version));
+            store.inner.state.store(SystemState::rest(base_version));
             let mut expected_vals = [10u64; 4];
             let mut last_token = Guid(0);
             for step in 0..3u32 {
@@ -1008,5 +1013,116 @@ mod tests {
             drop(store);
             std::fs::remove_dir_all(root).unwrap();
         }
+    }
+
+    #[test]
+    fn lazy_recovery_at_exact_page_boundary_tail_offset_zero() {
+        use crate::core::device::FileDevice;
+        use crate::core::hlog::Allocation;
+        use crate::core::kv::{KeyContext, ReadContext, UpsertContext, ValueSlot};
+
+        #[derive(Clone)]
+        struct KvOp {
+            key: u64,
+            value: u64,
+        }
+        // SAFETY: fixed-size u64 key.
+        unsafe impl KeyContext<u64> for KvOp {
+            fn key(&self) -> &u64 {
+                &self.key
+            }
+        }
+        impl ReadContext<u64, AtomicU64> for KvOp {
+            fn get(&mut self, value: &AtomicU64) {
+                self.value = value.load(Ordering::Relaxed);
+            }
+        }
+        // SAFETY: fixed-size AtomicU64 value.
+        unsafe impl UpsertContext<u64, AtomicU64> for KvOp {
+            fn put(&mut self, slot: ValueSlot<'_, AtomicU64>) {
+                slot.write(AtomicU64::new(self.value));
+            }
+            fn put_atomic(&mut self, value: &AtomicU64) -> bool {
+                value.store(self.value, Ordering::Relaxed);
+                true
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("raster-lazy-exact-boundary-{}", Guid::new()));
+        let log_dir = root.join("log");
+        let cp_dir = root.join("checkpoints");
+        let log_cfg = LogConfig {
+            page_bits: 12,
+            memory_pages: 16,
+            mutable_fraction: 0.5,
+        };
+        let token = {
+            let device = Arc::new(FileDevice::open_with(&log_dir, 20, 2, false).unwrap());
+            let store = FasterKv::<u64, AtomicU64>::with_device(
+                StoreConfig {
+                    index_buckets: 256,
+                    pre_allocate: false,
+                    log: log_cfg,
+                    checkpoint_dir: Some(cp_dir.clone()),
+                    ..Default::default()
+                },
+                device,
+            );
+            let mut session = store.start_session();
+            let mut key = 0u64;
+            while store.tail_address().page() < 4 {
+                let mut op = KvOp {
+                    key,
+                    value: key + 500,
+                };
+                assert_eq!(session.upsert(&mut op, key + 1), Status::Ok);
+                key += 1;
+            }
+            let current_page = store.tail_address().page();
+            let remaining = store.log_page_size() - store.tail_address().offset();
+            assert!(matches!(
+                store.inner.hlog.allocate(remaining),
+                Allocation::Ok(_)
+            ));
+            assert!(store.inner.hlog.new_page(current_page));
+            assert_eq!(store.tail_address(), Address::new(current_page + 1, 0));
+
+            let token = store.checkpoint(None, None).unwrap();
+            assert!(session.complete_pending(true));
+            token
+        };
+
+        let device = Arc::new(FileDevice::open_with(&log_dir, 20, 2, false).unwrap());
+        let mut recovered = FasterKv::<u64, AtomicU64>::with_device(
+            StoreConfig {
+                index_buckets: 256,
+                pre_allocate: false,
+                log: log_cfg,
+                checkpoint_dir: Some(cp_dir),
+                ..Default::default()
+            },
+            device,
+        );
+        recovered.recover(token, token).unwrap();
+        assert_eq!(recovered.tail_address().offset(), 0);
+        assert!(recovered.tail_address().page() >= 5);
+        assert!(recovered.log_allocated_frames() < recovered.log_frames());
+
+        let mut session = recovered.start_session();
+        let mut op = KvOp {
+            key: 99_999,
+            value: 4242,
+        };
+        assert_eq!(session.upsert(&mut op, 1), Status::Ok);
+        let mut read = KvOp {
+            key: 99_999,
+            value: 0,
+        };
+        assert_eq!(session.read(&mut read, 2), Status::Ok);
+        assert_eq!(read.value, 4242);
+
+        drop(session);
+        drop(recovered);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

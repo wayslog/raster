@@ -9,7 +9,7 @@ fn operation_options_preserve_default_behavior_and_control_missing_keys() {
     let mut session = store.start_session();
     let mut op = variable::request(1, 41);
     op.increment = 1;
-    let tail = store.hlog.tail();
+    let tail = store.tail_address();
     assert_eq!(
         session.rmw_with_options(
             &mut op,
@@ -20,7 +20,7 @@ fn operation_options_preserve_default_behavior_and_control_missing_keys() {
         ),
         Status::NotFound
     );
-    assert_eq!(store.hlog.tail(), tail);
+    assert_eq!(store.tail_address(), tail);
     assert_eq!(session.delete(&op, 2), Status::NotFound);
     assert_eq!(
         session.delete_with_options(
@@ -32,7 +32,7 @@ fn operation_options_preserve_default_behavior_and_control_missing_keys() {
         ),
         Status::Ok
     );
-    assert!(store.hlog.tail() > tail);
+    assert!(store.tail_address() > tail);
     assert_eq!(session.read(&mut op, 4), Status::NotFound);
     assert_eq!(
         session.read_with_options(
@@ -92,7 +92,7 @@ fn pending_read_retains_abort_if_tombstone() {
     );
     assert!(session.complete_pending(true));
     assert_eq!(deleted.out.borrow_mut().take().unwrap().0, Status::Aborted);
-    let tail = store.hlog.tail();
+    let tail = store.tail_address();
     deleted.expected_rmw_status = Status::NotFound;
     assert_eq!(
         session.rmw_with_options(
@@ -106,7 +106,7 @@ fn pending_read_retains_abort_if_tombstone() {
     );
     assert!(session.complete_pending(true));
     assert_eq!(deleted.out.borrow_mut().take().unwrap().0, Status::NotFound);
-    assert_eq!(store.hlog.tail(), tail);
+    assert_eq!(store.tail_address(), tail);
 }
 
 #[test]
@@ -139,7 +139,7 @@ fn diagnostics_count_sessions_and_primary_bucket_chains() {
 
 #[test]
 fn operation_options_survive_cache_and_checkpoint_transitions() {
-    use raster::core::state::Phase;
+    use raster::core::Phase;
     for cache in [false, true] {
         let dir = TestDirectory::new(if cache {
             "options-cpr-cache"
@@ -195,7 +195,7 @@ fn operation_options_survive_cache_and_checkpoint_transitions() {
             session.complete_pending(false);
         }
         assert_eq!(deleted.out.borrow_mut().take().unwrap().0, Status::Aborted);
-        let tail = store.hlog.tail();
+        let tail = store.tail_address();
         deleted.expected_rmw_status = Status::NotFound;
         assert_eq!(
             session.rmw_with_options(
@@ -211,7 +211,7 @@ fn operation_options_survive_cache_and_checkpoint_transitions() {
             session.complete_pending(false);
         }
         assert_eq!(deleted.out.borrow_mut().take().unwrap().0, Status::NotFound);
-        assert_eq!(store.hlog.tail(), tail);
+        assert_eq!(store.tail_address(), tail);
         let mut missing = variable::request(1000, 24);
         assert_eq!(
             session.delete_with_options(

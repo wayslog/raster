@@ -64,26 +64,26 @@ impl Address {
 
 #[derive(Debug, Default)]
 #[repr(transparent)]
-pub struct AtomicAddress(AtomicU64);
+pub(crate) struct AtomicAddress(AtomicU64);
 
 impl AtomicAddress {
-    pub const fn new(address: Address) -> Self {
+    pub(crate) const fn new(address: Address) -> Self {
         Self(AtomicU64::new(address.0))
     }
     #[inline(always)]
-    pub fn load(&self) -> Address {
+    pub(crate) fn load(&self) -> Address {
         Address(self.0.load(Ordering::Acquire))
     }
     #[inline(always)]
-    pub fn store(&self, address: Address) {
+    pub(crate) fn store(&self, address: Address) {
         self.0.store(address.0, Ordering::Release)
     }
     /// Advances to `address` if it is larger; returns true on change.
-    pub fn monotonic_update(&self, address: Address) -> bool {
+    pub(crate) fn monotonic_update(&self, address: Address) -> bool {
         self.fetch_max(address) < address
     }
     /// Advances to `address` if it is larger; returns the previous value.
-    pub fn fetch_max(&self, address: Address) -> Address {
+    pub(crate) fn fetch_max(&self, address: Address) -> Address {
         Address(self.0.fetch_max(address.0, Ordering::AcqRel))
     }
 }

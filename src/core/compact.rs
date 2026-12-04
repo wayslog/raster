@@ -319,7 +319,7 @@ impl<'a, K: Key, V: Value> super::session::Session<'a, K, V> {
         }
         let _coordinator = store.maintenance.start().ok_or(Status::Aborted)?;
         let until = until
-            .min(store.hlog.safe_read_only.load())
+            .min(store.hlog.safe_read_only())
             .max(store.hlog.begin.load());
         self.validate_compaction_boundary(until)?;
         let work = std::sync::Arc::new(super::maintenance::CompactionWork::new(

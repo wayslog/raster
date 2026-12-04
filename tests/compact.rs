@@ -1,7 +1,7 @@
 //! Log compaction, after FASTER's CompactWithLookup tests.
+use raster::core::LogConfig;
 use raster::core::address::Address;
 use raster::core::device::FileDevice;
-use raster::core::hlog::LogConfig;
 use raster::core::*;
 use std::cell::Cell;
 use std::rc::Rc;
@@ -115,13 +115,13 @@ fn compaction_keeps_live_records_and_drops_the_rest() {
         assert_eq!(session.delete(&Op::new(key, 0), key), Status::Ok);
     }
     session.refresh();
-    let begin_before = store.hlog.begin.load();
+    let begin_before = store.begin_address();
     let until = session
         .compact(Address::MAX, true, 3, false)
         .expect("compaction succeeds")
         .until;
     assert!(until > begin_before);
-    assert_eq!(store.hlog.begin.load(), until);
+    assert_eq!(store.begin_address(), until);
     for key in 0..KEYS {
         let expected = if key % 3 == 0 {
             (Status::NotFound, u64::MAX)
@@ -207,7 +207,7 @@ fn auto_compaction_keeps_the_log_near_its_budget() {
         threads: 2,
         ..AutoCompactionConfig::with_budget(BUDGET)
     };
-    let begin = store.hlog.begin.load();
+    let begin = store.begin_address();
     let compactor = store.spawn_auto_compaction(config);
     std::thread::scope(|scope| {
         for t in 0..2u64 {
@@ -238,7 +238,7 @@ fn auto_compaction_keeps_the_log_near_its_budget() {
     }
     drop(compactor);
     assert!(
-        store.hlog.begin.load() > begin,
+        store.begin_address() > begin,
         "auto compaction truncated the log"
     );
     assert!(
@@ -272,8 +272,8 @@ fn variable_compaction(resident: bool, long_keys: bool, name: &str) {
     for id in 0..1200 {
         assert_eq!(session.upsert(&mut make(id), id), Status::Ok);
     }
-    let until = store.hlog.tail();
-    store.hlog.shift_read_only_to(store.hlog.tail());
+    let until = store.tail_address();
+    store.shift_read_only_to(store.tail_address());
     session.refresh();
     for id in 0..1200 {
         if id % 3 == 0 {
@@ -329,7 +329,7 @@ fn variable_disk_read_compaction_race() {
     }
     let mut read = variable::request(0, 0);
     assert_eq!(session.read(&mut read, 500), Status::Pending);
-    let until = store.hlog.safe_read_only.load();
+    let until = store.safe_read_only_address();
     assert_eq!(
         session.compact(until, true, 2, false).unwrap().checkpoint,
         None
@@ -420,7 +420,7 @@ fn variable_concurrent_compaction(resident: bool, name: &str) {
         }
         let mut session = variable::session(&store);
         for _ in 0..4 {
-            store.hlog.shift_read_only_to(store.hlog.tail());
+            store.shift_read_only_to(store.tail_address());
             session.refresh();
             assert_eq!(
                 session
@@ -602,10 +602,10 @@ fn compaction_does_not_truncate_after_read_failure_or_corruption() {
         let store =
             common::varlen::VarStore::with_device(variable::config(&dir, false), device.clone());
         let mut session = store.start_session();
-        let begin = store.hlog.begin.load();
+        let begin = store.begin_address();
         device
             .target
-            .store(store.hlog.device_offset(begin) + 8, Ordering::Release);
+            .store(store.log_device_offset(begin) + 8, Ordering::Release);
         for id in 0..600 {
             assert_eq!(
                 session.upsert(&mut variable::request(id, 600), id),
@@ -621,6 +621,6 @@ fn compaction_does_not_truncate_after_read_failure_or_corruption() {
                 Status::IoError
             })
         );
-        assert_eq!(store.hlog.begin.load(), begin);
+        assert_eq!(store.begin_address(), begin);
     }
 }

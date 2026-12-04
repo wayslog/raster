@@ -1,5 +1,5 @@
 //! Resident-store behavior, ported from FASTER `cc/test/in_memory_test.cc`.
-use raster::core::hlog::LogConfig;
+use raster::core::LogConfig;
 use raster::core::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -135,7 +135,7 @@ fn reads_remain_atomic_until_the_read_only_shift_is_epoch_safe() {
     }
     let store = small_store(64);
     let mut session = store.start_session();
-    let first = store.hlog.tail();
+    let first = store.tail_address();
     assert_eq!(session.upsert(&mut Op::new(0, 10), 1), Status::Ok);
     let mut read = ObservedRead {
         key: 0,
@@ -145,16 +145,16 @@ fn reads_remain_atomic_until_the_read_only_shift_is_epoch_safe() {
     assert_eq!(session.read(&mut read, 2), Status::Ok);
     assert_eq!((read.atomic, read.output), (Some(true), 10));
 
-    let boundary = store.hlog.tail();
-    store.hlog.shift_read_only_to(boundary);
-    assert_eq!(store.hlog.read_only.load(), boundary);
-    assert_eq!(store.hlog.safe_read_only.load(), first);
+    let boundary = store.tail_address();
+    store.shift_read_only_to(boundary);
+    assert_eq!(store.read_only_address(), boundary);
+    assert_eq!(store.safe_read_only_address(), first);
     read.atomic = None;
     assert_eq!(session.read(&mut read, 3), Status::Ok);
     assert_eq!((read.atomic, read.output), (Some(true), 10));
 
     session.refresh();
-    assert_eq!(store.hlog.safe_read_only.load(), boundary);
+    assert_eq!(store.safe_read_only_address(), boundary);
     read.atomic = None;
     assert_eq!(session.read(&mut read, 4), Status::Ok);
     assert_eq!((read.atomic, read.output), (Some(false), 10));
@@ -357,28 +357,28 @@ fn rmw_collision_chain_preserves_matching_record_and_append_paths() {
     // The oldest key sits behind two different keys with the same hash.
     let mut first = VarRequest::new(0, 8, 8);
     first.increment = 7;
-    let tail = store.hlog.tail();
+    let tail = store.tail_address();
     assert_eq!(session.rmw(&mut first, 3), Status::Ok);
-    assert_eq!(store.hlog.tail(), tail);
+    assert_eq!(store.tail_address(), tail);
 
     // Declining an in-place update must append, without entering fuzzy retry.
     first.increment = 1;
     first.suffix = vec![9; 16];
     assert_eq!(session.rmw(&mut first, 4), Status::Ok);
-    assert!(store.hlog.tail() > tail);
+    assert!(store.tail_address() > tail);
 
-    let boundary = store.hlog.tail();
-    store.hlog.shift_read_only_to(boundary);
+    let boundary = store.tail_address();
+    store.shift_read_only_to(boundary);
     session.refresh();
-    assert_eq!(store.hlog.safe_read_only.load(), boundary);
+    assert_eq!(store.safe_read_only_address(), boundary);
     let mut second = VarRequest::new(1, 8, 8);
     second.increment = 5;
     assert_eq!(session.rmw(&mut second, 5), Status::Ok);
-    assert!(store.hlog.tail() > boundary);
+    assert!(store.tail_address() > boundary);
 
     let mut deleted = VarRequest::new(2, 8, 8);
     assert_eq!(session.delete(&deleted, 6), Status::Ok);
-    let tail = store.hlog.tail();
+    let tail = store.tail_address();
     for id in [2, 3] {
         let mut absent = VarRequest::new(id, 8, 8);
         absent.increment = 1;
@@ -392,7 +392,7 @@ fn rmw_collision_chain_preserves_matching_record_and_append_paths() {
             ),
             Status::NotFound
         );
-        assert_eq!(store.hlog.tail(), tail);
+        assert_eq!(store.tail_address(), tail);
     }
     deleted.increment = 4;
     assert_eq!(session.rmw(&mut deleted, 8), Status::Ok);
