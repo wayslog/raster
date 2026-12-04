@@ -346,8 +346,9 @@ fn cold_store_and_f2_custom_guid_sessions_and_recovery() {
     assert_eq!(read_f2(&mut resumed, 7, 12), (Status::Ok, 777));
 }
 
-/// Probes whether `dir` resides on a filesystem that accepts `O_DIRECT` opens.
-/// On non-Linux targets `FileDevice` accepts `direct: true` and degrades gracefully,
+/// Probes whether `dir` resides on a filesystem that accepts unbuffered direct I/O
+/// (`O_DIRECT` on Linux, `FILE_FLAG_NO_BUFFERING` with 512-byte writes on Windows).
+/// On other targets `FileDevice` accepts `direct: true` and degrades gracefully,
 /// so we return `true` to still exercise the `direct: true` config path.
 fn supports_o_direct(dir: &std::path::Path) -> bool {
     #[cfg(target_os = "linux")]
@@ -370,7 +371,41 @@ fn supports_o_direct(dir: &std::path::Path) -> bool {
         let _ = std::fs::remove_file(&probe);
         ok
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        use std::io::Write;
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
+        const FILE_FLAG_RANDOM_ACCESS: u32 = 0x1000_0000;
+        const FILE_SHARE_READ: u32 = 1;
+        const FILE_SHARE_WRITE: u32 = 2;
+        const FILE_SHARE_DELETE: u32 = 4;
+
+        #[repr(align(4096))]
+        struct AlignedSector([u8; 512]);
+
+        let probe = dir.join(".o_direct_probe");
+        let ok = match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .custom_flags(FILE_FLAG_NO_BUFFERING | FILE_FLAG_RANDOM_ACCESS)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .open(&probe)
+        {
+            Ok(mut file) => {
+                let sector = AlignedSector([0u8; 512]);
+                let write_ok = file.write_all(&sector.0).is_ok();
+                drop(file);
+                write_ok
+            }
+            Err(_) => false,
+        };
+        let _ = std::fs::remove_file(&probe);
+        ok
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = dir;
         true
@@ -824,10 +859,11 @@ fn f2_memory_only_hot_from_toml_and_prior_catalog() {
     // with `ready = true` unconditionally and does not get bricked.
     std::fs::write(dir.0.join("f2-checkpoints"), b"stale").unwrap();
 
+    let filepath_toml = toml::Value::String(dir.0.to_string_lossy().into_owned());
     let toml = format!(
         r#"
 [f2]
-filepath = "{}"
+filepath = {filepath_toml}
 segment_bits = 16
 io_threads = 2
 
@@ -847,7 +883,6 @@ mutable_fraction = 0
 table_size = 128
 in_mem_size_mb = 128
 "#,
-        dir.0.display()
     );
     let parsed = F2Config::from_toml_str(&toml).unwrap();
     assert!(parsed.hot_dir.as_os_str().is_empty());

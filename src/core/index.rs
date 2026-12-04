@@ -959,19 +959,12 @@ fn open_direct_ht_read(_ht: &Path) -> io::Result<Option<File>> {
     Ok(None)
 }
 
-fn parent_dir(path: &Path) -> &Path {
-    match path.parent() {
-        Some(dir) if !dir.as_os_str().is_empty() => dir,
-        _ => Path::new("."),
-    }
-}
-
 fn sync_parent_dirs(ht: &Path, ofb: &Path) -> io::Result<()> {
-    let ht_dir = parent_dir(ht);
-    File::open(ht_dir)?.sync_all()?;
-    let ofb_dir = parent_dir(ofb);
+    let ht_dir = super::file_io::parent_dir(ht);
+    super::file_io::sync_dir(ht_dir)?;
+    let ofb_dir = super::file_io::parent_dir(ofb);
     if ofb_dir != ht_dir {
-        File::open(ofb_dir)?.sync_all()?;
+        super::file_io::sync_dir(ofb_dir)?;
     }
     Ok(())
 }
@@ -1018,14 +1011,13 @@ impl Table {
     }
 
     fn try_open_direct_v2(&self, ht: &Path, parts: usize) -> io::Result<Option<File>> {
-        use std::os::unix::fs::FileExt;
         let Some(file) = open_direct_ht(ht)? else {
             return Ok(None);
         };
         let mut header = AlignedDirectBuf::new(HEADER_SIZE_V2);
         let bytes = header.as_mut_slice(HEADER_SIZE_V2);
         fill_v2_header(bytes, self.buckets(), parts);
-        match file.write_all_at(bytes, 0) {
+        match super::file_io::write_all_at(&file, bytes, 0) {
             Ok(()) => Ok(Some(file)),
             Err(err) if err.kind() == io::ErrorKind::InvalidInput => Ok(None),
             Err(err) => Err(err),
@@ -1039,7 +1031,6 @@ impl Table {
         parts: usize,
         resolve: Option<Resolve<'_>>,
     ) -> io::Result<u64> {
-        use std::os::unix::fs::FileExt;
         const DIRECT_CHUNK_BUCKETS: usize = 1 << 16;
         const OFB_FLUSH_WORDS: usize = (1 << 14) * 8;
         let part_len = self.buckets.len() / parts;
@@ -1093,7 +1084,11 @@ impl Table {
                             if written < done_len {
                                 // SAFETY: `encode_chunk_direct` initialized `0..done_len`.
                                 let slice = unsafe { bufs[done_slot].as_slice_init(done_len) };
-                                ht.write_all_at(&slice[written..], done_off + written as u64)?;
+                                super::file_io::write_all_at(
+                                    ht,
+                                    &slice[written..],
+                                    done_off + written as u64,
+                                )?;
                             }
                         }
                     }
@@ -1123,7 +1118,7 @@ impl Table {
                     );
                     // SAFETY: `encode_chunk_direct` initialized `0..byte_len`.
                     let slice = unsafe { bufs[0].as_slice_init(byte_len) };
-                    ht.write_all_at(slice, offset)?;
+                    super::file_io::write_all_at(ht, slice, offset)?;
                 }
 
                 #[cfg(not(all(target_os = "linux", feature = "io_uring", not(miri))))]
@@ -1137,7 +1132,7 @@ impl Table {
                     );
                     // SAFETY: `encode_chunk_direct` initialized `0..byte_len`.
                     let slice = unsafe { bufs[0].as_slice_init(byte_len) };
-                    ht.write_all_at(slice, offset)?;
+                    super::file_io::write_all_at(ht, slice, offset)?;
                 }
 
                 index += chunk.len();
@@ -1173,7 +1168,11 @@ impl Table {
                     if written < done_len {
                         // SAFETY: `encode_chunk_direct` initialized `0..done_len`.
                         let slice = unsafe { bufs[done_slot].as_slice_init(done_len) };
-                        ht.write_all_at(&slice[written..], done_off + written as u64)?;
+                        super::file_io::write_all_at(
+                            ht,
+                            &slice[written..],
+                            done_off + written as u64,
+                        )?;
                     }
                 }
             }
@@ -1192,13 +1191,12 @@ impl Table {
         parts: usize,
         resolve: Option<Resolve<'_>>,
     ) -> io::Result<u64> {
-        use std::os::unix::fs::FileExt;
         let ht_file = File::create(ht)?;
         let mut header = Vec::with_capacity(24);
         for word in [CHECKPOINT_MAGIC, self.buckets(), parts as u64] {
             header.extend_from_slice(&word.to_le_bytes());
         }
-        ht_file.write_all_at(&header, 0)?;
+        super::file_io::write_all_at(&ht_file, &header, 0)?;
         let total = (0..parts)
             .map(|part| {
                 self.write_part_v1(
@@ -1329,7 +1327,6 @@ impl Table {
         parts: usize,
         resolve: Option<Resolve<'_>>,
     ) -> io::Result<u64> {
-        use std::os::unix::fs::FileExt;
         const BUFFERED_CHUNK_BUCKETS: usize = 1 << 14;
         const OFB_FLUSH_WORDS: usize = (1 << 14) * 8;
 
@@ -1345,7 +1342,7 @@ impl Table {
                 let words = Self::collect_bucket_chain(bucket, resolve, &mut count, &mut overflow);
                 main.extend_from_slice(&words);
             }
-            ht.write_all_at(&words_as_bytes(&main), 24 + index as u64 * 64)?;
+            super::file_io::write_all_at(ht, &words_as_bytes(&main), 24 + index as u64 * 64)?;
             index += chunk.len();
             if overflow.len() >= OFB_FLUSH_WORDS {
                 ofb_out.write_all(&words_as_bytes(&overflow))?;
@@ -1365,7 +1362,6 @@ impl Table {
     /// empty table and clears tentative entries.
     pub fn read_checkpoint(&self, ht: &Path, ofb: &Path) -> io::Result<()> {
         use std::io::Read;
-        use std::os::unix::fs::FileExt;
         let invalid = |what: &str| io::Error::new(io::ErrorKind::InvalidData, what.to_string());
         let ht_path = ht;
         let mut ht = File::open(ht_path)?;
@@ -1430,7 +1426,7 @@ impl Table {
                 {
                     let byte_len = buckets.len() * 64;
                     let slice = direct_buf.as_mut_slice(byte_len);
-                    match direct_ht.read_exact_at(slice, offset) {
+                    match super::file_io::read_exact_at(&direct_ht, slice, offset) {
                         Ok(()) => {}
                         Err(err)
                             if offset == HEADER_SIZE_V2 as u64
@@ -2350,14 +2346,13 @@ mod checkpoint_tests {
         ofb: &Path,
         resolve: Resolve<'_>,
     ) -> io::Result<u64> {
-        use std::os::unix::fs::FileExt;
         assert!(table.buckets.len() >= 64);
         let parts = table.checkpoint_parts();
         let ht_file = File::create(ht)?;
         let mut header = AlignedDirectBuf::new(HEADER_SIZE_V2);
         let bytes = header.as_mut_slice(HEADER_SIZE_V2);
         fill_v2_header(bytes, table.buckets(), parts);
-        ht_file.write_all_at(bytes, 0)?;
+        crate::core::file_io::write_all_at(&ht_file, bytes, 0)?;
         let total = table.write_checkpoint_v2_parts(&ht_file, ofb, parts, Some(resolve))?;
         sync_parent_dirs(ht, ofb)?;
         Ok(total)

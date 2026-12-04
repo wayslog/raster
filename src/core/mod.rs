@@ -11,6 +11,7 @@ pub mod cpr;
 pub mod device;
 pub mod epoch;
 pub mod f2;
+pub(crate) mod file_io;
 pub mod gc;
 pub mod grow;
 pub mod guid;
@@ -31,6 +32,8 @@ pub mod state;
 #[cfg(feature = "stats")]
 pub mod stats;
 pub mod store;
+#[cfg(all(windows, not(miri)))]
+pub(crate) mod windows_io;
 
 pub use address::Address;
 pub use auto_compact::{AutoCompaction, AutoCompactionConfig};

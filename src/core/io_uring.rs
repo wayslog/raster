@@ -1112,7 +1112,7 @@ impl Device for IoUringDevice {
         for segment in files {
             segment.sync_all()?;
         }
-        File::open(&self.inner.directory)?.sync_all()
+        super::file_io::sync_dir(&self.inner.directory)
     }
 
     fn truncate(&self, offset: u64, done: Box<dyn FnOnce(u64) + Send>) {

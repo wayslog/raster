@@ -9,6 +9,13 @@ use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
 
+/// Minimum heap alignment for pooled buffers (satisfies both 512e and 4Kn unbuffered I/O).
+const BUFFER_ALIGN: usize = if (SECTOR as usize) > 4096 {
+    SECTOR as usize
+} else {
+    4096
+};
+
 /// Number of power-of-two size classes (`SECTOR << level`, from 512 B up to 1 TiB).
 pub const LEVELS: usize = 32;
 /// Maximum cached buffers retained per size class (matches `kMaxSegmentsPerLevel`).
@@ -59,7 +66,7 @@ impl AlignedBufferPool {
 
         if level < LEVELS
             && let Some(cap) = sector.checked_shl(level as u32)
-            && let Ok(layout) = Layout::from_size_align(cap, sector)
+            && let Ok(layout) = Layout::from_size_align(cap, BUFFER_ALIGN)
         {
             let reused = match self.buckets[level].0.lock() {
                 Ok(mut bucket) => bucket.pop(),
@@ -83,7 +90,8 @@ impl AlignedBufferPool {
         let cap = len
             .checked_next_multiple_of(sector)
             .expect("aligned buffer size overflow");
-        let layout = Layout::from_size_align(cap, sector).expect("aligned buffer layout overflow");
+        let layout =
+            Layout::from_size_align(cap, BUFFER_ALIGN).expect("aligned buffer layout overflow");
         let ptr = Self::alloc_buffer(layout);
         PooledAlignedBuffer {
             ptr,
@@ -96,7 +104,7 @@ impl AlignedBufferPool {
 
     fn alloc_buffer(layout: Layout) -> NonNull<u8> {
         // SAFETY: `layout.size()` is a non-zero multiple of `SECTOR`, and its
-        // alignment (`SECTOR`) is a power of two validated by `Layout::from_size_align`.
+        // alignment (`BUFFER_ALIGN`) is a power of two validated by `Layout::from_size_align`.
         let raw = unsafe { alloc_zeroed(layout) };
         NonNull::new(raw).expect("aligned buffer allocation failed")
     }
@@ -141,13 +149,13 @@ impl Drop for AlignedBufferPool {
             let Some(cap) = sector.checked_shl(level as u32) else {
                 continue;
             };
-            let Ok(layout) = Layout::from_size_align(cap, sector) else {
+            let Ok(layout) = Layout::from_size_align(cap, BUFFER_ALIGN) else {
                 continue;
             };
             let mut bucket = padded.0.lock().unwrap_or_else(|err| err.into_inner());
             for BufferPtr(ptr) in bucket.drain(..) {
                 // SAFETY: Every pointer cached in `buckets[level]` was allocated
-                // with `Layout::from_size_align(SECTOR << level, SECTOR)` and
+                // with `Layout::from_size_align(SECTOR << level, BUFFER_ALIGN)` and
                 // uniquely owned by this pool.
                 unsafe { dealloc(ptr.as_ptr(), layout) };
             }
@@ -259,7 +267,7 @@ mod tests {
         let mut b0 = pool.acquire(0);
         assert_eq!(b0.len(), 1);
         assert_eq!(b0.capacity(), SECTOR as usize);
-        assert_eq!(b0.as_ptr() as usize % SECTOR as usize, 0);
+        assert_eq!(b0.as_ptr() as usize % 4096, 0);
         b0.as_mut_slice()[0] = 0xAA;
         let ptr0 = b0.as_ptr();
         drop(b0);

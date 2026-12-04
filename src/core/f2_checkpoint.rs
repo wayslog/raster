@@ -1462,17 +1462,17 @@ fn checkpoint_hot<K: Key, V: Value>(store: &FasterKv<K, V>) -> Result<Guid, Stat
 
 fn sync_checkpoint_dirs(dirs: &CheckpointDirs, root: &Path) -> io::Result<()> {
     for child in ["index-checkpoints", "cpr-checkpoints"] {
-        fs::File::open(dirs.root.join(child))?.sync_all()?;
+        crate::core::file_io::sync_dir(&dirs.root.join(child))?;
     }
     for dir in dirs
         .root
         .ancestors()
         .take_while(|dir| dir.starts_with(root))
     {
-        fs::File::open(dir)?.sync_all()?;
+        crate::core::file_io::sync_dir(dir)?;
     }
-    if let Some(parent) = root.parent() {
-        fs::File::open(parent)?.sync_all()?;
+    if root.parent().is_some() {
+        crate::core::file_io::sync_dir(crate::core::file_io::parent_dir(root))?;
     }
     Ok(())
 }
