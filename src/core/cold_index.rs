@@ -78,6 +78,8 @@ pub type ColdIndexResult = Result<ColdIndexOutcome, Status>;
 
 pub struct ColdIndex {
     store: FasterKv<ChunkKey, Chunk>,
+    #[cfg(feature = "stats")]
+    stats: std::sync::Arc<super::stats::ColdIndexStatsCounters>,
 }
 
 impl ColdIndex {
@@ -131,6 +133,8 @@ impl ColdIndex {
                 log,
                 ..StoreConfig::default()
             })?,
+            #[cfg(feature = "stats")]
+            stats: std::sync::Arc::default(),
         })
     }
 
@@ -159,6 +163,8 @@ impl ColdIndex {
                 },
                 std::sync::Arc::new(device),
             ),
+            #[cfg(feature = "stats")]
+            stats: std::sync::Arc::default(),
         })
     }
 
@@ -210,10 +216,7 @@ impl ColdIndex {
 
     #[cfg(feature = "stats")]
     fn cold_stats(&self) -> &std::sync::Arc<super::stats::ColdIndexStatsCounters> {
-        self.store
-            .inner
-            .cold_index_stats
-            .get_or_init(Default::default)
+        &self.stats
     }
 
     #[cfg(feature = "stats")]

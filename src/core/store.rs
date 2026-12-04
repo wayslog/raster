@@ -115,9 +115,6 @@ pub struct FasterKvCore<K: Key, V: Value> {
     pub(crate) max_pending_ios: usize,
     #[cfg(feature = "stats")]
     pub(crate) stats: Box<super::stats::StoreStatsCounters>,
-    #[cfg(feature = "stats")]
-    pub(crate) cold_index_stats:
-        std::sync::OnceLock<std::sync::Arc<super::stats::ColdIndexStatsCounters>>,
     _types: PhantomData<Types<K, V>>,
 }
 
@@ -365,8 +362,6 @@ impl<K: Key, V: Value> FasterKv<K, V> {
             max_pending_ios: config.max_pending_ios,
             #[cfg(feature = "stats")]
             stats: Box::default(),
-            #[cfg(feature = "stats")]
-            cold_index_stats: std::sync::OnceLock::new(),
             _types: PhantomData,
         });
         let store = Self {

@@ -716,7 +716,6 @@ impl HashIndexStatsCounters {
     }
 
     #[inline]
-    #[allow(dead_code)]
     pub(crate) fn record_update(&self) {
         if self.enabled() {
             self.update_entry_calls.fetch_add(1, Ordering::Relaxed);

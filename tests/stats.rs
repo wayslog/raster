@@ -439,7 +439,6 @@ fn conditional_inserts_sync_and_pending_copied_vs_aborted() {
     // Now test a pending conditional insert: keys[0] has an on-disk record at page 0,
     // followed by keys[1] flushed to disk above it, so compacting page 0 must read
     // keys[1] from disk to verify keys[0] has no newer duplicate on disk!
-    store.reset_stats();
     let dir2 = temp_dir("conditional-inserts-pending");
     let _guard2 = TempDirGuard(dir2.clone());
     let device2 = Arc::new(FileDevice::open(dir2.join("log"), 16, 2).unwrap());
@@ -570,7 +569,9 @@ fn timers_refresh_special_phases_and_throttling() {
 
     let mut session = store.start_session();
     assert_eq!(session.upsert(&mut U64Op::new(1, 42), 1), Status::Ok);
-    session.refresh();
+    for _ in 0..256 {
+        session.refresh();
+    }
     assert!(store.stats().refresh_time_ns > 0);
 
     // Checkpoint drives handle_special_phases during complete_pending.
@@ -776,34 +777,80 @@ fn io_stats_tracks_file_device_buffered_and_direct() {
 #[test]
 fn io_stats_tracks_io_uring_device() {
     use raster::core::IoUringDevice;
-    if !IoUringDevice::is_available() {
-        return;
+
+    let probe_dir = temp_dir("io-uring-probe");
+    let _probe_guard = TempDirGuard(probe_dir.clone());
+    let probe = IoUringDevice::open_with(&probe_dir, 12, false);
+    if let Err(err) = probe {
+        if matches!(err.raw_os_error(), Some(1 | 13 | 38)) {
+            return;
+        }
+        panic!("unexpected io_uring probe error: {err}");
     }
-    let dir = temp_dir("io-uring");
-    let _guard = TempDirGuard(dir.clone());
-    let device = IoUringDevice::open(&dir.join("log"), 16, false).unwrap();
-    let store = FasterKv::<u64, u64>::with_device(
-        StoreConfig {
-            index_buckets: 64,
-            log: SMALL_LOG,
-            ..StoreConfig::default()
-        },
-        Arc::new(device),
-    );
-    let mut session = store.start_session();
-    for k in 0..600u64 {
-        assert_eq!(session.upsert(&mut U64Op::new(k, k), k + 1), Status::Ok);
-    }
-    store.wait_for_flushes().unwrap();
-    let mut op = U64Op::new(0, 0);
-    if session.read(&mut op, 700) == Status::Pending {
+    drop(probe);
+
+    for direct in [false, true] {
+        let dir = temp_dir(if direct {
+            "io-uring-direct"
+        } else {
+            "io-uring-buffered"
+        });
+        let _guard = TempDirGuard(dir.clone());
+        if direct {
+            use std::os::unix::fs::OpenOptionsExt;
+            #[cfg(target_arch = "aarch64")]
+            const O_DIRECT: i32 = 0o200000;
+            #[cfg(not(target_arch = "aarch64"))]
+            const O_DIRECT: i32 = 0o40000;
+            std::fs::create_dir_all(&dir).unwrap();
+            let probe_file = dir.join("odirect.probe");
+            let ok = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .custom_flags(O_DIRECT)
+                .open(&probe_file)
+                .is_ok();
+            let _ = std::fs::remove_file(&probe_file);
+            if !ok {
+                continue;
+            }
+        }
+        let device = IoUringDevice::open_with(&dir.join("log"), 16, direct).unwrap();
+        let store = FasterKv::<u64, u64>::with_device(
+            StoreConfig {
+                index_buckets: 64,
+                log: SMALL_LOG,
+                ..StoreConfig::default()
+            },
+            Arc::new(device),
+        );
+        let mut session = store.start_session();
+        for k in 0..1000u64 {
+            assert_eq!(session.upsert(&mut U64Op::new(k, k), k + 1), Status::Ok);
+        }
+        session.refresh();
+        store.wait_for_flushes().unwrap();
+        let mut op = U64Op::new(0, 0);
+        let out = op.out.clone();
+        assert_eq!(session.read(&mut op, 1100), Status::Pending);
         assert!(session.complete_pending(true));
+        assert_eq!(out.get(), Some((Status::Ok, 0)));
+
+        let io = store.io_stats().unwrap();
+        assert!(io.write_count >= 1);
+        assert!(io.bytes_written >= 4096);
+        assert!(io.read_count >= 1);
+        if direct {
+            assert!(io.bytes_read >= raster::core::device::SECTOR);
+        } else {
+            assert!(io.bytes_read > 0);
+        }
+
+        store.reset_stats();
+        assert_eq!(store.io_stats().unwrap(), IoStats::default());
     }
-    let io = store.io_stats().unwrap();
-    assert!(io.write_count >= 1);
-    assert!(io.bytes_written >= 4096);
-    assert!(io.read_count >= 1);
-    assert!(io.bytes_read > 0);
 }
 
 #[test]
