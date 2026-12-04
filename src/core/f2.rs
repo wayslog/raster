@@ -531,7 +531,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
         user: bool,
     ) -> Option<F2Session<'_, K, V>> {
         if user {
-            let _gate = self.session_gate.read().unwrap();
+            let _gate = self.session_gate.read().unwrap_or_else(|e| e.into_inner());
             if !self.ready || self.checkpoint.phase() != F2CheckpointPhase::Rest {
                 return None;
             }
@@ -574,7 +574,10 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             cold.set_disk_pins(slot.cold_data_pin(), slot.cold_index_pin());
         }
         if user {
-            self.active_user_guids.lock().unwrap().insert(guid);
+            self.active_user_guids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(guid);
         }
         Some(F2Session {
             store: self,
@@ -632,11 +635,16 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
     }
 
     pub(super) fn continue_session(&self, guid: Guid) -> Option<(F2Session<'_, K, V>, u64)> {
-        let _gate = self.session_gate.read().unwrap();
+        let _gate = self.session_gate.read().unwrap_or_else(|e| e.into_inner());
         if !self.ready || self.checkpoint.phase() != F2CheckpointPhase::Rest {
             return None;
         }
-        let mut history = self.persistent.as_ref()?.sessions.lock().unwrap();
+        let mut history = self
+            .persistent
+            .as_ref()?
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let serial = *history.resumable.get(&guid)?;
         let session = self.start_session_unlocked(guid, serial, true)?;
         history.resumable.remove(&guid);
@@ -967,7 +975,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
         if self.hot().growing() {
             return;
         }
-        let _cut = self.hot_cut.read().unwrap();
+        let _cut = self.hot_cut.read().unwrap_or_else(|e| e.into_inner());
         self.with_hot(|hot| {
             // SAFETY: A successful cold read copied a complete `V` into
             // 8-byte-aligned mutable storage (`as_mut_ptr()` preserves
@@ -1211,7 +1219,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
             ..self.hot().mode()
         };
         let outcome = {
-            let _cut = self.hot_cut.read().unwrap();
+            let _cut = self.hot_cut.read().unwrap_or_else(|e| e.into_inner());
             self.with_hot(|hot| {
                 if hot.store().hlog.begin.load() != expected.begin {
                     return Outcome::Done(Status::Aborted);
@@ -1649,15 +1657,6 @@ impl<K: Key, V: Value> Drop for F2Session<'_, K, V> {
                 if !self.finished {
                     self.session.ready.borrow_mut().clear();
                 }
-                if self.session.user && !self.finished {
-                    // Mark this session abandoned before dropping `hot`/`cold` so
-                    // any `PersistenceCallback` executed during `Session::drop`
-                    // skips re-adding `guid` to `pending_callbacks`.
-                    self.session
-                        .store
-                        .checkpoint
-                        .cancel_dropped_session_callback(self.session.guid);
-                }
                 {
                     let _gate = self.session.user.then(|| {
                         self.session
@@ -1666,16 +1665,26 @@ impl<K: Key, V: Value> Drop for F2Session<'_, K, V> {
                             .read()
                             .unwrap_or_else(|e| e.into_inner())
                     });
+                    if self.session.user {
+                        self.session
+                            .store
+                            .active_user_guids
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&self.session.guid);
+                        if !self.finished {
+                            // Mark this session abandoned under `session_gate.read()`
+                            // before dropping `hot`/`cold` so no concurrent
+                            // `checkpoint_async` can observe `guid` as active or
+                            // re-add it to `pending_callbacks`.
+                            self.session
+                                .store
+                                .checkpoint
+                                .cancel_dropped_session_callback(self.session.guid);
+                        }
+                    }
                     self.session.hot.take();
                     self.session.cold.take();
-                }
-                if self.session.user {
-                    self.session
-                        .store
-                        .active_user_guids
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&self.session.guid);
                 }
                 if let Some(idx) = self.session.pin_slot.take()
                     && self.session.store.reclaim.release(idx)

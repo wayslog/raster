@@ -35,6 +35,42 @@ impl Drop for PendingIoGuard {
     }
 }
 
+/// Releases an acquired old-side checkpoint lock if constructing or inserting
+/// a pending entry unwinds (e.g. a panicking `ctx.clone()`).
+struct MarkedLockGuard<'a, K: Key, V: Value> {
+    store: &'a FasterKvCore<K, V>,
+    hash: u64,
+    armed: bool,
+}
+
+impl<'a, K: Key, V: Value> MarkedLockGuard<'a, K, V> {
+    #[inline]
+    fn new(store: &'a FasterKvCore<K, V>, hash: u64, outcome: &Outcome) -> Self {
+        let armed = matches!(
+            outcome,
+            Outcome::Disk { marked: true, .. } | Outcome::RetryLater { marked: true }
+        );
+        Self { store, hash, armed }
+    }
+
+    #[inline]
+    fn disarm(self) {
+        std::mem::forget(self);
+    }
+}
+
+impl<K: Key, V: Value> Drop for MarkedLockGuard<'_, K, V> {
+    #[cold]
+    #[inline(never)]
+    fn drop(&mut self) {
+        if self.armed
+            && let Some(locks) = self.store.locks()
+        {
+            locks.unlock_old(self.hash);
+        }
+    }
+}
+
 #[cfg(feature = "stats")]
 pub(crate) enum EntryStats {
     Local {
@@ -321,15 +357,18 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         } else {
             self.store.truncations.load(Ordering::Acquire)
         };
+        let lock_guard = MarkedLockGuard::new(self.store, ctx.key_hash(), &outcome);
+        let op = PendingRead::<C, F, ABORT> {
+            ctx: ctx.clone(),
+            complete,
+            observed,
+            cold_begin: None,
+            truncations,
+        };
         ControlFlow::Break(self.suspend_tracked(
             outcome,
-            PendingRead::<C, F, ABORT> {
-                ctx: ctx.clone(),
-                complete,
-                observed,
-                cold_begin: None,
-                truncations,
-            },
+            op,
+            lock_guard,
             #[cfg(feature = "stats")]
             collect.then_some((super::stats::StatsOpKind::Read, 0)),
         ))
@@ -395,15 +434,18 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                     if let Some(ref tracker) = tracker {
                         tracker.mark_pending(&self.store.stats);
                     }
+                    let lock_guard = MarkedLockGuard::new(self.store, ctx.key_hash(), &outcome);
+                    let op = PendingRead::<C, _, false> {
+                        ctx: ctx.clone(),
+                        complete: C::on_complete,
+                        observed: entry,
+                        cold_begin: Some(begin),
+                        truncations: self.store.truncations.load(Ordering::Acquire),
+                    };
                     return ControlFlow::Break(self.suspend_with_entry_stats(
                         outcome,
-                        PendingRead::<C, _, false> {
-                            ctx: ctx.clone(),
-                            complete: C::on_complete,
-                            observed: entry,
-                            cold_begin: Some(begin),
-                            truncations: self.store.truncations.load(Ordering::Acquire),
-                        },
+                        op,
+                        lock_guard,
                         #[cfg(feature = "stats")]
                         tracker.map(EntryStats::External),
                     ));
@@ -413,15 +455,18 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                     if let Some(ref tracker) = tracker {
                         tracker.mark_pending(&self.store.stats);
                     }
+                    let lock_guard = MarkedLockGuard::new(self.store, ctx.key_hash(), &outcome);
+                    let op = PendingRead::<C, _, false> {
+                        ctx: ctx.clone(),
+                        complete: C::on_complete,
+                        observed: entry,
+                        cold_begin: Some(begin),
+                        truncations: self.store.truncations.load(Ordering::Acquire),
+                    };
                     return ControlFlow::Break(self.suspend_with_entry_stats(
                         outcome,
-                        PendingRead::<C, _, false> {
-                            ctx: ctx.clone(),
-                            complete: C::on_complete,
-                            observed: entry,
-                            cold_begin: Some(begin),
-                            truncations: self.store.truncations.load(Ordering::Acquire),
-                        },
+                        op,
+                        lock_guard,
                         #[cfg(feature = "stats")]
                         tracker.map(EntryStats::External),
                     ));
@@ -496,9 +541,12 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                 }
                 Outcome::Shift => self.shift(previous, serial),
                 outcome => {
+                    let lock_guard = MarkedLockGuard::new(self.store, ctx.key_hash(), &outcome);
+                    let op = PendingUpsert { ctx: ctx.clone() };
                     return self.suspend_tracked(
                         outcome,
-                        PendingUpsert { ctx: ctx.clone() },
+                        op,
+                        lock_guard,
                         #[cfg(feature = "stats")]
                         collect.then_some((super::stats::StatsOpKind::Upsert, invalidations)),
                     );
@@ -619,6 +667,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
             }
             _ => Address::default(),
         };
+        let lock_guard = MarkedLockGuard::new(self.store, ctx.key_hash(), &outcome);
         let op = PendingRmw::<C, F, CREATE, ABORT> {
             ctx: ctx.clone(),
             complete,
@@ -627,6 +676,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         ControlFlow::Break(self.suspend_tracked(
             outcome,
             op,
+            lock_guard,
             #[cfg(feature = "stats")]
             collect.then_some((super::stats::StatsOpKind::Rmw, invalidations)),
         ))
@@ -736,6 +786,8 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                         Outcome::RetryLater { marked } => Step::RetryLater { marked },
                         Outcome::Done(_) | Outcome::Shift => unreachable!("not pending"),
                     };
+                    let lock_guard = MarkedLockGuard::new(self.store, hash, &outcome);
+                    let marked = lock_guard.armed;
                     let op = PendingRoutedHotRmw {
                         id,
                         ctx: ctx.clone(),
@@ -758,12 +810,13 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                     let entry = Entry {
                         op: Box::new(op),
                         version: self.version,
-                        marked: false,
+                        marked,
                         address: Address::INVALID,
                         #[cfg(feature = "stats")]
                         tracked,
                     };
                     self.pending.insert(id, entry);
+                    lock_guard.disarm();
                     self.advance(id, step);
                     return (begin, head, Status::Pending);
                 }
@@ -1025,9 +1078,12 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                 }
                 Outcome::Shift => self.shift(previous, serial),
                 outcome => {
+                    let lock_guard = MarkedLockGuard::new(self.store, ctx.key_hash(), &outcome);
+                    let op = PendingDelete::<C, FORCE> { ctx: ctx.clone() };
                     return self.suspend_tracked(
                         outcome,
-                        PendingDelete::<C, FORCE> { ctx: ctx.clone() },
+                        op,
+                        lock_guard,
                         #[cfg(feature = "stats")]
                         collect.then_some((super::stats::StatsOpKind::Delete, invalidations)),
                     );
@@ -1090,6 +1146,11 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                 }
                 Outcome::Shift => self.shift(self.serial, self.serial),
                 outcome => {
+                    let lock_guard = MarkedLockGuard::new(
+                        self.store,
+                        super::kv::KeyContext::key_hash(&request),
+                        &outcome,
+                    );
                     let observed = match outcome {
                         Outcome::Disk { observed, .. } => observed,
                         _ => Address::default(),
@@ -1107,6 +1168,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                     return self.suspend_tracked(
                         outcome,
                         op,
+                        lock_guard,
                         #[cfg(feature = "stats")]
                         collect.then_some((
                             super::stats::StatsOpKind::ConditionalInsert,
@@ -1167,6 +1229,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         &mut self,
         outcome: Outcome,
         op: impl PendingOp<K, V> + 'static,
+        lock_guard: MarkedLockGuard<'_, K, V>,
         #[cfg(feature = "stats")] tracked: Option<(super::stats::StatsOpKind, u32)>,
     ) -> Status {
         #[cfg(feature = "stats")]
@@ -1181,6 +1244,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         self.suspend_with_entry_stats(
             outcome,
             op,
+            lock_guard,
             #[cfg(feature = "stats")]
             entry_stats,
         )
@@ -1191,6 +1255,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         &mut self,
         outcome: Outcome,
         op: impl PendingOp<K, V> + 'static,
+        lock_guard: MarkedLockGuard<'_, K, V>,
         #[cfg(feature = "stats")] tracked: Option<EntryStats>,
     ) -> Status {
         let id = self.next_id;
@@ -1209,12 +1274,13 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         let entry = Entry {
             op: Box::new(op),
             version: self.version,
-            marked: false,
+            marked: lock_guard.armed,
             address: Address::INVALID,
             #[cfg(feature = "stats")]
             tracked,
         };
         self.pending.insert(id, entry);
+        lock_guard.disarm();
         self.advance(id, step);
         Status::Pending
     }

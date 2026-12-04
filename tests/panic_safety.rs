@@ -562,16 +562,19 @@ fn panic_in_cold_store_read_on_complete_unwinds_cleanly() {
         s.complete_pending(true);
     }
 
+    let entered = Rc::new(Cell::new(false));
+    let entered_cb = entered.clone();
     let res = catch_unwind(AssertUnwindSafe(|| {
         let mut s = cold.start_session();
         let mut op = KvOp::new(1, 0);
         op.panic_on_complete = true;
-        if s.read(&mut op, 1) == Status::Pending {
-            s.complete_pending(true);
-        } else {
-            panic!("force unwind even if synchronous");
-        }
+        assert_eq!(s.read(&mut op, 1), Status::Pending);
+        let mut op2 = KvOp::new(2, 0);
+        assert_eq!(s.read(&mut op2, 2), Status::Pending);
+        entered_cb.set(true);
+        s.complete_pending(true);
     }));
+    assert!(entered.get());
     assert!(res.is_err());
 
     let mut s = cold.start_session();
@@ -619,27 +622,36 @@ fn panic_in_f2_read_on_complete_and_read_cache_write_key_unwinds_cleanly() {
     let f2 = F2Kv::<u64, AtomicU64>::open(cfg).unwrap();
     {
         let mut s = f2.start_session();
-        for k in 1..=900u64 {
+        // Insert enough keys so after hot->cold migration, key 1 is evicted
+        // below cold's in-memory head and reading it goes genuinely Pending on disk.
+        for k in 1..=2500u64 {
             assert_eq!(s.upsert(&mut KvOp::new(k, k * 7), k), Status::Ok);
         }
         s.complete_pending(true);
     }
     let limit = f2.hot_compaction_limit();
-    if limit > Address::new(0, 64) {
-        let _ = f2.compact_hot(limit, 1).unwrap();
-    }
+    assert!(limit > Address::new(0, 64));
+    let _ = f2.compact_hot(limit, 1).unwrap();
+    assert!(
+        f2.cold_compaction_limit() > Address::new(0, 64),
+        "cold log must have disk-evicted pages so key 1 read returns Pending"
+    );
 
-    // Panic inside `ReadContext::on_complete` on a cold-tier read.
+    // Panic inside `ReadContext::on_complete` on a cold-tier read, with a second
+    // pending read queued behind it so `RestoreReady` and unwind cleanup are exercised.
+    let entered = Rc::new(Cell::new(false));
+    let entered_cb = entered.clone();
     let res = catch_unwind(AssertUnwindSafe(|| {
         let mut s = f2.start_session();
         let mut op = KvOp::new(1, 0);
         op.panic_on_complete = true;
-        if s.read(&mut op, 1) == Status::Pending {
-            s.complete_pending(true);
-        } else {
-            panic!("force unwind");
-        }
+        assert_eq!(s.read(&mut op, 1), Status::Pending);
+        let mut op2 = KvOp::new(2, 0);
+        assert_eq!(s.read(&mut op2, 2), Status::Pending);
+        entered_cb.set(true);
+        s.complete_pending(true);
     }));
+    assert!(entered.get());
     assert!(res.is_err());
 
     // Subsequent F2 reads and concurrent checkpoint must complete without hanging.
@@ -693,7 +705,7 @@ fn panic_in_read_cache_insert_cold_cached_write_key_evicts_cleanly() {
     let f2 = F2Kv::<VarKey, u64>::open(cfg).unwrap();
     {
         let mut s = f2.start_session();
-        for i in 0..320u64 {
+        for i in 0..700u64 {
             let mut op = VarOp {
                 bytes: format!("key-{i:04}-payload-padding").into_bytes(),
                 value: i,
@@ -705,9 +717,8 @@ fn panic_in_read_cache_insert_cold_cached_write_key_evicts_cleanly() {
         s.complete_pending(true);
     }
     let limit = f2.hot_read_only_compaction_limit();
-    if limit > Address::new(0, 64) {
-        let _ = f2.compact_hot(limit, 1).unwrap();
-    }
+    assert!(limit >= Address::new(5, 0));
+    let _ = f2.compact_hot(limit, 1).unwrap();
 
     // Trigger a cold read whose `write_key` panics during `insert_cold_cached`.
     let res = catch_unwind(AssertUnwindSafe(|| {
@@ -724,11 +735,12 @@ fn panic_in_read_cache_insert_cold_cached_write_key_evicts_cleanly() {
     }));
     assert!(res.is_err());
 
-    // Now flood the read cache with many cold reads to force `evict_cached` across
-    // the page containing the skip record, then verify every key reads accurately.
+    // Now flood the read cache with >400 migrated cold keys (>16 KiB across a 4-page
+    // read cache) to force `evict_cached` across page 0 containing the skip record,
+    // then verify every key reads accurately across two full passes.
     let mut s = f2.start_session();
     for round in 0..2 {
-        for i in 0..320u64 {
+        for i in 0..700u64 {
             let mut op = VarOp {
                 bytes: format!("key-{i:04}-payload-padding").into_bytes(),
                 value: 0,
@@ -879,11 +891,12 @@ fn panic_in_sync_write_async_and_read_async_does_not_hang_drop() {
 
 #[test]
 fn compaction_helper_panic_does_not_deadlock_coordinator_or_wedge_maintenance() {
-    struct PanicSecondReadDevice {
+    struct PanicHelperReadDevice {
         inner: PanicOnWriteDevice,
-        reads: AtomicUsize,
+        coordinator_tid: std::thread::ThreadId,
+        panicked: AtomicBool,
     }
-    impl Device for PanicSecondReadDevice {
+    impl Device for PanicHelperReadDevice {
         unsafe fn write_async(
             &self,
             offset: u64,
@@ -895,17 +908,19 @@ fn compaction_helper_panic_does_not_deadlock_coordinator_or_wedge_maintenance() 
             unsafe { self.inner.write_async(offset, data, len, done) };
         }
         fn read_async(&self, offset: u64, len: usize, done: ReadCallback) {
-            let n = self.reads.fetch_add(1, Ordering::SeqCst);
-            if n == 0 {
-                panic!("intentional compaction disk read panic");
+            if std::thread::current().id() != self.coordinator_tid
+                && !self.panicked.swap(true, Ordering::SeqCst)
+            {
+                panic!("intentional compaction helper disk read panic");
             }
             self.inner.read_async(offset, len, done);
         }
     }
 
-    let device = Arc::new(PanicSecondReadDevice {
+    let device = Arc::new(PanicHelperReadDevice {
         inner: PanicOnWriteDevice::default(),
-        reads: AtomicUsize::new(0),
+        coordinator_tid: std::thread::current().id(),
+        panicked: AtomicBool::new(false),
     });
     let store = FasterKv::<u64, AtomicU64>::with_device(
         StoreConfig {
@@ -921,42 +936,49 @@ fn compaction_helper_panic_does_not_deadlock_coordinator_or_wedge_maintenance() 
     );
 
     let mut s = store.start_session();
-    for k in 1..=1000u64 {
+    // Write enough pages (>16 pages) so helpers reliably claim disk pages.
+    for k in 1..=3500u64 {
         assert_eq!(s.upsert(&mut KvOp::new(k, k * 2), k), Status::Ok);
     }
     let until = store.safe_head_address();
-    assert!(until > store.begin_address());
+    assert!(until >= Address::new(10, 0));
 
-    // First compaction triggers a panic in either the coordinator or a helper.
-    // Neither may deadlock, and `maintenance.work` must be cleared afterwards.
-    let first = catch_unwind(AssertUnwindSafe(|| s.compact(until, true, 3, false)));
-    match first {
-        Ok(Err(Status::Aborted)) | Err(_) => {}
-        other => panic!("expected aborted or unwound compaction, got {other:?}"),
+    // Helper thread panics on its first disk read; coordinator must NOT deadlock
+    // or panic, and must return `Err(Status::Aborted)` (or succeed if coordinator
+    // raced ahead before helpers claimed a page, in which case `panicked` is false).
+    let first = s.compact(until, true, 4, false);
+    if device.panicked.load(Ordering::SeqCst) {
+        assert_eq!(first, Err(Status::Aborted));
+        // Second compaction must succeed cleanly (proving `maintenance` & `work` were cleaned up).
+        let res = s.compact(until, true, 2, false).unwrap();
+        assert_eq!(res.begin_address, until);
+    } else {
+        let res = first.unwrap();
+        assert_eq!(res.begin_address, until);
     }
-
-    // Second compaction must succeed cleanly (proving `maintenance` & `work` were cleaned up).
-    let res = s.compact(until, true, 2, false).unwrap();
-    assert_eq!(res.begin_address, until);
-    for k in 1..=1000u64 {
-        assert_eq!(read_u64(&mut s, k, 2000 + k), Some(k * 2));
+    for k in 1..=3500u64 {
+        assert_eq!(read_u64(&mut s, k, 4000 + k), Some(k * 2));
     }
 }
 
 #[test]
 fn file_device_survives_panicking_write_callback() {
+    #[repr(align(4096))]
+    struct AlignedSector([u8; 512]);
+
     let dir = TempDir::new("file-device-worker-panic");
+    // Declare `buf` before `dev` so `buf` strictly outlives `dev` even on early unwind.
+    let buf = AlignedSector([0xABu8; 512]);
     let dev = FileDevice::open_with(dir.path(), 20, 1, true).unwrap();
-    let buf = [0xABu8; 512];
 
     let (tx1, rx1) = mpsc::channel();
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: `buf` stays alive until `dev` is dropped after all worker jobs finish.
+        // SAFETY: `buf` is 4096-byte aligned and outlives `dev` across all worker jobs.
         unsafe {
             dev.write_async(
                 0,
-                buf.as_ptr(),
-                buf.len(),
+                buf.0.as_ptr(),
+                buf.0.len(),
                 Box::new(move |_| {
                     let _ = tx1.send(());
                     panic!("intentional FileDevice callback panic");
@@ -969,12 +991,12 @@ fn file_device_survives_panicking_write_callback() {
 
     // Second write MUST still execute cleanly even after a panicking callback.
     let (tx2, rx2) = mpsc::channel();
-    // SAFETY: `buf` stays alive until `rx2` confirms the write completed.
+    // SAFETY: `buf` is 4096-byte aligned and outlives `dev` and `rx2`.
     unsafe {
         dev.write_async(
             512,
-            buf.as_ptr(),
-            buf.len(),
+            buf.0.as_ptr(),
+            buf.0.len(),
             Box::new(move |r| {
                 let _ = tx2.send(r);
             }),

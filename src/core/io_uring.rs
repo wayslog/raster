@@ -635,7 +635,7 @@ impl RingInner {
                         continue;
                     }
                     // Strict lock order: `sq_submit` -> `sq`.
-                    let mut sq = self.sq.lock().unwrap();
+                    let mut sq = self.sq.lock().unwrap_or_else(|e| e.into_inner());
                     // SAFETY: `ptrs.sq_head` points into the live SQ ring mapping.
                     let khead_now = unsafe { (*self.ptrs.sq_head).load(Ordering::Acquire) };
                     if (khead_now.wrapping_sub(my_tail) as i32) >= 0 {

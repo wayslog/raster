@@ -198,7 +198,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 let elapsed = self
                     .cpr
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .started
                     .map(|t| t.elapsed())
                     .unwrap_or_default();
@@ -278,6 +278,31 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         if next.phase == Phase::IndexCheckpoint {
             let dir = self.dirs.as_ref().expect("checkpoint dir").index(run.token);
             drop(run);
+            // Ensure a panic during index checkpoint initiation/write still
+            // populates `index_result` so waiting sessions never spin forever.
+            struct IndexCommitGuard<'a, K: Key, V: Value> {
+                core: &'a FasterKvCore<K, V>,
+                armed: bool,
+            }
+            impl<K: Key, V: Value> Drop for IndexCommitGuard<'_, K, V> {
+                fn drop(&mut self) {
+                    if self.armed {
+                        let mut run = self.core.cpr.lock().unwrap_or_else(|e| e.into_inner());
+                        if run.index_result.is_none() {
+                            #[cfg(all(target_os = "linux", feature = "io_uring", not(miri)))]
+                            if run.async_index.is_some() {
+                                return;
+                            }
+                            run.index_result =
+                                Some(Err(std::io::Error::other("index checkpoint panicked")));
+                        }
+                    }
+                }
+            }
+            let mut index_guard = IndexCommitGuard {
+                core: self,
+                armed: true,
+            };
             // This session stays protected, so cache records stay readable.
             let resolve = |entry| self.skip_read_cache(entry);
             let resolve_opt = self.read_cache.is_some().then_some(&resolve as _);
@@ -294,6 +319,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .async_index = Some(state);
+                        index_guard.armed = false;
                         return true;
                     }
                     Err(err) => {
@@ -301,6 +327,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .index_result = Some(Err(err));
+                        index_guard.armed = false;
                         return true;
                     }
                     Ok(None) => {}
@@ -318,6 +345,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .index_result = Some(result);
+            index_guard.armed = false;
             return true;
         }
         match next.phase {
@@ -420,8 +448,10 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
 
     pub(crate) fn index_checkpoint_complete(&self) -> bool {
         #[allow(unused_mut)]
-        let Ok(mut run) = self.cpr.try_lock() else {
-            return false;
+        let mut run = match self.cpr.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return false,
         };
         if run.index_result.is_some() {
             return true;
@@ -529,17 +559,23 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 return;
             }
             let move_next = || {
-                let _guard = self.epoch.scoped_protection(helper_slot);
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _guard = self.epoch.scoped_protection(helper_slot);
                     self.global_move_to_next_state(current);
                 }));
             };
             match current.phase {
                 Phase::IndexCheckpoint => {
-                    let ready = {
+                    let ready = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let _guard = self.epoch.scoped_protection(helper_slot);
                         self.index_checkpoint_complete()
-                    };
+                    }))
+                    .unwrap_or_else(|_| {
+                        let mut run = self.cpr.lock().unwrap_or_else(|e| e.into_inner());
+                        run.index_result =
+                            Some(Err(std::io::Error::other("index checkpoint poll panicked")));
+                        true
+                    });
                     if ready {
                         move_next();
                         spins = 0;
@@ -552,7 +588,9 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                         spins = 0;
                         continue;
                     }
-                    self.hlog.try_complete_device();
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        self.hlog.try_complete_device();
+                    }));
                 }
                 Phase::PersistenceCallback => {
                     if self.log_checkpoint_committed() {
@@ -563,8 +601,10 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 }
                 Phase::GcInProgress => {
                     if no_sessions {
-                        let _guard = self.epoch.scoped_protection(helper_slot);
-                        self.gc_collect_all();
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let _guard = self.epoch.scoped_protection(helper_slot);
+                            self.gc_collect_all();
+                        }));
                     }
                     move_next();
                     spins = 0;
@@ -572,8 +612,10 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 }
                 Phase::GrowInProgress => {
                     if no_sessions {
-                        let _guard = self.epoch.scoped_protection(helper_slot);
-                        self.grow_split_all();
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let _guard = self.epoch.scoped_protection(helper_slot);
+                            self.grow_split_all();
+                        }));
                     }
                     move_next();
                     spins = 0;
@@ -596,7 +638,9 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             }
             // Zero active sessions remain; bump epoch while unprotected so
             // deferred actions (such as flush shift triggers) can complete.
-            self.epoch.bump_current_epoch();
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.epoch.bump_current_epoch();
+            }));
             if spins < 32 {
                 spins += 1;
                 std::hint::spin_loop();

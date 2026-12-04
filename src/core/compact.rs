@@ -372,10 +372,9 @@ impl<'a, K: Key, V: Value> super::session::Session<'a, K, V> {
                 fn drop(&mut self) {
                     while self.finished.load(Ordering::Acquire) < self.helpers {
                         if std::thread::panicking() {
-                            self.session
-                                .store()
-                                .epoch
-                                .protect_and_drain(self.session.slot());
+                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                self.session.refresh();
+                            }));
                         } else {
                             self.session.refresh();
                         }
@@ -514,16 +513,26 @@ impl<'a, K: Key, V: Value> super::session::Session<'a, K, V> {
             work.assistants.fetch_add(1, Ordering::AcqRel);
             work.clone()
         };
-        struct Assistant<'a>(&'a std::sync::atomic::AtomicUsize);
+        struct Assistant<'a> {
+            work: &'a super::maintenance::CompactionWork,
+            completed: bool,
+        }
         impl Drop for Assistant<'_> {
             fn drop(&mut self) {
-                self.0.fetch_sub(1, Ordering::AcqRel);
+                if !self.completed {
+                    self.work.fail(Status::Aborted);
+                }
+                self.work.assistants.fetch_sub(1, Ordering::AcqRel);
             }
         }
-        let _assistant = Assistant(&work.assistants);
+        let mut assistant = Assistant {
+            work: &work,
+            completed: false,
+        };
         if let Err(status) = copy_pages(self, &work, 4) {
             work.fail(status);
         }
+        assistant.completed = true;
     }
 }
 

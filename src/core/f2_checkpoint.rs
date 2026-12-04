@@ -638,9 +638,16 @@ impl<K: Key, V: Value> F2Kv<K, V> {
         if !self.inner.ready || self.inner.checkpoint.phase() != F2CheckpointPhase::Rest {
             return Err(Status::Aborted);
         }
-        let mut worker_guard = self.checkpoint_worker.lock().unwrap();
+        let mut worker_guard = self
+            .checkpoint_worker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let (joint_token, completed_snapshot, snapshot_seq) = {
-            let _gate = self.inner.session_gate.write().unwrap();
+            let _gate = self
+                .inner
+                .session_gate
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
             let p = self
                 .inner
                 .persistent
@@ -649,11 +656,19 @@ impl<K: Key, V: Value> F2Kv<K, V> {
             if !self.inner.ready || self.inner.checkpoint.phase() != F2CheckpointPhase::Rest {
                 return Err(Status::Aborted);
             }
-            let (completed_snapshot, snapshot_seq) =
-                p.sessions.lock().unwrap().snapshot_completed_with_seq();
+            let (completed_snapshot, snapshot_seq) = p
+                .sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .snapshot_completed_with_seq();
             let joint_token = Guid::new();
             {
-                let mut rt = self.inner.checkpoint.runtime.lock().unwrap();
+                let mut rt = self
+                    .inner
+                    .checkpoint
+                    .runtime
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 rt.joint_token = joint_token;
                 rt.callback = callback;
                 rt.hot_checkpoint_ceiling = None;
@@ -664,7 +679,12 @@ impl<K: Key, V: Value> F2Kv<K, V> {
                 rt.callbacks_remaining = 0;
             }
             {
-                let mut lazy = self.inner.checkpoint.lazy_lock.lock().unwrap();
+                let mut lazy = self
+                    .inner
+                    .checkpoint
+                    .lazy_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 lazy.compaction_completed = false;
                 lazy.skip_wait = false;
                 lazy.abort_wait = false;
@@ -702,7 +722,12 @@ impl<K: Key, V: Value> F2Kv<K, V> {
                 if let Some(p) = self.inner.persistent.as_ref() {
                     self.inner.clear_in_flight_floors(p);
                 }
-                let mut rt = self.inner.checkpoint.runtime.lock().unwrap();
+                let mut rt = self
+                    .inner
+                    .checkpoint
+                    .runtime
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 rt.callback = None;
                 rt.hot_checkpoint_ceiling = None;
                 rt.cold_status = StoreCheckpointStatus::Idle;
@@ -734,9 +759,19 @@ impl<K: Key, V: Value> F2Kv<K, V> {
     /// active sessions must drive CPR phases via `F2Session::refresh()` /
     /// `F2Session::complete_pending()` instead.
     pub fn wait_for_checkpoint(&self) -> Result<(), Status> {
-        let mut rt = self.inner.checkpoint.runtime.lock().unwrap();
+        let mut rt = self
+            .inner
+            .checkpoint
+            .runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         while self.inner.checkpoint.phase() != F2CheckpointPhase::Rest {
-            rt = self.inner.checkpoint.done_cv.wait(rt).unwrap();
+            rt = self
+                .inner
+                .checkpoint
+                .done_cv
+                .wait(rt)
+                .unwrap_or_else(|e| e.into_inner());
         }
         match rt.last_result {
             Status::Ok => Ok(()),
@@ -1008,9 +1043,12 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
         // Drain any already-running `compact_hot` and pin `hot.begin` before
         // starting the hot CPR checkpoint.
         let in_flight_hot_begin = {
-            let _maint = self.maintenance.lock().unwrap();
+            let _maint = self.maintenance.lock().unwrap_or_else(|e| e.into_inner());
             let begin = self.hot.begin_address();
-            p.floors.write().unwrap().in_flight[0] = begin;
+            p.floors
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .in_flight[0] = begin;
             begin
         };
 
@@ -1024,8 +1062,15 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
                 if driver_guid == Some(guid) {
                     return;
                 }
-                let mut rt = core_cb.checkpoint.runtime.lock().unwrap();
-                if !rt.abandoned_guids.contains(&guid) {
+                let mut rt = core_cb
+                    .checkpoint
+                    .runtime
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if rt.joint_token == joint_token
+                    && rt.cold_status == StoreCheckpointStatus::Idle
+                    && !rt.abandoned_guids.contains(&guid)
+                {
                     rt.pending_callbacks.insert(guid, serial);
                 }
             });
@@ -1034,7 +1079,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             None,
             Some(session_log),
             Some(Box::new(move |status| {
-                let mut guard = hot_done_cb.0.lock().unwrap();
+                let mut guard = hot_done_cb.0.lock().unwrap_or_else(|e| e.into_inner());
                 *guard = Some(status);
                 hot_done_cb.1.notify_all();
             })),
@@ -1044,7 +1089,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             let guids: Vec<Guid> = self
                 .active_user_guids
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .iter()
                 .copied()
                 .collect();
@@ -1055,7 +1100,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
         let hot_status = if let Some(mut driver) = hot_driver {
             let status = loop {
                 driver.complete_pending(false);
-                if let Some(status) = *hot_done.0.lock().unwrap() {
+                if let Some(status) = *hot_done.0.lock().unwrap_or_else(|e| e.into_inner()) {
                     break status;
                 }
                 std::thread::yield_now();
@@ -1063,9 +1108,9 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             drop(driver);
             status
         } else {
-            let mut guard = hot_done.0.lock().unwrap();
+            let mut guard = hot_done.0.lock().unwrap_or_else(|e| e.into_inner());
             while guard.is_none() {
-                guard = hot_done.1.wait(guard).unwrap();
+                guard = hot_done.1.wait(guard).unwrap_or_else(|e| e.into_inner());
             }
             guard.expect("hot checkpoint completed")
         };
@@ -1104,10 +1149,14 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
         self.checkpoint
             .lazy_lock
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .compaction_completed = false;
         let participating_sessions: BTreeMap<Guid, u64> = {
-            let mut rt = self.checkpoint.runtime.lock().unwrap();
+            let mut rt = self
+                .checkpoint
+                .runtime
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             rt.hot_checkpoint_ceiling = Some(hot_start);
             rt.cold_status = StoreCheckpointStatus::Requested;
             self.checkpoint.phase.store(
@@ -1119,7 +1168,11 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
 
         // Optional lazy compaction window before checkpointing the cold store.
         {
-            let mut lazy = self.checkpoint.lazy_lock.lock().unwrap();
+            let mut lazy = self
+                .checkpoint
+                .lazy_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if !lazy_wait.is_zero() {
                 let deadline = Instant::now() + lazy_wait;
                 loop {
@@ -1141,7 +1194,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
                         .checkpoint
                         .lazy_cv
                         .wait_timeout(lazy, deadline - now)
-                        .unwrap();
+                        .unwrap_or_else(|e| e.into_inner());
                     lazy = guard;
                     if result.timed_out() {
                         if lazy.abort_wait {
@@ -1164,16 +1217,20 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
         }
 
         let publish_result: Result<(), Status> = (|| {
-            let _maint = self.maintenance.lock().unwrap();
+            let _maint = self.maintenance.lock().unwrap_or_else(|e| e.into_inner());
             {
-                let mut rt = self.checkpoint.runtime.lock().unwrap();
+                let mut rt = self
+                    .checkpoint
+                    .runtime
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 rt.cold_status = StoreCheckpointStatus::Active;
                 rt.hot_checkpoint_ceiling = None;
             }
             let in_flight_cold_begin = self.cold.data_store().begin_address();
             let in_flight_index_begin = self.cold.cold_index().log().begin.load();
             {
-                let mut floors = p.floors.write().unwrap();
+                let mut floors = p.floors.write().unwrap_or_else(|e| e.into_inner());
                 floors.in_flight[1] = in_flight_cold_begin;
                 floors.in_flight[2] = in_flight_index_begin;
             }
@@ -1274,10 +1331,10 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             }
             p.sessions
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .clear_completed_up_to(snapshot_seq);
             {
-                let mut floors = p.floors.write().unwrap();
+                let mut floors = p.floors.write().unwrap_or_else(|e| e.into_inner());
                 floors.retained = Some(RetainedFloor::from_catalog(&catalog));
                 floors.in_flight = [Address::MAX; 3];
             }
@@ -1374,7 +1431,11 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
         let history = p.sessions.get_mut().unwrap();
         history.resumable = generation.sessions;
         history.clear_completed();
-        self.checkpoint.runtime.lock().unwrap().last_result = Status::Ok;
+        self.checkpoint
+            .runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_result = Status::Ok;
         self.ready = true;
         drop(_recover_guard);
         self.reclaim_retired_checkpoints(&active_catalog);

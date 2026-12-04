@@ -108,9 +108,7 @@ impl LightEpoch {
     pub fn num_active_sessions(&self) -> usize {
         self.slots
             .iter()
-            .filter(|slot| {
-                slot.used.load(Ordering::Acquire) && slot.session.load(Ordering::Acquire)
-            })
+            .filter(|slot| slot.used.load(Ordering::Acquire) && slot.session.load(Ordering::SeqCst))
             .count()
     }
 

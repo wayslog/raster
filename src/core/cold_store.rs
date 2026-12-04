@@ -278,12 +278,12 @@ impl<K: Key, V: Value> ColdStore<K, V> {
             .checkpoint(
                 None,
                 Some(Arc::new(move |status, _| {
-                    *completion.lock().unwrap() = status;
+                    *completion.lock().unwrap_or_else(|e| e.into_inner()) = status;
                 })),
             )
             .ok_or(Status::IoError)?;
         session.complete_pending(true);
-        let status = *index_status.lock().unwrap();
+        let status = *index_status.lock().unwrap_or_else(|e| e.into_inner());
         if status != Status::Ok {
             return Err(status);
         }
@@ -294,12 +294,12 @@ impl<K: Key, V: Value> ColdStore<K, V> {
             .checkpoint(
                 None,
                 Some(Arc::new(move |status, _| {
-                    *completion.lock().unwrap() = status;
+                    *completion.lock().unwrap_or_else(|e| e.into_inner()) = status;
                 })),
             )
             .ok_or(Status::IoError)?;
         session.complete_pending(true);
-        let status = *data_status.lock().unwrap();
+        let status = *data_status.lock().unwrap_or_else(|e| e.into_inner());
         if status != Status::Ok {
             return Err(status);
         }

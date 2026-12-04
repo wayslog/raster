@@ -462,7 +462,7 @@ mod tests {
                 pre_allocate: true,
             },
         );
-        let mut session = store.start_session();
+        let mut session = store.start_session_with_guid(super::super::guid::Guid(1));
         assert_eq!(session.upsert(&mut Put(0), 0), Status::Ok);
         let address = store.inner.index.find(0u64.hash()).unwrap().entry.address();
         let record = store.inner.record(address);
@@ -514,7 +514,7 @@ mod tests {
                 pre_allocate: true,
             },
         );
-        let mut session = store.start_session();
+        let mut session = store.start_session_with_guid(super::super::guid::Guid(1));
         let safe_ro = store.inner.hlog.safe_read_only();
         // Reject when begin > orig_safe_read_only.
         let val = 99u64;
@@ -665,7 +665,7 @@ mod tests {
                 pre_allocate: true,
             },
         );
-        let mut session = store.start_session();
+        let mut session = store.start_session_with_guid(super::super::guid::Guid(1));
         // Upsert hot key 2.
         let mut hot_op = CollidingOp {
             key: CollidingKey(2),
@@ -795,7 +795,7 @@ mod tests {
                 pre_allocate: true,
             },
         );
-        let mut session = store.start_session();
+        let mut session = store.start_session_with_guid(super::super::guid::Guid(1));
         let expected = OddValue([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
         // Mirror ColdCacheRead::get_from_log: 2 u64 words with 3 uninitialized tail bytes.
         let mut words = [std::mem::MaybeUninit::<u64>::uninit(); 2];
@@ -886,7 +886,7 @@ mod tests {
                 pre_allocate: true,
             },
         );
-        let mut session = store.start_session();
+        let mut session = store.start_session_with_guid(super::super::guid::Guid(1));
         let safe_ro = store.inner.hlog.safe_read_only();
         let val = 99u64;
 
@@ -981,5 +981,120 @@ mod tests {
             super::super::stats::ReadCacheStats::default()
         );
         store.inner.cache().enable_stats_collection();
+    }
+
+    #[test]
+    fn evict_cached_skips_unwind_skip_record_and_unlinks_following_entries() {
+        struct PanicKeyCtx {
+            key: u64,
+            panic_write: bool,
+        }
+        // SAFETY: `key` is a complete fixed-size `u64` when not unwinding.
+        unsafe impl KeyContext<u64> for PanicKeyCtx {
+            fn key(&self) -> &u64 {
+                &self.key
+            }
+            unsafe fn write_key(&self, dst: *mut u64) {
+                if self.panic_write {
+                    panic!("intentional read-cache write_key panic");
+                }
+                // SAFETY: `dst` points to an aligned, exclusive `u64` slot.
+                unsafe { dst.write(self.key) };
+            }
+        }
+
+        let store = FasterKv::<u64, u64>::new(StoreConfig {
+            index_buckets: 64,
+            log: LogConfig {
+                page_bits: 12,
+                memory_pages: 4,
+                mutable_fraction: 0.5,
+            },
+            read_cache: Some(ReadCacheConfig {
+                pre_allocate: false,
+                log: LogConfig {
+                    page_bits: 12,
+                    memory_pages: 4,
+                    mutable_fraction: 0.5,
+                },
+            }),
+            ..StoreConfig::default()
+        });
+        let mut session = store.start_session_with_guid(super::super::guid::Guid(1));
+        let safe_ro = store.safe_read_only_address();
+
+        // 1. Insert a skip record at the very beginning of cache page 0 via unwind.
+        let v0 = 100u64;
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: `v0` is initialized and `session` protects the epoch.
+            unsafe {
+                store.inner.insert_cold_cached(
+                    &PanicKeyCtx {
+                        key: 1,
+                        panic_write: true,
+                    },
+                    &v0,
+                    Address::INVALID,
+                    safe_ro,
+                )
+            }
+        }));
+        assert!(res.is_err());
+
+        // 2. Insert a live cached record (key 2) immediately AFTER the skip record on page 0.
+        let v2 = 200u64;
+        // SAFETY: `v2` is initialized and `session` protects the epoch.
+        assert!(unsafe {
+            store.inner.insert_cold_cached(
+                &PanicKeyCtx {
+                    key: 2,
+                    panic_write: false,
+                },
+                &v2,
+                Address::INVALID,
+                safe_ro,
+            )
+        });
+        assert!(
+            store
+                .inner
+                .index
+                .find(2u64.hash())
+                .unwrap()
+                .entry
+                .address()
+                .in_read_cache()
+        );
+
+        // 3. Fill the read cache until `head` advances past page 0, forcing `evict_cached`
+        // to walk past the skip record and unlink key 2.
+        let mut next_key = 10u64;
+        while store.inner.cache().log.head.load() < Address::new(1, 0) {
+            let v = next_key;
+            // SAFETY: `v` is initialized and `session` protects the epoch.
+            let _ = unsafe {
+                store.inner.insert_cold_cached(
+                    &PanicKeyCtx {
+                        key: next_key,
+                        panic_write: false,
+                    },
+                    &v,
+                    Address::INVALID,
+                    safe_ro,
+                )
+            };
+            session.refresh();
+            next_key += 1;
+        }
+        assert!(store.inner.cache().log.head.load() >= Address::new(1, 0));
+        // Key 2 lived AFTER the skip record on page 0 and MUST have been unlinked!
+        assert!(
+            store
+                .inner
+                .index
+                .find(2u64.hash())
+                .is_none_or(|slot| !slot.entry.address().in_read_cache()),
+            "evict_cached must skip over skip record and unlink subsequent live cache entries"
+        );
     }
 }

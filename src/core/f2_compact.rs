@@ -194,7 +194,11 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
         if !self.ready {
             return Err(Status::Aborted);
         }
-        let _maintenance = self.maintenance.try_lock().map_err(|_| Status::Aborted)?;
+        let _maintenance = match self.maintenance.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return Err(Status::Aborted),
+        };
         if hot_source && self.checkpoint.phase() == F2CheckpointPhase::HotStoreCheckpoint {
             return Err(Status::Aborted);
         }

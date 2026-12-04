@@ -1189,7 +1189,7 @@ impl<'i, 'a, K: Key, V: Value> ConcurrentLogWorker<'i, 'a, K, V> {
             return Err(err);
         }
         loop {
-            let observed_seq = *state.notify_mutex.lock().unwrap();
+            let observed_seq = *state.notify_mutex.lock().unwrap_or_else(|e| e.into_inner());
             let guard = ProtectGuard::protect(&self.iter.scan_epoch, self.slot());
             let head = Address::from_control(state.head_address.load(Ordering::SeqCst));
             if head >= state.until {
@@ -1265,7 +1265,7 @@ impl<'i, 'a, K: Key, V: Value> ConcurrentLogWorker<'i, 'a, K, V> {
             // Unprotect before sleeping so we never pin `scan_epoch` reclamation.
             drop(guard);
 
-            let notify_guard = state.notify_mutex.lock().unwrap();
+            let notify_guard = state.notify_mutex.lock().unwrap_or_else(|e| e.into_inner());
             let cur_head = Address::from_control(state.head_address.load(Ordering::SeqCst));
             let cur_slot_state = if cur_head < state.until {
                 state.slots[(cur_head.page() as usize) % state.num_pages]
@@ -1390,13 +1390,30 @@ fn prefetch_next_pages<K: Key, V: Value>(
     store: &FasterKv<K, V>,
     state: &Arc<ConcurrentScanState<K, V>>,
 ) -> Result<(), Status> {
-    let mut helper: Option<SlotId> = None;
+    struct HelperSlotGuard<'a> {
+        epoch: &'a super::epoch::LightEpoch,
+        slot: Option<SlotId>,
+    }
+    impl Drop for HelperSlotGuard<'_> {
+        fn drop(&mut self) {
+            if let Some(slot) = self.slot.take() {
+                self.epoch.release(slot);
+            }
+        }
+    }
+    let mut helper = HelperSlotGuard {
+        epoch: &store.inner.epoch,
+        slot: None,
+    };
     let mut disk_reads: Vec<(Address, usize)> = Vec::new();
     let mut any_ready = false;
     let mut result = Ok(());
 
     {
-        let _guard = state.prefetch_lock.lock().unwrap();
+        let _guard = state
+            .prefetch_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         loop {
             let tail = Address::from_control(state.tail_address.load(Ordering::Acquire));
             if tail >= state.until {
@@ -1407,9 +1424,9 @@ fn prefetch_next_pages<K: Key, V: Value>(
             if slot.state.load(Ordering::Acquire) != SLOT_EMPTY {
                 break;
             }
-            if helper.is_none() {
+            if helper.slot.is_none() {
                 match store.inner.epoch.reserve_helper() {
-                    Some(slot_id) => helper = Some(slot_id),
+                    Some(slot_id) => helper.slot = Some(slot_id),
                     None => {
                         result = Err(Status::OutOfMemory);
                         break;
@@ -1423,8 +1440,8 @@ fn prefetch_next_pages<K: Key, V: Value>(
                 .tail_address
                 .store(next_tail.control(), Ordering::Release);
 
-            let hslot = helper.as_ref().unwrap();
-            store.inner.epoch.protect_and_drain(hslot);
+            let hslot = helper.slot.as_ref().unwrap();
+            let _prot = store.inner.epoch.scoped_protection(hslot);
             if tail >= store.inner.hlog.head.load() {
                 // SAFETY: `tail >= head` under `store.inner.epoch` protection keeps
                 // the frame resident and immutable; `slot` is exclusively owned
@@ -1438,19 +1455,17 @@ fn prefetch_next_pages<K: Key, V: Value>(
                         len,
                     );
                 }
-                store.inner.epoch.unprotect(hslot);
+                drop(_prot);
                 state.finish_page_ready(slot, tail, len);
                 any_ready = true;
             } else {
-                store.inner.epoch.unprotect(hslot);
+                drop(_prot);
                 disk_reads.push((tail, len));
             }
         }
     }
 
-    if let Some(hslot) = helper {
-        store.inner.epoch.release(hslot);
-    }
+    drop(helper);
     if any_ready {
         state.notify_waiters();
     }
