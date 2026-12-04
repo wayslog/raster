@@ -889,7 +889,34 @@ fn raster_inspect_verifies_valid_and_detects_corrupt_checkpoints() {
     fs::write(&pair_file, &bad_pair).unwrap();
     assert!(!inspect_path(&f2_root).unwrap().valid);
 
-    // 6. JSON escaping on missing path with quotes/backslashes produces valid escaped JSON.
+    // 6. Verify RASTERH2 (v2 4096-byte header) synthetic file + non-zero padding rejection.
+    {
+        let mut v2 = vec![0u8; 4096 + orig_ht.len() - 24];
+        v2[0..8].copy_from_slice(&0x5241_5354_4552_4832u64.to_le_bytes());
+        v2[8..24].copy_from_slice(&orig_ht[8..24]);
+        v2[4096..].copy_from_slice(&orig_ht[24..]);
+        let v2_path = dir.path().join("ht_v2.dat");
+        fs::write(&v2_path, &v2).unwrap();
+        let v2_report = inspect_path(&v2_path).unwrap();
+        assert!(v2_report.valid, "expected valid RASTERH2: {v2_report:?}");
+        assert_eq!(v2_report.artifacts[0].kind, ArtifactKind::IndexHashTable);
+        assert!(v2_report.artifacts[0].summary.contains("RASTERH2"));
+        // Corrupt header padding byte -> must reject.
+        v2[32] = 1;
+        fs::write(&v2_path, &v2).unwrap();
+        assert!(!inspect_path(&v2_path).unwrap().valid);
+    }
+
+    // 7. Unknown flag exits with code 2 and still emits JSON when --json follows.
+    let unknown_flag = Command::new(bin)
+        .args(["--bogus-flag", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(unknown_flag.status.code(), Some(2));
+    let unknown_json = String::from_utf8(unknown_flag.stdout).unwrap();
+    assert!(unknown_json.contains("\"valid\":false"));
+
+    // 8. JSON escaping on missing path with quotes/backslashes produces valid escaped JSON.
     let weird = dir.path().join("missing-\"quote\"\\slash");
     let err_out = Command::new(bin)
         .args(["--json", weird.to_str().unwrap()])

@@ -226,6 +226,13 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             });
         }
         let threads = options.threads.max(1);
+        crate::core::observe::trace_info!(
+            hot_source = hot_source,
+            begin = ?begin,
+            until = ?until,
+            threads = threads,
+            "f2 compaction started"
+        );
         let run_result: Result<(), Status> = (|| {
             if hot_source {
                 let mut session = self

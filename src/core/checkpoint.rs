@@ -9,9 +9,9 @@
 //! Files are little-endian fixed fields after a magic word, written to a
 //! temporary name, synced and renamed so a crash never leaves a torn file.
 use super::address::Address;
-use super::checksum::{Crc32c, combine_part_crcs};
+use super::checksum::Crc32c;
 use super::guid::Guid;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -25,6 +25,9 @@ const F2_CATALOG_FORMAT: u64 = 2;
 const HT_MAGIC_V1: u64 = 0x5241_5354_4552_4854; // "RASTERHT"
 const HT_MAGIC_V2: u64 = 0x5241_5354_4552_4832; // "RASTERH2"
 const HT_HEADER_SIZE_V2: usize = 4096;
+/// Upper bound on in-memory reads of metadata/catalog files during offline
+/// inspection so malformed or sparse files cannot trigger OOM allocations.
+const MAX_METADATA_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct IndexMetadata {
@@ -595,8 +598,8 @@ fn verify_ht_file(ht_path: &Path, verify_ofb_dir: Option<&Path>) -> io::Result<V
     let mut ht_reader = io::BufReader::with_capacity(1 << 20, ht);
     let mut bucket_buf = [0u8; 64];
     let mut ofb_buf = [0u8; 64];
-    let mut ht_part_crcs = Vec::with_capacity(parts);
-    let mut ofb_part_crcs = Vec::with_capacity(parts);
+    let mut ht_combined_crc = Crc32c::new();
+    let mut ofb_combined_crc = Crc32c::new();
     let mut ofb_total = 0u64;
 
     for part in 0..parts {
@@ -604,7 +607,7 @@ fn verify_ht_file(ht_path: &Path, verify_ofb_dir: Option<&Path>) -> io::Result<V
             let ofb_path = dir.join(format!("ofb.{part}.dat"));
             let file = fs::File::open(&ofb_path)?;
             let len = file.metadata()?.len();
-            if len % 64 != 0 {
+            if !len.is_multiple_of(64) {
                 return Err(invalid(
                     "overflow bucket file length is not 64-byte aligned",
                 ));
@@ -644,9 +647,9 @@ fn verify_ht_file(ht_path: &Path, verify_ofb_dir: Option<&Path>) -> io::Result<V
                 return Err(invalid("trailing bytes in overflow bucket file"));
             }
         }
-        ht_part_crcs.push(part_ht_crc.finalize());
+        ht_combined_crc.update(&part_ht_crc.finalize().to_le_bytes());
         if verify_ofb_dir.is_some() {
-            ofb_part_crcs.push(part_ofb_crc.finalize());
+            ofb_combined_crc.update(&part_ofb_crc.finalize().to_le_bytes());
         }
     }
 
@@ -654,19 +657,115 @@ fn verify_ht_file(ht_path: &Path, verify_ofb_dir: Option<&Path>) -> io::Result<V
         format,
         buckets,
         parts,
-        ht_crc: combine_part_crcs(&ht_part_crcs),
+        ht_crc: ht_combined_crc.finalize(),
         ofb_count: ofb_total,
         ofb_crc: if verify_ofb_dir.is_some() {
-            combine_part_crcs(&ofb_part_crcs)
+            ofb_combined_crc.finalize()
         } else {
             0
         },
     })
 }
 
+fn peek_magic(path: &Path) -> io::Result<u64> {
+    let mut file = fs::File::open(path)?;
+    let mut magic = [0u8; 8];
+    file.read_exact(&mut magic)?;
+    Ok(u64::from_le_bytes(magic))
+}
+
+fn read_bounded_metadata(path: &Path) -> io::Result<Vec<u8>> {
+    let file = fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    if len > MAX_METADATA_FILE_BYTES {
+        return Err(invalid(
+            "checkpoint metadata file exceeds maximum allowed size",
+        ));
+    }
+    let mut buf = Vec::with_capacity(len.min(MAX_METADATA_FILE_BYTES) as usize);
+    file.take(MAX_METADATA_FILE_BYTES + 1)
+        .read_to_end(&mut buf)?;
+    if buf.len() as u64 > MAX_METADATA_FILE_BYTES {
+        return Err(invalid(
+            "checkpoint metadata file exceeds maximum allowed size",
+        ));
+    }
+    Ok(buf)
+}
+
+fn format_f2_catalog_report(
+    path: &Path,
+    result: io::Result<InspectedF2Catalog>,
+) -> (ArtifactReport, Option<InspectedF2Catalog>) {
+    match result {
+        Ok(catalog) => {
+            let mut details = vec![
+                ("current_token".into(), catalog.current.token.to_string()),
+                (
+                    "current_hot_token".into(),
+                    catalog.current.hot.token.to_string(),
+                ),
+                (
+                    "current_cold_token".into(),
+                    catalog.current.cold.token.to_string(),
+                ),
+                (
+                    "current_index_token".into(),
+                    catalog.current.index.token.to_string(),
+                ),
+                (
+                    "current_sessions".into(),
+                    catalog.current.sessions.len().to_string(),
+                ),
+            ];
+            if let Some(prev) = &catalog.previous {
+                details.push(("previous_token".into(), prev.token.to_string()));
+                details.push(("previous_hot_token".into(), prev.hot.token.to_string()));
+                details.push(("previous_cold_token".into(), prev.cold.token.to_string()));
+                details.push(("previous_index_token".into(), prev.index.token.to_string()));
+                details.push(("previous_sessions".into(), prev.sessions.len().to_string()));
+            }
+            let report = ArtifactReport {
+                path: path.to_path_buf(),
+                kind: ArtifactKind::F2Catalog,
+                valid: true,
+                summary: format!(
+                    "F2 catalog ({} generation(s), current={})",
+                    if catalog.previous.is_some() { 2 } else { 1 },
+                    catalog.current.token
+                ),
+                error: None,
+                details,
+            };
+            (report, Some(catalog))
+        }
+        Err(err) => (
+            ArtifactReport {
+                path: path.to_path_buf(),
+                kind: ArtifactKind::F2Catalog,
+                valid: false,
+                summary: "corrupt F2 catalog".into(),
+                error: Some(err.to_string()),
+                details: Vec::new(),
+            },
+            None,
+        ),
+    }
+}
+
 fn inspect_file(path: &Path) -> ArtifactReport {
-    let bytes = match fs::read(path) {
-        Ok(b) => b,
+    let magic = match peek_magic(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
+            return ArtifactReport {
+                path: path.to_path_buf(),
+                kind: ArtifactKind::Unknown,
+                valid: false,
+                summary: "truncated checkpoint file".into(),
+                error: Some("file shorter than 8-byte magic header".into()),
+                details: Vec::new(),
+            };
+        }
         Err(err) => {
             return ArtifactReport {
                 path: path.to_path_buf(),
@@ -678,17 +777,67 @@ fn inspect_file(path: &Path) -> ArtifactReport {
             };
         }
     };
-    if bytes.len() < 8 {
-        return ArtifactReport {
-            path: path.to_path_buf(),
-            kind: ArtifactKind::Unknown,
-            valid: false,
-            summary: "truncated checkpoint file".into(),
-            error: Some("file shorter than 8-byte magic header".into()),
-            details: Vec::new(),
+    if magic == HT_MAGIC_V1 || magic == HT_MAGIC_V2 {
+        return match verify_ht_file(path, None) {
+            Ok(ht) => ArtifactReport {
+                path: path.to_path_buf(),
+                kind: ArtifactKind::IndexHashTable,
+                valid: true,
+                summary: format!(
+                    "index hash table {} (buckets={}, parts={}, crc=0x{:08x})",
+                    ht.format, ht.buckets, ht.parts, ht.ht_crc
+                ),
+                error: None,
+                details: vec![
+                    ("format".into(), ht.format.into()),
+                    ("buckets".into(), ht.buckets.to_string()),
+                    ("parts".into(), ht.parts.to_string()),
+                    ("ht_crc".into(), format!("0x{:08x}", ht.ht_crc)),
+                ],
+            },
+            Err(err) => ArtifactReport {
+                path: path.to_path_buf(),
+                kind: ArtifactKind::IndexHashTable,
+                valid: false,
+                summary: "corrupt index hash table".into(),
+                error: Some(err.to_string()),
+                details: Vec::new(),
+            },
         };
     }
-    let magic = u64::from_le_bytes(bytes[..8].try_into().expect("8 bytes"));
+
+    let kind = match magic {
+        INDEX_MAGIC => ArtifactKind::IndexMetadata,
+        LOG_MAGIC => ArtifactKind::LogMetadata,
+        SESSION_MAGIC => ArtifactKind::SessionRecord,
+        COLD_TOKEN_MAGIC => ArtifactKind::ColdIndexToken,
+        F2_CATALOG_MAGIC => ArtifactKind::F2Catalog,
+        _ => {
+            return ArtifactReport {
+                path: path.to_path_buf(),
+                kind: ArtifactKind::Unknown,
+                valid: false,
+                summary: "unrecognized checkpoint file format".into(),
+                error: Some(format!("unknown magic 0x{magic:016x}")),
+                details: Vec::new(),
+            };
+        }
+    };
+
+    let bytes = match read_bounded_metadata(path) {
+        Ok(b) => b,
+        Err(err) => {
+            return ArtifactReport {
+                path: path.to_path_buf(),
+                kind,
+                valid: false,
+                summary: "failed to read metadata file".into(),
+                error: Some(err.to_string()),
+                details: Vec::new(),
+            };
+        }
+    };
+
     match magic {
         INDEX_MAGIC => match inspect_index_metadata_bytes(&bytes) {
             Ok(meta) => ArtifactReport {
@@ -790,7 +939,7 @@ fn inspect_file(path: &Path) -> ArtifactReport {
                 details: Vec::new(),
             },
         },
-        COLD_TOKEN_MAGIC => match read_cold_index_token(path) {
+        COLD_TOKEN_MAGIC => match inspect_cold_token_bytes(&bytes) {
             Ok(token) => ArtifactReport {
                 path: path.to_path_buf(),
                 kind: ArtifactKind::ColdIndexToken,
@@ -808,91 +957,17 @@ fn inspect_file(path: &Path) -> ArtifactReport {
                 details: Vec::new(),
             },
         },
-        F2_CATALOG_MAGIC => match decode_f2_catalog_bytes(&bytes) {
-            Ok(catalog) => {
-                let mut details = vec![
-                    ("current_token".into(), catalog.current.token.to_string()),
-                    (
-                        "current_hot_token".into(),
-                        catalog.current.hot.token.to_string(),
-                    ),
-                    (
-                        "current_cold_token".into(),
-                        catalog.current.cold.token.to_string(),
-                    ),
-                    (
-                        "current_index_token".into(),
-                        catalog.current.index.token.to_string(),
-                    ),
-                    (
-                        "current_sessions".into(),
-                        catalog.current.sessions.len().to_string(),
-                    ),
-                ];
-                if let Some(prev) = &catalog.previous {
-                    details.push(("previous_token".into(), prev.token.to_string()));
-                    details.push(("previous_hot_token".into(), prev.hot.token.to_string()));
-                    details.push(("previous_cold_token".into(), prev.cold.token.to_string()));
-                    details.push(("previous_index_token".into(), prev.index.token.to_string()));
-                    details.push(("previous_sessions".into(), prev.sessions.len().to_string()));
-                }
-                ArtifactReport {
-                    path: path.to_path_buf(),
-                    kind: ArtifactKind::F2Catalog,
-                    valid: true,
-                    summary: format!(
-                        "F2 catalog ({} generation(s), current={})",
-                        if catalog.previous.is_some() { 2 } else { 1 },
-                        catalog.current.token
-                    ),
-                    error: None,
-                    details,
-                }
-            }
-            Err(err) => ArtifactReport {
-                path: path.to_path_buf(),
-                kind: ArtifactKind::F2Catalog,
-                valid: false,
-                summary: "corrupt F2 catalog".into(),
-                error: Some(err.to_string()),
-                details: Vec::new(),
-            },
-        },
-        HT_MAGIC_V1 | HT_MAGIC_V2 => match verify_ht_file(path, None) {
-            Ok(ht) => ArtifactReport {
-                path: path.to_path_buf(),
-                kind: ArtifactKind::IndexHashTable,
-                valid: true,
-                summary: format!(
-                    "index hash table {} (buckets={}, parts={}, crc=0x{:08x})",
-                    ht.format, ht.buckets, ht.parts, ht.ht_crc
-                ),
-                error: None,
-                details: vec![
-                    ("format".into(), ht.format.into()),
-                    ("buckets".into(), ht.buckets.to_string()),
-                    ("parts".into(), ht.parts.to_string()),
-                    ("ht_crc".into(), format!("0x{:08x}", ht.ht_crc)),
-                ],
-            },
-            Err(err) => ArtifactReport {
-                path: path.to_path_buf(),
-                kind: ArtifactKind::IndexHashTable,
-                valid: false,
-                summary: "corrupt index hash table".into(),
-                error: Some(err.to_string()),
-                details: Vec::new(),
-            },
-        },
-        _ => ArtifactReport {
-            path: path.to_path_buf(),
-            kind: ArtifactKind::Unknown,
-            valid: false,
-            summary: "unrecognized checkpoint file format".into(),
-            error: Some(format!("unknown magic 0x{magic:016x}")),
-            details: Vec::new(),
-        },
+        F2_CATALOG_MAGIC => format_f2_catalog_report(path, decode_f2_catalog_bytes(&bytes)).0,
+        _ => unreachable!(),
     }
+}
+
+fn inspect_cold_token_bytes(bytes: &[u8]) -> io::Result<Guid> {
+    let mut d = Decoder::new_checked(bytes)?;
+    d.magic(COLD_TOKEN_MAGIC)?;
+    let token = Guid(d.u128()?);
+    d.finish()?;
+    Ok(token)
 }
 
 fn inspect_index_metadata_bytes(bytes: &[u8]) -> io::Result<IndexMetadata> {
@@ -1086,7 +1161,12 @@ fn inspect_cpr_checkpoint_dir(dir: &Path) -> ArtifactReport {
     if meta.flushed_address < meta.final_address {
         errors.push("flushed_address precedes final_address".into());
     }
+    let mut seen_sessions = HashSet::with_capacity(meta.sessions.len());
     for &guid in &meta.sessions {
+        if !seen_sessions.insert(guid) {
+            errors.push(format!("duplicate session GUID {guid} in log metadata"));
+            continue;
+        }
         match SessionRecord::read(dir, guid) {
             Ok(rec) => {
                 if rec.version != meta.version {
@@ -1183,6 +1263,17 @@ fn verify_f2_component_dirs(
     let cpr_dir = dirs.log(comp.token);
     let mut cpr_report = inspect_cpr_checkpoint_dir(&cpr_dir);
 
+    let append_error = |report: &mut ArtifactReport, msg: String| {
+        report.valid = false;
+        match report.error.as_mut() {
+            Some(existing) => {
+                existing.push_str("; ");
+                existing.push_str(&msg);
+            }
+            None => report.error = Some(msg),
+        }
+    };
+
     if idx_report.valid
         && let Ok(meta) = IndexMetadata::read(&idx_dir)
     {
@@ -1190,50 +1281,58 @@ fn verify_f2_component_dirs(
             .details
             .push(("page_bits".into(), comp.page_bits.to_string()));
         if u64::from(meta.version) != comp.version {
-            idx_report.valid = false;
-            idx_report.error = Some(format!(
-                "{label} index version {} != catalog version {}",
-                meta.version, comp.version
-            ));
+            append_error(
+                &mut idx_report,
+                format!(
+                    "{label} index version {} != catalog version {}",
+                    meta.version, comp.version
+                ),
+            );
         } else if meta.log_begin_address != comp.begin {
-            idx_report.valid = false;
-            idx_report.error = Some(format!(
-                "{label} log_begin_address {:?} != catalog begin {:?}",
-                meta.log_begin_address, comp.begin
-            ));
+            append_error(
+                &mut idx_report,
+                format!(
+                    "{label} log_begin_address {:?} != catalog begin {:?}",
+                    meta.log_begin_address, comp.begin
+                ),
+            );
         }
     }
     if let Some(expected_index) = expected_paired_index {
         let pair_path = idx_dir.join("cold-index-token");
         match read_cold_index_token(&pair_path) {
             Ok(actual) if actual == expected_index => {}
-            Ok(actual) => {
-                idx_report.valid = false;
-                idx_report.error = Some(format!(
+            Ok(actual) => append_error(
+                &mut idx_report,
+                format!(
                     "{label} cold-index-token {actual} != catalog index token {expected_index}"
-                ));
-            }
-            Err(err) => {
-                idx_report.valid = false;
-                idx_report.error = Some(format!("{label} cold-index-token error: {err}"));
-            }
+                ),
+            ),
+            Err(err) => append_error(
+                &mut idx_report,
+                format!("{label} cold-index-token error: {err}"),
+            ),
         }
     }
     if cpr_report.valid
         && let Ok(meta) = LogMetadata::read(&cpr_dir)
     {
         if u64::from(meta.version) != comp.version {
-            cpr_report.valid = false;
-            cpr_report.error = Some(format!(
-                "{label} log version {} != catalog version {}",
-                meta.version, comp.version
-            ));
+            append_error(
+                &mut cpr_report,
+                format!(
+                    "{label} log version {} != catalog version {}",
+                    meta.version, comp.version
+                ),
+            );
         } else if meta.final_address != comp.end {
-            cpr_report.valid = false;
-            cpr_report.error = Some(format!(
-                "{label} final_address {:?} != catalog end {:?}",
-                meta.final_address, comp.end
-            ));
+            append_error(
+                &mut cpr_report,
+                format!(
+                    "{label} final_address {:?} != catalog end {:?}",
+                    meta.final_address, comp.end
+                ),
+            );
         }
     }
 
@@ -1277,16 +1376,22 @@ fn find_f2_component_checkpoint_root(root: &Path, default_rel: &Path, token: Gui
 
 fn inspect_f2_root(root: &Path, artifacts: &mut Vec<ArtifactReport>) {
     let catalog_path = root.join("f2-checkpoints");
-    let catalog_report = inspect_file(&catalog_path);
-    let catalog_valid = catalog_report.valid;
-    artifacts.push(catalog_report);
-    if !catalog_valid {
-        return;
-    }
-    let Ok(bytes) = fs::read(&catalog_path) else {
-        return;
+    let (catalog_report, catalog) = match read_bounded_metadata(&catalog_path) {
+        Ok(bytes) => format_f2_catalog_report(&catalog_path, decode_f2_catalog_bytes(&bytes)),
+        Err(err) => (
+            ArtifactReport {
+                path: catalog_path.clone(),
+                kind: ArtifactKind::F2Catalog,
+                valid: false,
+                summary: "failed to read F2 catalog".into(),
+                error: Some(err.to_string()),
+                details: Vec::new(),
+            },
+            None,
+        ),
     };
-    let Ok(catalog) = decode_f2_catalog_bytes(&bytes) else {
+    artifacts.push(catalog_report);
+    let Some(catalog) = catalog else {
         return;
     };
     let generations: Vec<(&str, &InspectedF2Generation)> =
@@ -1360,18 +1465,11 @@ pub fn inspect_path(path: &Path) -> io::Result<InspectReport> {
         } else if path.join("ht.dat").is_file() {
             artifacts.push(inspect_index_checkpoint_dir(path));
         } else if path.join("info.dat").is_file() {
-            let info_bytes = fs::read(path.join("info.dat"))?;
-            let magic = if info_bytes.len() >= 8 {
-                u64::from_le_bytes(info_bytes[..8].try_into().expect("8 bytes"))
-            } else {
-                0
-            };
-            if magic == INDEX_MAGIC {
-                artifacts.push(inspect_index_checkpoint_dir(path));
-            } else if magic == LOG_MAGIC {
-                artifacts.push(inspect_cpr_checkpoint_dir(path));
-            } else {
-                artifacts.push(inspect_file(&path.join("info.dat")));
+            let info_path = path.join("info.dat");
+            match peek_magic(&info_path) {
+                Ok(INDEX_MAGIC) => artifacts.push(inspect_index_checkpoint_dir(path)),
+                Ok(LOG_MAGIC) => artifacts.push(inspect_cpr_checkpoint_dir(path)),
+                _ => artifacts.push(inspect_file(&info_path)),
             }
         } else {
             artifacts.push(ArtifactReport {

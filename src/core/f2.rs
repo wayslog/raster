@@ -1252,6 +1252,8 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
         #[cfg(feature = "stats")]
         let collect = self.hot().store().stats.enabled();
         #[cfg(feature = "stats")]
+        let started = collect.then(std::time::Instant::now);
+        #[cfg(feature = "stats")]
         let mut invalidations = 0u32;
         let prev_serial = self.hot().serial();
         loop {
@@ -1299,6 +1301,13 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
                             0,
                             invalidations,
                         );
+                        if let Some(t) = started {
+                            self.hot()
+                                .store()
+                                .stats
+                                .latency
+                                .record_us(t.elapsed().as_micros().min(u64::MAX as u128) as u64);
+                        }
                     }
                     self.unpin_if_idle();
                     return status;

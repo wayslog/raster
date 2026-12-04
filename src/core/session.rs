@@ -2246,14 +2246,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
             if self.notifier.seq() != before_seq {
                 continue;
             }
-            let global = self.store.state.load();
-            if !self.retry.is_empty()
-                || self.growing()
-                || matches!(
-                    global.phase,
-                    Phase::PrepIndexCheckpoint | Phase::IndexCheckpoint | Phase::GrowInProgress
-                )
-            {
+            if !self.retry.is_empty() || self.growing() {
                 std::thread::yield_now();
                 continue;
             }

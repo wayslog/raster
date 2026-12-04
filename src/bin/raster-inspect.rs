@@ -106,15 +106,32 @@ fn print_usage() {
 }
 
 fn main() -> ExitCode {
-    let mut json = false;
+    let args: Vec<std::ffi::OsString> = env::args_os().skip(1).collect();
+    let json = args.iter().any(|a| a == "--json");
     let mut target: Option<PathBuf> = None;
+    let mut after_double_dash = false;
 
-    for arg in env::args_os().skip(1) {
-        if arg == "--json" {
-            json = true;
-        } else if arg == "-h" || arg == "--help" {
+    for arg in args {
+        if !after_double_dash && arg == "--" {
+            after_double_dash = true;
+        } else if !after_double_dash && arg == "--json" {
+            continue;
+        } else if !after_double_dash && (arg == "-h" || arg == "--help") {
             print_usage();
             return ExitCode::SUCCESS;
+        } else if !after_double_dash
+            && arg
+                .to_str()
+                .is_some_and(|s| s.starts_with('-') && s.len() > 1)
+        {
+            let msg = format!("unknown option: {}", arg.to_string_lossy());
+            if json {
+                println!("{{\"valid\":false,\"error\":{}}}", json_escape(&msg));
+            } else {
+                eprintln!("error: {msg}");
+                print_usage();
+            }
+            return ExitCode::from(2);
         } else if target.is_none() {
             target = Some(PathBuf::from(arg));
         } else {

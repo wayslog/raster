@@ -236,16 +236,20 @@ impl<K: Key, V: Value> FasterKv<K, V> {
     /// may safely clear itself via `store.set_refresh_callback(None)`, but it
     /// must not start and refresh another session on the same store.
     pub fn set_refresh_callback(&self, callback: Option<RefreshCallback>) {
-        let mut guard = self
-            .inner
-            .refresh_callback
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let is_some = callback.is_some();
-        *guard = callback;
-        self.inner
-            .has_refresh_callback
-            .store(is_some, std::sync::atomic::Ordering::Release);
+        let prev = {
+            let mut guard = self
+                .inner
+                .refresh_callback
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let is_some = callback.is_some();
+            let prev = std::mem::replace(&mut *guard, callback);
+            self.inner
+                .has_refresh_callback
+                .store(is_some, std::sync::atomic::Ordering::Release);
+            prev
+        };
+        drop(prev);
     }
 
     /// Current logical begin address of the hybrid log.
