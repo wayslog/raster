@@ -843,12 +843,16 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         if !locks.try_lock_old(hash) {
             return Err(());
         }
-        let locked_latest = self.store.index.find(hash).map_or(0, |slot| {
-            let entry = self.store.skip_read_cache(slot.entry.address());
+        let locked_latest =
             self.store
-                .latest_version(entry, self.store.hlog.head.load())
-        });
-        if super::state::record_newer(locked_latest, self.version) {
+                .index
+                .find(hash)
+                .map_or(super::store::EntryVersion::Prior, |slot| {
+                    let entry = self.store.skip_read_cache(slot.entry.address());
+                    self.store
+                        .latest_version(entry, self.store.hlog.head.load())
+                });
+        if locked_latest.is_newer_than(self.version) {
             locks.unlock_old(hash);
             return Err(());
         }
@@ -1441,7 +1445,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                     finish(store);
                 }
                 Phase::WaitPending if !finished => {
-                    if !self.pending.values().any(|e| e.version < current.version) {
+                    if !self.pending.values().any(|e| e.version != current.version) {
                         finish(store);
                     }
                 }
@@ -1449,7 +1453,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                     store.persist_session(SessionRecord {
                         guid: self.guid,
                         serial: self.checkpoint_serial,
-                        version: current.version - 1,
+                        version: current.version.wrapping_sub(1),
                     });
                     finish(store);
                 }

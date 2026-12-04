@@ -7,7 +7,7 @@ use super::guid::Guid;
 use super::kv::{Key, Value};
 use super::record::{Record, RecordInfo};
 use super::session::Session;
-use super::state::{Action, Phase, SystemState, record_newer};
+use super::state::{Action, Phase, SystemState, is_next_record_version};
 use super::store::{FasterKv, FasterKvCore, Status};
 use std::sync::mpsc;
 
@@ -99,7 +99,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         let result = self.recover_inner(index_dir, log_dir, &mut index_load_started, &mut replay);
         let version = result
             .as_ref()
-            .map_or(rest.version, |info| info.version + 1);
+            .map_or(rest.version, |info| info.version.wrapping_add(1));
         // Keeping Action::Recover after a possibly partial index load poisons
         // this store through the existing session and action admission checks.
         if result.is_ok() || !index_load_started {
@@ -157,6 +157,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             }
         }
         self.restore_hybrid_log(index_meta.log_begin_address, end)?;
+        self.cpr_prepare_tail.store(end);
         *self.continue_tokens.lock().unwrap() = tokens;
         Ok(RecoveryInfo {
             version: log_meta.version,
@@ -240,7 +241,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 let hash = unsafe { record.key() }.hash();
                 let slot = replay.is_none().then(|| self.index.find_or_create(hash));
                 let address = Address::new(page, offset as u64);
-                let update = if !record_newer(info.version(), version) {
+                let update = if !is_next_record_version(info.version(), version) {
                     Some(address)
                 } else {
                     let invalid = header | INVALID_BIT;
@@ -570,5 +571,156 @@ mod tests {
             assert_eq!(device.0.load(Ordering::Relaxed), 1);
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn checkpoint_and_recovery_work_across_4096_8191_and_u32_max_versions() {
+        use crate::core::kv::{KeyContext, ReadContext, UpsertContext, ValueSlot};
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        #[derive(Clone)]
+        struct PutGet {
+            key: u64,
+            value: u64,
+            out: Rc<Cell<Option<(Status, u64)>>>,
+        }
+        // SAFETY: fixed-size u64 key.
+        unsafe impl KeyContext<u64> for PutGet {
+            fn key(&self) -> &u64 {
+                &self.key
+            }
+        }
+        impl ReadContext<u64, AtomicU64> for PutGet {
+            fn get(&mut self, value: &AtomicU64) {
+                self.value = value.load(Ordering::Relaxed);
+            }
+            fn on_complete(&mut self, status: Status) {
+                self.out.set(Some((status, self.value)));
+            }
+        }
+        // SAFETY: fixed-size AtomicU64 value with atomic in-place store.
+        unsafe impl UpsertContext<u64, AtomicU64> for PutGet {
+            fn put(&mut self, slot: ValueSlot<'_, AtomicU64>) {
+                slot.write(AtomicU64::new(self.value));
+            }
+            fn put_atomic(&mut self, value: &AtomicU64) -> bool {
+                value.store(self.value, Ordering::Relaxed);
+                true
+            }
+        }
+
+        for start_version in [4096u32, 4097, 8191, 8192, u32::MAX] {
+            let root = std::env::temp_dir().join(format!(
+                "raster-recover-wrap-{start_version}-{}",
+                Guid::new()
+            ));
+            let log_dir = root.join("log");
+            let ckpt_dir = root.join("checkpoints");
+            let cfg = || StoreConfig {
+                index_buckets: 64,
+                filepath: Some(log_dir.clone()),
+                checkpoint_dir: Some(ckpt_dir.clone()),
+                log: LogConfig {
+                    page_bits: 12,
+                    memory_pages: 4,
+                    mutable_fraction: 0.5,
+                },
+                ..StoreConfig::default()
+            };
+
+            let token = {
+                let store = FasterKv::<u64, AtomicU64>::open(cfg()).unwrap();
+                // Insert an ancient v=1 record on page 0 before jumping versions.
+                {
+                    let mut s = store.start_session();
+                    let mut op = PutGet {
+                        key: 1,
+                        value: 100,
+                        out: Rc::default(),
+                    };
+                    assert_eq!(s.upsert(&mut op, 1), Status::Ok);
+                }
+                // Advance the store's version to `start_version` as if thousands of
+                // prior checkpoints completed.
+                store.state.store(SystemState::rest(start_version));
+                let mut s1 = store.start_session();
+                let mut s2 = store.start_session();
+                let mut op_v = PutGet {
+                    key: 2,
+                    value: 200,
+                    out: Rc::default(),
+                };
+                assert_eq!(s1.upsert(&mut op_v, 1), Status::Ok);
+
+                let token = store.checkpoint(None, None).unwrap();
+                // Drive s1 past Prepare -> InProgress (v+1) while s2 stays in Prepare (v).
+                while store.system_state().phase != crate::core::state::Phase::Prepare {
+                    s1.refresh();
+                    s2.refresh();
+                }
+                // s1 updates key 2 in Prepare, then shifts to v+1 when writing key 3.
+                s1.refresh();
+                s2.refresh();
+                while store.system_state().phase != crate::core::state::Phase::InProgress {
+                    s1.refresh();
+                    s2.refresh();
+                }
+                // Advance s1 itself into InProgress (v+1) while s2 holds the phase barrier.
+                s1.refresh();
+                // Write a v+1 record for key 2 (must NOT survive recovery of `start_version`).
+                let mut op_v_next = PutGet {
+                    key: 2,
+                    value: 999,
+                    out: Rc::default(),
+                };
+                assert_eq!(s1.upsert(&mut op_v_next, 2), Status::Ok);
+                // Also update the ancient key 1 in v+1 (must ForceRcu, NOT overwrite v=1 in-place).
+                let mut op_ancient_next = PutGet {
+                    key: 1,
+                    value: 777,
+                    out: Rc::default(),
+                };
+                assert_eq!(s1.upsert(&mut op_ancient_next, 3), Status::Ok);
+
+                while store.system_state().phase != crate::core::state::Phase::Rest {
+                    s1.complete_pending(false);
+                    s2.complete_pending(false);
+                }
+                assert_eq!(store.system_state().version, start_version.wrapping_add(1));
+                token
+            };
+
+            let mut recovered = FasterKv::<u64, AtomicU64>::open(cfg()).unwrap();
+            let info = recovered.recover(token, token).unwrap();
+            assert_eq!(info.version, start_version);
+            assert_eq!(
+                recovered.system_state().version,
+                start_version.wrapping_add(1)
+            );
+            let mut session = recovered.start_session();
+            for (k, expected) in [(1u64, 100u64), (2u64, 200u64)] {
+                let mut op = PutGet {
+                    key: k,
+                    value: 0,
+                    out: Rc::default(),
+                };
+                let status = session.read(&mut op, k);
+                let val = if status == Status::Pending {
+                    assert!(session.complete_pending(true));
+                    let (st, v) = op.out.get().unwrap();
+                    assert_eq!(st, Status::Ok);
+                    v
+                } else {
+                    assert_eq!(status, Status::Ok);
+                    op.value
+                };
+                assert_eq!(
+                    val, expected,
+                    "start_version={start_version} key={k} must keep pre-checkpoint value"
+                );
+            }
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
 }

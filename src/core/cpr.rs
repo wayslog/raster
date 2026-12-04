@@ -138,6 +138,9 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             self.state.store(rest);
             return None;
         }
+        let start_tail = self.hlog.tail();
+        self.cpr_prepare_tail
+            .store(start_tail.max(self.hlog.head.load()));
         self.epoch.reset_phase_finished();
         {
             let mut run = self.cpr.lock().unwrap();
@@ -148,7 +151,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                     table_size: self.index.buckets(),
                     ofb_count: 0,
                     log_begin_address: self.hlog.begin.load(),
-                    checkpoint_start_address: self.hlog.tail(),
+                    checkpoint_start_address: start_tail,
                 },
                 log_meta: LogMetadata {
                     version: rest.version,
