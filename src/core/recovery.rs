@@ -151,9 +151,13 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         // address has a nonzero offset in a page that was never written.
         if start < end {
             let mut page = start.page();
+            let mut invalidated = false;
             while Address::new(page, 0) < end {
-                self.recover_page(page, start, end, log_meta.version, replay)?;
+                invalidated |= self.recover_page(page, start, end, log_meta.version, replay)?;
                 page += 1;
+            }
+            if invalidated {
+                self.hlog.sync_device().map_err(|_| Status::IoError)?;
             }
         }
         self.restore_hybrid_log(index_meta.log_begin_address, end)?;
@@ -198,7 +202,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         end: Address,
         version: u32,
         replay: &mut Option<&mut ReplayUpdate<'_>>,
-    ) -> Result<(), Status> {
+    ) -> Result<bool, Status> {
         let mut input = self.read_page_prefix(page, end)?;
         let mut aligned = None;
         let bytes = if input.as_ptr().cast::<u64>().is_aligned() {
@@ -262,7 +266,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         if changed {
             self.write_page_prefix(page, bytes)?;
         }
-        Ok(())
+        Ok(changed)
     }
 
     fn write_page_prefix(&self, page: u64, bytes: &[u8]) -> Result<(), Status> {

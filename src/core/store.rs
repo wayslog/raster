@@ -119,6 +119,9 @@ pub struct FasterKvCore<K: Key, V: Value> {
     /// Records below this address are guaranteed `<= v`; records at or above it
     /// can only carry version `v` or `v + 1`.
     pub(crate) cpr_start_tail: AtomicAddress,
+    /// Set once `WaitFlush -> PersistenceCallback` finishes syncing the hybrid
+    /// log device and writing `cpr-checkpoints/<token>/info.dat`.
+    pub(crate) cpr_log_committed: std::sync::atomic::AtomicBool,
     #[cfg(feature = "stats")]
     pub(crate) stats: Box<super::stats::StoreStatsCounters>,
     _types: PhantomData<Types<K, V>>,
@@ -367,6 +370,7 @@ impl<K: Key, V: Value> FasterKv<K, V> {
             pending_ios: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             max_pending_ios: config.max_pending_ios,
             cpr_start_tail: AtomicAddress::new(Address::new(0, super::hlog::FIRST_VALID_OFFSET)),
+            cpr_log_committed: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "stats")]
             stats: Box::default(),
             _types: PhantomData,
