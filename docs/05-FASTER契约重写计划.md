@@ -165,9 +165,8 @@ GrowIndex、ShiftBeginAddress、Compact（含 ConditionalInsert/lookup 版本）
 
 ## 6. 后续事项
 
-- F2 核心分层存储、静默联合检查点与恢复已交付；后续按需评估在线并发 F2 检查点、O_DIRECT/`io_uring` F2 设备支持，以及 Linux 基准机多工作线程 F2 实测验收。
-- io_uring／libaio O_DIRECT 后端与真实高速磁盘对比，等待具备高速磁盘的机器。当前 tmpfs、buffered I/O 结果仅衡量引擎开销。
-- Azure Blob／本地分层存储按既定范围不实现。
-- snapshot 日志检查点不列为当前缺口：固定 C++ 版本的 fold_over_snapshot 为编译期 true，snapshot 路径不可达。
-- 可选 Stats 计数器本轮不增加。
-- 在统一分支对齐选项或非 Skylake 机器上重做 Rust 对 Rust 基线对比；评估发布构建是否默认启用分支 32 字节对齐。
+> 以下为阶段 E / 早期 F2 收尾时记录的历史待办与当前状态映射；完整 M1–M4 交付进展见 [对齐路线图](11-C++FASTER完整功能对齐路线图.md)，范围裁决见 [ADR 0005](adr/0005-extended-storage-and-checkpoint-format-scope.md)。
+
+- **已交付（M2–M4）**：在线并发非阻塞 F2 检查点（`checkpoint_async` / `ADR 0004`）、`O_DIRECT` 与 Linux `io_uring` 后端、真实 SAS RAID 块设备双端实测与多工作线程 F2 基准验收（[tools/performance/README.md](../tools/performance/README.md)）、可选 `--features stats` 运行时统计（PR #31），以及 Windows 原生 IOCP/ThreadPool `FileDevice`（PR #32）均已完成并归档于 [对齐路线图](11-C++FASTER完整功能对齐路线图.md)。
+- **已正式裁决为 `wontfix`（[ADR 0005](adr/0005-extended-storage-and-checkpoint-format-scope.md)）**：Azure Blob / `StorageDevice` 本地云分层存储、C++ `321d872e` 二进制检查点互通，以及编译期不可达的 `snapshot.dat`（`fold_over_snapshot = true`）与旧版扫描式 `Compact()` 已正式锁定为范围外（`wontfix`）。
+- **遗留微调参考**：在统一分支对齐选项或非 Skylake 机器上重做 Rust 对 Rust 基线对比；评估发布构建是否默认启用分支 32 字节对齐。

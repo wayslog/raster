@@ -2,7 +2,7 @@
 
 RasterKV implements the FASTER single-store contract in Rust with inline fixed-size and variable-size records, session-level epoch protection, Pending operations, CPR fold-over checkpoints, recovery, compaction, index growth, and an optional read cache. F2 adds a hot store, a cold data log, and a disk-backed cold index. In-place concurrency belongs to the value type. The C++ reference is commit `321d872eabda6a0345c8bd76419f89723ed864ae`.
 
-Rust **1.98.1** is required. The file device supports Unix development hosts; benchmark acceptance runs on Linux. Configuration parsing uses Serde and TOML.
+Rust **1.98.1** is required. CI runs across Linux (`ubuntu-24.04`), macOS (`macos-15`), and Windows (`windows-latest`), including native Windows IOCP `FileDevice` (`direct = true`), Linux `--features io_uring` `IoUringDevice`, and opt-in `--features stats` telemetry; C++ benchmark comparisons run on Linux. Configuration parsing uses Serde and TOML.
 
 ```sh
 cargo test --locked
@@ -63,4 +63,4 @@ Drop user sessions and stop background compaction before taking a joint checkpoi
 - [Minimal F2 counter example](examples/f2.rs)
 - [Paired F2 benchmark driver](examples/f2_bench.rs)
 
-F2 uses buffered file devices.
+F2 devices are configured through `F2Config` / `DeviceOptions`, supporting buffered `FileDevice` (`direct = false`), `O_DIRECT` (Linux) or Windows IOCP `FILE_FLAG_NO_BUFFERING` (`direct = true`), and Linux `IoBackend::IoUring` (`--features io_uring`).
