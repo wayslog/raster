@@ -1,0 +1,45 @@
+[package]
+name = "raster-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.raster]
+path = ".."
+
+[[bin]]
+name = "checkpoint-decode"
+path = "fuzz_targets/checkpoint_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "index-ht-decode"
+path = "fuzz_targets/index_ht_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "record-scan"
+path = "fuzz_targets/record_scan.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "toml-config"
+path = "fuzz_targets/toml_config.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+members = ["."]

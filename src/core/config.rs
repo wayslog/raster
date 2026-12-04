@@ -305,7 +305,7 @@ fn compaction_config(
 }
 
 impl StoreConfig {
-    /// Parses either [faster.hlog]/[faster.index] or top-level [hlog]/[index].
+    /// Parses either `[faster.hlog]`/`[faster.index]` or top-level `[hlog]`/`[index]`.
     /// F2 and unknown fields are rejected. Memory sizes use MiB and 32 MiB pages.
     /// When `pre_allocate` is false (the default), frames beyond pages 0 and 1
     /// are allocated lazily on demand.
@@ -369,7 +369,7 @@ impl StoreConfig {
 }
 
 impl F2Config {
-    /// Parses the FASTER [f2.hot] and [f2.cold] tables. Layer paths are
+    /// Parses the FASTER `[f2.hot]` and `[f2.cold]` tables. Layer paths are
     /// relative to f2.filepath, and log memory sizes are in MiB. An empty
     /// `f2.hot.filepath = ""` configures a memory-only (`NullDevice`) hot tier.
     pub fn from_toml_str(text: &str) -> Result<Self, ConfigError> {

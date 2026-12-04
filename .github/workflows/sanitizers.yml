@@ -1,0 +1,58 @@
+name: Sanitizers & Fuzz Check
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '0 4 * * 0'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: sanitizers-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: never
+jobs:
+  tsan:
+    name: ThreadSanitizer (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      RUSTUP_TOOLCHAIN: nightly
+      RUSTFLAGS: "-Z sanitizer=thread"
+      TSAN_OPTIONS: "halt_on_error=1 second_deadlock_stack=1"
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v6
+      - name: Install nightly toolchain with rust-src
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+      - name: Lower mmap_rnd_bits for TSan on Ubuntu 24.04
+        run: sudo sysctl -w vm.mmap_rnd_bits=28
+      - name: Run ThreadSanitizer on lock-free core and concurrency suites
+        shell: bash
+        run: |
+          cargo test -Z build-std --target x86_64-unknown-linux-gnu --lib -- \
+            core::epoch::tests \
+            core::index::tests \
+            core::hlog::tests
+          cargo test -Z build-std --target x86_64-unknown-linux-gnu --test index_gc_reclaim
+          cargo test -Z build-std --target x86_64-unknown-linux-gnu --test in_memory
+
+  fuzz-check:
+    name: Fuzz Targets Compile Check (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      RUSTUP_TOOLCHAIN: nightly
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v6
+      - name: Install nightly toolchain
+        uses: dtolnay/rust-toolchain@nightly
+      - name: Check fuzz targets compile cleanly
+        shell: bash
+        run: |
+          cargo check --manifest-path fuzz/Cargo.toml --all-targets

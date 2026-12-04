@@ -36,10 +36,13 @@ jobs:
         shell: bash
         run: |
           cargo fmt --all -- --check
+          cargo fmt --manifest-path fuzz/Cargo.toml --all -- --check
           cargo clippy --locked --all-targets -- -D warnings
           cargo clippy --locked --all-targets --features io_uring -- -D warnings
           cargo clippy --locked --all-targets --features stats -- -D warnings
+          cargo clippy --locked --all-targets --features tracing -- -D warnings
           cargo clippy --locked --all-targets --all-features -- -D warnings
+          RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features --locked
           cargo test --locked
           cargo test --locked --features stats
           cargo test --locked --all-features
@@ -48,3 +51,32 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           cargo test --locked --features io_uring
+
+  miri:
+    name: Miri (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      RUSTUP_TOOLCHAIN: nightly
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v6
+      - name: Install nightly toolchain with Miri
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - name: Run Miri safety and core unit suites
+        shell: bash
+        run: |
+          cargo miri test --locked --test safety
+          cargo miri test --locked --lib -- \
+            core::address \
+            core::checksum \
+            core::record \
+            core::state \
+            core::buffer_pool \
+            core::epoch \
+            core::pending \
+            core::checkpoint_locks \
+            core::scan::tests::multi_page_ring_reuse_and_double_buffering_under_miri \
+            core::f2::compaction::tests::migration_words_owned_over_64_bytes_preserves_full_provenance

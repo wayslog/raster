@@ -14,6 +14,8 @@ pub mod device;
 pub(crate) mod epoch;
 pub mod f2;
 pub(crate) mod file_io;
+#[doc(hidden)]
+pub mod fuzz_support;
 pub(crate) mod gc;
 pub(crate) mod grow;
 pub mod guid;

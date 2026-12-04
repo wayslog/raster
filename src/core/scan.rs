@@ -311,6 +311,76 @@ unsafe fn decode_next_record<'p, K: Key, V: Value>(
     }
 }
 
+/// Pure in-memory variable-length/fixed-size page decoder used by fuzz targets
+/// and deterministic corruption smoke tests.
+pub(crate) fn fuzz_decode_page_bytes<K: Key, V: Value>(raw: &[u8]) -> usize {
+    if raw.is_empty() {
+        return 0;
+    }
+    let mut buf = AlignedPageBuf::new();
+    let len = raw.len().min(1 << 20);
+    buf.ensure_capacity(len, 4096);
+    // SAFETY: `buf.ensure_capacity(len, 4096)` allocates at least `len` bytes
+    // aligned to >= 64 bytes (`Layout::<K, V>::RECORD_ALIGN <= 64`).
+    unsafe {
+        std::ptr::copy_nonoverlapping(raw.as_ptr(), buf.as_ptr(), len);
+    }
+    let mut offset = 0usize;
+    let mut count = 0usize;
+    let base = Address::new(1, 0);
+    while offset < len {
+        // SAFETY: `buf.as_ptr()` is 64-byte aligned with `len` initialized bytes
+        // and `offset` is advanced only by validated `RECORD_ALIGN` multiples.
+        match unsafe { decode_next_record::<K, V>(buf.as_ptr(), base, len, &mut offset) } {
+            DecodeStep::Record(rec) => {
+                let _ = rec.size();
+                count += 1;
+            }
+            DecodeStep::EndOfPage | DecodeStep::Corruption => break,
+        }
+    }
+    count
+}
+
+/// Pure in-memory `SpanByteKey`/`SpanByte` page decoder used by fuzz targets,
+/// additionally exercising `key_bytes()` and `value_bytes()` slice bounds.
+pub(crate) fn fuzz_decode_span_page_bytes(raw: &[u8]) -> usize {
+    if raw.is_empty() {
+        return 0;
+    }
+    let mut buf = AlignedPageBuf::new();
+    let len = raw.len().min(1 << 20);
+    buf.ensure_capacity(len, 4096);
+    // SAFETY: `buf.ensure_capacity(len, 4096)` allocates at least `len` bytes
+    // aligned to >= 64 bytes.
+    unsafe {
+        std::ptr::copy_nonoverlapping(raw.as_ptr(), buf.as_ptr(), len);
+    }
+    let mut offset = 0usize;
+    let mut count = 0usize;
+    let base = Address::new(1, 0);
+    while offset < len {
+        // SAFETY: `buf.as_ptr()` is 64-byte aligned with `len` initialized bytes
+        // and `offset` is advanced only by validated `RECORD_ALIGN` multiples.
+        match unsafe {
+            decode_next_record::<super::bytes::SpanByteKey, super::bytes::SpanByte>(
+                buf.as_ptr(),
+                base,
+                len,
+                &mut offset,
+            )
+        } {
+            DecodeStep::Record(rec) => {
+                let _ = rec.key_bytes().len();
+                let _ = rec.value_bytes().map(<[u8]>::len);
+                count += 1;
+            }
+            DecodeStep::EndOfPage | DecodeStep::Corruption => break,
+        }
+    }
+    count
+}
+
 /// Pre-scans record `(offset, size)` pairs inside an initialized page buffer.
 ///
 /// # Safety
