@@ -2,7 +2,7 @@
 
 RasterKV implements the FASTER single-store contract in Rust with inline fixed-size and variable-size records, session-level epoch protection, Pending operations, CPR fold-over checkpoints, recovery, compaction, index growth, and an optional read cache. F2 adds a hot store, a cold data log, and a disk-backed cold index. In-place concurrency belongs to the value type. The C++ reference is commit `321d872eabda6a0345c8bd76419f89723ed864ae`.
 
-Rust **1.98.1** is required. The file device supports Unix development hosts; benchmark acceptance runs on Linux. Configuration parsing uses Serde and TOML.
+Rust **1.98.1** is required. CI runs across Linux (`ubuntu-24.04`), macOS (`macos-15`), and Windows (`windows-latest`), including native Windows IOCP `FileDevice` (`direct = true`), Linux `--features io_uring` `IoUringDevice`, and opt-in `--features stats` telemetry; C++ benchmark comparisons run on Linux. Configuration parsing uses Serde and TOML.
 
 ```sh
 cargo test --locked
@@ -50,7 +50,7 @@ A session protects log memory until its next `refresh`. Call `refresh` periodica
 
 ## F2
 
-`F2Kv::open` opens buffered storage using `F2Config`. Run the counter example twice against the same directory to exercise checkpoint and reopen.
+`F2Kv::open` opens tiered hot/cold storage using `F2Config` (supporting buffered `FileDevice`, Linux `O_DIRECT`, Windows IOCP `FILE_FLAG_NO_BUFFERING`, and Linux `IoBackend::IoUring`). Run the counter example twice against the same directory to exercise checkpoint and reopen.
 
 ```sh
 cargo run --example f2 -- /tmp/raster-f2-example
@@ -58,9 +58,9 @@ cargo run --example f2 -- /tmp/raster-f2-example
 
 `F2Config::from_toml_str` and `from_toml_file` accept `[f2]`, `[f2.hot]`, and `[f2.cold]` tables (while `StoreConfig::from_toml_*` remains single-store only and explicitly rejects `[f2]`). Set the root with `f2.filepath` and choose separate child directories with each layer's `filepath`. Configure the hot log and index under `f2.hot.hlog` and `f2.hot.index`. Configure the cold data log under `f2.cold.hlog` and the disk-backed index under `f2.cold.index`. The cold index uses 32 slots per block. Its `table_size` sizes the in-memory hash table, and its `in_mem_size_mb` sets the memory window for index blocks. Each layer can set an optional `hlog.compaction` budget.
 
-Drop user sessions and stop background compaction before taking a joint checkpoint. On reopen, obtain the token with `latest_checkpoint`, then call `recover` before starting sessions. `continue_session` returns the serial recorded for a recovered session (`SessionHistory` is cleared after `checkpoint`/`recover` and capped at 1,024 completed sessions per checkpoint epoch). The catalog keeps the current and previous complete generations and cleans up retired or orphan checkpoint directories after commit; uncheckpointed compacted segments and the cold index prefix are reclaimed safely via slow-path session pinning. When `hot_read_cache` is enabled, cold-store read hits are cached in the hot read cache (`in_cold_hlog`). Recovering the previous token makes it current before new writes can reuse log space. See [ADR 0004](docs/adr/0004-f2-quiescent-checkpoints.md) for the quiescent checkpoint and catalog design.
+Joint checkpoints support both quiescent (`F2Kv::checkpoint(&mut self)`, requiring drained sessions and stopped background compaction) and concurrent non-blocking (`F2Kv::checkpoint_async` / `checkpoint_async_with_wait`, running alongside active `F2Session`s and background `AutoCompaction` with an optional lazy compaction window) modes. On reopen, obtain the token with `latest_checkpoint`, then call `recover` before starting sessions. `continue_session` returns the serial recorded for a recovered session (`SessionHistory` retains completed sessions dropped during an in-flight checkpoint and is capped at 1,024 completed sessions per checkpoint epoch). The catalog keeps the current and previous complete generations and cleans up retired or orphan checkpoint directories after commit; uncheckpointed compacted segments and the cold index prefix are reclaimed safely via slow-path session pinning. When `hot_read_cache` is enabled, cold-store read hits are cached in the hot read cache (`in_cold_hlog`). Recovering the previous token makes it current before new writes can reuse log space. See [ADR 0004](docs/adr/0004-f2-quiescent-checkpoints.md) for the joint checkpoint and catalog design.
 
 - [Minimal F2 counter example](examples/f2.rs)
 - [Paired F2 benchmark driver](examples/f2_bench.rs)
 
-F2 uses buffered file devices.
+F2 devices are configured through `F2Config` / `DeviceOptions`, supporting buffered `FileDevice` (`direct = false`), `O_DIRECT` (Linux) or Windows IOCP `FILE_FLAG_NO_BUFFERING` (`direct = true`), and Linux `IoBackend::IoUring` (`--features io_uring`).

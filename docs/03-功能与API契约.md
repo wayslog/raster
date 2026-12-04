@@ -2,7 +2,7 @@
 
 ## 当前 RasterKV API
 
-Rust 入口为 `raster::core::*`（F2 入口位于 `raster::core::f2::*`、`raster::core::cold_store::*`、`raster::core::cold_index::*`）。这部分描述当前实现；后面的 C++ API 调查保留历史证据，不代表 Rust 已提供全部设备后端（如 Azure Blob 或 io_uring）。
+Rust 入口为 `raster::core::*`（F2 入口位于 `raster::core::f2::*`、`raster::core::cold_store::*`、`raster::core::cold_index::*`）。这部分描述当前实现：已提供跨平台 `FileDevice`（含 Linux `O_DIRECT` 与 Windows IOCP `FILE_FLAG_NO_BUFFERING`）、Linux 可选 `--features io_uring` `IoUringDevice`、`NullDevice` 与 `DeviceOptions`，以及可选 `--features stats` 统计接口；后面的 C++ API 调查保留历史证据，其中 `StorageDevice`/Azure Blob 与 C++ 二进制检查点互通已由 [ADR 0005](adr/0005-extended-storage-and-checkpoint-format-scope.md) 正式裁决为不支持（`wontfix`）。
 
 ### 键、值和上下文
 
@@ -39,6 +39,9 @@ DeleteContext 不携带 V 参数，因此用 None 表达固定头默认值。变
 | `compact(until, shift_begin, threads, checkpoint)` | 返回 `Result<CompactionResult, Status>`；`until` 和 `begin_address` 表示已完成进度，`checkpoint` 单独表示未请求／成功 token／失败状态。检查点失败不会撤销复制或截断 |
 | `num_active_sessions()` | 观察活跃业务会话数量，不计扫描等内部 helper |
 | `index_distribution()` | 返回直方图的 Result；无 epoch 槽时返回 OutOfMemory。统计已发布且地址有效的链头条目，是并发观测值，不是逻辑键数 |
+| `index_stats()` | 始终可用的结构化索引快照（`IndexStats`）；无 epoch 槽时返回 `OutOfMemory` |
+| `enable_stats_collection()` / `disable_stats_collection()` / `stats_collection_enabled()` | 仅 `--features stats` 编译时可用（Cargo `stats` feature 默认关闭且零热路径开销；启用该 feature 后运行期采集默认开启，即 `stats_collection_enabled() == true`）：控制 `StoreStats`、`HashIndexOpStats`、`ReadCacheStats` 等操作级计数采集开关 |
+| `stats()` / `reset_stats()` / `print_stats()` / `write_stats(w)` / `read_cache_stats()` / `hash_index_op_stats()` / `io_stats()` | 仅 `--features stats` 可用：获取、重置或输出操作/索引/读缓存/设备 I/O 统计（`io_stats()` 在编译期启用 `stats` 后即对 `FileDevice`/`IoUringDevice` 持续统计）；`F2Kv`、`ColdStore`、`ColdIndex` 亦提供对应 `enable_stats_collection`/`disable_stats_collection`/`stats_collection_enabled`/`stats`/`reset_stats`/`print_stats`/`write_stats` |
 | `recover(&mut self, index_token, log_token)` | 独占恢复新建实例；已有日志内容或延迟任务仍持有页存储时返回 Aborted。不能与会话或扫描同时使用 |
 
 `StoreConfig::log_size_budget=0` 默认关闭写侧协作；非零时，超过预算的 Upsert/RMW 会参与正在进行的压缩。它不是无条件拒绝写入的硬容量上限，未启动压缩时不会自动删除数据。旧的扫描版 C++ Compact 不实现，采用 CompactWithLookup 的存活判断。
@@ -57,7 +60,7 @@ DeleteContext 不携带 V 参数，因此用 None 表达固定头默认值。变
 
 ### F2 热冷分层接口
 
-`F2Kv<K, V>` 组合热层 `FasterKv` 与冷层 `ColdStore`（`ColdIndex` + 冷数据日志），当前使用 buffered `FileDevice`：
+`F2Kv<K, V>` 组合热层 `FasterKv` 与冷层 `ColdStore`（`ColdIndex` + 冷数据日志），通过 `F2Config` / `DeviceOptions` 支持 buffered `FileDevice`、Linux `O_DIRECT`、Windows 原生 IOCP（`FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING`）或 Linux `IoBackend::IoUring`（`--features io_uring`），且 `f2.hot.filepath = ""` 支持内存热层：
 
 | 入口 | 行为 |
 | --- | --- |
@@ -68,13 +71,13 @@ DeleteContext 不携带 V 参数，因此用 None 表达固定头默认值。变
 | `compact_hot(until, threads)` / `compact_cold(until, threads)` | 将热层存活前缀迁移到冷层，或压缩冷层与冷索引前缀，并按 `ReclaimTracker` 安全截断未检查点段文件；返回 `Result<CompactionResult, Status>` |
 | `compact_hot_with_checkpoint` / `compact_cold_with_checkpoint` | 独占借用 `&mut self`：压缩后执行联合检查点，检查点结果独立保存在 `result.checkpoint` |
 | `spawn_auto_compaction(hot, cold)` / `spawn_configured_compaction()` | 启动后台热/冷自动压缩线程；丢弃返回的 `AutoCompaction` 句柄会停止并等待线程退出 |
-| `checkpoint(&mut self)` / `latest_checkpoint()` / `recover(&mut self, token)` | 静默边界联合检查点与两代目录恢复（含淘汰/孤儿检查点目录清理与有界 `SessionHistory`，单周期上限 1024）；详见 [ADR 0004](adr/0004-f2-quiescent-checkpoints.md) |
+| `checkpoint(&mut self)` / `checkpoint_async(&self, lazy, callback)` / `checkpoint_async_with_wait` / `checkpoint_phase` / `wait_for_checkpoint` / `latest_checkpoint()` / `recover(&mut self, token)` | 静默边界与并发非阻塞联合检查点及两代目录恢复（含 `lazy` 压缩窗口、每会话 `LogCallback` 投递、淘汰/孤儿检查点目录清理与有界 `SessionHistory`，单周期上限 1024）；详见 [ADR 0004](adr/0004-f2-quiescent-checkpoints.md) |
 
 ### TOML 配置
 
 `StoreConfig::from_toml_str` / `from_toml_file` 返回 Result；接受 `[faster.hlog]` 等带 faster 前缀的格式，也接受顶层 `[hlog]`。未知字段、越界尺寸和非法索引/日志几何配置会返回错误；单 store 入口明确拒绝 `[f2]` 表，以避免把热冷分层配置静默按单层解析。
 
-F2 配置使用 `F2Config::from_toml_str` / `from_toml_file`，接受 `[f2]`、`[f2.hot]` 与 `[f2.cold]`（均启用 `deny_unknown_fields`）：`f2.filepath` 为根目录，`f2.hot.filepath` 与 `f2.cold.filepath` 为其下互不重叠的相对子目录；`f2.hot` 不允许设置 `checkpoint_dir`（热层检查点固定置于热目录下），支持可选 `[f2.hot.read_cache]`；`f2.cold.index` 必填 `table_size` 与 `in_mem_size_mb`，可选 `mutable_fraction` 与 `pre_allocate`；热冷两层均支持可选 `hlog.compaction`。
+F2 配置使用 `F2Config::from_toml_str` / `from_toml_file`，接受 `[f2]`、`[f2.hot]` 与 `[f2.cold]`（均启用 `deny_unknown_fields`）：`f2.filepath` 为根目录，`f2.cold.filepath` 为其下非空相对子目录，`f2.hot.filepath` 为与冷层互不重叠的相对子目录或空字符串 `""`（空字符串表示内存热层）；`f2.hot` 不允许设置 `checkpoint_dir`（热层检查点固定置于热目录下），支持可选 `[f2.hot.read_cache]`；`f2.cold.index` 必填 `table_size` 与 `in_mem_size_mb`，可选 `mutable_fraction` 与 `pre_allocate`；热冷两层均支持可选 `hlog.compaction`。
 
 ```toml
 [f2]
@@ -103,7 +106,7 @@ in_mem_size_mb = 128
 mutable_fraction = 0.5
 ```
 
-单层 `StoreConfig` 中 `filepath` 必填且空字符串明确选择内存设备（`F2Config` 要求 `f2`、`f2.hot`、`f2.cold` 的 `filepath` 均非空）；hlog.in_mem_size_mb 和 index.table_size 必填。出现 compaction 表时 hlog_size_budget_mb 必填，启用时预算不能小于内存窗口。未启用读缓存时不检查其几何参数。TOML 和直接构造配置的 pre_allocate 默认值均为 false；实际仍沿用 eager allocation。内存窗口最多覆盖日志地址空间的 2^22 个 32 MiB 页，这只是格式上限，不保证宿主内存足够。
+单层 `StoreConfig` 中 `filepath` 必填且空字符串明确选择内存设备（`F2Config` 要求 `f2` 与 `f2.cold` 的 `filepath` 非空，`f2.hot.filepath = ""` 支持内存热层）；`hlog.in_mem_size_mb` 和 `index.table_size` 必填。出现 `compaction` 表时 `hlog_size_budget_mb` 必填，启用时预算不能小于内存窗口。未启用读缓存时不检查其几何参数。TOML 和直接构造配置的 `pre_allocate` 默认值均为 `false`（开启惰性页帧分配，仅在开页与恢复时按需分配页帧；设为 `true` 时启动即预分配全部帧）。内存窗口最多覆盖日志地址空间的 2^22 个 32 MiB 页，这只是格式上限，不保证宿主内存足够。
 
 ```toml
 [faster]
@@ -130,9 +133,9 @@ mutable_fraction = 0.9
 pre_allocate = true
 ```
 
-`FasterKv::open(config)` 使用 filepath 打开本地 buffered 文件设备，空路径选择 NullDevice；`new` 和 `with_device` 保留显式设备选择。配置中的 read_cache 自动应用。后台压缩采用显式生命周期：构造 Arc<Store>，将解析所得的 auto_compaction 配置传给 spawn_auto_compaction 并保存返回的句柄；丢弃句柄会停止并等待后台线程。
+`FasterKv::open(config)` 根据 `DeviceOptions`（`direct`、`segment_bits`、`io_threads`、`io_backend`、`max_pending_ios`）打开跨平台本地 `FileDevice`（Unix/Linux `O_DIRECT` 或 Windows IOCP `FILE_FLAG_NO_BUFFERING`）或 Linux `IoUringDevice`（`--features io_uring`），空路径选择 `NullDevice`；`new`、`with_device` 与 `with_read_cache` 保留显式设备选择。`StoreConfig` 与 `F2Config` 的 TOML 配置均支持上述设备字段（`io_backend` 可取 `"thread_pool"` 或 `"io_uring"`）。配置中的 `read_cache` 与 `auto_compaction` 自动应用；显式调用 `spawn_auto_compaction` 时由调用方持有并释放返回的句柄以停止后台线程。
 
-配置文件的内存尺寸为 MiB，页为 32 MiB；窗口必须为至少 128 MiB 的二次幂。pre_allocate 目前作为配置提示保留，两个取值都在构造时分配全部页帧，未实现惰性页分配。Rust 拒绝未知字段，区别于 C++ 的警告后忽略行为。配置解析用法依据 [toml 官方 API](https://docs.rs/toml/latest/toml/fn.from_str.html)。
+配置文件的内存尺寸为 MiB，页为 32 MiB；窗口必须为至少 128 MiB 的二次幂。`pre_allocate = false`（默认）启用惰性帧分配（M2-1 / PR #24），`pre_allocate = true` 在构造时预分配全部页帧。Rust 拒绝未知字段，区别于 C++ 的警告后忽略行为。配置解析用法依据 [toml 官方 API](https://docs.rs/toml/latest/toml/fn.from_str.html)。
 
 ## 历史 C++ API 调查
 
@@ -278,7 +281,7 @@ Status Delete(DC& context, AsyncCallback callback, uint64_t monotonic_serial_num
 
 持久化回调为 `void(Status)` 与 `void(Status, uint64_t persistent_serial_num)`；日志回调在参与会话的持久化阶段执行，序号来自此前执行上下文。GC 回调分别为 `void(uint64_t offset)`、`void()`；扩容回调为 `void(uint64_t new_size)`。证据：[checkpoint_state.h:21](https://github.com/microsoft/FASTER/blob/321d872eabda6a0345c8bd76419f89723ed864ae/cc/src/core/checkpoint_state.h#L21)、[faster.h:3204](https://github.com/microsoft/FASTER/blob/321d872eabda6a0345c8bd76419f89723ed864ae/cc/src/core/faster.h#L3204)、[gc_state.h:21](https://github.com/microsoft/FASTER/blob/321d872eabda6a0345c8bd76419f89723ed864ae/cc/src/core/gc_state.h#L21)、[grow_state.h:15](https://github.com/microsoft/FASTER/blob/321d872eabda6a0345c8bd76419f89723ed864ae/cc/src/core/grow_state.h#L15)。
 
-文件系统设备在根路径下使用 `index-checkpoints/<GUID>/` 和 `cpr-checkpoints/<GUID>/`。索引包含 `ht.dat`，日志元数据含 `info.dat`，另有会话上下文持久化。源代码存在 `snapshot.dat` 路径，但当前 `fold_over_snapshot` 是编译期固定 `true`，不能将独立快照文件模式写成默认可配置能力。证据：[file_system_disk.h:496](https://github.com/microsoft/FASTER/blob/321d872eabda6a0345c8bd76419f89723ed864ae/cc/src/device/file_system_disk.h#L496)、[mem_index.h:936](https://github.com/microsoft/FASTER/blob/321d872eabda6a0345c8bd76419f89723ed864ae/cc/src/index/mem_index.h#L936)、[faster.h:2518](https://github.com/microsoft/FASTER/blob/321d872eabda6a0345c8bd76419f89723ed864ae/cc/src/core/faster.h#L2518)、[faster.h:439](https://github.com/microsoft/FASTER/blob/321d872eabda6a0345c8bd76419f89723ed864ae/cc/src/core/faster.h#L439)。Rust 是否兼容这些二进制文件需要单独决策，不能仅靠沿用 API 名称保证。
+文件系统设备在根路径下使用 `index-checkpoints/<GUID>/` 和 `cpr-checkpoints/<GUID>/`。索引包含 `ht.dat`，日志元数据含 `info.dat`，另有会话上下文持久化。源代码存在 `snapshot.dat` 路径，但当前 `fold_over_snapshot` 是编译期固定 `true`，不能将独立快照文件模式写成默认可配置能力。证据：[file_system_disk.h:496](https://github.com/microsoft/FASTER/blob/321d872eabda6a0345c8bd76419f89723ed864ae/cc/src/device/file_system_disk.h#L496)、[mem_index.h:936](https://github.com/microsoft/FASTER/blob/321d872eabda6a0345c8bd76419f89723ed864ae/cc/src/index/mem_index.h#L936)、[faster.h:2518](https://github.com/microsoft/FASTER/blob/321d872eabda6a0345c8bd76419f89723ed864ae/cc/src/core/faster.h#L2518)、[faster.h:439](https://github.com/microsoft/FASTER/blob/321d872eabda6a0345c8bd76419f89723ed864ae/cc/src/core/faster.h#L439)。Rust 已通过 [ADR 0005](adr/0005-extended-storage-and-checkpoint-format-scope.md) 正式裁决不兼容 C++ 二进制检查点文件且不支持 `snapshot.dat`（`wontfix`），持久化统一采用自描述小端 `RASTER*` 格式。
 
 诊断接口中，`Size()` 返回 `tail_address - begin_address`，**是日志地址跨度而非有效键数量**；`DumpDistribution()` 输出索引分布；`NumActiveSessions()`、`AutoCompactionScheduled()`、`HlogMaxSizeReached()` 返回状态。`STATISTICS` 下另外暴露 `EnableStatsCollection()`、`DisableStatsCollection()`、`PrintStats()`。证据：[faster.h:260](https://github.com/microsoft/FASTER/blob/321d872eabda6a0345c8bd76419f89723ed864ae/cc/src/core/faster.h#L260)、[faster.h:490](https://github.com/microsoft/FASTER/blob/321d872eabda6a0345c8bd76419f89723ed864ae/cc/src/core/faster.h#L490)。
 
