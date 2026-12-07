@@ -46,57 +46,47 @@ env:
   CARGO_FUZZ_VERSION: '0.13.1'
 
 jobs:
+  prepare:
+    name: Select Fuzz Targets
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.select.outputs.matrix }}
+    steps:
+      - name: Build target matrix
+        id: select
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TARGET: ${{ inputs.target }}
+        run: |
+          set -euo pipefail
+          ALL_TARGETS='[
+            {"target":"stateful-faster-kv","kind":"stateful","default_seconds":5400,"per_input_timeout":20,"job_timeout_minutes":150,"use_shm":false},
+            {"target":"stateful-f2-kv","kind":"stateful","default_seconds":5400,"per_input_timeout":30,"job_timeout_minutes":150,"use_shm":true},
+            {"target":"stateful-fault-injection","kind":"stateful","default_seconds":5400,"per_input_timeout":20,"job_timeout_minutes":150,"use_shm":false},
+            {"target":"checkpoint-decode","kind":"decoder","default_seconds":1800,"per_input_timeout":10,"job_timeout_minutes":75,"use_shm":false},
+            {"target":"index-ht-decode","kind":"decoder","default_seconds":1800,"per_input_timeout":10,"job_timeout_minutes":75,"use_shm":false},
+            {"target":"record-scan","kind":"decoder","default_seconds":1800,"per_input_timeout":10,"job_timeout_minutes":75,"use_shm":false},
+            {"target":"toml-config","kind":"decoder","default_seconds":1800,"per_input_timeout":10,"job_timeout_minutes":75,"use_shm":false}
+          ]'
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "${INPUT_TARGET:-}" ] && [ "$INPUT_TARGET" != "all" ]; then
+            SELECTED="$(printf '%s' "$ALL_TARGETS" | jq -c --arg t "$INPUT_TARGET" '[.[] | select(.target == $t)]')"
+          else
+            SELECTED="$(printf '%s' "$ALL_TARGETS" | jq -c '.')"
+          fi
+          echo "matrix=${SELECTED}" >> "$GITHUB_OUTPUT"
+          echo "Selected targets: ${SELECTED}"
+
   fuzz:
     name: Fuzz (${{ matrix.target }})
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == matrix.target }}
+    needs: prepare
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ matrix.job_timeout_minutes }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - target: stateful-faster-kv
-            kind: stateful
-            default_seconds: 5400
-            per_input_timeout: 20
-            job_timeout_minutes: 150
-            use_shm: false
-          - target: stateful-f2-kv
-            kind: stateful
-            default_seconds: 5400
-            per_input_timeout: 30
-            job_timeout_minutes: 150
-            use_shm: true
-          - target: stateful-fault-injection
-            kind: stateful
-            default_seconds: 5400
-            per_input_timeout: 20
-            job_timeout_minutes: 150
-            use_shm: false
-          - target: checkpoint-decode
-            kind: decoder
-            default_seconds: 1800
-            per_input_timeout: 10
-            job_timeout_minutes: 75
-            use_shm: false
-          - target: index-ht-decode
-            kind: decoder
-            default_seconds: 1800
-            per_input_timeout: 10
-            job_timeout_minutes: 75
-            use_shm: false
-          - target: record-scan
-            kind: decoder
-            default_seconds: 1800
-            per_input_timeout: 10
-            job_timeout_minutes: 75
-            use_shm: false
-          - target: toml-config
-            kind: decoder
-            default_seconds: 1800
-            per_input_timeout: 10
-            job_timeout_minutes: 75
-            use_shm: false
+        include: ${{ fromJson(needs.prepare.outputs.matrix) }}
 
     steps:
       - name: Check out source
