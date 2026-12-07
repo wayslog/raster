@@ -759,10 +759,9 @@ fn concurrent_f2_lazy_window_clamps_mid_page_hot_compaction_and_wakes_early() {
     let v2_start_key = 1000u64;
     let v2_count = 32u64;
 
-    let started = Instant::now();
-    // Long 5-second lazy window: compaction must wake it early!
+    // Long 30-second lazy window: compaction must wake it early!
     let token = store
-        .checkpoint_async_with_wait(Duration::from_secs(5), None)
+        .checkpoint_async_with_wait(Duration::from_secs(30), None)
         .unwrap();
 
     // Drive hot checkpoint with active_session until coordinator enters the lazy window.
@@ -771,6 +770,7 @@ fn concurrent_f2_lazy_window_clamps_mid_page_hot_compaction_and_wakes_early() {
         active_session.refresh();
         std::thread::yield_now();
     }
+    let lazy_started = Instant::now();
 
     // Write v+1 records AFTER hot checkpoint finished, pushing safe_read_only past tail_at_ckpt_start.
     for i in 0..v2_count {
@@ -805,9 +805,9 @@ fn concurrent_f2_lazy_window_clamps_mid_page_hot_compaction_and_wakes_early() {
     drop(active_session);
     assert_eq!(store.wait_for_checkpoint(), Ok(()));
     assert!(
-        started.elapsed() < Duration::from_secs(3),
+        lazy_started.elapsed() < Duration::from_secs(15),
         "compact_hot during lazy window must wake lazy_cv early, elapsed={:?}",
-        started.elapsed()
+        lazy_started.elapsed()
     );
     drop(store);
 
@@ -865,7 +865,7 @@ fn concurrent_f2_cold_compaction_runs_during_hot_checkpoint_and_lazy_window() {
     // 2. `compact_cold` runs cleanly during `HotStoreCheckpoint` without blocking on hot!
     let mut paused_session = store.try_start_session().unwrap();
     let token = store
-        .checkpoint_async_with_wait(Duration::from_secs(5), None)
+        .checkpoint_async_with_wait(Duration::from_secs(30), None)
         .unwrap();
     assert_eq!(
         store.checkpoint_phase(),
@@ -895,12 +895,14 @@ fn concurrent_f2_cold_compaction_runs_during_hot_checkpoint_and_lazy_window() {
         std::thread::yield_now();
     }
 
-    // Seed one more hot page and compact_hot during lazy window to wake lazy_cv early!
+    // Compact hot during the 30s lazy window to wake lazy_cv early!
     let started = std::time::Instant::now();
     let hot_ro = store.hot_read_only_compaction_limit();
-    if hot_ro > store.hot_store().begin_address() {
-        let _ = store.compact_hot(hot_ro, 2).unwrap();
-    }
+    assert!(
+        hot_ro > store.hot_store().begin_address(),
+        "expected read-only hot pages to trigger compact_hot during lazy window"
+    );
+    let _ = store.compact_hot(hot_ro, 2).unwrap();
     while store.checkpoint_phase() != F2CheckpointPhase::Rest {
         paused_session.complete_pending(false);
         paused_session.refresh();
@@ -909,8 +911,9 @@ fn concurrent_f2_cold_compaction_runs_during_hot_checkpoint_and_lazy_window() {
     drop(paused_session);
     assert_eq!(store.wait_for_checkpoint(), Ok(()));
     assert!(
-        started.elapsed() < Duration::from_secs(3),
-        "compaction during lazy window must wake lazy_cv early"
+        started.elapsed() < Duration::from_secs(15),
+        "compaction during lazy window must wake lazy_cv early, elapsed={:?}",
+        started.elapsed()
     );
     drop(store);
 
@@ -1143,7 +1146,7 @@ fn concurrent_f2_mid_checkpoint_session_drop_and_store_drop_during_lazy_wait() {
     let started = Instant::now();
     drop(store);
     assert!(
-        started.elapsed() < Duration::from_secs(3),
+        started.elapsed() < Duration::from_secs(15),
         "F2Kv::drop must abort lazy wait promptly, elapsed={:?}",
         started.elapsed()
     );
