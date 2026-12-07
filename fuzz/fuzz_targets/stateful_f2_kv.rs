@@ -4,8 +4,8 @@ use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
 use raster::core::{
     Address, AtomicSpanByte, BytesDelete, BytesRead, BytesRmw, BytesUpsert, F2CheckpointPhase,
-    F2CompactionOptions, F2Config, F2Kv, LogConfig, Phase, ReadCacheConfig, SpanByte, SpanByteKey,
-    Status,
+    F2CompactionOptions, F2Config, F2Kv, F2Session, Key, LogConfig, PausedF2Session, Phase,
+    ReadCacheConfig, SpanByte, SpanByteKey, Status, Value,
 };
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -205,6 +205,43 @@ fn verify_all_span(
     }
 }
 
+fn with_f2_session<'a, K: Key, V: Value, R>(
+    paused: &mut [Option<PausedF2Session<'a, K, V>>],
+    sidx: usize,
+    f: impl FnOnce(&mut F2Session<'a, K, V>) -> R,
+) -> R {
+    let mut s = paused[sidx]
+        .take()
+        .expect("paused F2 session slot")
+        .resume()
+        .expect("resume F2 session");
+    let out = f(&mut s);
+    let _ = s.complete_pending(true);
+    paused[sidx] = Some(s.pause().map_err(|(_, st)| st).expect("pause F2 session"));
+    out
+}
+
+fn with_all_f2_sessions<'a, K: Key, V: Value, R>(
+    paused: &mut [Option<PausedF2Session<'a, K, V>>],
+    f: impl FnOnce(&mut [F2Session<'a, K, V>]) -> R,
+) -> R {
+    let mut active: Vec<F2Session<'a, K, V>> = paused
+        .iter_mut()
+        .map(|slot| {
+            slot.take()
+                .expect("paused F2 session slot")
+                .resume()
+                .expect("resume F2 session")
+        })
+        .collect();
+    let out = f(&mut active);
+    for (slot, mut s) in paused.iter_mut().zip(active) {
+        let _ = s.complete_pending(true);
+        *slot = Some(s.pause().map_err(|(_, st)| st).expect("pause F2 session"));
+    }
+    out
+}
+
 fn run_f2_span(input: &F2FuzzInput) {
     let dir = TempDir::new();
     let cfg = make_f2_config(dir.0.clone(), input);
@@ -221,7 +258,21 @@ fn run_f2_span(input: &F2FuzzInput) {
     while idx < ops_slice.len() {
         let mut quiescent_trigger = false;
         {
-            let mut sessions: Vec<_> = (0..n_sess).map(|_| store.start_session()).collect();
+            // Keep at most one active F2Session on this thread for single-session
+            // ops and pause all sessions during compact_hot / compact_cold so
+            // internal compaction sessions never contend with a pinned epoch on
+            // the same thread.
+            let mut sessions: Vec<Option<PausedF2Session<'_, SpanByteKey, SpanByte>>> = (0..n_sess)
+                .map(|_| {
+                    Some(
+                        store
+                            .start_session()
+                            .pause()
+                            .map_err(|(_, st)| st)
+                            .expect("initial F2 pause"),
+                    )
+                })
+                .collect();
             while idx < ops_slice.len() {
                 let op = &ops_slice[idx];
                 idx += 1;
@@ -231,7 +282,9 @@ fn run_f2_span(input: &F2FuzzInput) {
                         let k = key_bytes(*key % MAX_KEYS);
                         let v = clamp_val(val);
                         let mut ctx = BytesUpsert::<SpanByte>::new(k.clone(), v.clone());
-                        let st = sessions[sidx].upsert(&mut ctx, serials[sidx]);
+                        let st = with_f2_session(&mut sessions, sidx, |s| {
+                            s.upsert(&mut ctx, serials[sidx])
+                        });
                         serials[sidx] += 1;
                         assert_eq!(st, Status::Ok);
                         oracle.insert(k, v);
@@ -240,14 +293,16 @@ fn run_f2_span(input: &F2FuzzInput) {
                         let sidx = (*sess as usize) % n_sess;
                         let k = key_bytes(*key % MAX_KEYS);
                         let mut ctx = BytesRead::<SpanByte>::new(k.clone());
-                        let st = sessions[sidx].read(&mut ctx, serials[sidx]);
+                        let (final_st, got) = with_f2_session(&mut sessions, sidx, |s| {
+                            let st = s.read(&mut ctx, serials[sidx]);
+                            if st == Status::Pending {
+                                assert!(s.complete_pending(true));
+                                ctx.take_result().unwrap()
+                            } else {
+                                (st, ctx.bytes().map(|b| b.to_vec()))
+                            }
+                        });
                         serials[sidx] += 1;
-                        let (final_st, got) = if st == Status::Pending {
-                            assert!(sessions[sidx].complete_pending(true));
-                            ctx.take_result().unwrap()
-                        } else {
-                            (st, ctx.bytes().map(|b| b.to_vec()))
-                        };
                         match oracle.get(&k) {
                             Some(expected) => {
                                 assert_eq!(
@@ -283,14 +338,16 @@ fn run_f2_span(input: &F2FuzzInput) {
                             BytesRmw::<SpanByte>::new(k.clone(), init_v.clone(), move |old| {
                                 rmw_transform(old, &suf_clone)
                             });
-                        let st = sessions[sidx].rmw(&mut ctx, serials[sidx]);
+                        let final_st = with_f2_session(&mut sessions, sidx, |s| {
+                            let st = s.rmw(&mut ctx, serials[sidx]);
+                            if st == Status::Pending {
+                                assert!(s.complete_pending(true));
+                                ctx.status().unwrap()
+                            } else {
+                                st
+                            }
+                        });
                         serials[sidx] += 1;
-                        let final_st = if st == Status::Pending {
-                            assert!(sessions[sidx].complete_pending(true));
-                            ctx.status().unwrap()
-                        } else {
-                            st
-                        };
                         assert_eq!(final_st, Status::Ok);
                         let next = match oracle.get(&k) {
                             Some(old) => rmw_transform(old, &suf),
@@ -302,7 +359,9 @@ fn run_f2_span(input: &F2FuzzInput) {
                         let sidx = (*sess as usize) % n_sess;
                         let k = key_bytes(*key % MAX_KEYS);
                         let mut ctx = BytesDelete::new(k.clone());
-                        let st = sessions[sidx].delete(&mut ctx, serials[sidx]);
+                        let st = with_f2_session(&mut sessions, sidx, |s| {
+                            s.delete(&mut ctx, serials[sidx])
+                        });
                         serials[sidx] += 1;
                         assert!(matches!(st, Status::Ok | Status::NotFound));
                         oracle.remove(&k);
@@ -311,9 +370,7 @@ fn run_f2_span(input: &F2FuzzInput) {
                         store
                             .hot_store()
                             .shift_read_only_to(store.hot_store().tail_address());
-                        for s in &mut sessions {
-                            s.refresh();
-                        }
+                        with_f2_session(&mut sessions, 0, |s| s.refresh());
                         let begin = store.hot_store().begin_address();
                         let limit = store.hot_read_only_compaction_limit();
                         if limit > begin {
@@ -338,9 +395,7 @@ fn run_f2_span(input: &F2FuzzInput) {
                         }
                     }
                     F2Op::CompactCold { shift_begin, frac } => {
-                        for s in &mut sessions {
-                            s.refresh();
-                        }
+                        with_f2_session(&mut sessions, 0, |s| s.refresh());
                         let limit = store.cold_read_only_compaction_limit();
                         if limit > Address::INVALID {
                             let target = Address::from_control(
@@ -364,28 +419,25 @@ fn run_f2_span(input: &F2FuzzInput) {
                     }
                     F2Op::GrowHotIndex => {
                         if grows < 2 && store.hot_store().system_state().phase == Phase::Rest {
-                            if store.hot_store().grow_index(None) {
-                                grows += 1;
-                                for _ in 0..32 {
-                                    for s in &mut sessions {
-                                        s.refresh();
+                            with_all_f2_sessions(&mut sessions, |active| {
+                                if store.hot_store().grow_index(None) {
+                                    grows += 1;
+                                    for _ in 0..32 {
+                                        for s in active.iter_mut() {
+                                            s.refresh();
+                                        }
+                                        if store.hot_store().system_state().phase == Phase::Rest {
+                                            break;
+                                        }
                                     }
-                                    if store.hot_store().system_state().phase == Phase::Rest {
-                                        break;
-                                    }
+                                    assert_eq!(store.hot_store().system_state().phase, Phase::Rest);
                                 }
-                                assert_eq!(store.hot_store().system_state().phase, Phase::Rest);
-                            }
+                            });
                         }
                     }
                     F2Op::PauseResume { sess } => {
                         let sidx = (*sess as usize) % n_sess;
-                        let s = sessions.remove(sidx);
-                        let resumed = match s.pause() {
-                            Ok(paused) => paused.resume().expect("F2 resume"),
-                            Err((orig, _)) => orig,
-                        };
-                        sessions.insert(sidx, resumed);
+                        with_f2_session(&mut sessions, sidx, |s| s.refresh());
                     }
                     F2Op::QuiescentCheckpointRecover => {
                         if ckpts < 2 {
@@ -396,14 +448,16 @@ fn run_f2_span(input: &F2FuzzInput) {
                     F2Op::ConcurrentCheckpointRecover => {
                         if ckpts < 2 && store.checkpoint_phase() == F2CheckpointPhase::Rest {
                             ckpts += 1;
-                            for s in &mut sessions {
-                                assert!(s.complete_pending(true));
-                            }
-                            if let Ok(tok) = store.checkpoint_async_with_wait(Duration::ZERO, None)
-                            {
+                            let tok = with_all_f2_sessions(&mut sessions, |active| {
+                                for s in active.iter_mut() {
+                                    assert!(s.complete_pending(true));
+                                }
+                                let tok = store
+                                    .checkpoint_async_with_wait(Duration::ZERO, None)
+                                    .ok()?;
                                 let deadline = std::time::Instant::now() + Duration::from_secs(10);
                                 while store.checkpoint_phase() != F2CheckpointPhase::Rest {
-                                    for s in &mut sessions {
+                                    for s in active.iter_mut() {
                                         s.refresh();
                                         let _ = s.complete_pending(false);
                                     }
@@ -413,6 +467,9 @@ fn run_f2_span(input: &F2FuzzInput) {
                                         "concurrent F2 checkpoint hung for >10s"
                                     );
                                 }
+                                Some(tok)
+                            });
+                            if let Some(tok) = tok {
                                 store
                                     .wait_for_checkpoint()
                                     .expect("concurrent F2 checkpoint failed");
@@ -426,9 +483,6 @@ fn run_f2_span(input: &F2FuzzInput) {
                         }
                     }
                 }
-            }
-            for s in &mut sessions {
-                assert!(s.complete_pending(true));
             }
         }
 
@@ -525,6 +579,10 @@ fn run_f2_atomic(input: &F2FuzzInput) {
                     .hot_store()
                     .shift_read_only_to(store.hot_store().tail_address());
                 s.refresh();
+                let paused = s
+                    .pause()
+                    .map_err(|(_, st)| st)
+                    .expect("pause before compact_hot");
                 let begin = store.hot_store().begin_address();
                 let limit = store.hot_read_only_compaction_limit();
                 if limit > begin {
@@ -543,9 +601,14 @@ fn run_f2_atomic(input: &F2FuzzInput) {
                         Ok(_) | Err(Status::Aborted | Status::InvalidArgument)
                     ));
                 }
+                s = paused.resume().expect("resume after compact_hot");
             }
             F2Op::CompactCold { shift_begin, frac } => {
                 s.refresh();
+                let paused = s
+                    .pause()
+                    .map_err(|(_, st)| st)
+                    .expect("pause before compact_cold");
                 let limit = store.cold_read_only_compaction_limit();
                 if limit > Address::INVALID {
                     let target =
@@ -562,6 +625,7 @@ fn run_f2_atomic(input: &F2FuzzInput) {
                         Ok(_) | Err(Status::Aborted | Status::InvalidArgument)
                     ));
                 }
+                s = paused.resume().expect("resume after compact_cold");
             }
             _ => {}
         }

@@ -5,8 +5,9 @@ use libfuzzer_sys::fuzz_target;
 use raster::core::device::{ReadCallback, WriteCallback};
 use raster::core::{
     Address, AtomicSpanByte, BytesDelete, BytesRead, BytesRmw, BytesUpsert, DeleteContext, Device,
-    FasterKv, Key, KeyContext, LogBuffering, LogConfig, Phase, ReadCacheConfig, ReadContext,
-    RmwContext, Session, SpanByte, SpanByteKey, Status, StoreConfig, UpsertContext, ValueSlot,
+    FasterKv, Key, KeyContext, LogBuffering, LogConfig, PausedSession, Phase, ReadCacheConfig,
+    ReadContext, RmwContext, Session, SpanByte, SpanByteKey, Status, StoreConfig, UpsertContext,
+    Value, ValueSlot,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::io;
@@ -340,6 +341,43 @@ fn make_config(input: &FuzzInput, ckpt_dir: Option<PathBuf>) -> StoreConfig {
     }
 }
 
+fn with_session<'a, K: Key, V: Value, R>(
+    paused: &mut [Option<PausedSession<'a, K, V>>],
+    sidx: usize,
+    f: impl FnOnce(&mut Session<'a, K, V>) -> R,
+) -> R {
+    let mut s = paused[sidx]
+        .take()
+        .expect("paused session slot")
+        .resume()
+        .expect("resume session");
+    let out = f(&mut s);
+    let _ = s.complete_pending(true);
+    paused[sidx] = Some(s.pause().map_err(|(_, st)| st).expect("pause session"));
+    out
+}
+
+fn with_all_sessions<'a, K: Key, V: Value, R>(
+    paused: &mut [Option<PausedSession<'a, K, V>>],
+    f: impl FnOnce(&mut [Session<'a, K, V>]) -> R,
+) -> R {
+    let mut active: Vec<Session<'a, K, V>> = paused
+        .iter_mut()
+        .map(|slot| {
+            slot.take()
+                .expect("paused session slot")
+                .resume()
+                .expect("resume session")
+        })
+        .collect();
+    let out = f(&mut active);
+    for (slot, mut s) in paused.iter_mut().zip(active) {
+        let _ = s.complete_pending(true);
+        *slot = Some(s.pause().map_err(|(_, st)| st).expect("pause session"));
+    }
+    out
+}
+
 fn run_span_byte(input: &FuzzInput) {
     let device = Arc::new(MemDevice::default());
     let mut tmp: Option<TempDir> = None;
@@ -362,8 +400,22 @@ fn run_span_byte(input: &FuzzInput) {
     let mut grows = 0usize;
 
     {
-        let mut sessions: Vec<Session<'_, SpanByteKey, SpanByte>> =
-            (0..n_sess).map(|_| store.start_session()).collect();
+        // Keep at most one active session on this thread for single-session
+        // operations (FASTER's one-active-session-per-thread epoch contract),
+        // while still multiplexing multiple logical sessions via pause/resume
+        // and resuming all of them simultaneously for multi-session GrowIndex
+        // and CPR checkpoints.
+        let mut sessions: Vec<Option<PausedSession<'_, SpanByteKey, SpanByte>>> = (0..n_sess)
+            .map(|_| {
+                Some(
+                    store
+                        .start_session()
+                        .pause()
+                        .map_err(|(_, st)| st)
+                        .expect("initial pause"),
+                )
+            })
+            .collect();
 
         for op in input.ops.iter().take(96) {
             match op {
@@ -373,7 +425,8 @@ fn run_span_byte(input: &FuzzInput) {
                     let v = clamp_val(val);
                     touched_keys.push(*key % 48);
                     let mut ctx = BytesUpsert::<SpanByte>::new(k.clone(), v.clone());
-                    let st = sessions[sidx].upsert(&mut ctx, serials[sidx]);
+                    let st =
+                        with_session(&mut sessions, sidx, |s| s.upsert(&mut ctx, serials[sidx]));
                     serials[sidx] += 1;
                     assert_eq!(st, Status::Ok, "upsert failed: {st:?}");
                     oracle.insert(k, v);
@@ -382,15 +435,17 @@ fn run_span_byte(input: &FuzzInput) {
                     let sidx = (*sess as usize) % n_sess;
                     let k = key_bytes(*key % 48);
                     let mut ctx = BytesRead::<SpanByte>::new(k.clone());
-                    let st = sessions[sidx].read(&mut ctx, serials[sidx]);
+                    let (final_st, got) = with_session(&mut sessions, sidx, |s| {
+                        let st = s.read(&mut ctx, serials[sidx]);
+                        if st == Status::Pending {
+                            assert!(s.complete_pending(true));
+                            ctx.take_result()
+                                .expect("pending read must invoke on_complete")
+                        } else {
+                            (st, ctx.bytes().map(|b| b.to_vec()))
+                        }
+                    });
                     serials[sidx] += 1;
-                    let (final_st, got) = if st == Status::Pending {
-                        assert!(sessions[sidx].complete_pending(true));
-                        ctx.take_result()
-                            .expect("pending read must invoke on_complete")
-                    } else {
-                        (st, ctx.bytes().map(|b| b.to_vec()))
-                    };
                     match oracle.get(&k) {
                         Some(expected) => {
                             assert_eq!(final_st, Status::Ok, "expected Ok for key {:?}", k);
@@ -423,14 +478,16 @@ fn run_span_byte(input: &FuzzInput) {
                         BytesRmw::<SpanByte>::new(k.clone(), init_v.clone(), move |old| {
                             rmw_transform(old, &suf_clone)
                         });
-                    let st = sessions[sidx].rmw(&mut ctx, serials[sidx]);
+                    let final_st = with_session(&mut sessions, sidx, |s| {
+                        let st = s.rmw(&mut ctx, serials[sidx]);
+                        if st == Status::Pending {
+                            assert!(s.complete_pending(true));
+                            ctx.status().expect("pending rmw must invoke on_complete")
+                        } else {
+                            st
+                        }
+                    });
                     serials[sidx] += 1;
-                    let final_st = if st == Status::Pending {
-                        assert!(sessions[sidx].complete_pending(true));
-                        ctx.status().expect("pending rmw must invoke on_complete")
-                    } else {
-                        st
-                    };
                     assert_eq!(final_st, Status::Ok, "rmw failed: {final_st:?}");
                     let next = match oracle.get(&k) {
                         Some(old) => rmw_transform(old, &suf),
@@ -443,7 +500,8 @@ fn run_span_byte(input: &FuzzInput) {
                     let k = key_bytes(*key % 48);
                     touched_keys.push(*key % 48);
                     let mut ctx = BytesDelete::new(k.clone());
-                    let st = sessions[sidx].delete(&mut ctx, serials[sidx]);
+                    let st =
+                        with_session(&mut sessions, sidx, |s| s.delete(&mut ctx, serials[sidx]));
                     serials[sidx] += 1;
                     assert!(
                         matches!(st, Status::Ok | Status::NotFound),
@@ -453,17 +511,17 @@ fn run_span_byte(input: &FuzzInput) {
                 }
                 Op::Refresh { sess } => {
                     let sidx = (*sess as usize) % n_sess;
-                    sessions[sidx].refresh();
+                    with_session(&mut sessions, sidx, |s| s.refresh());
                 }
                 Op::CompletePending { sess, wait } => {
                     let sidx = (*sess as usize) % n_sess;
-                    let _ = sessions[sidx].complete_pending(*wait);
+                    with_session(&mut sessions, sidx, |s| {
+                        let _ = s.complete_pending(*wait);
+                    });
                 }
                 Op::ShiftReadOnly => {
                     store.shift_read_only_to(store.tail_address());
-                    for s in &mut sessions {
-                        s.refresh();
-                    }
+                    with_session(&mut sessions, 0, |s| s.refresh());
                 }
                 Op::Compact {
                     sess,
@@ -471,53 +529,53 @@ fn run_span_byte(input: &FuzzInput) {
                     frac,
                 } => {
                     let sidx = (*sess as usize) % n_sess;
-                    for s in &mut sessions {
+                    with_session(&mut sessions, sidx, |s| {
                         s.refresh();
-                    }
-                    let begin = store.begin_address();
-                    let safe_ro = store.safe_read_only_address();
-                    if safe_ro > begin {
-                        let target = if *frac & 1 == 0 && safe_ro.page() > begin.page() {
-                            // Page-aligned boundary so compaction executes cleanly.
-                            let pages = safe_ro.page() - begin.page();
-                            let p = begin.page() + ((pages * u64::from(*frac)) / 255).max(1);
-                            Address::new(p.min(safe_ro.page()), 0).min(safe_ro)
-                        } else {
-                            let span = safe_ro.control() - begin.control();
-                            let delta = (span * u64::from(*frac)) / 255;
-                            Address::from_control(begin.control() + delta)
-                        };
-                        let res = sessions[sidx].compact(target, *shift_begin, 1, false);
-                        assert!(
-                            matches!(res, Ok(_) | Err(Status::Aborted | Status::InvalidArgument)),
-                            "compact failed unexpectedly: {res:?}"
-                        );
-                    }
+                        let begin = store.begin_address();
+                        let safe_ro = store.safe_read_only_address();
+                        if safe_ro > begin {
+                            let target = if *frac & 1 == 0 && safe_ro.page() > begin.page() {
+                                // Page-aligned boundary so compaction executes cleanly.
+                                let pages = safe_ro.page() - begin.page();
+                                let p = begin.page() + ((pages * u64::from(*frac)) / 255).max(1);
+                                Address::new(p.min(safe_ro.page()), 0).min(safe_ro)
+                            } else {
+                                let span = safe_ro.control() - begin.control();
+                                let delta = (span * u64::from(*frac)) / 255;
+                                Address::from_control(begin.control() + delta)
+                            };
+                            let res = s.compact(target, *shift_begin, 1, false);
+                            assert!(
+                                matches!(
+                                    res,
+                                    Ok(_) | Err(Status::Aborted | Status::InvalidArgument)
+                                ),
+                                "compact failed unexpectedly: {res:?}"
+                            );
+                        }
+                    });
                 }
                 Op::GrowIndex => {
                     if grows < 2 && store.system_state().phase == Phase::Rest {
-                        if store.grow_index(None) {
-                            grows += 1;
-                            for _ in 0..32 {
-                                for s in &mut sessions {
-                                    s.refresh();
+                        with_all_sessions(&mut sessions, |active| {
+                            if store.grow_index(None) {
+                                grows += 1;
+                                for _ in 0..32 {
+                                    for s in active.iter_mut() {
+                                        s.refresh();
+                                    }
+                                    if store.system_state().phase == Phase::Rest {
+                                        break;
+                                    }
                                 }
-                                if store.system_state().phase == Phase::Rest {
-                                    break;
-                                }
+                                assert_eq!(store.system_state().phase, Phase::Rest);
                             }
-                            assert_eq!(store.system_state().phase, Phase::Rest);
-                        }
+                        });
                     }
                 }
                 Op::PauseResume { sess } => {
                     let sidx = (*sess as usize) % n_sess;
-                    let s = sessions.remove(sidx);
-                    let resumed = match s.pause() {
-                        Ok(paused) => paused.resume().expect("resume must succeed"),
-                        Err((orig, _)) => orig,
-                    };
-                    sessions.insert(sidx, resumed);
+                    with_session(&mut sessions, sidx, |s| s.refresh());
                 }
                 Op::Scan { double_buf } => {
                     let begin = store.begin_address();
@@ -543,19 +601,23 @@ fn run_span_byte(input: &FuzzInput) {
                     if !did_ckpt && ckpt_dir.is_some() && store.system_state().phase == Phase::Rest
                     {
                         did_ckpt = true;
-                        for s in &mut sessions {
-                            assert!(s.complete_pending(true));
-                        }
-                        if let Some(tok) = store.checkpoint(None, None) {
+                        let tok = with_all_sessions(&mut sessions, |active| {
+                            for s in active.iter_mut() {
+                                assert!(s.complete_pending(true));
+                            }
+                            let tok = store.checkpoint(None, None)?;
                             let mut spins = 0;
                             while store.system_state().phase != Phase::Rest {
-                                for s in &mut sessions {
+                                for s in active.iter_mut() {
                                     s.refresh();
                                     let _ = s.complete_pending(false);
                                 }
                                 spins += 1;
                                 assert!(spins < 10_000, "checkpoint failed to reach Rest");
                             }
+                            Some(tok)
+                        });
+                        if let Some(tok) = tok {
                             assert!(store.wait_for_flushes().is_ok());
                             let snap = device.snapshot();
                             let dev2 = Arc::new(MemDevice::from_snapshot(snap));
@@ -592,31 +654,29 @@ fn run_span_byte(input: &FuzzInput) {
         }
 
         // End-of-run full oracle verification.
-        for s in &mut sessions {
-            assert!(s.complete_pending(true));
-        }
-        let s = &mut sessions[0];
-        for kidx in 0u8..48 {
-            let k = key_bytes(kidx);
-            let mut ctx = BytesRead::<SpanByte>::new(k.clone());
-            let st = s.read(&mut ctx, serials[0]);
-            serials[0] += 1;
-            let (final_st, got) = if st == Status::Pending {
-                assert!(s.complete_pending(true));
-                ctx.take_result().unwrap()
-            } else {
-                (st, ctx.bytes().map(|b| b.to_vec()))
-            };
-            match oracle.get(&k) {
-                Some(expected) => {
-                    assert_eq!(final_st, Status::Ok, "final read mismatch for key {kidx}");
-                    assert_eq!(got.as_deref(), Some(expected.as_slice()));
-                }
-                None => {
-                    assert_eq!(final_st, Status::NotFound, "phantom key {kidx} found");
+        with_session(&mut sessions, 0, |s| {
+            for kidx in 0u8..48 {
+                let k = key_bytes(kidx);
+                let mut ctx = BytesRead::<SpanByte>::new(k.clone());
+                let st = s.read(&mut ctx, serials[0]);
+                serials[0] += 1;
+                let (final_st, got) = if st == Status::Pending {
+                    assert!(s.complete_pending(true));
+                    ctx.take_result().unwrap()
+                } else {
+                    (st, ctx.bytes().map(|b| b.to_vec()))
+                };
+                match oracle.get(&k) {
+                    Some(expected) => {
+                        assert_eq!(final_st, Status::Ok, "final read mismatch for key {kidx}");
+                        assert_eq!(got.as_deref(), Some(expected.as_slice()));
+                    }
+                    None => {
+                        assert_eq!(final_st, Status::NotFound, "phantom key {kidx} found");
+                    }
                 }
             }
-        }
+        });
     }
     drop(store);
     drop(tmp);
@@ -631,8 +691,17 @@ fn run_atomic_span_byte(input: &FuzzInput) {
     let mut serials = vec![1u64; n_sess];
     let mut grows = 0usize;
 
-    let mut sessions: Vec<Session<'_, SpanByteKey, AtomicSpanByte>> =
-        (0..n_sess).map(|_| store.start_session()).collect();
+    let mut sessions: Vec<Option<PausedSession<'_, SpanByteKey, AtomicSpanByte>>> = (0..n_sess)
+        .map(|_| {
+            Some(
+                store
+                    .start_session()
+                    .pause()
+                    .map_err(|(_, st)| st)
+                    .expect("initial pause"),
+            )
+        })
+        .collect();
 
     for op in input.ops.iter().take(96) {
         match op {
@@ -648,7 +717,7 @@ fn run_atomic_span_byte(input: &FuzzInput) {
                 let cap = (*min_cap as usize).min(180);
                 let mut ctx =
                     BytesUpsert::<AtomicSpanByte>::new(k.clone(), v.clone()).with_min_capacity(cap);
-                let st = sessions[sidx].upsert(&mut ctx, serials[sidx]);
+                let st = with_session(&mut sessions, sidx, |s| s.upsert(&mut ctx, serials[sidx]));
                 serials[sidx] += 1;
                 assert_eq!(st, Status::Ok);
                 oracle.insert(k, v);
@@ -657,14 +726,16 @@ fn run_atomic_span_byte(input: &FuzzInput) {
                 let sidx = (*sess as usize) % n_sess;
                 let k = key_bytes(*key % 48);
                 let mut ctx = BytesRead::<AtomicSpanByte>::new(k.clone());
-                let st = sessions[sidx].read(&mut ctx, serials[sidx]);
+                let (final_st, got) = with_session(&mut sessions, sidx, |s| {
+                    let st = s.read(&mut ctx, serials[sidx]);
+                    if st == Status::Pending {
+                        assert!(s.complete_pending(true));
+                        ctx.take_result().unwrap()
+                    } else {
+                        (st, ctx.bytes().map(|b| b.to_vec()))
+                    }
+                });
                 serials[sidx] += 1;
-                let (final_st, got) = if st == Status::Pending {
-                    assert!(sessions[sidx].complete_pending(true));
-                    ctx.take_result().unwrap()
-                } else {
-                    (st, ctx.bytes().map(|b| b.to_vec()))
-                };
                 match oracle.get(&k) {
                     Some(expected) => {
                         assert_eq!(final_st, Status::Ok);
@@ -691,14 +762,16 @@ fn run_atomic_span_byte(input: &FuzzInput) {
                         rmw_transform(old, &suf_clone)
                     })
                     .with_min_capacity(cap);
-                let st = sessions[sidx].rmw(&mut ctx, serials[sidx]);
+                let final_st = with_session(&mut sessions, sidx, |s| {
+                    let st = s.rmw(&mut ctx, serials[sidx]);
+                    if st == Status::Pending {
+                        assert!(s.complete_pending(true));
+                        ctx.status().unwrap()
+                    } else {
+                        st
+                    }
+                });
                 serials[sidx] += 1;
-                let final_st = if st == Status::Pending {
-                    assert!(sessions[sidx].complete_pending(true));
-                    ctx.status().unwrap()
-                } else {
-                    st
-                };
                 assert_eq!(final_st, Status::Ok);
                 let next = match oracle.get(&k) {
                     Some(old) => rmw_transform(old, &suf),
@@ -710,20 +783,24 @@ fn run_atomic_span_byte(input: &FuzzInput) {
                 let sidx = (*sess as usize) % n_sess;
                 let k = key_bytes(*key % 48);
                 let mut ctx = BytesDelete::new(k.clone());
-                let st = sessions[sidx].delete(&mut ctx, serials[sidx]);
+                let st = with_session(&mut sessions, sidx, |s| s.delete(&mut ctx, serials[sidx]));
                 serials[sidx] += 1;
                 assert!(matches!(st, Status::Ok | Status::NotFound));
                 oracle.remove(&k);
             }
-            Op::Refresh { sess } => sessions[(*sess as usize) % n_sess].refresh(),
+            Op::Refresh { sess } => {
+                let sidx = (*sess as usize) % n_sess;
+                with_session(&mut sessions, sidx, |s| s.refresh());
+            }
             Op::CompletePending { sess, wait } => {
-                let _ = sessions[(*sess as usize) % n_sess].complete_pending(*wait);
+                let sidx = (*sess as usize) % n_sess;
+                with_session(&mut sessions, sidx, |s| {
+                    let _ = s.complete_pending(*wait);
+                });
             }
             Op::ShiftReadOnly => {
                 store.shift_read_only_to(store.tail_address());
-                for s in &mut sessions {
-                    s.refresh();
-                }
+                with_session(&mut sessions, 0, |s| s.refresh());
             }
             Op::Compact {
                 sess,
@@ -731,50 +808,48 @@ fn run_atomic_span_byte(input: &FuzzInput) {
                 frac,
             } => {
                 let sidx = (*sess as usize) % n_sess;
-                for s in &mut sessions {
+                with_session(&mut sessions, sidx, |s| {
                     s.refresh();
-                }
-                let begin = store.begin_address();
-                let safe_ro = store.safe_read_only_address();
-                if safe_ro > begin {
-                    let target = if *frac & 1 == 0 && safe_ro.page() > begin.page() {
-                        let pages = safe_ro.page() - begin.page();
-                        let p = begin.page() + ((pages * u64::from(*frac)) / 255).max(1);
-                        Address::new(p.min(safe_ro.page()), 0).min(safe_ro)
-                    } else {
-                        let span = safe_ro.control() - begin.control();
-                        Address::from_control(begin.control() + (span * u64::from(*frac)) / 255)
-                    };
-                    let res = sessions[sidx].compact(target, *shift_begin, 1, false);
-                    assert!(matches!(
-                        res,
-                        Ok(_) | Err(Status::Aborted | Status::InvalidArgument)
-                    ));
-                }
+                    let begin = store.begin_address();
+                    let safe_ro = store.safe_read_only_address();
+                    if safe_ro > begin {
+                        let target = if *frac & 1 == 0 && safe_ro.page() > begin.page() {
+                            let pages = safe_ro.page() - begin.page();
+                            let p = begin.page() + ((pages * u64::from(*frac)) / 255).max(1);
+                            Address::new(p.min(safe_ro.page()), 0).min(safe_ro)
+                        } else {
+                            let span = safe_ro.control() - begin.control();
+                            Address::from_control(begin.control() + (span * u64::from(*frac)) / 255)
+                        };
+                        let res = s.compact(target, *shift_begin, 1, false);
+                        assert!(matches!(
+                            res,
+                            Ok(_) | Err(Status::Aborted | Status::InvalidArgument)
+                        ));
+                    }
+                });
             }
             Op::GrowIndex => {
-                if grows < 2 && store.system_state().phase == Phase::Rest && store.grow_index(None)
-                {
-                    grows += 1;
-                    for _ in 0..32 {
-                        for s in &mut sessions {
-                            s.refresh();
+                if grows < 2 && store.system_state().phase == Phase::Rest {
+                    with_all_sessions(&mut sessions, |active| {
+                        if store.grow_index(None) {
+                            grows += 1;
+                            for _ in 0..32 {
+                                for s in active.iter_mut() {
+                                    s.refresh();
+                                }
+                                if store.system_state().phase == Phase::Rest {
+                                    break;
+                                }
+                            }
+                            assert_eq!(store.system_state().phase, Phase::Rest);
                         }
-                        if store.system_state().phase == Phase::Rest {
-                            break;
-                        }
-                    }
-                    assert_eq!(store.system_state().phase, Phase::Rest);
+                    });
                 }
             }
             Op::PauseResume { sess } => {
                 let sidx = (*sess as usize) % n_sess;
-                let s = sessions.remove(sidx);
-                let resumed = match s.pause() {
-                    Ok(paused) => paused.resume().expect("resume must succeed"),
-                    Err((orig, _)) => orig,
-                };
-                sessions.insert(sidx, resumed);
+                with_session(&mut sessions, sidx, |s| s.refresh());
             }
             Op::Scan { double_buf } => {
                 let buf = if *double_buf {
@@ -793,29 +868,27 @@ fn run_atomic_span_byte(input: &FuzzInput) {
         }
     }
 
-    for s in &mut sessions {
-        assert!(s.complete_pending(true));
-    }
-    let s = &mut sessions[0];
-    for kidx in 0u8..48 {
-        let k = key_bytes(kidx);
-        let mut ctx = BytesRead::<AtomicSpanByte>::new(k.clone());
-        let st = s.read(&mut ctx, serials[0]);
-        serials[0] += 1;
-        let (final_st, got) = if st == Status::Pending {
-            assert!(s.complete_pending(true));
-            ctx.take_result().unwrap()
-        } else {
-            (st, ctx.bytes().map(|b| b.to_vec()))
-        };
-        match oracle.get(&k) {
-            Some(expected) => {
-                assert_eq!(final_st, Status::Ok);
-                assert_eq!(got.as_deref(), Some(expected.as_slice()));
+    with_session(&mut sessions, 0, |s| {
+        for kidx in 0u8..48 {
+            let k = key_bytes(kidx);
+            let mut ctx = BytesRead::<AtomicSpanByte>::new(k.clone());
+            let st = s.read(&mut ctx, serials[0]);
+            serials[0] += 1;
+            let (final_st, got) = if st == Status::Pending {
+                assert!(s.complete_pending(true));
+                ctx.take_result().unwrap()
+            } else {
+                (st, ctx.bytes().map(|b| b.to_vec()))
+            };
+            match oracle.get(&k) {
+                Some(expected) => {
+                    assert_eq!(final_st, Status::Ok);
+                    assert_eq!(got.as_deref(), Some(expected.as_slice()));
+                }
+                None => assert_eq!(final_st, Status::NotFound),
             }
-            None => assert_eq!(final_st, Status::NotFound),
         }
-    }
+    });
 }
 
 fn run_colliding(input: &FuzzInput) {

@@ -94,6 +94,8 @@ jobs:
 
       - name: Install nightly toolchain
         uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: llvm-tools
 
       - name: Record nightly toolchain metadata
         id: toolchain
@@ -101,6 +103,11 @@ jobs:
         run: |
           NIGHTLY_ID="$(rustc +nightly --version | awk '{print $2 "-" $3}' | tr -dc 'A-Za-z0-9._-')"
           echo "nightly_id=${NIGHTLY_ID}" >> "$GITHUB_OUTPUT"
+          SYMBOLIZER="$(command -v llvm-symbolizer || ls -1 /usr/bin/llvm-symbolizer-* 2>/dev/null | sort -V | tail -n 1 || find "$(rustc +nightly --print sysroot)" -name llvm-symbolizer -type f 2>/dev/null | head -n 1 || true)"
+          if [ -n "$SYMBOLIZER" ]; then
+            echo "ASAN_SYMBOLIZER_PATH=${SYMBOLIZER}" >> "$GITHUB_ENV"
+            echo "Resolved llvm-symbolizer: ${SYMBOLIZER}"
+          fi
           rustc +nightly --version --verbose
 
       - name: Cache cargo-fuzz binary
