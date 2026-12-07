@@ -113,7 +113,13 @@ jobs:
       - name: Install cargo-fuzz
         if: steps.cargo-fuzz-cache.outputs.cache-hit != 'true'
         shell: bash
-        run: cargo +nightly install cargo-fuzz --version "${CARGO_FUZZ_VERSION}" --locked
+        run: |
+          # Build cargo-fuzz with stable so its locked rustix 0.36.5 compiles
+          # cleanly on Linux (rustix enables reserved rustc_* attrs on nightly).
+          if ! rustup toolchain list | grep -q '^stable'; then
+            rustup toolchain install stable --profile minimal
+          fi
+          RUSTUP_TOOLCHAIN=stable cargo +stable install cargo-fuzz --version "${CARGO_FUZZ_VERSION}" --locked
 
       - name: Cache fuzz build artifacts
         uses: actions/cache@v6

@@ -313,9 +313,9 @@ impl WindowsIocpInner {
         Ok(file)
     }
 
-    fn segment(&self, index: u64) -> io::Result<Arc<CachedSegment>> {
+    fn segment(&self, index: u64, create: bool) -> io::Result<Arc<CachedSegment>> {
         self.segments
-            .get_or_open(index, |path| self.open_segment_file(path, true, true))
+            .get_or_open(index, |path| self.open_segment_file(path, create, true))
     }
 
     fn fail_op(&self, mut op: Box<IoOp>, guard: InFlightGuard<'_>, err: io::Error) {
@@ -394,7 +394,8 @@ impl WindowsIocpInner {
         let handle = if reuse_file && let Some(seg) = op.current_file.as_ref() {
             seg.file.as_raw_handle()
         } else {
-            let seg = match self.segment(seg_idx) {
+            let create = matches!(op.kind, OpKind::Write { .. });
+            let seg = match self.segment(seg_idx, create) {
                 Ok(seg) => seg,
                 Err(err) => {
                     self.fail_op(op, guard, err);

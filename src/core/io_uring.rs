@@ -528,9 +528,9 @@ impl RingInner {
         options.open(path)
     }
 
-    fn segment(&self, index: u64) -> io::Result<Arc<CachedSegment>> {
+    fn segment(&self, index: u64, create: bool) -> io::Result<Arc<CachedSegment>> {
         self.segments
-            .get_or_open(index, |path| self.open_segment_file(path, true))
+            .get_or_open(index, |path| self.open_segment_file(path, create))
     }
 
     fn backoff_while_submitting(&self) {
@@ -686,7 +686,8 @@ impl RingInner {
         let raw_fd = if reuse_file && let Some(seg) = op.current_file.as_ref() {
             seg.file.as_raw_fd()
         } else {
-            let seg = match self.segment(seg_idx) {
+            let create = matches!(op.kind, OpKind::Write { .. });
+            let seg = match self.segment(seg_idx, create) {
                 Ok(seg) => seg,
                 Err(err) => {
                     guard.release_now();

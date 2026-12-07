@@ -552,7 +552,13 @@ impl HybridLog {
         ));
         let frames = self.frames();
         let desired = Address::new((tail_page + 2).saturating_sub(frames), 0);
-        let head = desired.min(self.flushed_until());
+        // Only advance `head` across complete pages whose full `[0, page_size)`
+        // range is durable on disk. Advancing `head` to a mid-page
+        // `flushed_until` offset frees zero frames (reclamation keys on
+        // `head.page()`) while causing page-granularity scanners that test
+        // `start >= head` to read the unflushed tail of that page from disk.
+        let flushed_pages = Address::new(self.flushed_until().page(), 0);
+        let head = desired.min(flushed_pages);
         let current = self.head.load();
         if head > current {
             before_evict(current, head);

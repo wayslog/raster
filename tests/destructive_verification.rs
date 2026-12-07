@@ -1489,3 +1489,181 @@ fn multithreaded_chaos_hammer_faster_kv_and_f2_kv() {
         }
     }
 }
+
+/// Regression test for mid-page `flushed_until` advancing `hlog.head` onto a
+/// partially flushed page (causing page scanners to read the unflushed page
+/// tail from disk and fail with `Status::IoError`), and for `FileDevice` reads
+/// on missing/truncated segments never recreating zombie 0-byte segment files.
+#[test]
+fn scan_with_mid_page_flush_and_truncated_read_never_fail_or_create_zombie_segments() {
+    type HeldWrite = (u64, Vec<u8>, WriteCallback);
+
+    struct PauseTailFlushDevice {
+        inner: Arc<FileDevice>,
+        hold_from_offset: AtomicU64,
+        held: Mutex<Vec<HeldWrite>>,
+    }
+
+    impl PauseTailFlushDevice {
+        fn new(inner: Arc<FileDevice>) -> Self {
+            Self {
+                inner,
+                hold_from_offset: AtomicU64::new(u64::MAX),
+                held: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn release_all(&self) {
+            self.hold_from_offset.store(u64::MAX, Ordering::Release);
+            let pending = std::mem::take(&mut *self.held.lock().unwrap());
+            for (offset, bytes, done) in pending {
+                let ptr = bytes.as_ptr();
+                let len = bytes.len();
+                // SAFETY: `bytes` stays owned by the wrapper callback until I/O finishes.
+                unsafe {
+                    self.inner.write_async(
+                        offset,
+                        ptr,
+                        len,
+                        Box::new(move |r| {
+                            drop(bytes);
+                            done(r);
+                        }),
+                    );
+                }
+            }
+        }
+    }
+
+    impl Device for PauseTailFlushDevice {
+        fn read_async(&self, offset: u64, len: usize, done: ReadCallback) {
+            self.inner.read_async(offset, len, done);
+        }
+
+        unsafe fn write_async(
+            &self,
+            offset: u64,
+            data: *const u8,
+            len: usize,
+            done: WriteCallback,
+        ) {
+            if offset >= self.hold_from_offset.load(Ordering::Acquire) {
+                // SAFETY: caller keeps `data..data+len` valid until `done` runs.
+                let copy = unsafe { std::slice::from_raw_parts(data, len) }.to_vec();
+                self.held.lock().unwrap().push((offset, copy, done));
+                return;
+            }
+            // SAFETY: forwarded from caller.
+            unsafe { self.inner.write_async(offset, data, len, done) };
+        }
+
+        fn sync(&self) -> io::Result<()> {
+            self.inner.sync()
+        }
+
+        fn truncate(&self, offset: u64, done: Box<dyn FnOnce(u64) + Send>) {
+            self.inner.truncate(offset, done);
+        }
+    }
+
+    struct ReleaseGuard(Arc<PauseTailFlushDevice>);
+    impl Drop for ReleaseGuard {
+        fn drop(&mut self) {
+            self.0.release_all();
+        }
+    }
+
+    // 1. Mid-page flush followed by page rollover while subsequent flushes are in flight.
+    {
+        let dir = TempDir::new("mid-page-flush-scan");
+        let file_dev = Arc::new(FileDevice::open(dir.path(), 16, 2).expect("open FileDevice"));
+        let dev = Arc::new(PauseTailFlushDevice::new(file_dev));
+        let _guard = ReleaseGuard(dev.clone());
+
+        let store = FasterKv::<SpanByteKey, SpanByte>::with_device(
+            StoreConfig {
+                index_buckets: 32,
+                log: LogConfig {
+                    page_bits: 12,
+                    memory_pages: 4,
+                    mutable_fraction: 0.5,
+                },
+                ..StoreConfig::default()
+            },
+            dev.clone(),
+        );
+        let mut s = store.start_session();
+        for k in 0u64..10 {
+            let mut ctx = BytesUpsert::<SpanByte>::new(
+                format!("k-{k}").into_bytes(),
+                vec![(k & 0xff) as u8; 48],
+            );
+            assert_eq!(s.upsert(&mut ctx, k + 1), Status::Ok);
+        }
+        // Flush a mid-page prefix of page 0 (`flushed_until` lands at page 0, offset < 4096).
+        let mid_tail = store.tail_address();
+        assert_eq!(mid_tail.page(), 0);
+        assert!(mid_tail.offset() > 64 && mid_tail.offset() < 4096);
+        store.shift_read_only_to(mid_tail);
+        s.refresh();
+        store.wait_for_flushes().expect("mid-page flush");
+
+        // Hold subsequent flushes starting at or past the already-flushed prefix
+        // while writers roll across 3 pages so `shift_boundaries` computes
+        // `desired = Address::new(1, 0)` while `flushed_until` is still mid-page 0.
+        dev.hold_from_offset
+            .store(mid_tail.offset() & !511, Ordering::Release);
+        for k in 10u64..520 {
+            let mut ctx = BytesUpsert::<SpanByte>::new(
+                format!("k-{k}").into_bytes(),
+                vec![(k & 0xff) as u8; 48],
+            );
+            assert_eq!(s.upsert(&mut ctx, k + 1), Status::Ok);
+            if k % 16 == 0 {
+                s.refresh();
+            }
+            if store.tail_address().page() >= 3 {
+                break;
+            }
+        }
+        s.refresh();
+        assert!(store.safe_read_only_address() >= Address::new(1, 0));
+        // `head` must NOT have advanced mid-page to `(0, mid_tail.offset())`.
+        assert_eq!(store.head_address(), Address::new(0, 64));
+
+        // Scanning `[begin, safe_read_only)` must copy page 0 from RAM rather than
+        // attempting to read the unflushed tail `[mid_tail..4096)` from disk.
+        let mut it = store.scan_records(
+            store.begin_address(),
+            store.safe_read_only_address(),
+            LogBuffering::DoublePage,
+        );
+        let mut count = 0usize;
+        while let Some(_rec) = it.next_record().expect("scan during mid-page flush") {
+            count += 1;
+        }
+        assert!(count >= 50, "expected >= 50 records scanned, got {count}");
+        drop(it);
+        drop(s);
+        dev.release_all();
+        store.wait_for_flushes().expect("drain released flushes");
+    }
+
+    // 2. Reading a missing/truncated segment from `FileDevice` must fail with NotFound
+    //    without recreating a zombie 0-byte `log.0` file on disk.
+    {
+        let dir = TempDir::new("no-zombie-segment");
+        let dev = FileDevice::open(dir.path(), 16, 2).expect("open FileDevice");
+        let (tx, rx) = std::sync::mpsc::channel();
+        dev.read_async(0, 64, Box::new(move |r| drop(tx.send(r))));
+        let err = rx
+            .recv()
+            .expect("read callback")
+            .expect_err("reading missing segment must fail");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(
+            !dir.path().join("log.0").exists(),
+            "read must not create a zombie 0-byte log.0 file"
+        );
+    }
+}

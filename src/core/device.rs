@@ -247,9 +247,9 @@ impl FileInner {
         options.open(path)
     }
 
-    fn segment(&self, index: u64) -> io::Result<Arc<CachedSegment>> {
+    fn segment(&self, index: u64, create: bool) -> io::Result<Arc<CachedSegment>> {
         self.segments
-            .get_or_open(index, |path| self.open_segment_file(path, true))
+            .get_or_open(index, |path| self.open_segment_file(path, create))
     }
 
     /// Splits `[offset, offset + len)` at segment boundaries.
@@ -257,6 +257,7 @@ impl FileInner {
         &self,
         offset: u64,
         len: usize,
+        create: bool,
         mut f: impl FnMut(&CachedSegment, u64, usize, usize) -> io::Result<()>,
     ) -> io::Result<()> {
         if offset.checked_add(len as u64).is_none() {
@@ -271,7 +272,7 @@ impl FileInner {
             let at = offset + done as u64;
             let in_segment = at & (segment_size - 1);
             let piece = (segment_size - in_segment).min((len - done) as u64) as usize;
-            let seg = self.segment(at >> self.segment_bits)?;
+            let seg = self.segment(at >> self.segment_bits, create)?;
             f(&seg, in_segment, done, piece)?;
             done += piece;
         }
@@ -284,7 +285,7 @@ impl FileInner {
         }
         if !self.direct {
             let mut buffer = vec![0u8; len];
-            self.for_each_piece(offset, len, |seg, at, from, piece| {
+            self.for_each_piece(offset, len, false, |seg, at, from, piece| {
                 super::file_io::read_exact_at(&seg.file, &mut buffer[from..from + piece], at)
             })?;
             #[cfg(feature = "stats")]
@@ -300,7 +301,7 @@ impl FileInner {
             })?;
         let total = (end - start) as usize;
         let mut aligned = self.pool.acquire(total);
-        self.for_each_piece(start, total, |seg, at, from, piece| {
+        self.for_each_piece(start, total, false, |seg, at, from, piece| {
             super::file_io::read_exact_at(
                 &seg.file,
                 &mut aligned.as_mut_slice()[from..from + piece],
@@ -544,7 +545,7 @@ impl Device for FileDevice {
             let bytes = unsafe { std::slice::from_raw_parts(data, len) };
             let result = self
                 .inner
-                .for_each_piece(offset, len, |seg, at, from, piece| {
+                .for_each_piece(offset, len, true, |seg, at, from, piece| {
                     super::file_io::write_all_at(&seg.file, &bytes[from..from + piece], at)?;
                     seg.finish_write()
                 });
@@ -568,7 +569,7 @@ impl Device for FileDevice {
             let mut guard = WriteDoneGuard(Some(done));
             // SAFETY: the caller keeps the buffer valid until `done` runs.
             let bytes = unsafe { std::slice::from_raw_parts(data.get(), len) };
-            let result = inner.for_each_piece(offset, len, |seg, at, from, piece| {
+            let result = inner.for_each_piece(offset, len, true, |seg, at, from, piece| {
                 super::file_io::write_all_at(&seg.file, &bytes[from..from + piece], at)?;
                 seg.finish_write()
             });
