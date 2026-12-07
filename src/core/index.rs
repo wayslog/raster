@@ -1550,8 +1550,8 @@ impl Table {
             }
         };
         let mut overflow = [0u8; 64];
-        let mut ht_part_crcs = Vec::with_capacity(parts);
-        let mut ofb_part_crcs = Vec::with_capacity(parts);
+        let mut ht_combined_crc = Crc32c::new();
+        let mut ofb_combined_crc = Crc32c::new();
         let mut ofb_total = 0u64;
 
         // On Linux, read v2 sector-aligned `ht.dat` using `O_DIRECT` in 4 MiB chunks
@@ -1651,19 +1651,19 @@ impl Table {
                         return Err(invalid("trailing bytes in overflow bucket file"));
                     }
                 }
-                ht_part_crcs.push(part_ht_crc.finalize());
-                ofb_part_crcs.push(part_ofb_crc.finalize());
+                ht_combined_crc.update(&part_ht_crc.finalize().to_le_bytes());
+                ofb_combined_crc.update(&part_ofb_crc.finalize().to_le_bytes());
             }
             if !direct_failed {
                 return Self::check_checkpoint_verify(
                     verify,
                     ofb_total,
-                    &ht_part_crcs,
-                    &ofb_part_crcs,
+                    ht_combined_crc.finalize(),
+                    ofb_combined_crc.finalize(),
                 );
             }
-            ht_part_crcs.clear();
-            ofb_part_crcs.clear();
+            ht_combined_crc = Crc32c::new();
+            ofb_combined_crc = Crc32c::new();
             ofb_total = 0;
         }
 
@@ -1702,17 +1702,22 @@ impl Table {
                     return Err(invalid("trailing bytes in overflow bucket file"));
                 }
             }
-            ht_part_crcs.push(part_ht_crc.finalize());
-            ofb_part_crcs.push(part_ofb_crc.finalize());
+            ht_combined_crc.update(&part_ht_crc.finalize().to_le_bytes());
+            ofb_combined_crc.update(&part_ofb_crc.finalize().to_le_bytes());
         }
-        Self::check_checkpoint_verify(verify, ofb_total, &ht_part_crcs, &ofb_part_crcs)
+        Self::check_checkpoint_verify(
+            verify,
+            ofb_total,
+            ht_combined_crc.finalize(),
+            ofb_combined_crc.finalize(),
+        )
     }
 
     fn check_checkpoint_verify(
         verify: Option<&CheckpointVerify<'_>>,
         ofb_total: u64,
-        ht_part_crcs: &[u32],
-        ofb_part_crcs: &[u32],
+        ht_crc: u32,
+        ofb_crc: u32,
     ) -> io::Result<()> {
         let Some(v) = verify else {
             return Ok(());
@@ -1721,10 +1726,10 @@ impl Table {
         if ofb_total != v.expected_ofb_count {
             return Err(invalid("overflow bucket count mismatch"));
         }
-        if combine_part_crcs(ht_part_crcs) != v.expected_ht_crc {
+        if ht_crc != v.expected_ht_crc {
             return Err(invalid("index ht.dat checksum mismatch"));
         }
-        if combine_part_crcs(ofb_part_crcs) != v.expected_ofb_crc {
+        if ofb_crc != v.expected_ofb_crc {
             return Err(invalid("index ofb checksum mismatch"));
         }
         Ok(())
@@ -2129,7 +2134,7 @@ impl HashIndex {
         {
             return Err(invalid("index checkpoint table size mismatch"));
         }
-        if !buckets.is_power_of_two() || parts == 0 || parts > buckets {
+        if buckets == 0 || !buckets.is_power_of_two() || parts == 0 || parts > buckets {
             return Err(invalid("invalid index checkpoint header geometry"));
         }
         let expected_len = buckets
@@ -2146,9 +2151,17 @@ impl HashIndex {
         if actual_len > expected_len {
             return Err(invalid("index checkpoint has trailing bytes"));
         }
+        if buckets > i32::MAX as u64 {
+            return Err(invalid("invalid index checkpoint bucket count"));
+        }
         drop(file);
         if buckets != self.buckets() {
-            let table = Table::new(buckets);
+            let table = Table::try_new(buckets).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::OutOfMemory,
+                    "index checkpoint table allocation failed",
+                )
+            })?;
             let actual = table.buckets();
             let fresh = Box::into_raw(Box::new(table));
             let old = self.table.swap(fresh, Ordering::AcqRel);

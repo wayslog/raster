@@ -5,7 +5,8 @@
 //! past the epoch in which they were registered.
 use super::guid::Guid;
 use std::cell::UnsafeCell;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 /// Default number of user session epoch slots (FASTER `kMaxNumThreads` parity).
 pub const MAX_SLOTS: usize = 128;
@@ -75,10 +76,12 @@ struct Padded<T>(T);
 pub struct LightEpoch {
     current: Padded<AtomicU64>,
     safe_to_reclaim: Padded<AtomicU64>,
-    drain_count: Padded<AtomicU32>,
+    drain_count: Padded<AtomicUsize>,
+    overflow_count: Padded<AtomicUsize>,
     user_slots: usize,
     slots: Box<[Slot]>,
     drain: Box<[DrainEntry]>,
+    overflow_drain: Mutex<Vec<(u64, Action)>>,
 }
 
 // SAFETY: `DrainEntry::action` is only accessed by the thread that moved the
@@ -95,11 +98,14 @@ pub struct SlotId(usize);
 pub(crate) struct EpochGuard<'a> {
     epoch: &'a LightEpoch,
     slot: usize,
+    unprotect_on_drop: bool,
 }
 
 impl Drop for EpochGuard<'_> {
     fn drop(&mut self) {
-        self.epoch.unprotect(&SlotId(self.slot));
+        if self.unprotect_on_drop {
+            self.epoch.unprotect(&SlotId(self.slot));
+        }
     }
 }
 
@@ -136,7 +142,8 @@ impl LightEpoch {
         Self {
             current: Padded(AtomicU64::new(1)),
             safe_to_reclaim: Padded(AtomicU64::new(0)),
-            drain_count: Padded(AtomicU32::new(0)),
+            drain_count: Padded(AtomicUsize::new(0)),
+            overflow_count: Padded(AtomicUsize::new(0)),
             user_slots,
             slots: (0..total)
                 .map(|_| Slot {
@@ -155,6 +162,7 @@ impl LightEpoch {
                     action: UnsafeCell::new(None),
                 })
                 .collect(),
+            overflow_drain: Mutex::new(Vec::new()),
         }
     }
 
@@ -291,9 +299,34 @@ impl LightEpoch {
         let guard = EpochGuard {
             epoch: self,
             slot: id.0,
+            unprotect_on_drop: true,
         };
         self.protect_and_drain(id);
         guard
+    }
+
+    /// Returns the raw slot index for a reserved slot so same-thread unwind
+    /// guards (such as F2's `OldLockGuard`) can temporarily re-enter epoch
+    /// protection if the session is currently parked.
+    #[inline]
+    pub(crate) fn slot_index(&self, id: &SlotId) -> usize {
+        id.0
+    }
+
+    /// Ensures the caller's exclusively owned slot `slot_index` is protected
+    /// for the duration of the returned guard, restoring its prior parked state
+    /// on drop.
+    pub(crate) fn ensure_slot_protected(&self, slot_index: usize) -> EpochGuard<'_> {
+        let id = SlotId(slot_index);
+        let was_protected = self.is_protected(&id);
+        if !was_protected {
+            self.protect(&id);
+        }
+        EpochGuard {
+            epoch: self,
+            slot: slot_index,
+            unprotect_on_drop: !was_protected,
+        }
     }
 
     #[inline]
@@ -321,8 +354,11 @@ impl LightEpoch {
         let next = self.current.0.fetch_add(1, Ordering::SeqCst) + 1;
         let prior = next - 1;
         let mut action: Option<Action> = Some(Box::new(action));
-        let mut attempts = 0u32;
-        while action.is_some() {
+        // Lock-free fast path: try to place into the fixed drain table. Make at
+        // most two passes (reclaiming any expired entries once) before spilling
+        // to `overflow_drain` so a lagging/unrefreshed session can never cause
+        // a single-threaded self-deadlock or multi-session livelock.
+        for pass in 0..2 {
             for entry in self.drain.iter() {
                 let epoch = entry.epoch.load(Ordering::Acquire);
                 if epoch == FREE
@@ -337,14 +373,22 @@ impl LightEpoch {
                     entry.epoch.store(prior, Ordering::Release);
                     break;
                 }
-                if epoch <= prior {
-                    self.drain(next);
-                }
             }
-            attempts += 1;
-            if action.is_some() && attempts > 500 {
-                std::thread::yield_now();
+            if action.is_none() {
+                break;
             }
+            if pass == 0 {
+                self.drain(next);
+            }
+        }
+        if let Some(overflow_action) = action.take() {
+            let mut overflow = self
+                .overflow_drain
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            overflow.push((prior, overflow_action));
+            self.overflow_count.0.fetch_add(1, Ordering::AcqRel);
+            self.drain_count.0.fetch_add(1, Ordering::AcqRel);
         }
         self.drain(next);
         next
@@ -353,21 +397,49 @@ impl LightEpoch {
     /// Runs every registered action regardless of epochs. Only for teardown,
     /// when no session can still be protected.
     pub fn drain_all(&self) {
-        for entry in self.drain.iter() {
-            let epoch = entry.epoch.load(Ordering::Acquire);
-            if epoch < LOCKED
-                && entry
-                    .epoch
-                    .compare_exchange(epoch, LOCKED, Ordering::AcqRel, Ordering::Relaxed)
-                    .is_ok()
-            {
-                // SAFETY: this thread holds the entry lock.
-                let action = unsafe { (*entry.action.get()).take() };
-                entry.epoch.store(FREE, Ordering::Release);
-                self.drain_count.0.fetch_sub(1, Ordering::AcqRel);
-                if let Some(action) = action {
+        loop {
+            let mut ran_any = false;
+            for entry in self.drain.iter() {
+                let epoch = entry.epoch.load(Ordering::Acquire);
+                if epoch < LOCKED
+                    && entry
+                        .epoch
+                        .compare_exchange(epoch, LOCKED, Ordering::AcqRel, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    // SAFETY: this thread holds the entry lock.
+                    let action = unsafe { (*entry.action.get()).take() };
+                    entry.epoch.store(FREE, Ordering::Release);
+                    self.drain_count.0.fetch_sub(1, Ordering::AcqRel);
+                    ran_any = true;
+                    if let Some(action) = action {
+                        action();
+                    }
+                }
+            }
+            let overflow_actions = {
+                let mut overflow = self
+                    .overflow_drain
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if overflow.is_empty() {
+                    Vec::new()
+                } else {
+                    let taken = std::mem::take(&mut *overflow);
+                    let count = taken.len();
+                    self.overflow_count.0.fetch_sub(count, Ordering::AcqRel);
+                    self.drain_count.0.fetch_sub(count, Ordering::AcqRel);
+                    taken
+                }
+            };
+            if !overflow_actions.is_empty() {
+                ran_any = true;
+                for (_, action) in overflow_actions {
                     action();
                 }
+            }
+            if !ran_any {
+                break;
             }
         }
     }
@@ -539,6 +611,32 @@ impl LightEpoch {
                 if let Some(action) = action {
                     action();
                 }
+            }
+        }
+        if self.overflow_count.0.load(Ordering::Acquire) > 0 {
+            let ready: Vec<Action> = {
+                let mut overflow = self
+                    .overflow_drain
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let mut ready = Vec::new();
+                let mut i = 0;
+                while i < overflow.len() {
+                    if overflow[i].0 <= safe {
+                        ready.push(overflow.swap_remove(i).1);
+                    } else {
+                        i += 1;
+                    }
+                }
+                if !ready.is_empty() {
+                    let count = ready.len();
+                    self.overflow_count.0.fetch_sub(count, Ordering::AcqRel);
+                    self.drain_count.0.fetch_sub(count, Ordering::AcqRel);
+                }
+                ready
+            };
+            for action in ready {
+                action();
             }
         }
     }

@@ -474,6 +474,11 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         self.slot.as_ref().expect("live session")
     }
 
+    #[inline(always)]
+    pub(crate) fn slot_index(&self) -> usize {
+        self.store.epoch.slot_index(self.slot())
+    }
+
     pub(crate) fn park_epoch(&self) {
         self.store.epoch.unprotect(self.slot());
     }
@@ -790,9 +795,10 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
     }
 
     pub(crate) fn invalidate_cold_append(&self, address: Address) {
-        // A read-only record may already be the source of a device write.
-        // An unlinked copy there is ignored by chain-based compaction.
-        if address >= self.store.hlog.read_only.load() {
+        // A record at or above `safe_read_only` has not yet been submitted for
+        // device flush (this session holds epoch protection), so setting
+        // `INVALID_BIT` atomically is data-race-free even when `mutable_fraction == 0.0`.
+        if address >= self.store.hlog.safe_read_only() {
             self.store.record(address).set_invalid();
         }
     }

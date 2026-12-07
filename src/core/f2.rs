@@ -19,7 +19,7 @@ use std::future::Future;
 use std::ops::ControlFlow;
 use std::pin::Pin;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll};
 use std::thread::JoinHandle;
@@ -255,7 +255,7 @@ pub(crate) struct F2KvCore<K: Key, V: Value> {
     cold_compaction: Option<AutoCompactionConfig>,
     hot_memory_only: bool,
     ready: bool,
-    compaction_scheduled: AtomicBool,
+    compaction_scheduled: AtomicUsize,
     hot_budget: AtomicU64,
     cold_budget: AtomicU64,
     #[cfg(feature = "stats")]
@@ -312,7 +312,7 @@ impl<K: Key, V: Value> F2Kv<K, V> {
                 cold_compaction: None,
                 hot_memory_only: false,
                 ready: true,
-                compaction_scheduled: AtomicBool::new(false),
+                compaction_scheduled: AtomicUsize::new(0),
                 hot_budget: AtomicU64::new(hot_budget),
                 cold_budget: AtomicU64::new(0),
                 #[cfg(feature = "stats")]
@@ -650,7 +650,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
     }
 
     pub(super) fn auto_compaction_scheduled(&self) -> bool {
-        self.compaction_scheduled.load(Ordering::Acquire)
+        self.compaction_scheduled.load(Ordering::Acquire) > 0
     }
 
     pub(super) fn complete_pending_compactions(&self) {
@@ -882,6 +882,23 @@ struct HotSnapshot {
     begin: Address,
 }
 
+enum AsyncRmwStep {
+    AfterHot {
+        expected: HotSnapshot,
+        status: Status,
+    },
+    AfterCold {
+        expected: HotSnapshot,
+        cold_status: Status,
+        words: Vec<AlignedUninitBlock>,
+    },
+    TryPublish {
+        expected: HotSnapshot,
+        words: Option<Vec<AlignedUninitBlock>>,
+    },
+    RestartHot,
+}
+
 #[derive(Clone, Copy)]
 struct HotReadSnapshot {
     /// Epoch-safe read-only boundary of the hot log, loaded BEFORE `expected`
@@ -1053,13 +1070,24 @@ impl<K: Key, V: Value, C: KeyContext<K>, F: FnMut(&mut C, Vec<AlignedUninitBlock
 /// into a `Session::pending` entry.
 struct OldLockGuard<'a, K: Key, V: Value> {
     store: &'a super::store::FasterKvCore<K, V>,
+    hot_slot_index: usize,
     hash: u64,
     armed: bool,
 }
 
 impl<'a, K: Key, V: Value> OldLockGuard<'a, K, V> {
-    fn new(store: &'a super::store::FasterKvCore<K, V>, hash: u64, armed: bool) -> Self {
-        Self { store, hash, armed }
+    fn new(
+        store: &'a super::store::FasterKvCore<K, V>,
+        hot_slot_index: usize,
+        hash: u64,
+        armed: bool,
+    ) -> Self {
+        Self {
+            store,
+            hot_slot_index,
+            hash,
+            armed,
+        }
     }
 
     fn is_armed(&self) -> bool {
@@ -1073,10 +1101,14 @@ impl<'a, K: Key, V: Value> OldLockGuard<'a, K, V> {
 
 impl<K: Key, V: Value> Drop for OldLockGuard<'_, K, V> {
     fn drop(&mut self) {
-        if self.armed
-            && let Some(locks) = self.store.locks()
-        {
-            locks.unlock_old(self.hash);
+        if self.armed {
+            // Re-enter epoch protection on the session's exclusively owned hot
+            // slot if currently parked so `self.store.locks()` never dereferences
+            // `*mut CheckpointLocks` outside epoch protection.
+            let _epoch = self.store.epoch.ensure_slot_protected(self.hot_slot_index);
+            if let Some(locks) = self.store.locks() {
+                locks.unlock_old(self.hash);
+            }
         }
     }
 }
@@ -1130,7 +1162,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
                 }
             });
             let status =
-                hot.read_configured::<true, false, _, _>(ctx, serial, move |ctx, status| {
+                hot.read_configured::<true, true, _, _>(ctx, serial, move |ctx, status| {
                     if status != Status::NotFound {
                         ctx.on_complete(if status == Status::Aborted {
                             Status::NotFound
@@ -1336,7 +1368,8 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
         let hash = ctx.key_hash();
         match status {
             Status::Aborted => {
-                let mut old_lock = OldLockGuard::new(&self.store.hot.inner, hash, false);
+                let mut old_lock =
+                    OldLockGuard::new(&self.store.hot.inner, self.hot().slot_index(), hash, false);
                 return self.try_publish_rmw_sync(
                     ctx,
                     serial,
@@ -1365,7 +1398,8 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
         } else {
             false
         };
-        let mut old_lock = OldLockGuard::new(&self.store.hot.inner, hash, locked);
+        let mut old_lock =
+            OldLockGuard::new(&self.store.hot.inner, self.hot().slot_index(), hash, locked);
 
         let ready = self.ready.clone();
         let entry_id_cell = Rc::new(Cell::new(None::<u64>));
@@ -1390,7 +1424,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
             },
         };
         let cold_status = self.cold_mut().read(&mut read, serial);
-        match cold_status {
+        let flow = match cold_status {
             Status::Pending => {
                 let marked = old_lock.is_armed();
                 let id = self.with_hot(|hot| {
@@ -1430,7 +1464,11 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
                 invalidations,
             ),
             other => ControlFlow::Break(other),
+        };
+        if old_lock.disarm() {
+            self.with_hot(|hot| hot.unlock_old_for_routed(hash));
         }
+        flow
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1521,48 +1559,12 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
     ) where
         C: RmwContext<K, V> + Clone + 'static,
     {
-        match status {
-            Status::Aborted => {
-                self.try_publish_rmw_async(entry_id, ctx, serial, expected, None);
-            }
-            Status::NotFound => {
-                let hash = ctx.key_hash();
-                self.with_hot(|hot| hot.set_external_parked(entry_id, hash));
-                let ready = self.ready.clone();
-                let mut read = ColdValueRead {
-                    ctx: ctx.clone(),
-                    words: Vec::new(),
-                    complete: move |ctx: &mut C, words: Vec<AlignedUninitBlock>, status| {
-                        let mut pending = ctx.clone();
-                        ready.borrow_mut().push(Box::new(move |session| {
-                            session.continue_routed_rmw_after_cold(
-                                entry_id,
-                                &mut pending,
-                                serial,
-                                expected,
-                                status,
-                                words,
-                            );
-                        }));
-                    },
-                };
-                let cold_status = self.cold_mut().read(&mut read, serial);
-                if cold_status != Status::Pending {
-                    self.continue_routed_rmw_after_cold(
-                        entry_id,
-                        ctx,
-                        serial,
-                        expected,
-                        cold_status,
-                        read.words,
-                    );
-                }
-            }
-            other => {
-                self.with_hot(|hot| hot.finish_pending_entry(entry_id));
-                ctx.on_complete(other);
-            }
-        }
+        self.drive_routed_rmw_async(
+            entry_id,
+            ctx,
+            serial,
+            AsyncRmwStep::AfterHot { expected, status },
+        );
     }
 
     fn continue_routed_rmw_after_cold<C>(
@@ -1576,14 +1578,16 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
     ) where
         C: RmwContext<K, V> + Clone + 'static,
     {
-        match cold_status {
-            Status::Ok => self.try_publish_rmw_async(entry_id, ctx, serial, expected, Some(words)),
-            Status::NotFound => self.try_publish_rmw_async(entry_id, ctx, serial, expected, None),
-            other => {
-                self.with_hot(|hot| hot.finish_pending_entry(entry_id));
-                ctx.on_complete(other);
-            }
-        }
+        self.drive_routed_rmw_async(
+            entry_id,
+            ctx,
+            serial,
+            AsyncRmwStep::AfterCold {
+                expected,
+                cold_status,
+                words,
+            },
+        );
     }
 
     fn try_publish_rmw_async<C>(
@@ -1592,133 +1596,244 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
         ctx: &mut C,
         serial: u64,
         expected: HotSnapshot,
-        mut words: Option<Vec<AlignedUninitBlock>>,
+        words: Option<Vec<AlignedUninitBlock>>,
     ) where
         C: RmwContext<K, V> + Clone + 'static,
     {
-        if self.hot().growing() {
-            self.schedule_publish_retry(entry_id, ctx.clone(), serial, expected, words, false);
-            return;
-        }
-        struct FinishEntryOnUnwind<'s, 'a, K: Key, V: Value> {
-            session: &'s mut F2Session<'a, K, V>,
-            entry_id: u64,
-            armed: bool,
-        }
-        impl<K: Key, V: Value> Drop for FinishEntryOnUnwind<'_, '_, K, V> {
-            fn drop(&mut self) {
-                if self.armed {
-                    self.session
-                        .with_hot(|hot| hot.finish_pending_entry(self.entry_id));
-                }
-            }
-        }
-        let outcome = {
-            let mut guard = FinishEntryOnUnwind {
-                session: self,
-                entry_id,
-                armed: true,
-            };
-            let _cut = guard
-                .session
-                .hot_cut
-                .read()
-                .unwrap_or_else(|e| e.into_inner());
-            let outcome = guard.session.with_hot(|hot| {
-                if hot.store().hlog.begin.load() != expected.begin {
-                    return Outcome::Done(Status::Aborted);
-                }
-                let mode = hot.entry_mode_by_id(entry_id);
-                let source = words
-                    .as_mut()
-                    .map(|w| w.as_mut_ptr().cast::<V>() as *const V);
-                #[cfg(feature = "stats")]
-                let mut inv = 0u32;
-                // SAFETY: A successful cold read copied a complete `V` into
-                // 64-byte-aligned mutable storage (`as_mut_ptr()` preserves
-                // provenance for `V` with `UnsafeCell` and inline tails) that
-                // stays live through the append.
-                let outcome = unsafe {
-                    hot.insert_rmw_if_head(
-                        ctx,
-                        mode,
-                        expected.head,
-                        source,
-                        #[cfg(feature = "stats")]
-                        &mut inv,
-                    )
-                };
-                #[cfg(feature = "stats")]
-                if inv != 0 {
-                    hot.add_entry_invalidations(entry_id, inv);
-                }
-                outcome
-            });
-            guard.armed = false;
-            outcome
-        };
-        // `_cut` is released before any retry, shift, or hot restart.
-        match outcome {
-            Outcome::Done(Status::Aborted) => self.restart_hot_rmw_async(entry_id, ctx, serial),
-            Outcome::Done(status) => {
-                self.with_hot(|hot| hot.finish_pending_entry(entry_id));
-                ctx.on_complete(status);
-            }
-            Outcome::RetryLater { marked } => {
-                self.schedule_publish_retry(entry_id, ctx.clone(), serial, expected, words, marked);
-            }
-            Outcome::Shift => {
-                // Guardrail 3: never overwrite a later operation's serial on
-                // `self.hot` when recovering an asynchronous pending entry.
-                self.with_hot(|hot| {
-                    hot.refresh_until_next_version();
-                    hot.reset_pending_version(entry_id);
-                });
-                self.restart_hot_rmw_async(entry_id, ctx, serial);
-            }
-            Outcome::Disk { .. } => unreachable!("insert_rmw_if_head never reads disk"),
-        }
+        self.drive_routed_rmw_async(
+            entry_id,
+            ctx,
+            serial,
+            AsyncRmwStep::TryPublish { expected, words },
+        );
     }
 
-    fn restart_hot_rmw_async<C>(&mut self, entry_id: u64, ctx: &mut C, serial: u64)
-    where
+    /// Iterative state machine for asynchronous cross-tier RMW promotion so
+    /// repeated CAS aborts or CPR shifts never recurse across stack frames.
+    fn drive_routed_rmw_async<C>(
+        &mut self,
+        entry_id: u64,
+        ctx: &mut C,
+        serial: u64,
+        initial: AsyncRmwStep,
+    ) where
         C: RmwContext<K, V> + Clone + 'static,
     {
-        let ready = self.ready.clone();
-        let (begin, head, outcome) = self.with_hot(|hot| {
-            hot.retry_hot_rmw_on_entry(entry_id, ctx, move |id, begin, head, ctx, status| {
-                let mut pending = ctx.clone();
-                let expected = HotSnapshot { begin, head };
-                ready.borrow_mut().push(Box::new(move |session| {
-                    session.continue_routed_rmw_after_hot(
-                        id,
-                        &mut pending,
-                        serial,
-                        expected,
-                        status,
-                    );
-                }));
-            })
-        });
-        let expected = HotSnapshot { begin, head };
-        match outcome {
-            Outcome::Done(Status::Pending) => {}
-            Outcome::Done(status @ (Status::NotFound | Status::Aborted)) => {
-                self.continue_routed_rmw_after_hot(entry_id, ctx, serial, expected, status);
-            }
-            Outcome::Done(status) => {
-                self.with_hot(|hot| hot.finish_pending_entry(entry_id));
-                ctx.on_complete(status);
-            }
-            Outcome::Shift => {
-                self.with_hot(|hot| {
-                    hot.refresh_until_next_version();
-                    hot.reset_pending_version(entry_id);
-                });
-                self.restart_hot_rmw_async(entry_id, ctx, serial);
-            }
-            Outcome::Disk { .. } | Outcome::RetryLater { .. } => {
-                unreachable!("retry_hot_rmw_on_entry handles pending outcomes")
+        let mut next = Some(initial);
+        while let Some(step) = next.take() {
+            match step {
+                AsyncRmwStep::AfterHot { expected, status } => match status {
+                    Status::Aborted => {
+                        next = Some(AsyncRmwStep::TryPublish {
+                            expected,
+                            words: None,
+                        });
+                    }
+                    Status::NotFound => {
+                        let hash = ctx.key_hash();
+                        self.with_hot(|hot| hot.set_external_parked(entry_id, hash));
+                        let ready = self.ready.clone();
+                        let mut read = ColdValueRead {
+                            ctx: ctx.clone(),
+                            words: Vec::new(),
+                            complete: move |ctx: &mut C, words: Vec<AlignedUninitBlock>, status| {
+                                let mut pending = ctx.clone();
+                                ready.borrow_mut().push(Box::new(move |session| {
+                                    session.continue_routed_rmw_after_cold(
+                                        entry_id,
+                                        &mut pending,
+                                        serial,
+                                        expected,
+                                        status,
+                                        words,
+                                    );
+                                }));
+                            },
+                        };
+                        let cold_status = self.cold_mut().read(&mut read, serial);
+                        if cold_status != Status::Pending {
+                            next = Some(AsyncRmwStep::AfterCold {
+                                expected,
+                                cold_status,
+                                words: read.words,
+                            });
+                        }
+                    }
+                    other => {
+                        self.with_hot(|hot| hot.finish_pending_entry(entry_id));
+                        ctx.on_complete(other);
+                    }
+                },
+                AsyncRmwStep::AfterCold {
+                    expected,
+                    cold_status,
+                    words,
+                } => match cold_status {
+                    Status::Ok => {
+                        next = Some(AsyncRmwStep::TryPublish {
+                            expected,
+                            words: Some(words),
+                        });
+                    }
+                    Status::NotFound => {
+                        next = Some(AsyncRmwStep::TryPublish {
+                            expected,
+                            words: None,
+                        });
+                    }
+                    other => {
+                        self.with_hot(|hot| hot.finish_pending_entry(entry_id));
+                        ctx.on_complete(other);
+                    }
+                },
+                AsyncRmwStep::TryPublish {
+                    expected,
+                    mut words,
+                } => {
+                    if self.hot().growing() {
+                        self.schedule_publish_retry(
+                            entry_id,
+                            ctx.clone(),
+                            serial,
+                            expected,
+                            words,
+                            false,
+                        );
+                        return;
+                    }
+                    struct FinishEntryOnUnwind<'s, 'a, K: Key, V: Value> {
+                        session: &'s mut F2Session<'a, K, V>,
+                        entry_id: u64,
+                        armed: bool,
+                    }
+                    impl<K: Key, V: Value> Drop for FinishEntryOnUnwind<'_, '_, K, V> {
+                        fn drop(&mut self) {
+                            if self.armed {
+                                self.session
+                                    .with_hot(|hot| hot.finish_pending_entry(self.entry_id));
+                            }
+                        }
+                    }
+                    let outcome = {
+                        let mut guard = FinishEntryOnUnwind {
+                            session: self,
+                            entry_id,
+                            armed: true,
+                        };
+                        let _cut = guard
+                            .session
+                            .hot_cut
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let outcome = guard.session.with_hot(|hot| {
+                            if hot.store().hlog.begin.load() != expected.begin {
+                                return Outcome::Done(Status::Aborted);
+                            }
+                            let mode = hot.entry_mode_by_id(entry_id);
+                            let source = words
+                                .as_mut()
+                                .map(|w| w.as_mut_ptr().cast::<V>() as *const V);
+                            #[cfg(feature = "stats")]
+                            let mut inv = 0u32;
+                            // SAFETY: A successful cold read copied a complete `V` into
+                            // 64-byte-aligned mutable storage (`as_mut_ptr()` preserves
+                            // provenance for `V` with `UnsafeCell` and inline tails) that
+                            // stays live through the append.
+                            let outcome = unsafe {
+                                hot.insert_rmw_if_head(
+                                    ctx,
+                                    mode,
+                                    expected.head,
+                                    source,
+                                    #[cfg(feature = "stats")]
+                                    &mut inv,
+                                )
+                            };
+                            #[cfg(feature = "stats")]
+                            if inv != 0 {
+                                hot.add_entry_invalidations(entry_id, inv);
+                            }
+                            outcome
+                        });
+                        guard.armed = false;
+                        outcome
+                    };
+                    // `_cut` is released before any retry, shift, or hot restart.
+                    match outcome {
+                        Outcome::Done(Status::Aborted) => {
+                            next = Some(AsyncRmwStep::RestartHot);
+                        }
+                        Outcome::Done(status) => {
+                            self.with_hot(|hot| hot.finish_pending_entry(entry_id));
+                            ctx.on_complete(status);
+                        }
+                        Outcome::RetryLater { marked } => {
+                            self.schedule_publish_retry(
+                                entry_id,
+                                ctx.clone(),
+                                serial,
+                                expected,
+                                words,
+                                marked,
+                            );
+                        }
+                        Outcome::Shift => {
+                            // Guardrail 3: never overwrite a later operation's serial on
+                            // `self.hot` when recovering an asynchronous pending entry.
+                            self.with_hot(|hot| {
+                                hot.refresh_until_next_version();
+                                hot.reset_pending_version(entry_id);
+                            });
+                            next = Some(AsyncRmwStep::RestartHot);
+                        }
+                        Outcome::Disk { .. } => {
+                            unreachable!("insert_rmw_if_head never reads disk")
+                        }
+                    }
+                }
+                AsyncRmwStep::RestartHot => {
+                    let ready = self.ready.clone();
+                    let (begin, head, outcome) = self.with_hot(|hot| {
+                        hot.retry_hot_rmw_on_entry(
+                            entry_id,
+                            ctx,
+                            move |id, begin, head, ctx, status| {
+                                let mut pending = ctx.clone();
+                                let expected = HotSnapshot { begin, head };
+                                ready.borrow_mut().push(Box::new(move |session| {
+                                    session.continue_routed_rmw_after_hot(
+                                        id,
+                                        &mut pending,
+                                        serial,
+                                        expected,
+                                        status,
+                                    );
+                                }));
+                            },
+                        )
+                    });
+                    let expected = HotSnapshot { begin, head };
+                    match outcome {
+                        Outcome::Done(Status::Pending) => {}
+                        Outcome::Done(status @ (Status::NotFound | Status::Aborted)) => {
+                            next = Some(AsyncRmwStep::AfterHot { expected, status });
+                        }
+                        Outcome::Done(status) => {
+                            self.with_hot(|hot| hot.finish_pending_entry(entry_id));
+                            ctx.on_complete(status);
+                        }
+                        Outcome::Shift => {
+                            self.with_hot(|hot| {
+                                hot.refresh_until_next_version();
+                                hot.reset_pending_version(entry_id);
+                            });
+                            next = Some(AsyncRmwStep::RestartHot);
+                        }
+                        Outcome::Disk { .. } | Outcome::RetryLater { .. } => {
+                            unreachable!("retry_hot_rmw_on_entry handles pending outcomes")
+                        }
+                    }
+                }
             }
         }
     }

@@ -129,7 +129,10 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         };
         let index_meta = IndexMetadata::read(&index_dir).map_err(meta_err)?;
         let log_meta = LogMetadata::read(&log_dir).map_err(meta_err)?;
-        if index_meta.version != log_meta.version || log_meta.use_snapshot_file {
+        if index_meta.version != log_meta.version
+            || log_meta.use_snapshot_file
+            || log_meta.flushed_address < log_meta.final_address
+        {
             return Err(Status::Corruption);
         }
         let begin = index_meta.log_begin_address;
@@ -153,6 +156,9 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         let mut tokens = std::collections::HashMap::new();
         for &guid in &log_meta.sessions {
             let record = SessionRecord::read(&log_dir, guid).map_err(artifact_err)?;
+            if record.version != log_meta.version {
+                return Err(Status::Corruption);
+            }
             tokens.insert(guid, record.serial);
         }
         if tokens.len() != log_meta.sessions.len() {
@@ -271,7 +277,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             let info = RecordInfo::from_word(header);
             if info.is_skip() {
                 let skip = info.skip_size();
-                if skip < align || !skip.is_multiple_of(align) || offset + skip > bytes.len() {
+                if skip < align || !skip.is_multiple_of(align) || skip > bytes.len() - offset {
                     return Err(Status::Corruption);
                 }
                 offset += skip;
@@ -288,7 +294,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             }
             // SAFETY: the size headers are available and bounded above.
             let size = unsafe { record.size() } as usize;
-            if size < align || !size.is_multiple_of(align) || offset + size > bytes.len() {
+            if size < align || !size.is_multiple_of(align) || size > bytes.len() - offset {
                 return Err(Status::Corruption);
             }
             let address = Address::new(page, offset as u64);
@@ -296,22 +302,37 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 return Err(Status::Corruption);
             }
             if !info.invalid() {
+                if !is_next_record_version(info.version(), version)
+                    && !info.tombstone()
+                    // SAFETY: complete aligned value lies within `bytes`.
+                    && !unsafe { V::validate_persisted_ptr(record.value_ptr()) }
+                {
+                    return Err(Status::Corruption);
+                }
                 // SAFETY: the complete inline key is available in aligned memory.
                 let hash = unsafe { K::hash_ptr(record.key_ptr()) };
-                let slot = replay.is_none().then(|| self.index.find_or_create(hash));
-                let update = if !is_next_record_version(info.version(), version) {
-                    Some(address)
+                if !is_next_record_version(info.version(), version) {
+                    if let Some(replay) = replay.as_deref_mut() {
+                        replay(hash, address)?;
+                    } else {
+                        self.index.find_or_create(hash).store(address);
+                    }
                 } else {
                     let invalid = header | INVALID_BIT;
                     bytes[offset..offset + 8].copy_from_slice(&invalid.to_le_bytes());
                     changed = true;
-                    (info.previous() < start).then_some(info.previous())
-                };
-                if let Some(address) = update {
-                    if let Some(slot) = slot {
-                        slot.store(address);
-                    } else if let Some(replay) = replay.as_deref_mut() {
-                        replay(hash, address)?;
+                    if info.previous() < start {
+                        if let Some(replay) = replay.as_deref_mut() {
+                            replay(hash, info.previous())?;
+                        } else if info.previous() == Address::INVALID {
+                            // Clear any existing entry pointing into the invalidated
+                            // v+1 chain without creating a zombie `Address::INVALID` slot.
+                            if let Some(slot) = self.index.find(hash) {
+                                let _ = slot.try_clear();
+                            }
+                        } else {
+                            self.index.find_or_create(hash).store(info.previous());
+                        }
                     }
                 }
             }
@@ -431,6 +452,13 @@ pub(crate) fn validate_page_bytes_raw<K: Key, V: Value>(
     if !start_offset.is_multiple_of(align) {
         return Err(Status::Corruption);
     }
+    if input.is_empty() {
+        return if start_offset == 0 {
+            Ok(())
+        } else {
+            Err(Status::Corruption)
+        };
+    }
     let mut aligned = None;
     let bytes: &mut [u8] = if input.as_ptr().align_offset(align) == 0 {
         input
@@ -474,6 +502,13 @@ pub(crate) fn validate_page_bytes_raw<K: Key, V: Value>(
         }
         let address = Address::new(page, offset as u64);
         if !valid_previous(info.previous(), address) {
+            return Err(Status::Corruption);
+        }
+        if !info.invalid()
+            && !info.tombstone()
+            // SAFETY: complete aligned value lies within `bytes`.
+            && !unsafe { V::validate_persisted_ptr(record.value_ptr()) }
+        {
             return Err(Status::Corruption);
         }
         offset += size;
@@ -708,7 +743,7 @@ mod tests {
             .unwrap();
             LogMetadata {
                 version: 1,
-                flushed_address: begin,
+                flushed_address: end,
                 final_address: end,
                 ..Default::default()
             }

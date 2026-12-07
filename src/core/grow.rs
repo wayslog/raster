@@ -89,15 +89,6 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         true
     }
 
-    /// Global work on entering GROW_IN_PROGRESS: no session uses the index
-    /// until growth ends, so the new table can become current right away.
-    pub(crate) fn grow_install(&self) {
-        let run = self.grow.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(growth) = run.growth.as_ref() {
-            self.index.install(growth);
-        }
-    }
-
     /// Splits chunks until none are left.
     pub(crate) fn grow_split_all(&self) {
         self.grow_split_all_for(None);

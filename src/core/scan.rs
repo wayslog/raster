@@ -291,6 +291,10 @@ unsafe fn decode_next_record<'p, K: Key, V: Value>(
         if size < align || !size.is_multiple_of(align) || size > remaining {
             return DecodeStep::Corruption;
         }
+        // SAFETY: complete aligned record lies within `valid_bytes`.
+        if !info.tombstone() && !unsafe { V::validate_persisted_ptr(record.value_ptr()) } {
+            return DecodeStep::Corruption;
+        }
         let address = base.add(cur as u64);
         *offset = cur + size;
         // SAFETY: a non-null, non-skip header means the record was fully written
@@ -499,7 +503,9 @@ impl<K: Key, V: Value> LogScanner<'_, K, V> {
             return Ok(None);
         }
         let start = self.next;
-        if !self.store.hlog.valid_address(start) || !self.store.hlog.valid_address(self.until) {
+        if !self.store.hlog.valid_record_boundary(start)
+            || !self.store.hlog.valid_address(self.until)
+        {
             return Err(Status::InvalidArgument);
         }
         let slot = borrowed.or(self.slot.as_ref()).ok_or(Status::OutOfMemory)?;
@@ -752,7 +758,8 @@ impl<'a, K: Key, V: Value> LogRecordIterator<'a, K, V> {
         let begin = begin.max(store.begin_address());
         let until = until.min(store.safe_read_only_address());
         let initial_error = if begin < until
-            && (!store.inner.hlog.valid_address(begin) || !store.inner.hlog.valid_address(until))
+            && (!store.inner.hlog.valid_record_boundary(begin)
+                || !store.inner.hlog.valid_address(until))
         {
             Some(Status::InvalidArgument)
         } else {
@@ -1138,7 +1145,8 @@ impl<'a, K: Key, V: Value> ConcurrentLogPageIterator<'a, K, V> {
         let until = until.min(store.safe_read_only_address());
         let num_pages = num_pages.clamp(1, Self::MAX_RING_PAGES);
         let initial_error = if begin < until
-            && (!store.inner.hlog.valid_address(begin) || !store.inner.hlog.valid_address(until))
+            && (!store.inner.hlog.valid_record_boundary(begin)
+                || !store.inner.hlog.valid_address(until))
         {
             Some(Status::InvalidArgument)
         } else {

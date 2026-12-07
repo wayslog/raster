@@ -274,7 +274,7 @@ pub(crate) fn write_cold_index_token(path: &Path, token: Guid) -> io::Result<()>
 
 /// Reads and verifies a checksummed `cold-index-token` pairing file.
 pub(crate) fn read_cold_index_token(path: &Path) -> io::Result<Guid> {
-    let bytes = fs::read(path)?;
+    let bytes = read_bounded_metadata(path)?;
     let mut d = Decoder::new_checked(&bytes)?;
     d.magic(COLD_TOKEN_MAGIC)?;
     let token = Guid(d.u128()?);
@@ -296,7 +296,7 @@ impl IndexMetadata {
         write_durable(&dir.join("info.dat"), &bytes)
     }
     pub fn read(dir: &Path) -> io::Result<Self> {
-        let bytes = fs::read(dir.join("info.dat"))?;
+        let bytes = read_bounded_metadata(&dir.join("info.dat"))?;
         let mut d = Decoder::new_checked(&bytes)?;
         d.magic(INDEX_MAGIC)?;
         let decode_addr = |d: &mut Decoder<'_>| -> io::Result<Address> {
@@ -334,7 +334,7 @@ impl LogMetadata {
         write_durable(&dir.join("info.dat"), &e.into_checked_bytes())
     }
     pub fn read(dir: &Path) -> io::Result<Self> {
-        let bytes = fs::read(dir.join("info.dat"))?;
+        let bytes = read_bounded_metadata(&dir.join("info.dat"))?;
         let mut d = Decoder::new_checked(&bytes)?;
         d.magic(LOG_MAGIC)?;
         let decode_addr = |d: &mut Decoder<'_>| -> io::Result<Address> {
@@ -380,7 +380,7 @@ impl SessionRecord {
         write_durable(&Self::path(dir, self.guid), &bytes)
     }
     pub fn read(dir: &Path, guid: Guid) -> io::Result<Self> {
-        let bytes = fs::read(Self::path(dir, guid))?;
+        let bytes = read_bounded_metadata(&Self::path(dir, guid))?;
         let mut d = Decoder::new_checked(&bytes)?;
         d.magic(SESSION_MAGIC)?;
         let record = Self {
@@ -717,7 +717,7 @@ fn peek_magic(path: &Path) -> io::Result<u64> {
     Ok(u64::from_le_bytes(magic))
 }
 
-fn read_bounded_metadata(path: &Path) -> io::Result<Vec<u8>> {
+pub(crate) fn read_bounded_metadata(path: &Path) -> io::Result<Vec<u8>> {
     let file = fs::File::open(path)?;
     let len = file.metadata()?.len();
     if len > MAX_METADATA_FILE_BYTES {

@@ -121,8 +121,8 @@ pub(crate) struct FasterKvCore<K: Key, V: Value> {
     /// Strict leaf `(seq, Condvar)` woken when the store returns to `Phase::Rest`
     /// or releases a session slot/GUID. Never held across any other lock.
     pub(crate) admission_wait: (std::sync::Mutex<u64>, std::sync::Condvar),
-    /// True while an automatic background compaction cycle is in progress.
-    pub(crate) compaction_scheduled: std::sync::atomic::AtomicBool,
+    /// Count of active automatic background compaction cycles in progress.
+    pub(crate) compaction_scheduled: std::sync::atomic::AtomicUsize,
     /// Highest configured auto-compaction budget (for `hlog_max_size_reached` without
     /// altering `maintenance.budget` or `Session::plain`).
     pub(crate) auto_compaction_budget: std::sync::atomic::AtomicU64,
@@ -1084,6 +1084,23 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         self.read_attempt::<true, ABORT, C>(ctx, mode)
     }
 
+    /// Returns whether an in-place mutation (`put_atomic_ptr`, `rmw_atomic_ptr`,
+    /// or `set_tombstone`) on `address` is safe with respect to CPR checkpoint
+    /// snapshot atomicity.
+    ///
+    /// Even when a hash-tag collision chain's head is already at `v + 1` (causing
+    /// `cpr_gate` to return `Gate::Normal`), a matched record deeper in the chain
+    /// may still belong to version `v` (or precede `cpr_start_tail`) and must not
+    /// be mutated in place during `v + 1`.
+    #[inline(always)]
+    fn cpr_allows_in_place(&self, mode: OpMode, address: Address, info: RecordInfo) -> bool {
+        !matches!(
+            mode.phase,
+            Phase::InProgress | Phase::WaitPending | Phase::WaitFlush | Phase::PersistenceCallback
+        ) || (address >= self.cpr_start_tail.load()
+            && record_matches_version(info.version(), mode.version))
+    }
+
     /// `RC`: index entries may point into the read cache.
     #[inline(always)]
     fn read_attempt<const RC: bool, const ABORT: bool, C: ReadContext<K, V>>(
@@ -1097,9 +1114,16 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         };
         let mut entry = slot.entry.address();
         if RC && entry.in_read_cache() {
-            match self.read_cached(ctx, slot, entry) {
-                Ok(status) => return Outcome::Done(status),
-                Err(address) => entry = address,
+            if mode.phase == Phase::Prepare {
+                // During PREPARE, read-cache records do not carry a CPR version;
+                // bypass the cache so `read_from_entry` evaluates the underlying
+                // log entry's version and shifts to `v + 1` if needed.
+                entry = self.skip_read_cache(entry);
+            } else {
+                match self.read_cached(ctx, slot, entry) {
+                    Ok(status) => return Outcome::Done(status),
+                    Err(address) => entry = address,
+                }
             }
         }
         self.read_from_entry::<RC, ABORT, C>(ctx, mode, hash, entry, slot.entry.address(), None)
@@ -1280,8 +1304,12 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         let address = self.trace_back(ctx, entry, head);
         if gate == Gate::Normal && address >= read_only {
             let record = self.record(address);
-            // SAFETY: published record in the mutable region.
-            if !record.info().tombstone() && unsafe { ctx.put_atomic_ptr(record.value_ptr()) } {
+            let info = record.info();
+            if !info.tombstone()
+                && (REST || self.cpr_allows_in_place(mode, address, info))
+                // SAFETY: published record in the mutable region.
+                && unsafe { ctx.put_atomic_ptr(record.value_ptr()) }
+            {
                 return Attempt::Done(Status::Ok);
             }
         }
@@ -1721,9 +1749,11 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             // SAFETY: published record protected by the session's epoch.
             if unsafe { ctx.key_equals_ptr(record.key_ptr()) } {
                 // Reuse the matching record instead of resolving its frame again.
+                let info = record.info();
                 if address >= read_only
                     && gate == Gate::Normal
-                    && !record.info().tombstone()
+                    && !info.tombstone()
+                    && (REST || self.cpr_allows_in_place(mode, address, info))
                     // SAFETY: published record in the mutable region.
                     && unsafe { ctx.rmw_atomic_ptr(record.value_ptr()) }
                 {
@@ -1805,12 +1835,10 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         // SAFETY: freshly allocated and not yet published.
         let guard = unsafe { ReservationGuard::new(record, size) };
         if source.is_some() && address < self.hlog.head.load() {
-            // Allocation refreshed the epoch and evicted the source. Write a
-            // valid size header so scans can skip this abandoned allocation.
-            // SAFETY: freshly allocated and not yet published.
-            unsafe { record.initialize_tombstone(info, ctx, value_size) };
-            guard.disarm();
-            record.set_invalid();
+            // Allocation refreshed the epoch and evicted the source. Dropping
+            // `guard` writes an atomic skip header without ever publishing an
+            // uninitialized or transient non-tombstone record.
+            drop(guard);
             #[cfg(feature = "stats")]
             {
                 *invalidations = invalidations.saturating_add(1);
@@ -1876,12 +1904,18 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             let address = self.trace_back(ctx, entry, head);
             if gate == Gate::Normal && address >= read_only {
                 let record = self.record(address);
-                let previous = record.info().previous();
-                record.set_tombstone();
-                if !FORCE && slot.entry.address() == address && previous < self.hlog.begin.load() {
-                    let _ = slot.try_clear();
+                let info = record.info();
+                if mode.phase == Phase::Rest || self.cpr_allows_in_place(mode, address, info) {
+                    let previous = info.previous();
+                    record.set_tombstone();
+                    if !FORCE
+                        && slot.entry.address() == address
+                        && previous < self.hlog.begin.load()
+                    {
+                        let _ = slot.try_clear();
+                    }
+                    return Outcome::Done(Status::Ok);
                 }
-                return Outcome::Done(Status::Ok);
             }
             if !FORCE && address < self.hlog.begin.load() {
                 return Outcome::Done(Status::NotFound);

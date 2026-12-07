@@ -10,7 +10,7 @@ use super::kv::{Key, Value};
 use super::store::{FasterKv, FasterKvCore};
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -114,16 +114,16 @@ impl AutoCompactionConfig {
     }
 }
 
-pub(crate) struct ScheduledGuard<'a>(&'a AtomicBool);
+pub(crate) struct ScheduledGuard<'a>(&'a AtomicUsize);
 impl<'a> ScheduledGuard<'a> {
-    pub(crate) fn enter(flag: &'a AtomicBool) -> Self {
-        flag.store(true, Ordering::Release);
-        Self(flag)
+    pub(crate) fn enter(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(counter)
     }
 }
 impl Drop for ScheduledGuard<'_> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -172,7 +172,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     }
 
     pub(crate) fn auto_compaction_scheduled(&self) -> bool {
-        self.compaction_scheduled.load(Ordering::Acquire)
+        self.compaction_scheduled.load(Ordering::Acquire) > 0
     }
 
     pub(crate) fn complete_pending_compactions(&self) {

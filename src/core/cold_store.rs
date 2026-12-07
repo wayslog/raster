@@ -525,11 +525,21 @@ impl<K: Key, V: Value> ColdStore<K, V> {
             drop(driver);
             status
         } else {
-            let mut guard = index_done.0.lock().unwrap_or_else(|e| e.into_inner());
-            while guard.is_none() {
-                guard = index_done.1.wait(guard).unwrap_or_else(|e| e.into_inner());
+            loop {
+                let guard = index_done.0.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(status) = *guard {
+                    break status;
+                }
+                let (guard, _) = index_done
+                    .1
+                    .wait_timeout(guard, std::time::Duration::from_millis(1))
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(status) = *guard {
+                    break status;
+                }
+                drop(guard);
+                self.index.advance_abandoned_if_empty();
             }
-            guard.expect("cold index checkpoint completed")
         };
         if index_status != Status::Ok {
             let mut in_flight = self
@@ -582,11 +592,21 @@ impl<K: Key, V: Value> ColdStore<K, V> {
             drop(driver);
             status
         } else {
-            let mut guard = data_done.0.lock().unwrap_or_else(|e| e.into_inner());
-            while guard.is_none() {
-                guard = data_done.1.wait(guard).unwrap_or_else(|e| e.into_inner());
+            loop {
+                let guard = data_done.0.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(status) = *guard {
+                    break status;
+                }
+                let (guard, _) = data_done
+                    .1
+                    .wait_timeout(guard, std::time::Duration::from_millis(1))
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(status) = *guard {
+                    break status;
+                }
+                drop(guard);
+                self.data.inner.advance_abandoned_if_empty();
             }
-            guard.expect("cold data checkpoint completed")
         };
         let mut in_flight = self
             .in_flight_ckpt

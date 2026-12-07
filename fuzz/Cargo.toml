@@ -8,6 +8,7 @@ edition = "2024"
 cargo-fuzz = true
 
 [dependencies]
+arbitrary = { version = "=1.4.2", features = ["derive"] }
 libfuzzer-sys = "0.4"
 
 [dependencies.raster]
@@ -37,6 +38,27 @@ bench = false
 [[bin]]
 name = "toml-config"
 path = "fuzz_targets/toml_config.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "stateful-faster-kv"
+path = "fuzz_targets/stateful_faster_kv.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "stateful-f2-kv"
+path = "fuzz_targets/stateful_f2_kv.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "stateful-fault-injection"
+path = "fuzz_targets/stateful_fault_injection.rs"
 test = false
 doc = false
 bench = false

@@ -374,10 +374,100 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             }
             return true;
         }
+        // Transitions whose phase-entry work establishes invariants required
+        // before any session (or demoted helper) may advance past `next` MUST
+        // complete that work before publishing `next` into `self.state`.
+        match next.phase {
+            Phase::Prepare if current.action == Action::CheckpointFull => {
+                let (status, index_callback) = {
+                    let mut run = self.cpr.lock().unwrap_or_else(|e| e.into_inner());
+                    if self.state.load() != current {
+                        return false;
+                    }
+                    super::observe::trace_debug!(
+                        from = ?current.phase,
+                        to = ?next.phase,
+                        action = ?current.action,
+                        "cpr phase transition"
+                    );
+                    if trace_enabled() {
+                        let elapsed = run.started.map(|t| t.elapsed()).unwrap_or_default();
+                        eprintln!("cpr {:?} -> {:?} at {elapsed:?}", current.phase, next.phase);
+                    }
+                    let result = self.finish_index_checkpoint_locked(&mut run);
+                    let swapped = self.state.compare_exchange(current, next);
+                    debug_assert!(swapped);
+                    result
+                };
+                if let Some(callback) = index_callback {
+                    callback(status);
+                }
+                return true;
+            }
+            Phase::GcInProgress => {
+                let _run = self.cpr.lock().unwrap_or_else(|e| e.into_inner());
+                if self.state.load() != current {
+                    return false;
+                }
+                super::observe::trace_debug!(
+                    from = ?current.phase,
+                    to = ?next.phase,
+                    action = ?current.action,
+                    "cpr phase transition"
+                );
+                self.gc_truncate();
+                let swapped = self.state.compare_exchange(current, next);
+                debug_assert!(swapped);
+                return true;
+            }
+            Phase::GrowInProgress => {
+                let run = self.grow.lock().unwrap_or_else(|e| e.into_inner());
+                if self.state.load() != current {
+                    return false;
+                }
+                super::observe::trace_debug!(
+                    from = ?current.phase,
+                    to = ?next.phase,
+                    action = ?current.action,
+                    "cpr phase transition"
+                );
+                if let Some(growth) = run.growth.as_ref() {
+                    self.index.install(growth);
+                }
+                let swapped = self.state.compare_exchange(current, next);
+                debug_assert!(swapped);
+                return true;
+            }
+            Phase::WaitFlush => {
+                let mut run = self.cpr.lock().unwrap_or_else(|e| e.into_inner());
+                if self.state.load() != current {
+                    return false;
+                }
+                super::observe::trace_debug!(
+                    from = ?current.phase,
+                    to = ?next.phase,
+                    action = ?current.action,
+                    "cpr phase transition"
+                );
+                if trace_enabled() {
+                    let elapsed = run.started.map(|t| t.elapsed()).unwrap_or_default();
+                    eprintln!("cpr {:?} -> {:?} at {elapsed:?}", current.phase, next.phase);
+                }
+                let final_address = self.hlog.tail();
+                self.hlog.shift_read_only_to(final_address);
+                run.log_meta.final_address = final_address;
+                run.log_meta.flushed_address = final_address;
+                let swapped = self.state.compare_exchange(current, next);
+                debug_assert!(swapped);
+                return true;
+            }
+            _ => {}
+        }
+
         if !self.state.compare_exchange(current, next) {
             return false;
         }
-        let mut run = self.cpr.lock().unwrap_or_else(|e| e.into_inner());
+        let run = self.cpr.lock().unwrap_or_else(|e| e.into_inner());
         super::observe::trace_debug!(
             from = ?current.phase,
             to = ?next.phase,
@@ -465,73 +555,47 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             index_guard.armed = false;
             return true;
         }
-        match next.phase {
-            Phase::Prepare if current.action == Action::CheckpointFull => {
-                let (status, index_callback) = self.finish_index_checkpoint_locked(&mut run);
-                drop(run);
-                if let Some(callback) = index_callback {
-                    callback(status);
-                }
+        if next.phase == Phase::PersistenceCallback {
+            let dirs = self.dirs.as_ref().expect("checkpoint dir").clone();
+            let token = run.token;
+            let failed = run.failed || self.hlog.flush_failed();
+            let log_meta = (!failed).then(|| run.log_meta.clone());
+            drop(run);
+            // Ensure a panic during `sync_device()` / metadata write still
+            // marks the checkpoint failed and unblocks waiting sessions.
+            struct CommitGuard<'a, K: Key, V: Value> {
+                core: &'a FasterKvCore<K, V>,
+                armed: bool,
             }
-            Phase::GcInProgress => {
-                drop(run);
-                self.gc_truncate();
-                return true;
-            }
-            Phase::GrowInProgress => {
-                drop(run);
-                self.grow_install();
-                return true;
-            }
-            Phase::WaitFlush => {
-                let final_address = self.hlog.tail();
-                self.hlog.shift_read_only_to(final_address);
-                run.log_meta.final_address = final_address;
-                run.log_meta.flushed_address = final_address;
-            }
-            Phase::PersistenceCallback => {
-                let dirs = self.dirs.as_ref().expect("checkpoint dir").clone();
-                let token = run.token;
-                let failed = run.failed || self.hlog.flush_failed();
-                let log_meta = (!failed).then(|| run.log_meta.clone());
-                drop(run);
-                // Ensure a panic during `sync_device()` / metadata write still
-                // marks the checkpoint failed and unblocks waiting sessions.
-                struct CommitGuard<'a, K: Key, V: Value> {
-                    core: &'a FasterKvCore<K, V>,
-                    armed: bool,
-                }
-                impl<K: Key, V: Value> Drop for CommitGuard<'_, K, V> {
-                    fn drop(&mut self) {
-                        if self.armed {
-                            self.core
-                                .cpr
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .failed = true;
-                            self.core.cpr_log_committed.store(true, Ordering::Release);
-                        }
+            impl<K: Key, V: Value> Drop for CommitGuard<'_, K, V> {
+                fn drop(&mut self) {
+                    if self.armed {
+                        self.core
+                            .cpr
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .failed = true;
+                        self.core.cpr_log_committed.store(true, Ordering::Release);
                     }
                 }
-                let mut guard = CommitGuard {
-                    core: self,
-                    armed: true,
-                };
-                let commit_ok = if let Some(meta) = log_meta {
-                    self.hlog.sync_device().is_ok()
-                        && dirs.sync_parents().is_ok()
-                        && meta.write(&dirs.log(token)).is_ok()
-                } else {
-                    false
-                };
-                if !commit_ok {
-                    self.cpr.lock().unwrap_or_else(|e| e.into_inner()).failed = true;
-                }
-                guard.armed = false;
-                self.cpr_log_committed.store(true, Ordering::Release);
-                return true;
             }
-            _ => {}
+            let mut guard = CommitGuard {
+                core: self,
+                armed: true,
+            };
+            let commit_ok = if let Some(meta) = log_meta {
+                self.hlog.sync_device().is_ok()
+                    && dirs.sync_parents().is_ok()
+                    && meta.write(&dirs.log(token)).is_ok()
+            } else {
+                false
+            };
+            if !commit_ok {
+                self.cpr.lock().unwrap_or_else(|e| e.into_inner()).failed = true;
+            }
+            guard.armed = false;
+            self.cpr_log_committed.store(true, Ordering::Release);
+            return true;
         }
         true
     }
@@ -791,6 +855,22 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             } else {
                 std::thread::yield_now();
             }
+        }
+    }
+
+    /// Advances any in-flight state-machine barrier when zero user sessions are
+    /// active, using a temporary helper epoch slot. Prevents TOCTOU deadlocks
+    /// when all user sessions release their slots right before a concurrent
+    /// checkpoint begins.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn advance_abandoned_if_empty(&self) {
+        if self.state.load().phase != Phase::Rest
+            && self.epoch.num_active_sessions() == 0
+            && let Some(helper) = self.epoch.reserve_helper()
+        {
+            self.advance_abandoned_barriers(&helper);
+            self.epoch.release(helper);
         }
     }
 

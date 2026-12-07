@@ -321,6 +321,10 @@ impl ColdIndex {
             .checkpoint_with_hooks(index, log, None, on_rest)
     }
 
+    pub(crate) fn advance_abandoned_if_empty(&self) {
+        self.store.inner.advance_abandoned_if_empty();
+    }
+
     pub fn recover(&mut self, token: Guid) -> Result<RecoveryInfo, Status> {
         self.store.recover(token, token)
     }

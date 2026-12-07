@@ -119,6 +119,20 @@ pub unsafe trait Value: Sized + Send + Sync + 'static {
         // SAFETY: caller guarantees an aligned, initialized fixed header.
         unsafe { (*this).size() }
     }
+
+    /// Validates persisted/on-disk value invariants before exposing a record
+    /// from disk reads, scans, or recovery. Default types accept all bit
+    /// patterns; interior-mutable lock-bearing types (such as
+    /// [`crate::core::AtomicSpanByte`]) reject corrupted transient lock bits.
+    ///
+    /// # Safety
+    /// `this` must be aligned for `Self` and point to a complete, initialized
+    /// value allocation of `Self::size_ptr(this)` bytes.
+    #[doc(hidden)]
+    #[inline(always)]
+    unsafe fn validate_persisted_ptr(_this: *const Self) -> bool {
+        true
+    }
     /// Initializes a valid value of exactly `slot.len()` bytes for a tombstone
     /// or abandoned allocation. Only its size will be inspected by the engine.
     fn initialize_empty(slot: ValueSlot<'_, Self>);

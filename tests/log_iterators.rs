@@ -463,8 +463,9 @@ fn partial_tail_page_canonical_end_and_empty_ranges() {
             .is_none()
     );
 
-    // 5. Unaligned `begin > hlog.begin` (e.g., offset 68) never causes alignment UB
-    //    and reports corruption cleanly on truncated misaligned slices.
+    // 5. Unaligned `begin > hlog.begin` (e.g., offset 68) is rejected upfront with
+    //    `Status::InvalidArgument` before reading memory or disk (never decoding
+    //    mid-record bytes or causing alignment UB).
     let unaligned = Address::new(0, 68);
     let short_end = Address::new(0, 88);
     for mode in [
@@ -473,19 +474,13 @@ fn partial_tail_page_canonical_end_and_empty_ranges() {
         LogBuffering::DoublePage,
     ] {
         let mut iter = store.scan_records(unaligned, short_end, mode);
-        assert_eq!(iter.next_record().err(), Some(Status::Corruption));
-        // Spanning full range with unaligned start also finishes cleanly without panic.
+        assert_eq!(iter.next_record().err(), Some(Status::InvalidArgument));
         let mut full = store.scan_records(unaligned, end, mode);
-        while let Ok(Some(_)) = full.next_record() {}
+        assert_eq!(full.next_record().err(), Some(Status::InvalidArgument));
     }
     let concurrent_short = store.scan_concurrent(unaligned, short_end);
     let mut worker = concurrent_short.worker().unwrap();
-    let page = worker.next_page().unwrap().unwrap();
-    assert_eq!(page.base(), unaligned);
-    assert_eq!(page.error(), Some(Status::Corruption));
-    assert!(page.next_record().is_none());
-    drop(page);
-    assert!(worker.next_page().unwrap().is_none());
+    assert_eq!(worker.next_page().err(), Some(Status::InvalidArgument));
 }
 
 #[test]

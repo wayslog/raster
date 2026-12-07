@@ -1,0 +1,567 @@
+name: Nightly Fuzzing
+
+on:
+  schedule:
+    # 18:17 UTC = 02:17 CST (UTC+8), offset from top-of-hour runner queues.
+    - cron: '17 18 * * *'
+  workflow_dispatch:
+    inputs:
+      target:
+        description: 'Fuzz target to run (or all)'
+        type: choice
+        default: all
+        options:
+          - all
+          - stateful-faster-kv
+          - stateful-f2-kv
+          - stateful-fault-injection
+          - checkpoint-decode
+          - index-ht-decode
+          - record-scan
+          - toml-config
+      stateful_seconds:
+        description: 'Duration in seconds for stateful targets (default 5400 = 90m)'
+        type: string
+        default: '5400'
+      decoder_seconds:
+        description: 'Duration in seconds for decoder targets (default 1800 = 30m)'
+        type: string
+        default: '1800'
+      workers:
+        description: 'Parallel libFuzzer workers per target (1..=4)'
+        type: string
+        default: '4'
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: fuzz-nightly-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: never
+  RUSTUP_TOOLCHAIN: nightly
+  CARGO_FUZZ_VERSION: '0.13.1'
+
+jobs:
+  fuzz:
+    name: Fuzz (${{ matrix.target }})
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == matrix.target }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ matrix.job_timeout_minutes }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: stateful-faster-kv
+            kind: stateful
+            default_seconds: 5400
+            per_input_timeout: 20
+            job_timeout_minutes: 150
+            use_shm: false
+          - target: stateful-f2-kv
+            kind: stateful
+            default_seconds: 5400
+            per_input_timeout: 30
+            job_timeout_minutes: 150
+            use_shm: true
+          - target: stateful-fault-injection
+            kind: stateful
+            default_seconds: 5400
+            per_input_timeout: 20
+            job_timeout_minutes: 150
+            use_shm: false
+          - target: checkpoint-decode
+            kind: decoder
+            default_seconds: 1800
+            per_input_timeout: 10
+            job_timeout_minutes: 75
+            use_shm: false
+          - target: index-ht-decode
+            kind: decoder
+            default_seconds: 1800
+            per_input_timeout: 10
+            job_timeout_minutes: 75
+            use_shm: false
+          - target: record-scan
+            kind: decoder
+            default_seconds: 1800
+            per_input_timeout: 10
+            job_timeout_minutes: 75
+            use_shm: false
+          - target: toml-config
+            kind: decoder
+            default_seconds: 1800
+            per_input_timeout: 10
+            job_timeout_minutes: 75
+            use_shm: false
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v6
+
+      - name: Install nightly toolchain
+        uses: dtolnay/rust-toolchain@nightly
+
+      - name: Record nightly toolchain metadata
+        id: toolchain
+        shell: bash
+        run: |
+          NIGHTLY_ID="$(rustc +nightly --version | awk '{print $2 "-" $3}' | tr -dc 'A-Za-z0-9._-')"
+          echo "nightly_id=${NIGHTLY_ID}" >> "$GITHUB_OUTPUT"
+          rustc +nightly --version --verbose
+
+      - name: Cache cargo-fuzz binary
+        id: cargo-fuzz-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cargo/bin/cargo-fuzz
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-fuzz-${{ env.CARGO_FUZZ_VERSION }}
+
+      - name: Install cargo-fuzz
+        if: steps.cargo-fuzz-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: cargo +nightly install cargo-fuzz --version "${CARGO_FUZZ_VERSION}" --locked
+
+      - name: Cache fuzz build artifacts
+        uses: actions/cache@v6
+        with:
+          path: fuzz/target
+          key: ${{ runner.os }}-${{ runner.arch }}-fuzz-build-${{ steps.toolchain.outputs.nightly_id }}-${{ matrix.target }}-${{ hashFiles('Cargo.lock', 'fuzz/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-fuzz-build-${{ steps.toolchain.outputs.nightly_id }}-${{ matrix.target }}-
+            ${{ runner.os }}-${{ runner.arch }}-fuzz-build-${{ steps.toolchain.outputs.nightly_id }}-
+
+      - name: Restore fuzz corpus cache
+        uses: actions/cache/restore@v6
+        with:
+          path: .fuzz-corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            fuzz-corpus-${{ matrix.target }}-
+
+      - name: Build fuzz target
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          cargo fuzz build "$TARGET"
+          BIN="$(find fuzz/target -type f -path "*/release/${TARGET}" -executable | head -n 1)"
+          if [ -z "$BIN" ]; then
+            echo "::error::Failed to locate built fuzz binary for ${TARGET}"
+            exit 1
+          fi
+          echo "FUZZ_BIN=$(realpath "$BIN")" >> "$GITHUB_ENV"
+          ls -lh "$BIN"
+
+      - name: Run libFuzzer campaign
+        id: fuzz
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          KIND: ${{ matrix.kind }}
+          DEFAULT_SECONDS: ${{ matrix.default_seconds }}
+          PER_INPUT_TIMEOUT: ${{ matrix.per_input_timeout }}
+          USE_SHM: ${{ matrix.use_shm }}
+          INPUT_STATEFUL_SECONDS: ${{ inputs.stateful_seconds }}
+          INPUT_DECODER_SECONDS: ${{ inputs.decoder_seconds }}
+          INPUT_WORKERS: ${{ inputs.workers }}
+        run: |
+          set -uo pipefail
+
+          # Resolve and validate duration & worker count.
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            if [ "$KIND" = "stateful" ] && [[ "${INPUT_STATEFUL_SECONDS:-}" =~ ^[0-9]+$ ]] && [ "$INPUT_STATEFUL_SECONDS" -gt 0 ]; then
+              DURATION="$INPUT_STATEFUL_SECONDS"
+            elif [ "$KIND" = "decoder" ] && [[ "${INPUT_DECODER_SECONDS:-}" =~ ^[0-9]+$ ]] && [ "$INPUT_DECODER_SECONDS" -gt 0 ]; then
+              DURATION="$INPUT_DECODER_SECONDS"
+            else
+              DURATION="$DEFAULT_SECONDS"
+            fi
+            if [[ "${INPUT_WORKERS:-}" =~ ^[1-4]$ ]]; then
+              WORKERS="$INPUT_WORKERS"
+            else
+              WORKERS=4
+            fi
+          else
+            DURATION="$DEFAULT_SECONDS"
+            WORKERS=4
+          fi
+
+          CORPUS_DIR="$(realpath -m ".fuzz-corpus/${TARGET}")"
+          WORK_DIR="$(realpath -m ".fuzz-work/${TARGET}")"
+          ARTIFACT_DIR="${WORK_DIR}/artifacts"
+          mkdir -p "$CORPUS_DIR" "$WORK_DIR" "$ARTIFACT_DIR"
+
+          SEED_FILES="$(find "$CORPUS_DIR" -maxdepth 1 -type f | wc -l | tr -d ' ')"
+          SEED_BYTES="$(du -sb "$CORPUS_DIR" | awk '{print $1}')"
+
+          if [ "$USE_SHM" = "true" ] && [ -d /dev/shm ]; then
+            SHM_TMP="/dev/shm/raster-fuzz-${TARGET}-${GITHUB_RUN_ID}"
+            mkdir -p "$SHM_TMP"
+            export TMPDIR="$SHM_TMP"
+            trap 'rm -rf "$SHM_TMP"' EXIT
+          fi
+
+          export ASAN_OPTIONS="detect_leaks=0:symbolize=1:abort_on_error=1"
+
+          # Capture full environment snapshot for reproducibility.
+          {
+            echo "target=${TARGET}"
+            echo "commit=${GITHUB_SHA}"
+            echo "ref=${GITHUB_REF_NAME}"
+            echo "run_url=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            echo "runner_os=${RUNNER_OS} (${RUNNER_ARCH})"
+            echo "kernel=$(uname -a)"
+            if [ -f /etc/os-release ]; then
+              echo "os_release=$(grep -E '^(PRETTY_NAME|VERSION_ID)=' /etc/os-release | tr '\n' ' ')"
+            fi
+            echo "cpus=$(nproc)"
+            echo "memory=$(free -h | awk '/^Mem:/ {print $2 " total, " $7 " available"}')"
+            echo "rustc=$(rustc +nightly --version)"
+            echo "cargo_fuzz=$(cargo fuzz --version)"
+            echo "duration_sec=${DURATION}"
+            echo "workers=${WORKERS}"
+            echo "per_input_timeout_sec=${PER_INPUT_TIMEOUT}"
+            echo "rss_limit_mb=2048"
+            echo "tmpdir=${TMPDIR:-/tmp}"
+            echo "asan_options=${ASAN_OPTIONS}"
+            echo "seed_corpus_files=${SEED_FILES}"
+            echo "seed_corpus_bytes=${SEED_BYTES}"
+          } > "${ARTIFACT_DIR}/environment.txt"
+
+          echo "Starting ${TARGET}: duration=${DURATION}s workers=${WORKERS} timeout=${PER_INPUT_TIMEOUT}s seed_files=${SEED_FILES} (${SEED_BYTES}B) TMPDIR=${TMPDIR:-/tmp}"
+
+          set +e
+          (
+            cd "$WORK_DIR"
+            "$FUZZ_BIN" "$CORPUS_DIR" \
+              -artifact_prefix="${ARTIFACT_DIR}/" \
+              -max_total_time="$DURATION" \
+              -timeout="$PER_INPUT_TIMEOUT" \
+              -rss_limit_mb=2048 \
+              -jobs="$WORKERS" \
+              -workers="$WORKERS" \
+              -print_final_stats=1 \
+              > "${WORK_DIR}/driver.log" 2>&1
+          )
+          FUZZ_RC=$?
+          set -e
+
+          # Collect worker stats across fuzz-*.log (or driver.log when single-worker).
+          TOTAL_EXECS="$(grep -h 'stat::number_of_executed_units:' "${WORK_DIR}"/fuzz-*.log "${WORK_DIR}/driver.log" 2>/dev/null | awk '{sum += $2} END {print sum+0}')"
+          MAX_RSS="$(grep -h 'stat::peak_rss_mb:' "${WORK_DIR}"/fuzz-*.log "${WORK_DIR}/driver.log" 2>/dev/null | awk '{if ($2 > m) m = $2} END {print m+0}')"
+          MAX_COV="$(grep -hoE 'cov: [0-9]+' "${WORK_DIR}"/fuzz-*.log "${WORK_DIR}/driver.log" 2>/dev/null | awk '{if ($2 > m) m = $2} END {print m+0}')"
+          MAX_FT="$(grep -hoE 'ft: [0-9]+' "${WORK_DIR}"/fuzz-*.log "${WORK_DIR}/driver.log" 2>/dev/null | awk '{if ($2 > m) m = $2} END {print m+0}')"
+
+          # Detect crash/timeout/oom artifacts.
+          CRASH_FILE="$(find "$ARTIFACT_DIR" -maxdepth 1 -type f \( -name 'crash-*' -o -name 'timeout-*' -o -name 'oom-*' -o -name 'leak-*' \) | sort | head -n 1)"
+
+          CRASHED="false"
+          if [ "$FUZZ_RC" -ne 0 ] || [ -n "$CRASH_FILE" ]; then
+            CRASHED="true"
+          fi
+
+          # Preserve logs in artifact dir if crashed.
+          if [ "$CRASHED" = "true" ]; then
+            cp -f "${WORK_DIR}/driver.log" "${ARTIFACT_DIR}/driver.log" 2>/dev/null || true
+            for f in "${WORK_DIR}"/fuzz-*.log; do
+              [ -f "$f" ] && tail -n 200 "$f" > "${ARTIFACT_DIR}/$(basename "$f").tail"
+            done
+          fi
+
+          echo "crashed=${CRASHED}" >> "$GITHUB_OUTPUT"
+          echo "fuzz_rc=${FUZZ_RC}" >> "$GITHUB_OUTPUT"
+          echo "duration=${DURATION}" >> "$GITHUB_OUTPUT"
+          echo "workers=${WORKERS}" >> "$GITHUB_OUTPUT"
+          echo "seed_files=${SEED_FILES}" >> "$GITHUB_OUTPUT"
+          echo "seed_bytes=${SEED_BYTES}" >> "$GITHUB_OUTPUT"
+          echo "total_execs=${TOTAL_EXECS}" >> "$GITHUB_OUTPUT"
+          echo "max_rss=${MAX_RSS}" >> "$GITHUB_OUTPUT"
+          echo "max_cov=${MAX_COV}" >> "$GITHUB_OUTPUT"
+          echo "max_ft=${MAX_FT}" >> "$GITHUB_OUTPUT"
+          echo "crash_file=${CRASH_FILE}" >> "$GITHUB_OUTPUT"
+          echo "artifact_dir=${ARTIFACT_DIR}" >> "$GITHUB_OUTPUT"
+          echo "work_dir=${WORK_DIR}" >> "$GITHUB_OUTPUT"
+          echo "corpus_dir=${CORPUS_DIR}" >> "$GITHUB_OUTPUT"
+
+          echo "Finished ${TARGET}: rc=${FUZZ_RC} crashed=${CRASHED} execs=${TOTAL_EXECS} cov=${MAX_COV} ft=${MAX_FT} peak_rss=${MAX_RSS}MB"
+
+      - name: Minimize corpus for cache persistence
+        if: always() && steps.fuzz.outputs.corpus_dir != ''
+        id: merge
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          CORPUS_DIR: ${{ steps.fuzz.outputs.corpus_dir }}
+          WORK_DIR: ${{ steps.fuzz.outputs.work_dir }}
+          PER_INPUT_TIMEOUT: ${{ matrix.per_input_timeout }}
+        run: |
+          set -uo pipefail
+          MERGED_DIR="${WORK_DIR}/merged-corpus"
+          mkdir -p "$MERGED_DIR"
+          BEFORE_FILES="$(find "$CORPUS_DIR" -maxdepth 1 -type f | wc -l | tr -d ' ')"
+          if [ "$BEFORE_FILES" -gt 0 ]; then
+            export ASAN_OPTIONS="detect_leaks=0:symbolize=0"
+            timeout 180 "$FUZZ_BIN" -merge=1 \
+              -timeout="$PER_INPUT_TIMEOUT" \
+              -rss_limit_mb=2048 \
+              "$MERGED_DIR" "$CORPUS_DIR" \
+              > "${WORK_DIR}/merge.log" 2>&1 || true
+            AFTER_FILES="$(find "$MERGED_DIR" -maxdepth 1 -type f | wc -l | tr -d ' ')"
+            if [ "$AFTER_FILES" -gt 0 ]; then
+              rm -rf "$CORPUS_DIR"
+              mv "$MERGED_DIR" "$CORPUS_DIR"
+            fi
+          fi
+          FINAL_FILES="$(find "$CORPUS_DIR" -maxdepth 1 -type f | wc -l | tr -d ' ')"
+          FINAL_BYTES="$(du -sb "$CORPUS_DIR" | awk '{print $1}')"
+          echo "final_files=${FINAL_FILES}" >> "$GITHUB_OUTPUT"
+          echo "final_bytes=${FINAL_BYTES}" >> "$GITHUB_OUTPUT"
+          echo "Corpus for ${TARGET}: ${BEFORE_FILES} files -> ${FINAL_FILES} merged files (${FINAL_BYTES} bytes)"
+
+      - name: Save minimized fuzz corpus cache
+        if: always() && steps.merge.outputs.final_files != '' && steps.merge.outputs.final_files != '0'
+        uses: actions/cache/save@v6
+        with:
+          path: .fuzz-corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Minimize reproducer and capture clean replay trace
+        if: steps.fuzz.outputs.crashed == 'true'
+        id: triage
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          CRASH_FILE: ${{ steps.fuzz.outputs.crash_file }}
+          ARTIFACT_DIR: ${{ steps.fuzz.outputs.artifact_dir }}
+          WORK_DIR: ${{ steps.fuzz.outputs.work_dir }}
+          FUZZ_RC: ${{ steps.fuzz.outputs.fuzz_rc }}
+          DURATION: ${{ steps.fuzz.outputs.duration }}
+          WORKERS: ${{ steps.fuzz.outputs.workers }}
+          PER_INPUT_TIMEOUT: ${{ matrix.per_input_timeout }}
+          SEED_FILES: ${{ steps.fuzz.outputs.seed_files }}
+          SEED_BYTES: ${{ steps.fuzz.outputs.seed_bytes }}
+          FINAL_FILES: ${{ steps.merge.outputs.final_files }}
+          FINAL_BYTES: ${{ steps.merge.outputs.final_bytes }}
+          TOTAL_EXECS: ${{ steps.fuzz.outputs.total_execs }}
+          MAX_RSS: ${{ steps.fuzz.outputs.max_rss }}
+          MAX_COV: ${{ steps.fuzz.outputs.max_cov }}
+          MAX_FT: ${{ steps.fuzz.outputs.max_ft }}
+        run: |
+          set -uo pipefail
+          export ASAN_OPTIONS="detect_leaks=0:symbolize=1:abort_on_error=1"
+          export RUST_BACKTRACE=full
+
+          ARTIFACT_NAME="fuzz-crash-${TARGET}-${GITHUB_RUN_ID}"
+          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+
+          REPRO_FILE=""
+          REPRO_BASENAME="none"
+          RAW_BASENAME="none"
+          RAW_BYTES=0
+          RAW_SHA256="none"
+          REPRO_BYTES=0
+          REPRO_SHA256="none"
+          MINIMIZED="false"
+          FAILURE_KIND="crash"
+
+          if [ -n "$CRASH_FILE" ] && [ -f "$CRASH_FILE" ]; then
+            RAW_BASENAME="$(basename "$CRASH_FILE")"
+            RAW_BYTES="$(wc -c < "$CRASH_FILE" | tr -d ' ')"
+            RAW_SHA256="$(sha256sum "$CRASH_FILE" | awk '{print $1}')"
+            REPRO_FILE="$CRASH_FILE"
+
+            case "$RAW_BASENAME" in
+              timeout-*) FAILURE_KIND="timeout" ;;
+              oom-*)     FAILURE_KIND="oom" ;;
+              leak-*)    FAILURE_KIND="leak" ;;
+              *)         FAILURE_KIND="crash" ;;
+            esac
+
+            # Minimize crash/oom inputs (skip timeout minimization to avoid slow loops).
+            if [ "$FAILURE_KIND" = "crash" ] || [ "$FAILURE_KIND" = "oom" ]; then
+              MIN_PATH="${ARTIFACT_DIR}/minimized-${RAW_BASENAME}"
+              timeout 45 "$FUZZ_BIN" \
+                -minimize_crash=1 \
+                -max_total_time=30 \
+                -timeout="$PER_INPUT_TIMEOUT" \
+                -rss_limit_mb=2048 \
+                -exact_artifact_path="$MIN_PATH" \
+                "$CRASH_FILE" \
+                > "${ARTIFACT_DIR}/minimize.log" 2>&1 || true
+              if [ -f "$MIN_PATH" ] && [ -s "$MIN_PATH" ]; then
+                MIN_SIZE="$(wc -c < "$MIN_PATH" | tr -d ' ')"
+                if [ "$MIN_SIZE" -le "$RAW_BYTES" ]; then
+                  REPRO_FILE="$MIN_PATH"
+                  MINIMIZED="true"
+                fi
+              fi
+            fi
+
+            REPRO_BASENAME="$(basename "$REPRO_FILE")"
+            REPRO_BYTES="$(wc -c < "$REPRO_FILE" | tr -d ' ')"
+            REPRO_SHA256="$(sha256sum "$REPRO_FILE" | awk '{print $1}')"
+
+            # Deterministic single-process replay with full backtrace + ASan symbolization.
+            timeout 45 "$FUZZ_BIN" -timeout="$PER_INPUT_TIMEOUT" -rss_limit_mb=2048 "$REPRO_FILE" \
+              > "${ARTIFACT_DIR}/replay.log" 2>&1 || true
+
+            # Write standalone reproduction script bundled in the uploaded artifact.
+            {
+              printf '%s\n' '#!/usr/bin/env bash'
+              printf '%s\n' 'set -euo pipefail'
+              printf '%s\n' "# Reproduce nightly fuzz failure for target: ${TARGET}"
+              printf '%s\n' "# Commit: ${GITHUB_SHA}"
+              printf '%s\n' "# Artifact: ${REPRO_BASENAME} (sha256=${REPRO_SHA256}, ${REPRO_BYTES} bytes)"
+              printf '%s\n' 'SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"'
+              printf '%s\n' "RUST_BACKTRACE=full RUSTUP_TOOLCHAIN=nightly cargo fuzz run \"${TARGET}\" \"\${SCRIPT_DIR}/${REPRO_BASENAME}\" -- -timeout=\"${PER_INPUT_TIMEOUT}\" -rss_limit_mb=2048"
+            } > "${ARTIFACT_DIR}/reproduce.sh"
+            chmod +x "${ARTIFACT_DIR}/reproduce.sh"
+          else
+            # No artifact file was written (e.g. abrupt signal or OOM killer).
+            FAILURE_KIND="exit-${FUZZ_RC}"
+            REPRO_SHA256="exit-${FUZZ_RC}-${GITHUB_SHA:0:12}"
+            tail -n 200 "${ARTIFACT_DIR}/driver.log" "${ARTIFACT_DIR}"/*.tail 2>/dev/null \
+              > "${ARTIFACT_DIR}/replay.log" || true
+          fi
+
+          # Prepare inline Base64 snippet if reproducer is <= 4096 bytes.
+          INLINE_B64=""
+          if [ -n "$REPRO_FILE" ] && [ -f "$REPRO_FILE" ] && [ "$REPRO_BYTES" -le 4096 ]; then
+            INLINE_B64="$(base64 -w 0 "$REPRO_FILE")"
+          fi
+
+          ISSUE_BODY="${WORK_DIR}/issue_body.md"
+          {
+            echo "## Nightly Fuzz Failure: \`${TARGET}\`"
+            echo ""
+            echo "| Field | Value |"
+            echo "| :--- | :--- |"
+            echo "| **Target** | \`${TARGET}\` |"
+            echo "| **Failure Kind** | \`${FAILURE_KIND}\` (exit code \`${FUZZ_RC}\`) |"
+            echo "| **Commit** | \`${GITHUB_SHA}\` on \`${GITHUB_REF_NAME}\` |"
+            echo "| **Workflow Run** | [Run #${GITHUB_RUN_NUMBER}](${RUN_URL}) |"
+            echo "| **Crash Artifact** | \`${ARTIFACT_NAME}\` (retained 90 days) |"
+            echo "| **Raw Input** | \`${RAW_BASENAME}\` (${RAW_BYTES} bytes, sha256 \`${RAW_SHA256}\`) |"
+            echo "| **Reproducer Used** | \`${REPRO_BASENAME}\` (${REPRO_BYTES} bytes, minimized=\`${MINIMIZED}\`, sha256 \`${REPRO_SHA256}\`) |"
+            echo ""
+            echo "### Environment"
+            echo ""
+            echo '```text'
+            cat "${ARTIFACT_DIR}/environment.txt"
+            echo '```'
+            echo ""
+            echo "### Corpus & Campaign Telemetry"
+            echo ""
+            echo "- **Seed corpus before run**: ${SEED_FILES} files (${SEED_BYTES} bytes)"
+            echo "- **Merged corpus after run**: ${FINAL_FILES:-0} files (${FINAL_BYTES:-0} bytes)"
+            echo "- **Executed units**: ${TOTAL_EXECS} (workers=${WORKERS}, budget=${DURATION}s)"
+            echo "- **Peak coverage / features / RSS**: cov=${MAX_COV}, ft=${MAX_FT}, peak_rss=${MAX_RSS} MB"
+            echo ""
+            echo "### How to Reproduce"
+            echo ""
+            if [ -n "$INLINE_B64" ]; then
+              echo "The minimized reproducer is \`${REPRO_BYTES}\` bytes and embedded inline below (no artifact download needed):"
+              echo ""
+              echo '```bash'
+              echo "git checkout ${GITHUB_SHA}"
+              echo "printf '%s' '${INLINE_B64}' | base64 -d > /tmp/${TARGET}-repro.bin"
+              echo "RUST_BACKTRACE=full RUSTUP_TOOLCHAIN=nightly cargo fuzz run ${TARGET} /tmp/${TARGET}-repro.bin -- -timeout=${PER_INPUT_TIMEOUT} -rss_limit_mb=2048"
+              echo '```'
+              echo ""
+            fi
+            echo "Or download the full crash bundle (includes raw + minimized inputs, \`reproduce.sh\`, \`environment.txt\`, and worker logs):"
+            echo ""
+            echo '```bash'
+            echo "gh run download ${GITHUB_RUN_ID} -n ${ARTIFACT_NAME} -D /tmp/${ARTIFACT_NAME}"
+            echo "bash /tmp/${ARTIFACT_NAME}/reproduce.sh"
+            echo '```'
+            echo ""
+            echo "### Replay Stack Trace & Diagnostics"
+            echo ""
+            echo '```text'
+            tail -n 160 "${ARTIFACT_DIR}/replay.log" 2>/dev/null || echo "(no replay log captured)"
+            echo '```'
+            echo ""
+            echo "<!-- fuzz-repro-sha256:${REPRO_SHA256} -->"
+          } > "$ISSUE_BODY"
+
+          echo "repro_sha256=${REPRO_SHA256}" >> "$GITHUB_OUTPUT"
+          echo "artifact_name=${ARTIFACT_NAME}" >> "$GITHUB_OUTPUT"
+          echo "issue_body=${ISSUE_BODY}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload crash artifact bundle
+        if: steps.fuzz.outputs.crashed == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.triage.outputs.artifact_name }}
+          path: ${{ steps.fuzz.outputs.artifact_dir }}
+          retention-days: 90
+          if-no-files-found: warn
+
+      - name: Open or update GitHub Issue for crash
+        if: steps.fuzz.outputs.crashed == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET: ${{ matrix.target }}
+          REPRO_SHA256: ${{ steps.triage.outputs.repro_sha256 }}
+          ISSUE_BODY: ${{ steps.triage.outputs.issue_body }}
+        run: |
+          set -euo pipefail
+          TITLE="[Fuzz] ${TARGET}: nightly fuzz failure"
+          EXISTING_NUM="$(gh issue list \
+            --state open \
+            --label bug \
+            --search "in:title \"${TITLE}\"" \
+            --json number,title \
+            --jq ".[] | select(.title == \"${TITLE}\") | .number" \
+            | head -n 1)"
+
+          if [ -n "$EXISTING_NUM" ]; then
+            if gh issue view "$EXISTING_NUM" --comments | grep -Fq "fuzz-repro-sha256:${REPRO_SHA256}"; then
+              echo "Issue #${EXISTING_NUM} already tracks reproducer ${REPRO_SHA256}; skipping duplicate comment."
+            else
+              echo "Appending new reproducer ${REPRO_SHA256} to existing issue #${EXISTING_NUM}."
+              gh issue comment "$EXISTING_NUM" --body-file "$ISSUE_BODY"
+            fi
+          else
+            echo "Creating new issue: ${TITLE}"
+            gh issue create \
+              --title "$TITLE" \
+              --label bug \
+              --label needs-triage \
+              --body-file "$ISSUE_BODY"
+          fi
+
+      - name: Write job summary
+        if: always() && steps.fuzz.outputs.total_execs != ''
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          CRASHED: ${{ steps.fuzz.outputs.crashed }}
+          TOTAL_EXECS: ${{ steps.fuzz.outputs.total_execs }}
+          MAX_COV: ${{ steps.fuzz.outputs.max_cov }}
+          MAX_FT: ${{ steps.fuzz.outputs.max_ft }}
+          MAX_RSS: ${{ steps.fuzz.outputs.max_rss }}
+          SEED_FILES: ${{ steps.fuzz.outputs.seed_files }}
+          FINAL_FILES: ${{ steps.merge.outputs.final_files }}
+          FINAL_BYTES: ${{ steps.merge.outputs.final_bytes }}
+        run: |
+          {
+            echo "### Fuzz Summary: \`${TARGET}\`"
+            echo "- Status: \`$([ "$CRASHED" = "true" ] && echo "FAILED (crash/timeout/oom detected)" || echo "PASS")\`"
+            echo "- Executed units: \`${TOTAL_EXECS}\`"
+            echo "- Peak coverage / features / RSS: \`cov=${MAX_COV}\`, \`ft=${MAX_FT}\`, \`${MAX_RSS} MB\`"
+            echo "- Corpus: \`${SEED_FILES}\` -> \`${FINAL_FILES:-0}\` merged files (\`${FINAL_BYTES:-0}\` bytes)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Fail job on fuzz failure
+        if: steps.fuzz.outputs.crashed == 'true'
+        shell: bash
+        run: |
+          echo "::error::Fuzz target ${{ matrix.target }} found a crash/timeout/oom. See uploaded artifact and GitHub Issue."
+          exit 1

@@ -679,9 +679,9 @@ impl RingInner {
         let seg_idx = at >> self.segment_bits;
         let in_segment = at & (segment_size - 1);
         let remaining = op.total_len() - op.bytes_done;
-        let piece_len = ((segment_size - in_segment) as usize)
-            .min(remaining)
-            .min(MAX_RW_COUNT);
+        let piece_len = (segment_size - in_segment)
+            .min(remaining as u64)
+            .min(MAX_RW_COUNT as u64) as usize;
 
         let raw_fd = if reuse_file && let Some(seg) = op.current_file.as_ref() {
             seg.file.as_raw_fd()

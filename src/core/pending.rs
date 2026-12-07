@@ -114,6 +114,11 @@ impl DiskRecord {
         if needed > self.len {
             return Err(DiskError::NeedMore(needed));
         }
+        // SAFETY: `needed <= self.len` guarantees the complete aligned value
+        // lies within the initialized disk buffer.
+        if !info.tombstone() && !unsafe { V::validate_persisted_ptr(record.value_ptr()) } {
+            return Err(DiskError::Corruption);
+        }
         Ok(record)
     }
 }

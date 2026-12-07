@@ -372,12 +372,21 @@ impl SegmentCache {
         if prev == u64::MAX || first_kept <= prev {
             return;
         }
-        self.lowest_segment.store(first_kept, Ordering::Release);
 
+        let mut earliest_unremoved: Option<u64> = None;
         const DIRECT_UNLINK_SPAN: u64 = 4096;
         if first_kept - prev <= DIRECT_UNLINK_SPAN {
             for index in prev..first_kept {
-                let _ = std::fs::remove_file(self.directory.join(format!("log.{index}")));
+                match std::fs::remove_file(self.directory.join(format!("log.{index}"))) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(_) => {
+                        earliest_unremoved = Some(match earliest_unremoved {
+                            Some(cur) => cur.min(index),
+                            None => index,
+                        });
+                    }
+                }
             }
         } else if let Ok(entries) = std::fs::read_dir(&self.directory) {
             for entry in entries.flatten() {
@@ -385,10 +394,24 @@ impl SegmentCache {
                     && index >= prev
                     && index < first_kept
                 {
-                    let _ = std::fs::remove_file(entry.path());
+                    match std::fs::remove_file(entry.path()) {
+                        Ok(()) => {}
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                        Err(_) => {
+                            earliest_unremoved = Some(match earliest_unremoved {
+                                Some(cur) => cur.min(index),
+                                None => index,
+                            });
+                        }
+                    }
                 }
             }
+        } else {
+            earliest_unremoved = Some(prev);
         }
+
+        let next_lowest = earliest_unremoved.unwrap_or(first_kept);
+        self.lowest_segment.store(next_lowest, Ordering::Release);
     }
 }
 

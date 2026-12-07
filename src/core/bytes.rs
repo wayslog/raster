@@ -542,6 +542,15 @@ unsafe impl Value for AtomicSpanByte {
         (Self::HEADER_SIZE as u32).saturating_add(unsafe { (*this).capacity })
     }
 
+    #[inline(always)]
+    unsafe fn validate_persisted_ptr(this: *const Self) -> bool {
+        // A persisted/immutable `AtomicSpanByte` must never have `LOCKED` set;
+        // a corrupted `LOCKED` bit on disk would otherwise livelock readers
+        // and writers forever while pinning epoch protection.
+        // SAFETY: caller guarantees an aligned, live fixed header.
+        unsafe { ((*this).generation.load(Ordering::Relaxed) & Self::LOCKED) == 0 }
+    }
+
     fn initialize_empty(mut slot: ValueSlot<'_, Self>) {
         let capacity = (slot.len() as usize)
             .checked_sub(Self::HEADER_SIZE)

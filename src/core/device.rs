@@ -270,7 +270,7 @@ impl FileInner {
         while done < len {
             let at = offset + done as u64;
             let in_segment = at & (segment_size - 1);
-            let piece = ((segment_size - in_segment) as usize).min(len - done);
+            let piece = (segment_size - in_segment).min((len - done) as u64) as usize;
             let seg = self.segment(at >> self.segment_bits)?;
             f(&seg, in_segment, done, piece)?;
             done += piece;
@@ -324,7 +324,13 @@ impl AlignedBuffer {
     pub(crate) fn new(len: usize) -> Self {
         let align = (SECTOR as usize).max(4096);
         let layout = std::alloc::Layout::from_size_align(len, align).expect("buffer layout");
-        // SAFETY: `len` is a non-zero multiple of the sector size, and `align` is a power of two.
+        if len == 0 {
+            return Self {
+                ptr: std::ptr::NonNull::dangling().as_ptr(),
+                layout,
+            };
+        }
+        // SAFETY: `len > 0` and `align` is a power of two.
         let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
         if ptr.is_null() {
             std::alloc::handle_alloc_error(layout);
@@ -338,7 +344,7 @@ impl AlignedBuffer {
         self.ptr
     }
     pub(crate) fn as_mut(&mut self) -> &mut [u8] {
-        // SAFETY: owned, initialized allocation of `len` bytes.
+        // SAFETY: owned, initialized allocation of `len` bytes (or dangling for len == 0).
         unsafe { std::slice::from_raw_parts_mut(self.ptr, self.layout.size()) }
     }
 }
@@ -348,8 +354,10 @@ unsafe impl Send for AlignedBuffer {}
 
 impl Drop for AlignedBuffer {
     fn drop(&mut self) {
-        // SAFETY: allocated in `new` with this layout.
-        unsafe { std::alloc::dealloc(self.ptr, self.layout) };
+        if self.layout.size() > 0 {
+            // SAFETY: allocated in `new` with this non-zero layout.
+            unsafe { std::alloc::dealloc(self.ptr, self.layout) };
+        }
     }
 }
 
@@ -390,6 +398,7 @@ impl FileDevice {
         direct: bool,
         max_open_segments: usize,
     ) -> io::Result<Self> {
+        validate_device_params(segment_bits, threads.max(1))?;
         let directory = directory.into();
         std::fs::create_dir_all(&directory)?;
         let requested_direct = direct && cfg!(any(target_os = "linux", all(windows, not(miri))));
@@ -547,7 +556,16 @@ impl Device for FileDevice {
         }
         let inner = self.inner.clone();
         let data = SendPtr(data);
+        struct WriteDoneGuard(Option<WriteCallback>);
+        impl Drop for WriteDoneGuard {
+            fn drop(&mut self) {
+                if let Some(cb) = self.0.take() {
+                    cb(Err(io::Error::other("device write worker panicked")));
+                }
+            }
+        }
         self.submit(Box::new(move || {
+            let mut guard = WriteDoneGuard(Some(done));
             // SAFETY: the caller keeps the buffer valid until `done` runs.
             let bytes = unsafe { std::slice::from_raw_parts(data.get(), len) };
             let result = inner.for_each_piece(offset, len, |seg, at, from, piece| {
@@ -558,7 +576,9 @@ impl Device for FileDevice {
             if result.is_ok() {
                 inner.io_stats.record_write(len as u64);
             }
-            done(result);
+            if let Some(cb) = guard.0.take() {
+                cb(result);
+            }
         }));
     }
 
@@ -596,7 +616,21 @@ impl Device for FileDevice {
             return done(self.inner.read(offset, len));
         }
         let inner = self.inner.clone();
-        self.submit(Box::new(move || done(inner.read(offset, len))));
+        struct ReadDoneGuard(Option<ReadCallback>);
+        impl Drop for ReadDoneGuard {
+            fn drop(&mut self) {
+                if let Some(cb) = self.0.take() {
+                    cb(Err(io::Error::other("device read worker panicked")));
+                }
+            }
+        }
+        self.submit(Box::new(move || {
+            let mut guard = ReadDoneGuard(Some(done));
+            let result = inner.read(offset, len);
+            if let Some(cb) = guard.0.take() {
+                cb(result);
+            }
+        }));
     }
 
     fn try_complete(&self) -> bool {

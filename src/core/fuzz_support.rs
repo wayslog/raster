@@ -2,7 +2,7 @@
 //! deterministic corruption smoke tests.
 
 use super::address::Address;
-use super::bytes::{SpanByte, SpanByteKey};
+use super::bytes::{AtomicSpanByte, SpanByte, SpanByteKey};
 use super::checkpoint::{
     decode_f2_catalog_bytes, inspect_cold_token_bytes, inspect_index_metadata_bytes,
     inspect_log_metadata_bytes, inspect_session_record_bytes, verify_ht_in_memory,
@@ -69,6 +69,10 @@ pub fn fuzz_record_page(page_bytes: &[u8]) {
         let _ = rec.key_bytes().len();
         let _ = rec.value_bytes().map(<[u8]>::len);
     });
+    let _ = fuzz_decode_page_bytes_with::<SpanByteKey, AtomicSpanByte>(page_bytes, |rec| {
+        let _ = rec.key_bytes().len();
+        let _ = rec.value_snapshot().map(|v| v.len());
+    });
     let _ = fuzz_decode_page_bytes_with::<u64, u64>(page_bytes, |rec| {
         let _ = rec.size();
     });
@@ -78,6 +82,12 @@ pub fn fuzz_record_page(page_bytes: &[u8]) {
         let _ = validate_page_bytes_raw::<SpanByteKey, SpanByte>(1, 0, &mut owned, |prev, addr| {
             prev == Address::INVALID || prev < addr
         });
+        let _ = validate_page_bytes_raw::<SpanByteKey, AtomicSpanByte>(
+            1,
+            0,
+            &mut owned,
+            |prev, addr| prev == Address::INVALID || prev < addr,
+        );
         let _ = validate_page_bytes_raw::<u64, u64>(1, 0, &mut owned, |prev, addr| {
             prev == Address::INVALID || prev < addr
         });

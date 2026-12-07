@@ -673,6 +673,15 @@ impl<K: Key, V: Value> F2Kv<K, V> {
         config.hot_log.validate()?;
         config.cold_log.validate()?;
         config.cold_index_log.validate()?;
+        if config.hot_log.page_bits > config.cold_log.page_bits {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "hot_log.page_bits ({}) must not exceed cold_log.page_bits ({})",
+                    config.hot_log.page_bits, config.cold_log.page_bits
+                ),
+            ));
+        }
         if let Some(rc) = config.hot_read_cache {
             rc.log.validate()?;
         }
@@ -1446,11 +1455,21 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             drop(driver);
             status
         } else {
-            let mut guard = hot_done.0.lock().unwrap_or_else(|e| e.into_inner());
-            while guard.is_none() {
-                guard = hot_done.1.wait(guard).unwrap_or_else(|e| e.into_inner());
+            loop {
+                let guard = hot_done.0.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(status) = *guard {
+                    break status;
+                }
+                let (guard, _) = hot_done
+                    .1
+                    .wait_timeout(guard, Duration::from_millis(1))
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(status) = *guard {
+                    break status;
+                }
+                drop(guard);
+                self.hot.inner.advance_abandoned_if_empty();
             }
-            guard.expect("hot checkpoint completed")
         };
         if hot_status != Status::Ok {
             remove_checkpoint_token(hot_dirs, hot_token);
@@ -1512,7 +1531,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if !lazy_wait.is_zero() {
-                let deadline = Instant::now() + lazy_wait;
+                let deadline = Instant::now().checked_add(lazy_wait);
                 loop {
                     if lazy.abort_wait {
                         drop(lazy);
@@ -1524,17 +1543,27 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
                     if lazy.compaction_completed || lazy.skip_wait {
                         break;
                     }
-                    let now = Instant::now();
-                    if now >= deadline {
-                        break;
-                    }
-                    let (guard, result) = self
-                        .checkpoint
-                        .lazy_cv
-                        .wait_timeout(lazy, deadline - now)
-                        .unwrap_or_else(|e| e.into_inner());
+                    let (guard, timed_out) = if let Some(deadline) = deadline {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            break;
+                        }
+                        let (guard, result) = self
+                            .checkpoint
+                            .lazy_cv
+                            .wait_timeout(lazy, deadline - now)
+                            .unwrap_or_else(|e| e.into_inner());
+                        (guard, result.timed_out())
+                    } else {
+                        let guard = self
+                            .checkpoint
+                            .lazy_cv
+                            .wait(lazy)
+                            .unwrap_or_else(|e| e.into_inner());
+                        (guard, false)
+                    };
                     lazy = guard;
-                    if result.timed_out() {
+                    if timed_out {
                         if lazy.abort_wait {
                             drop(lazy);
                             remove_checkpoint_token(hot_dirs, hot_token);
@@ -1745,9 +1774,11 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
         let _recover_guard = RecoverPhaseGuard(&self.checkpoint);
 
         p.recovering = true;
-        self.hot
-            .recover(generation.hot.token, generation.hot.token)?;
-        self.cold.recover(generation.cold.token)?;
+        // When rolling back to `catalog.previous`, atomically persist the
+        // target catalog BEFORE `hot.recover`/`cold.recover` mutate on-disk log
+        // segments (which set `INVALID_BIT` on `catalog.current`'s `v + 1`
+        // records). Otherwise a crash or error mid-recovery would leave
+        // `f2-checkpoints` pointing to a silently corrupted `catalog.current`.
         let active_catalog = if older {
             let updated = Catalog {
                 current: generation.clone(),
@@ -1758,6 +1789,9 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
         } else {
             catalog
         };
+        self.hot
+            .recover(generation.hot.token, generation.hot.token)?;
+        self.cold.recover(generation.cold.token)?;
         {
             let floors = p.floors.get_mut().unwrap_or_else(|e| e.into_inner());
             floors.retained = Some(RetainedFloor::from_catalog(&active_catalog));
@@ -2111,7 +2145,7 @@ struct Catalog {
 
 impl Catalog {
     fn read(path: &Path) -> Result<Option<Self>, Status> {
-        let bytes = match fs::read(path) {
+        let bytes = match crate::core::checkpoint::read_bounded_metadata(path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(read_error(error)),
