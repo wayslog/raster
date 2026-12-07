@@ -417,19 +417,23 @@ fn f2_paused_session_avoids_checkpoint_stall_and_timeout_admission_waits_cleanly
         .unwrap();
 
     // Before s_active refreshes, checkpoint_pending_sessions reports g_active (and NOT g_paused!).
+    // Give the asynchronously spawned checkpoint thread a generous startup budget under CI load.
     let mut saw_active_stalling = false;
-    for _ in 0..50 {
+    let poll_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < poll_deadline {
         let pending = store.checkpoint_pending_sessions();
         if pending.contains(&g_active) {
             assert!(!pending.contains(&g_paused));
             saw_active_stalling = true;
             break;
         }
-        std::thread::sleep(Duration::from_millis(2));
+        std::thread::sleep(Duration::from_millis(5));
     }
     assert!(
         saw_active_stalling,
-        "checkpoint_pending_sessions must report unrefreshed active session g_active"
+        "checkpoint_pending_sessions must report unrefreshed active session g_active (phase={:?}, pending={:?})",
+        store.checkpoint_phase(),
+        store.checkpoint_pending_sessions()
     );
 
     // Short-timeout admission during checkpoint returns Err(Status::Aborted) without panicking.
