@@ -280,3 +280,123 @@ impl F2CheckpointState {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn hot_compaction_ceiling_is_gated_by_phase_and_cold_status() {
+        let state = F2CheckpointState::default();
+        assert_eq!(state.hot_compaction_ceiling(), None);
+
+        {
+            let mut rt = state.runtime.lock().unwrap();
+            rt.hot_checkpoint_ceiling = Some(Address::new(3, 64));
+            rt.cold_status = StoreCheckpointStatus::Requested;
+        }
+        // Still Rest -> None
+        assert_eq!(state.hot_compaction_ceiling(), None);
+
+        state.phase.store(
+            F2CheckpointPhase::HotStoreCheckpoint as u8,
+            Ordering::Release,
+        );
+        assert_eq!(state.hot_compaction_ceiling(), None);
+
+        state.phase.store(
+            F2CheckpointPhase::ColdStoreCheckpoint as u8,
+            Ordering::Release,
+        );
+        assert_eq!(state.hot_compaction_ceiling(), Some(Address::new(3, 64)));
+
+        // Once ColdStoreCheckpoint enters Active, ceiling lifts.
+        state.runtime.lock().unwrap().cold_status = StoreCheckpointStatus::Active;
+        assert_eq!(state.hot_compaction_ceiling(), None);
+    }
+
+    #[test]
+    fn cancel_dropped_session_interleaved_with_last_heavy_enter_returns_to_rest() {
+        let state = F2CheckpointState::default();
+        let g1 = Guid::new();
+        let g2 = Guid::new();
+        let delivered = Arc::new(Mutex::new(Vec::new()));
+        let cb_log = delivered.clone();
+
+        {
+            let mut rt = state.runtime.lock().unwrap();
+            rt.callback = Some(Arc::new(move |status, serial| {
+                cb_log.lock().unwrap().push((status, serial));
+            }));
+            rt.joint_result = Status::Ok;
+            rt.cold_status = StoreCheckpointStatus::Finished;
+            rt.pending_callbacks.insert(g1, 11);
+            rt.pending_callbacks.insert(g2, 22);
+            rt.callbacks_remaining = 2;
+        }
+        state.phase.store(
+            F2CheckpointPhase::ColdStoreCheckpoint as u8,
+            Ordering::Release,
+        );
+
+        assert!(state.is_pending_for(g1));
+        assert!(state.is_pending_for(g2));
+
+        // Session 1 cancels on drop; phase stays ColdStoreCheckpoint until g2 delivers.
+        state.cancel_dropped_session_callback(g1);
+        assert_eq!(state.phase(), F2CheckpointPhase::ColdStoreCheckpoint);
+        assert!(!state.is_pending_for(g1));
+        assert!(state.is_pending_for(g2));
+
+        // Session 2 delivers callback -> transitions back to Rest.
+        state.heavy_enter(g2);
+        assert_eq!(state.phase(), F2CheckpointPhase::Rest);
+        assert_eq!(*delivered.lock().unwrap(), vec![(Status::Ok, 22)]);
+
+        // Now test reverse order: g1 delivers first, then g2 cancels on drop as the last participant.
+        {
+            let mut rt = state.runtime.lock().unwrap();
+            rt.joint_result = Status::IoError;
+            rt.cold_status = StoreCheckpointStatus::Failed;
+            rt.pending_callbacks.insert(g1, 33);
+            rt.pending_callbacks.insert(g2, 44);
+            rt.callbacks_remaining = 2;
+        }
+        state.phase.store(
+            F2CheckpointPhase::ColdStoreCheckpoint as u8,
+            Ordering::Release,
+        );
+        state.heavy_enter(g1);
+        assert_eq!(state.phase(), F2CheckpointPhase::ColdStoreCheckpoint);
+        state.cancel_dropped_session_callback(g2);
+        assert_eq!(state.phase(), F2CheckpointPhase::Rest);
+    }
+
+    #[test]
+    fn lazy_flags_and_admission_seq_advance_cleanly() {
+        let state = F2CheckpointState::default();
+        let seq0 = state.admission_seq();
+        state.notify_admission_waiters();
+        assert_eq!(state.admission_seq(), seq0.wrapping_add(1));
+
+        // notify_compaction_done is a no-op outside ColdStoreCheckpoint.
+        state.notify_compaction_done();
+        assert!(!state.lazy_lock.lock().unwrap().compaction_completed);
+
+        state.phase.store(
+            F2CheckpointPhase::ColdStoreCheckpoint as u8,
+            Ordering::Release,
+        );
+        state.notify_compaction_done();
+        assert!(state.lazy_lock.lock().unwrap().compaction_completed);
+
+        state.wake_lazy_for_core_mut();
+        assert!(state.lazy_lock.lock().unwrap().skip_wait);
+        state.clear_core_mut_wake();
+        assert!(!state.lazy_lock.lock().unwrap().skip_wait);
+
+        state.abort_lazy_for_drop();
+        assert!(state.lazy_lock.lock().unwrap().abort_wait);
+    }
+}

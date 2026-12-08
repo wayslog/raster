@@ -575,3 +575,73 @@ unsafe impl DeleteContext<SpanByteKey> for BytesDelete {
         self.status.set(Some(status));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::record::AlignedCellBlock;
+    use std::cell::UnsafeCell;
+
+    fn alloc_span(bytes: &[u8]) -> Vec<AlignedCellBlock> {
+        let total = SpanByte::HEADER_SIZE + bytes.len();
+        let blocks = total.div_ceil(64);
+        let mut buf: Vec<AlignedCellBlock> = (0..blocks)
+            .map(|_| AlignedCellBlock(std::array::from_fn(|_| UnsafeCell::new(0))))
+            .collect();
+        let ptr = buf.as_mut_ptr().cast::<SpanByte>();
+        // SAFETY: `buf` is 64-byte aligned with `total` exclusive writable bytes.
+        let slot = unsafe { ValueSlot::new(ptr, total as u32) };
+        SpanByte::write_into(bytes, slot);
+        buf
+    }
+
+    #[test]
+    fn bytes_rmw_recomputes_staged_output_on_retry_with_new_source() {
+        let old1 = alloc_span(b"v1");
+        let old2 = alloc_span(b"longer-v2");
+        let mut rmw = BytesRmw::<SpanByte>::new(b"k", b"init", |cur| {
+            let mut next = cur.to_vec();
+            next.extend_from_slice(b"+");
+            next
+        });
+
+        // First sizing attempt stages `v1+` (simulating an attempt whose CAS aborts).
+        // SAFETY: `old1` holds a live `SpanByte`.
+        let sz1 = unsafe { rmw.copy_value_size_ptr(old1.as_ptr().cast::<SpanByte>()) };
+        assert_eq!(sz1 as usize, SpanByte::HEADER_SIZE + 3);
+
+        // Retry with a newer source `old2` MUST overwrite staged output instead of reusing `v1+`.
+        // SAFETY: `old2` holds a live `SpanByte`.
+        let sz2 = unsafe { rmw.copy_value_size_ptr(old2.as_ptr().cast::<SpanByte>()) };
+        assert_eq!(sz2 as usize, SpanByte::HEADER_SIZE + 10);
+
+        let mut dst: Vec<AlignedCellBlock> = (0..(sz2 as usize).div_ceil(64))
+            .map(|_| AlignedCellBlock(std::array::from_fn(|_| UnsafeCell::new(0))))
+            .collect();
+        // SAFETY: `dst` has `sz2` exclusive writable bytes.
+        let slot = unsafe { ValueSlot::new(dst.as_mut_ptr().cast::<SpanByte>(), sz2) };
+        // SAFETY: `old2` is live and `slot` matches `sz2`.
+        unsafe { rmw.rmw_copy_ptr(old2.as_ptr().cast::<SpanByte>(), slot) };
+        // SAFETY: `dst` now holds an initialized `SpanByte`.
+        let actual1 = unsafe { SpanByte::as_bytes_ptr(dst.as_ptr().cast::<SpanByte>()) };
+        assert_eq!(actual1, b"longer-v2+");
+
+        // Calling `rmw_copy_ptr` directly without prior `copy_value_size_ptr` falls back cleanly.
+        let mut dst2: Vec<AlignedCellBlock> = (0..(sz1 as usize).div_ceil(64))
+            .map(|_| AlignedCellBlock(std::array::from_fn(|_| UnsafeCell::new(0))))
+            .collect();
+        // SAFETY: `dst2` has `sz1` exclusive writable bytes.
+        let slot2 = unsafe { ValueSlot::new(dst2.as_mut_ptr().cast::<SpanByte>(), sz1) };
+        // SAFETY: `old1` is live and `slot2` matches `sz1`.
+        unsafe { rmw.rmw_copy_ptr(old1.as_ptr().cast::<SpanByte>(), slot2) };
+        // SAFETY: `dst2` now holds an initialized `SpanByte`.
+        let actual2 = unsafe { SpanByte::as_bytes_ptr(dst2.as_ptr().cast::<SpanByte>()) };
+        assert_eq!(actual2, b"v1+");
+
+        // Cloning clears `staged` and preserves completion status handle.
+        let cloned = rmw.clone();
+        assert!(cloned.staged.borrow().is_none());
+        rmw.on_complete(Status::Ok);
+        assert_eq!(cloned.status(), Some(Status::Ok));
+    }
+}

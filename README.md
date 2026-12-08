@@ -17,7 +17,7 @@ cargo run --locked --bin raster-inspect -- --help
 The smallest operation context implements `KeyContext`, plus the operation traits it needs:
 
 ```rust
-use raster::core::*;
+use raster::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone)]

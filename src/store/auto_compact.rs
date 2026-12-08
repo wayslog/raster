@@ -253,3 +253,140 @@ impl<K: Key, V: Value> FasterKv<K, V> {
         self.inner.auto_compact_once(config)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_rejects_every_invalid_field() {
+        let base = AutoCompactionConfig::with_budget(1 << 20);
+        assert!(base.validate().is_ok());
+
+        let invalid_cases = [
+            AutoCompactionConfig {
+                log_size_budget: 0,
+                ..base
+            },
+            AutoCompactionConfig {
+                max_compacted_bytes: 0,
+                ..base
+            },
+            AutoCompactionConfig {
+                check_interval: Duration::ZERO,
+                ..base
+            },
+            AutoCompactionConfig { threads: 0, ..base },
+            AutoCompactionConfig {
+                trigger_fraction: 0.0,
+                ..base
+            },
+            AutoCompactionConfig {
+                trigger_fraction: 1.1,
+                ..base
+            },
+            AutoCompactionConfig {
+                trigger_fraction: f64::NAN,
+                ..base
+            },
+            AutoCompactionConfig {
+                compact_fraction: 0.0,
+                ..base
+            },
+            AutoCompactionConfig {
+                compact_fraction: -0.1,
+                ..base
+            },
+            AutoCompactionConfig {
+                compact_fraction: f64::INFINITY,
+                ..base
+            },
+        ];
+        for cfg in invalid_cases {
+            assert_eq!(
+                cfg.validate().unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+    }
+
+    #[test]
+    fn compute_cutoff_covers_threshold_capping_subpage_and_max_page_saturation() {
+        let cfg = AutoCompactionConfig {
+            log_size_budget: 10 * 4096,
+            check_interval: Duration::from_millis(10),
+            trigger_fraction: 0.8,
+            compact_fraction: 0.25,
+            max_compacted_bytes: 3 * 4096,
+            threads: 2,
+        };
+        let page_bits = 12; // 4096 bytes/page
+
+        // Below trigger threshold (7 pages < 8 pages).
+        assert_eq!(
+            cfg.compute_cutoff(7 * 4096, Address::new(0, 64), Address::new(6, 0), page_bits),
+            None
+        );
+
+        // Above trigger (8 pages): 25% = 2 pages -> target page 2, clamped to limit 6.
+        assert_eq!(
+            cfg.compute_cutoff(8 * 4096, Address::new(0, 64), Address::new(6, 0), page_bits),
+            Some(Address::new(2, 0))
+        );
+
+        // Capped by max_compacted_bytes (3 pages) when 25% of 20 pages = 5 pages.
+        assert_eq!(
+            cfg.compute_cutoff(
+                20 * 4096,
+                Address::new(1, 0),
+                Address::new(15, 0),
+                page_bits
+            ),
+            Some(Address::new(4, 0))
+        );
+
+        // Clamped by `limit`.
+        assert_eq!(
+            cfg.compute_cutoff(
+                20 * 4096,
+                Address::new(1, 0),
+                Address::new(2, 128),
+                page_bits
+            ),
+            Some(Address::new(2, 128))
+        );
+
+        // Sub-page compact amount rounds up to `begin.page() + 1` when page_aligned <= begin.
+        let tiny = AutoCompactionConfig {
+            compact_fraction: 0.01,
+            ..cfg
+        };
+        assert_eq!(
+            tiny.compute_cutoff(
+                8 * 4096,
+                Address::new(3, 128),
+                Address::new(6, 0),
+                page_bits
+            ),
+            Some(Address::new(4, 0))
+        );
+
+        // Already at limit: no progress possible.
+        assert_eq!(
+            cfg.compute_cutoff(10 * 4096, Address::new(4, 0), Address::new(4, 0), page_bits),
+            None
+        );
+
+        // `Address::MAX_PAGE` saturation: never overflows page number.
+        let max_begin = Address::new(Address::MAX_PAGE, 64);
+        let max_limit = Address::new(Address::MAX_PAGE, 512);
+        assert_eq!(
+            cfg.compute_cutoff(20 * 4096, max_begin, max_limit, page_bits),
+            Some(max_limit)
+        );
+        assert_eq!(
+            cfg.compute_cutoff(20 * 4096, max_limit, max_limit, page_bits),
+            None
+        );
+    }
+}

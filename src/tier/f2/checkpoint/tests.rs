@@ -953,3 +953,210 @@ fn concurrent_f2_routed_rmw_and_checkpoint_across_4096_and_8191() {
         let _ = fs::remove_dir_all(&root);
     }
 }
+
+struct InMemF2Device {
+    data: Mutex<Vec<u8>>,
+    fail_reads: std::sync::atomic::AtomicBool,
+    fail_writes: std::sync::atomic::AtomicBool,
+    fail_sync: std::sync::atomic::AtomicBool,
+}
+
+impl InMemF2Device {
+    fn new() -> Self {
+        Self {
+            data: Mutex::new(Vec::new()),
+            fail_reads: std::sync::atomic::AtomicBool::new(false),
+            fail_writes: std::sync::atomic::AtomicBool::new(false),
+            fail_sync: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
+impl crate::device::Device for InMemF2Device {
+    unsafe fn write_async(
+        &self,
+        offset: u64,
+        data: *const u8,
+        len: usize,
+        done: crate::device::WriteCallback,
+    ) {
+        if self.fail_writes.load(Ordering::Acquire) {
+            done(Err(io::Error::other("injected f2 write failure")));
+            return;
+        }
+        // SAFETY: caller keeps `data..data + len` valid through callback.
+        let src = unsafe { std::slice::from_raw_parts(data, len) };
+        let mut buf = self.data.lock().unwrap();
+        let end = offset as usize + len;
+        if buf.len() < end {
+            buf.resize(end, 0);
+        }
+        buf[offset as usize..end].copy_from_slice(src);
+        drop(buf);
+        done(Ok(()));
+    }
+
+    fn read_async(&self, offset: u64, len: usize, done: crate::device::ReadCallback) {
+        if self.fail_reads.load(Ordering::Acquire) {
+            done(Err(io::Error::other("injected f2 read failure")));
+            return;
+        }
+        let buf = self.data.lock().unwrap();
+        let start = offset as usize;
+        let end = start + len;
+        let mut out = vec![0u8; len];
+        if start < buf.len() {
+            let copy_end = end.min(buf.len());
+            out[..copy_end - start].copy_from_slice(&buf[start..copy_end]);
+        }
+        drop(buf);
+        done(Ok(out));
+    }
+
+    fn sync(&self) -> io::Result<()> {
+        if self.fail_sync.load(Ordering::Acquire) {
+            Err(io::Error::other("injected f2 sync failure"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[test]
+fn pure_in_memory_f2_open_with_devices_compacts_hot_and_cold_without_tempdir() {
+    let log = LogConfig {
+        page_bits: 12,
+        memory_pages: 4,
+        mutable_fraction: 0.5,
+    };
+    let mut cfg = F2Config::new("");
+    cfg.hot_index_buckets = 64;
+    cfg.cold_index_buckets = 64;
+    cfg.hot_log = log;
+    cfg.cold_log = log;
+    cfg.cold_index_log = log;
+
+    let store = F2Kv::<u64, u64>::open_with_devices(
+        cfg,
+        Arc::new(InMemF2Device::new()),
+        Arc::new(InMemF2Device::new()),
+        Arc::new(InMemF2Device::new()),
+    )
+    .unwrap();
+
+    let count: u64 = if cfg!(miri) { 160 } else { 1024 };
+    {
+        let mut s = store.start_session();
+        for k in 0..count {
+            assert_eq!(s.upsert(&mut Put(k), k + 1), Status::Ok);
+        }
+    }
+    let hot_cut = store.hot_compaction_limit();
+    assert!(hot_cut.page() > 0);
+    assert_eq!(
+        store.compact_hot(hot_cut, 1).unwrap().begin_address,
+        hot_cut
+    );
+
+    let mut s = store.start_session();
+    assert_eq!(read_key(&mut s, 0, 1), 0);
+    assert_eq!(read_key(&mut s, count - 1, 2), count - 1);
+    let mut rmw = AddRmw::new(0, 50);
+    let st = s.rmw(&mut rmw, 3);
+    if st == Status::Pending {
+        assert!(s.complete_pending(true));
+        assert_eq!(rmw.done.take(), Some(Status::Ok));
+    } else {
+        assert_eq!(st, Status::Ok);
+    }
+    assert_eq!(read_key(&mut s, 0, 4), 50);
+}
+
+#[test]
+fn f2_compact_hot_and_checkpoint_async_rollback_cleanly_on_cold_index_fault() {
+    let root = std::env::temp_dir().join(format!("raster-f2-fault-seam-{}", Guid::new()));
+    let log = LogConfig {
+        page_bits: 12,
+        memory_pages: 4,
+        mutable_fraction: 0.5,
+    };
+    let mut cfg = F2Config::new(&root);
+    cfg.hot_index_buckets = 64;
+    cfg.cold_index_buckets = 64;
+    cfg.hot_log = log;
+    cfg.cold_log = log;
+    cfg.cold_index_log = log;
+
+    let hot_dev = Arc::new(InMemF2Device::new());
+    let cold_idx_dev = Arc::new(InMemF2Device::new());
+    let cold_data_dev = Arc::new(InMemF2Device::new());
+
+    let store =
+        F2Kv::<u64, u64>::open_with_devices(cfg, hot_dev, cold_idx_dev.clone(), cold_data_dev)
+            .unwrap();
+
+    // 1. Seed cold index past page 0 via an initial compact_hot, then inject
+    // ColdIndex read failure during the next compact_hot -> source begin stays intact and retry succeeds.
+    {
+        let mut s = store.start_session();
+        for k in 0..1024u64 {
+            assert_eq!(s.upsert(&mut Put(k), k + 1), Status::Ok);
+        }
+    }
+    let cut1 = store.hot_compaction_limit();
+    assert!(cut1.page() > 0);
+    assert_eq!(store.compact_hot(cut1, 1).unwrap().begin_address, cut1);
+
+    {
+        let mut s = store.start_session();
+        for k in 1024..2048u64 {
+            assert_eq!(s.upsert(&mut Put(k), k + 1), Status::Ok);
+        }
+    }
+    let begin_before = store.inner.hot.begin_address();
+    let hot_cut = store.hot_compaction_limit();
+    assert!(hot_cut > begin_before);
+
+    cold_idx_dev.fail_reads.store(true, Ordering::Release);
+    assert_eq!(store.compact_hot(hot_cut, 1), Err(Status::IoError));
+    assert_eq!(
+        store.inner.hot.begin_address(),
+        begin_before,
+        "compact_hot failure must preserve hot begin_address"
+    );
+
+    // Clearing the transient read fault lets compact_hot retry and succeed cleanly.
+    cold_idx_dev.fail_reads.store(false, Ordering::Release);
+    assert_eq!(
+        store.compact_hot(hot_cut, 1).unwrap().begin_address,
+        hot_cut
+    );
+
+    // 2. Inject ColdIndex sync failure during concurrent checkpoint_async -> state resets to Rest and orphan dirs cleaned.
+    cold_idx_dev.fail_sync.store(true, Ordering::Release);
+    let _tok = store.checkpoint_async(false, None).unwrap();
+    assert_eq!(store.wait_for_checkpoint(), Err(Status::IoError));
+    assert_eq!(store.checkpoint_phase(), F2CheckpointPhase::Rest);
+    for dir in [
+        root.join("hot/checkpoints/index-checkpoints"),
+        root.join("hot/checkpoints/cpr-checkpoints"),
+        root.join("cold/data/checkpoints/index-checkpoints"),
+        root.join("cold/data/checkpoints/cpr-checkpoints"),
+        root.join("cold/index/checkpoints/index-checkpoints"),
+        root.join("cold/index/checkpoints/cpr-checkpoints"),
+    ] {
+        let count = fs::read_dir(&dir)
+            .map(|it| it.flatten().count())
+            .unwrap_or(0);
+        assert_eq!(count, 0, "expected zero orphan dirs in {dir:?}");
+    }
+
+    // Clearing sync fault allows subsequent checkpoint_async to succeed.
+    cold_idx_dev.fail_sync.store(false, Ordering::Release);
+    let good_tok = store.checkpoint_async(false, None).unwrap();
+    assert_eq!(store.wait_for_checkpoint(), Ok(()));
+    assert_eq!(store.latest_checkpoint(), Ok(good_tok));
+
+    drop(store);
+    let _ = fs::remove_dir_all(&root);
+}

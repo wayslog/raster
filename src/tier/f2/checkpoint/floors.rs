@@ -53,3 +53,73 @@ impl FloorState {
         ]
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codec::{F2Component, F2Generation};
+    use crate::types::guid::Guid;
+    use std::collections::BTreeMap;
+
+    fn comp(begin_page: u64) -> F2Component {
+        F2Component {
+            token: Guid::new(),
+            version: 1,
+            page_bits: 12,
+            begin: Address::new(begin_page, 64),
+            end: Address::new(begin_page + 1, 64),
+        }
+    }
+
+    fn generation(hot: u64, cold: u64, idx: u64) -> F2Generation {
+        F2Generation {
+            token: Guid::new(),
+            hot: comp(hot),
+            cold: comp(cold),
+            index: comp(idx),
+            sessions: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn retained_and_in_flight_floors_take_elementwise_minimum() {
+        let default_state = FloorState::default();
+        assert_eq!(default_state.effective(), [Address::MAX; 3]);
+
+        let single = Catalog {
+            current: generation(5, 8, 3),
+            previous: None,
+        };
+        assert_eq!(
+            RetainedFloor::from_catalog(&single).as_array(),
+            [
+                Address::new(5, 64),
+                Address::new(8, 64),
+                Address::new(3, 64)
+            ]
+        );
+
+        let two_gen = Catalog {
+            current: generation(10, 4, 7),
+            previous: Some(generation(5, 9, 2)),
+        };
+        let retained = RetainedFloor::from_catalog(&two_gen);
+        assert_eq!(
+            retained.as_array(),
+            [
+                Address::new(5, 64),
+                Address::new(4, 64),
+                Address::new(2, 64)
+            ]
+        );
+
+        let state = FloorState {
+            retained: Some(retained),
+            in_flight: [Address::new(6, 0), Address::new(3, 0), Address::MAX],
+        };
+        assert_eq!(
+            state.effective(),
+            [Address::new(5, 64), Address::new(3, 0), Address::new(2, 64)]
+        );
+    }
+}

@@ -103,3 +103,52 @@ pub fn write_human<W: Write>(report: &InspectReport, out: &mut W) -> io::Result<
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::inspect::ArtifactKind;
+    use std::path::PathBuf;
+
+    #[test]
+    fn json_escape_covers_all_control_characters_and_formatters() {
+        let escaped = json_escape("a\"b\\c\u{0008}\u{000C}\n\r\t\u{0000}\u{001F}z");
+        assert_eq!(escaped, "\"a\\\"b\\\\c\\b\\f\\n\\r\\t\\u0000\\u001fz\"");
+
+        let report = InspectReport {
+            target: PathBuf::from("/tmp/ckpt"),
+            valid: false,
+            artifacts: vec![
+                ArtifactReport {
+                    path: PathBuf::from("/tmp/ckpt/a"),
+                    kind: ArtifactKind::IndexMetadata,
+                    valid: true,
+                    summary: "ok".into(),
+                    error: None,
+                    details: vec![("k1".into(), "v1".into()), ("k2".into(), "v2".into())],
+                },
+                ArtifactReport {
+                    path: PathBuf::from("/tmp/ckpt/b"),
+                    kind: ArtifactKind::Unknown,
+                    valid: false,
+                    summary: "bad".into(),
+                    error: Some("bad\nline".into()),
+                    details: Vec::new(),
+                },
+            ],
+        };
+        let json = format_report_json(&report);
+        assert!(json.contains("\"valid\":false"));
+        assert!(json.contains("\"error\":null"));
+        assert!(json.contains("\"error\":\"bad\\nline\""));
+        assert!(json.contains("\"k1\":\"v1\",\"k2\":\"v2\""));
+
+        let mut human = Vec::new();
+        write_human(&report, &mut human).unwrap();
+        let text = String::from_utf8(human).unwrap();
+        assert!(text.contains("[INVALID]"));
+        assert!(text.contains("[OK] index_metadata"));
+        assert!(text.contains("[ERR] unknown"));
+        assert!(text.contains("error: bad\nline"));
+    }
+}

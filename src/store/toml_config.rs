@@ -323,3 +323,64 @@ impl StoreConfig {
         Self::from_toml_str(&std::fs::read_to_string(path).map_err(ConfigError::Io)?)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BASE: &str = r#"
+[faster]
+filepath = "data"
+[faster.hlog]
+in_mem_size_mb = 64
+mutable_fraction = 0.5
+[faster.index]
+table_size = 1024
+"#;
+
+    #[test]
+    fn rejects_sibling_table_and_all_invalid_compaction_thresholds() {
+        // Sibling root table alongside `[faster]` must fail.
+        let sibling = format!("{BASE}\n[extra]\nfoo = 1\n");
+        assert!(matches!(
+            StoreConfig::from_toml_str(&sibling),
+            Err(ConfigError::Invalid(_))
+        ));
+
+        let with_comp = |extra: &str| {
+            format!(
+                "{BASE}\n[faster.hlog.compaction]\nenabled = true\nhlog_size_budget_mb = 128\n{extra}\n"
+            )
+        };
+        for bad in [
+            "trigger_pct = 0.0",
+            "trigger_pct = 1.5",
+            "compact_pct = 0.0",
+            "compact_pct = 1.2",
+            "num_threads = 0",
+            "check_interval_ms = 0",
+            "max_compacted_size_mb = 0",
+        ] {
+            assert!(
+                matches!(
+                    StoreConfig::from_toml_str(&with_comp(bad)),
+                    Err(ConfigError::Invalid(_))
+                ),
+                "expected Invalid for `{bad}`"
+            );
+        }
+        // Budget below 2 * page_size (64 MiB) is rejected.
+        let tiny_budget =
+            format!("{BASE}\n[faster.hlog.compaction]\nenabled = true\nhlog_size_budget_mb = 32\n");
+        assert!(matches!(
+            StoreConfig::from_toml_str(&tiny_budget),
+            Err(ConfigError::Invalid(_))
+        ));
+
+        // Non-existent file returns ConfigError::Io.
+        assert!(matches!(
+            StoreConfig::from_toml_file("/nonexistent/raster-store-config.toml"),
+            Err(ConfigError::Io(_))
+        ));
+    }
+}

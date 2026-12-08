@@ -303,3 +303,103 @@ unsafe impl Value for AtomicSpanByte {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::record::AlignedCellBlock;
+    use std::cell::UnsafeCell;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    fn alloc_atomic_span(bytes: &[u8], capacity: usize) -> Vec<AlignedCellBlock> {
+        let total = AtomicSpanByte::HEADER_SIZE + capacity;
+        let blocks = total.div_ceil(64);
+        let mut buf: Vec<AlignedCellBlock> = (0..blocks)
+            .map(|_| AlignedCellBlock(std::array::from_fn(|_| UnsafeCell::new(0))))
+            .collect();
+        let ptr = buf.as_mut_ptr().cast::<AtomicSpanByte>();
+        // SAFETY: `buf` is 64-byte aligned with `total` exclusive writable bytes.
+        let slot = unsafe { ValueSlot::new(ptr, total as u32) };
+        AtomicSpanByte::write_into(bytes, capacity, slot);
+        buf
+    }
+
+    #[test]
+    fn unlock_guard_panic_unwind_releases_lock_without_setting_replaced() {
+        let buf = alloc_atomic_span(b"init", 16);
+        let ptr = buf.as_ptr().cast::<AtomicSpanByte>();
+
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            // SAFETY: `buf` holds a live 16-byte-capacity `AtomicSpanByte`.
+            let _ = unsafe { AtomicSpanByte::try_rmw_ptr(ptr, |_| panic!("boom")) };
+        }));
+        assert!(panicked.is_err());
+
+        // Lock must be released and REPLACED must NOT be set, so reads and in-place writes succeed.
+        // SAFETY: `buf` is still live and validly initialized.
+        unsafe {
+            assert!(AtomicSpanByte::validate_persisted_ptr(ptr));
+            assert_eq!(AtomicSpanByte::snapshot_ptr(ptr), b"init");
+            assert!(AtomicSpanByte::try_update_ptr(ptr, b"after-panic"));
+            assert_eq!(AtomicSpanByte::snapshot_ptr(ptr), b"after-panic");
+        }
+    }
+
+    #[test]
+    fn growth_sets_replaced_and_subsequent_updates_fail_cleanly() {
+        let buf = alloc_atomic_span(b"ab", 4);
+        let ptr = buf.as_ptr().cast::<AtomicSpanByte>();
+        // SAFETY: `buf` holds a live `AtomicSpanByte`.
+        unsafe {
+            assert_eq!((*ptr).capacity(), 4);
+            assert_eq!((*ptr).len(), 2);
+            assert!(!(*ptr).is_empty());
+            assert!(format!("{:?}", *ptr).contains("AtomicSpanByte"));
+
+            // Overflowing capacity marks REPLACED and returns false.
+            assert!(!AtomicSpanByte::try_update_ptr(ptr, b"too-long"));
+            // Once REPLACED, even small updates and RMWs return false while snapshots still read.
+            assert!(!AtomicSpanByte::try_update_ptr(ptr, b"x"));
+            assert!(!AtomicSpanByte::try_rmw_ptr(ptr, |_| b"y".to_vec()));
+            assert_eq!(AtomicSpanByte::snapshot_ptr(ptr), b"ab");
+        }
+    }
+
+    #[test]
+    fn seqlock_concurrent_snapshot_and_updates_never_observe_torn_payload() {
+        struct SendPtr(*const AtomicSpanByte);
+        // SAFETY: `AtomicSpanByte` synchronizes all concurrent accesses atomically.
+        unsafe impl Send for SendPtr {}
+        // SAFETY: `AtomicSpanByte` synchronizes all concurrent accesses atomically.
+        unsafe impl Sync for SendPtr {}
+
+        let buf = alloc_atomic_span(&[1u8; 32], 32);
+        let shared = Arc::new(SendPtr(buf.as_ptr().cast::<AtomicSpanByte>()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let iters: u8 = if cfg!(miri) { 16 } else { 200 };
+
+        let reader_ptr = shared.clone();
+        let reader_stop = stop.clone();
+        let reader = std::thread::spawn(move || {
+            while !reader_stop.load(Ordering::Acquire) {
+                // SAFETY: `buf` outlives the scoped reader thread.
+                let snap = unsafe { AtomicSpanByte::snapshot_ptr(reader_ptr.0) };
+                assert_eq!(snap.len(), 32);
+                assert!(
+                    snap.iter().all(|&b| b == snap[0]),
+                    "torn seqlock snapshot: {snap:?}"
+                );
+            }
+        });
+
+        for v in 1..=iters {
+            // SAFETY: `buf` is live for all writer updates.
+            assert!(unsafe { AtomicSpanByte::try_update_ptr(shared.0, &[v; 32]) });
+        }
+        stop.store(true, Ordering::Release);
+        reader.join().unwrap();
+        drop(buf);
+    }
+}

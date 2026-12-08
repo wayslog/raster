@@ -89,3 +89,75 @@ where
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::guid::Guid;
+
+    fn run(args: &[&str]) -> (i32, String, String) {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_with_args(args, &mut out, &mut err);
+        (
+            code,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
+    }
+
+    #[test]
+    fn cli_exit_codes_help_double_dash_errors_and_json_mode() {
+        // --help / -h -> exit 0
+        for flag in ["--help", "-h"] {
+            let (code, out, err) = run(&[flag]);
+            assert_eq!(code, 0);
+            assert!(out.is_empty());
+            assert!(err.contains("Usage:"));
+        }
+
+        // Missing path -> exit 2 (human & json)
+        let (code, _, err) = run(&[]);
+        assert_eq!(code, 2);
+        assert!(err.contains("missing checkpoint path"));
+        let (code, out, _) = run(&["--json"]);
+        assert_eq!(code, 2);
+        assert!(out.contains("\"valid\":false"));
+
+        // Unknown option -> exit 2 (human & json)
+        let (code, _, err) = run(&["--bogus", "/tmp"]);
+        assert_eq!(code, 2);
+        assert!(err.contains("unknown option"));
+        let (code, out, _) = run(&["--json", "--bogus"]);
+        assert_eq!(code, 2);
+        assert!(out.contains("unknown option"));
+
+        // Extra positional arg -> exit 2 (human & json)
+        let (code, _, err) = run(&["/tmp/a", "/tmp/b"]);
+        assert_eq!(code, 2);
+        assert!(err.contains("extra positional"));
+        let (code, out, _) = run(&["--json", "/tmp/a", "/tmp/b"]);
+        assert_eq!(code, 2);
+        assert!(out.contains("extra positional"));
+
+        // `--` passes dash-prefixed path as positional target (missing -> exit 1).
+        let (code, _, err) = run(&["--", "-nonexistent-raster-path"]);
+        assert_eq!(code, 1);
+        assert!(err.contains("error inspecting"));
+        let (code, out, _) = run(&["--json", "--", "-nonexistent-raster-path"]);
+        assert_eq!(code, 1);
+        assert!(out.contains("\"valid\":false"));
+
+        // Empty directory -> invalid report -> exit 1 (human & json).
+        let empty = std::env::temp_dir().join(format!("raster-cli-empty-{}", Guid::new()));
+        std::fs::create_dir(&empty).unwrap();
+        let s = empty.to_string_lossy().to_string();
+        let (code, out, _) = run(&[&s]);
+        assert_eq!(code, 1);
+        assert!(out.contains("[INVALID]"));
+        let (code, out, _) = run(&["--json", &s]);
+        assert_eq!(code, 1);
+        assert!(out.contains("\"valid\":false"));
+        std::fs::remove_dir_all(&empty).unwrap();
+    }
+}

@@ -95,7 +95,7 @@ impl<K: Key, V: Value> ColdStore<K, V> {
     /// Crate-internal test and fault-injection seam allowing custom [`Device`]
     /// implementations to back both the cold index and cold data logs without
     /// exposing custom devices on the public API.
-    #[allow(dead_code)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn with_devices(
         config: ColdStoreConfig,
         checkpoint_root: Option<PathBuf>,

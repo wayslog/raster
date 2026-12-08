@@ -256,3 +256,42 @@ fn fmt_histogram(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_denominator_display_formatting_emits_no_nan_or_inf() {
+        let empty_f2 = F2Stats::default();
+        let rendered = format!("{empty_f2}");
+        assert!(!rendered.contains("NaN"));
+        assert!(!rendered.contains("inf"));
+        assert!(rendered.contains("HOT  LOG"));
+        assert!(rendered.contains("COLD LOG"));
+        assert!(rendered.contains("COLD INDEX"));
+        assert!(rendered.contains("Session History Evictions"));
+
+        let empty_rc = ReadCacheStats::default();
+        let rc_text = format!("{empty_rc}");
+        assert!(rc_text.contains("0.00"));
+        assert!(!rc_text.contains("NaN"));
+
+        let empty_idx = HashIndexOpStats::default();
+        let idx_text = format!("{empty_idx}");
+        assert!(idx_text.contains("FindEntry Calls"));
+        assert!(!idx_text.contains("Status::Ok"));
+
+        let populated_idx = HashIndexOpStats {
+            find_entry_calls: 4,
+            find_entry_success_count: 3,
+            find_or_create_entry_calls: 2,
+            try_update_entry_calls: 2,
+            try_update_entry_success_count: 1,
+            update_entry_calls: 1,
+        };
+        let pop_text = format!("{populated_idx}");
+        assert!(pop_text.contains("75.00"));
+        assert!(pop_text.contains("50.00"));
+    }
+}

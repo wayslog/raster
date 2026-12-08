@@ -316,3 +316,78 @@ struct ColdIndexTable {
 fn default_max_completed_sessions() -> usize {
     DEFAULT_MAX_COMPLETED_SESSIONS
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::guid::Guid;
+
+    const F2_BASE: &str = r#"
+[f2]
+filepath = "f2-root"
+
+[f2.hot]
+filepath = "hot"
+[f2.hot.hlog]
+in_mem_size_mb = 128
+mutable_fraction = 0.5
+[f2.hot.index]
+table_size = 1024
+[f2.hot.read_cache]
+enabled = true
+in_mem_size_mb = 128
+mutable_fraction = 0.5
+pre_allocate = true
+
+[f2.cold]
+filepath = "cold"
+[f2.cold.hlog]
+in_mem_size_mb = 128
+mutable_fraction = 0.0
+[f2.cold.index]
+table_size = 1024
+in_mem_size_mb = 128
+"#;
+
+    #[test]
+    fn from_toml_file_and_hot_read_cache_and_validation_errors() {
+        let path = std::env::temp_dir().join(format!("raster-f2-cfg-{}.toml", Guid::new()));
+        std::fs::write(&path, F2_BASE).unwrap();
+        let cfg = F2Config::from_toml_file(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+
+        let rc = cfg.hot_read_cache.expect("hot read cache parsed");
+        assert!(rc.pre_allocate);
+        assert_eq!(rc.log.memory_pages, 4);
+
+        // Missing file returns ConfigError::Io.
+        assert!(matches!(
+            F2Config::from_toml_file(&path),
+            Err(ConfigError::Io(_))
+        ));
+
+        // Unknown top-level table rejected by deny_unknown_fields.
+        let extra = format!("{F2_BASE}\n[sibling]\nx = 1\n");
+        assert!(matches!(
+            F2Config::from_toml_str(&extra),
+            Err(ConfigError::Toml(_))
+        ));
+
+        // Hot checkpoint_dir override rejected.
+        let bad_ckpt = F2_BASE.replace(
+            "[f2.hot]\nfilepath = \"hot\"",
+            "[f2.hot]\nfilepath = \"hot\"\ncheckpoint_dir = \"custom\"",
+        );
+        assert!(matches!(
+            F2Config::from_toml_str(&bad_ckpt),
+            Err(ConfigError::Invalid(_))
+        ));
+
+        // Empty f2.filepath rejected.
+        let empty_root = F2_BASE.replace("filepath = \"f2-root\"", "filepath = \"\"");
+        assert!(matches!(
+            F2Config::from_toml_str(&empty_root),
+            Err(ConfigError::Invalid(_))
+        ));
+    }
+}

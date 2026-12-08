@@ -161,3 +161,91 @@ impl ReclaimTracker {
         mins
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tracker_slot_exhaustion_min_pins_and_deferred_truncate() {
+        let tracker = ReclaimTracker::new(2);
+        let s0 = tracker.reserve().expect("slot 0");
+        let s1 = tracker.reserve().expect("slot 1");
+        assert!(tracker.reserve().is_none(), "capacity 2 must exhaust");
+        assert_eq!(tracker.min_pins(), [Address::MAX; 3]);
+
+        let hot_begin = AtomicAddress::new(Address::new(2, 64));
+        let cold_begin = AtomicAddress::new(Address::new(4, 128));
+        let idx_begin = AtomicAddress::new(Address::new(1, 0));
+
+        assert!(!tracker.is_pinned(s0));
+        assert_eq!(
+            pin_log(tracker.slot(s0).hot_pin(), &hot_begin),
+            (Address::new(2, 64), true)
+        );
+        // Second pin on the same slot returns existing address with freshly_pinned = false.
+        hot_begin.store(Address::new(5, 0));
+        assert_eq!(
+            pin_log(tracker.slot(s0).hot_pin(), &hot_begin),
+            (Address::new(2, 64), false)
+        );
+        assert!(tracker.is_pinned(s0));
+
+        assert_eq!(
+            pin_log(tracker.slot(s1).hot_pin(), &hot_begin),
+            (Address::new(5, 0), true)
+        );
+        assert_eq!(
+            pin_log(tracker.slot(s1).cold_data_pin(), &cold_begin),
+            (Address::new(4, 128), true)
+        );
+        assert_eq!(
+            pin_log(tracker.slot(s0).cold_index_pin(), &idx_begin),
+            (Address::new(1, 0), true)
+        );
+        assert_eq!(
+            tracker.min_pins(),
+            [
+                Address::new(2, 64),
+                Address::new(4, 128),
+                Address::new(1, 0)
+            ]
+        );
+
+        // `clear_pins` reflects `deferred_truncate` flag.
+        assert!(!tracker.clear_pins(s0));
+        assert!(!tracker.is_pinned(s0));
+        assert_eq!(
+            tracker.min_pins(),
+            [Address::new(5, 0), Address::new(4, 128), Address::MAX]
+        );
+
+        tracker.deferred_truncate.store(true, Ordering::Release);
+        assert!(tracker.release(s1));
+        assert_eq!(tracker.min_pins(), [Address::MAX; 3]);
+        // Slot 1 is reusable after release.
+        let s1_again = tracker.reserve().expect("reused slot 1");
+        assert_eq!(s1_again, s1);
+        assert!(tracker.release(s0));
+        assert!(tracker.release(s1_again));
+    }
+
+    #[test]
+    fn pin_for_disk_detects_below_floor_and_none_passthrough() {
+        let log_begin = AtomicAddress::new(Address::new(3, 64));
+        assert!(pin_for_disk(None, &log_begin, Address::new(0, 64)));
+
+        let tracker = ReclaimTracker::new(1);
+        let idx = tracker.reserve().unwrap();
+        let pin = tracker.slot(idx).hot_pin();
+
+        // Address below current log_begin is rejected immediately while pinning.
+        assert!(!pin_for_disk(Some(pin), &log_begin, Address::new(2, 0)));
+        assert!(tracker.is_pinned(idx));
+
+        // Subsequent pin_for_disk at or above pinned floor succeeds even if log_begin advances.
+        log_begin.store(Address::new(4, 0));
+        assert!(pin_for_disk(Some(pin), &log_begin, Address::new(3, 64)));
+        assert!(!pin_for_disk(Some(pin), &log_begin, Address::new(3, 0)));
+    }
+}

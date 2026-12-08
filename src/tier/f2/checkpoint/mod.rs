@@ -141,7 +141,7 @@ impl<K: Key, V: Value> F2Kv<K, V> {
     /// creating any filesystem directories (`persistence = None`, `ready = true`).
     /// When `config.root` is non-empty, creates checkpoint directories beneath
     /// `config.root` while backing all three logs with the injected devices.
-    #[allow(dead_code)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn open_with_devices(
         config: F2Config,
         hot_device: Arc<dyn Device>,

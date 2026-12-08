@@ -197,3 +197,43 @@ impl SessionHistory {
         self.evicted_count = self.evicted_count.saturating_add(merged.evicted);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn order_queue_compacts_past_double_threshold_and_preserves_post_snapshot_entries() {
+        let mut history = SessionHistory::with_max_completed(4);
+        let repeated = Guid::new();
+        // Repeatedly overwrite the same GUID to grow stale entries in `order` past `2 * 4 = 8`.
+        for serial in 1..=12u64 {
+            history.record(repeated, serial);
+        }
+        assert_eq!(history.completed.len(), 1);
+        assert!(
+            history.order.len() <= 8,
+            "stale entries must be compacted past 2 * max_completed"
+        );
+        assert_eq!(history.evicted_count(), 0);
+
+        // Concurrent checkpoint snapshot followed by a newer post-snapshot completion.
+        let before = Guid::new();
+        history.record(before, 100);
+        let snap = history.snapshot_for_checkpoint();
+        let after = Guid::new();
+        history.record(after, 200);
+
+        let merged = snap.merge(std::iter::empty());
+        history.commit_checkpoint(snap.snapshot_seq, &merged, false);
+
+        // `repeated` and `before` were below `snapshot_seq` and cleared; `after` must remain.
+        assert!(!history.completed.contains_key(&repeated));
+        assert!(!history.completed.contains_key(&before));
+        assert_eq!(
+            history.completed.get(&after).map(|&(serial, _)| serial),
+            Some(200)
+        );
+        assert_eq!(history.order.len(), 1);
+    }
+}

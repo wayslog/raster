@@ -777,6 +777,19 @@ pub fn inspect_path(path: &Path) -> io::Result<InspectReport> {
                 || path.join("checkpoints/cpr-checkpoints").is_dir())
         {
             inspect_store_root(&path.join("checkpoints"), &mut artifacts)?;
+        } else if (path.join("data/checkpoints").is_dir()
+            && (path.join("data/checkpoints/index-checkpoints").is_dir()
+                || path.join("data/checkpoints/cpr-checkpoints").is_dir()))
+            || (path.join("index/checkpoints").is_dir()
+                && (path.join("index/checkpoints/index-checkpoints").is_dir()
+                    || path.join("index/checkpoints/cpr-checkpoints").is_dir()))
+        {
+            if path.join("data/checkpoints").is_dir() {
+                inspect_store_root(&path.join("data/checkpoints"), &mut artifacts)?;
+            }
+            if path.join("index/checkpoints").is_dir() {
+                inspect_store_root(&path.join("index/checkpoints"), &mut artifacts)?;
+            }
         } else if path.join("ht.dat").is_file() {
             artifacts.push(inspect_index_checkpoint_dir(path));
         } else if path.join("info.dat").is_file() {
@@ -891,5 +904,85 @@ mod tests {
         );
 
         fs::remove_dir_all(&dirs.root).unwrap();
+    }
+
+    #[test]
+    fn inspect_path_handles_custom_f2_dirs_mismatch_and_standalone_cold_store() {
+        use crate::log::LogConfig;
+        use crate::tier::{ColdStore, ColdStoreConfig, F2Config, F2Kv};
+
+        let log = LogConfig {
+            page_bits: 12,
+            memory_pages: 4,
+            mutable_fraction: 0.5,
+        };
+
+        // 1. Standalone ColdStore root inspection.
+        let cs_root = std::env::temp_dir().join(format!("raster-inspect-cs-{}", Guid::new()));
+        {
+            let mut cs = ColdStore::<u64, u64>::open(
+                &cs_root,
+                ColdStoreConfig {
+                    index_buckets: 32,
+                    index_log: log,
+                    data_log: log,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let _tok = cs.checkpoint().unwrap();
+        }
+        let cs_report = inspect_path(&cs_root).unwrap();
+        assert!(
+            cs_report.valid,
+            "standalone ColdStore root should be valid: {cs_report:?}"
+        );
+        assert!(cs_report.artifacts.len() >= 4);
+        fs::remove_dir_all(&cs_root).unwrap();
+
+        // 2. Custom hot_dir / cold_dir two-generation F2 root & version mismatch detection.
+        let f2_root = std::env::temp_dir().join(format!("raster-inspect-f2-{}", Guid::new()));
+        let mut cfg = F2Config::new(&f2_root);
+        cfg.hot_dir = PathBuf::from("custom_hot");
+        cfg.cold_dir = PathBuf::from("custom_cold");
+        cfg.hot_index_buckets = 32;
+        cfg.cold_index_buckets = 32;
+        cfg.hot_log = log;
+        cfg.cold_log = log;
+        cfg.cold_index_log = log;
+        {
+            let mut f2 = F2Kv::<u64, u64>::open(cfg).unwrap();
+            let _g1 = f2.checkpoint().unwrap();
+            let _g2 = f2.checkpoint().unwrap();
+        }
+        let ok_report = inspect_path(&f2_root).unwrap();
+        assert!(
+            ok_report.valid,
+            "two-gen custom-dir F2 should be valid: {ok_report:?}"
+        );
+        assert_eq!(
+            ok_report
+                .artifacts
+                .iter()
+                .filter(|a| a.kind == ArtifactKind::F2Catalog)
+                .count(),
+            1
+        );
+
+        // Corrupt catalog's previous hot version and verify inspect_path catches mismatch.
+        let cat_path = f2_root.join("f2-checkpoints");
+        let mut cat = F2Catalog::decode_bytes(&fs::read(&cat_path).unwrap()).unwrap();
+        cat.previous.as_mut().unwrap().hot.version += 77;
+        cat.write(&cat_path).unwrap();
+        let bad_report = inspect_path(&f2_root).unwrap();
+        assert!(!bad_report.valid);
+        assert!(
+            bad_report
+                .artifacts
+                .iter()
+                .any(|a| a.error.as_deref().is_some_and(|e| e.contains("version")))
+        );
+
+        fs::remove_dir_all(&f2_root).unwrap();
     }
 }
