@@ -4,13 +4,10 @@
 //! torn mid-page zeroed headers, and cyclic/forward `previous` chains are
 //! deterministically rejected with `Status::Corruption` without OOM or loops.
 
-use raster::core::LogConfig;
-use raster::core::address::Address;
-use raster::core::f2::{F2Config, F2Kv};
-use raster::core::guid::Guid;
-use raster::core::kv::{Key, KeyContext, ReadContext, RmwContext, UpsertContext, ValueSlot};
-use raster::core::{CheckpointDirs, LogMetadata};
-use raster::core::{FasterKv, Status, StoreConfig};
+use raster::{
+    Address, CheckpointDirs, F2Config, F2Kv, FasterKv, Guid, Key, KeyContext, LogConfig,
+    LogMetadata, ReadContext, RmwContext, Status, StoreConfig, UpsertContext, ValueSlot,
+};
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -202,7 +199,7 @@ fn single_bit_flip_in_every_checkpoint_artifact_returns_corruption() {
             assert_eq!(session.upsert(&mut op, k), Status::Ok);
         }
         let token = store.checkpoint(None, None).unwrap();
-        while store.system_state().phase != raster::core::Phase::Rest {
+        while store.system_state().phase != raster::Phase::Rest {
             session.complete_pending(false);
         }
         token
@@ -412,7 +409,7 @@ fn mid_page_zero_header_rejected_in_restore_and_replay() {
             assert_eq!(s.upsert(&mut op, k), Status::Ok);
         }
         let token = store.checkpoint(None, None).unwrap();
-        while store.system_state().phase != raster::core::Phase::Rest {
+        while store.system_state().phase != raster::Phase::Rest {
             s.complete_pending(false);
         }
         token
@@ -446,7 +443,7 @@ fn mid_page_zero_header_rejected_in_restore_and_replay() {
         let replay_start = store.tail_address().offset() as usize;
 
         let token = store.checkpoint(None, None).unwrap();
-        while store.system_state().phase != raster::core::Phase::Prepare {
+        while store.system_state().phase != raster::Phase::Prepare {
             s1.refresh();
             s2.refresh();
         }
@@ -455,7 +452,7 @@ fn mid_page_zero_header_rejected_in_restore_and_replay() {
             let mut op = U64Op::new(k, k * 10);
             assert_eq!(s1.upsert(&mut op, k), Status::Ok);
         }
-        while store.system_state().phase != raster::core::Phase::Rest {
+        while store.system_state().phase != raster::Phase::Rest {
             s1.complete_pending(false);
             s2.complete_pending(false);
         }
@@ -502,7 +499,7 @@ fn cyclic_previous_pointer_on_disk_returns_corruption_for_read_rmw_compact_and_r
             assert_eq!(s.upsert(&mut op, k), Status::Ok);
         }
         let token = store.checkpoint(None, None).unwrap();
-        while store.system_state().phase != raster::core::Phase::Rest {
+        while store.system_state().phase != raster::Phase::Rest {
             s.complete_pending(false);
         }
         (token, store.head_address())
@@ -613,7 +610,7 @@ fn recover_page_rejects_corrupt_previous_on_v_and_v_plus_one_records() {
         assert_eq!(s1.upsert(&mut seed, 1), Status::Ok);
 
         let token = store.checkpoint(None, None).unwrap();
-        while store.system_state().phase != raster::core::Phase::Prepare {
+        while store.system_state().phase != raster::Phase::Prepare {
             s1.refresh();
             s2.refresh();
         }
@@ -623,7 +620,7 @@ fn recover_page_rejects_corrupt_previous_on_v_and_v_plus_one_records() {
         assert_eq!(s1.upsert(&mut op_v, 2), Status::Ok);
 
         // Advance to InProgress so `s1` shifts to `v+1` while `s2` keeps the barrier open.
-        while store.system_state().phase != raster::core::Phase::InProgress {
+        while store.system_state().phase != raster::Phase::InProgress {
             s1.refresh();
             s2.refresh();
         }
@@ -632,7 +629,7 @@ fn recover_page_rejects_corrupt_previous_on_v_and_v_plus_one_records() {
         let mut op_v_next = U64Op::new(1, 999);
         assert_eq!(s1.upsert(&mut op_v_next, 3), Status::Ok);
 
-        while store.system_state().phase != raster::core::Phase::Rest {
+        while store.system_state().phase != raster::Phase::Rest {
             s1.complete_pending(false);
             s2.complete_pending(false);
         }
@@ -680,7 +677,7 @@ fn mid_page_zero_sector_on_disk_rejected_by_scanner_and_compaction() {
             assert_eq!(s.upsert(&mut op, k), Status::Ok);
         }
         let token = store.checkpoint(None, None).unwrap();
-        while store.system_state().phase != raster::core::Phase::Rest {
+        while store.system_state().phase != raster::Phase::Rest {
             s.complete_pending(false);
         }
         token
@@ -702,7 +699,7 @@ fn mid_page_zero_sector_on_disk_rejected_by_scanner_and_compaction() {
     let mut iter = store.scan_records(
         Address::new(0, 64),
         Address::new(1, 0),
-        raster::core::scan::LogBuffering::SinglePage,
+        raster::scan::LogBuffering::SinglePage,
     );
     let mut saw_corruption = false;
     loop {

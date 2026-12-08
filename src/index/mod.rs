@@ -21,7 +21,7 @@ pub(crate) use checkpoint::{CheckpointVerify, HtHeader, IndexCheckpointSummary};
 pub(crate) use grow::{Growth, Route};
 pub(crate) use table::Table;
 
-use crate::core::epoch::LightEpoch;
+use crate::store::epoch::LightEpoch;
 use crate::types::address::Address;
 use std::fs::File;
 use std::io;
@@ -81,7 +81,7 @@ pub struct HashIndex {
     pending_reclaim_overflow_buckets: Arc<AtomicU64>,
     reclaimed_overflow_buckets: Arc<AtomicU64>,
     #[cfg(feature = "stats")]
-    op_stats: Box<crate::core::stats::HashIndexStatsCounters>,
+    op_stats: Box<crate::stats::IndexOpCounters>,
 }
 
 impl HashIndex {
@@ -165,8 +165,8 @@ impl HashIndex {
     }
 
     #[cfg(feature = "stats")]
-    pub fn op_stats(&self) -> crate::core::stats::HashIndexOpStats {
-        self.op_stats.snapshot()
+    pub fn op_stats(&self) -> crate::stats::HashIndexOpStats {
+        self.op_stats.snapshot_hash_index()
     }
 
     #[cfg(feature = "stats")]

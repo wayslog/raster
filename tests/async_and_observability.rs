@@ -6,12 +6,12 @@
 //! - `--features tracing` cold-path operational instrumentation.
 //! - Offline checkpoint inspector (`inspect_path` and `raster-inspect [--json]`).
 
-use raster::core::checkpoint::{ArtifactKind, inspect_path};
-use raster::core::device::{Device, ReadCallback, WriteCallback};
-use raster::core::{
-    Address, ColdIndex, ColdIndexEntry, ColdIndexUpdate, ColdStore, DeleteContext,
-    F2CheckpointPhase, F2Config, F2Kv, FasterKv, Key, KeyContext, LogConfig, ReadContext,
-    RmwContext, Status, StoreConfig, UpsertContext, ValueSlot,
+use raster::device::{Device, ReadCallback, WriteCallback};
+use raster::inspect::{ArtifactKind, inspect_path};
+use raster::{
+    Address, ColdIndex, ColdIndexConfig, ColdIndexEntry, ColdIndexUpdate, ColdStore,
+    ColdStoreConfig, DeleteContext, F2CheckpointPhase, F2Config, F2Kv, FasterKv, Key, KeyContext,
+    LogConfig, ReadContext, RmwContext, Status, StoreConfig, UpsertContext, ValueSlot,
 };
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -399,7 +399,15 @@ fn cold_index_cold_store_and_f2_async_wait_and_future() {
 
     // 1. ColdIndexSession complete_pending_wait & complete_pending_future
     {
-        let ci = ColdIndex::open(&dir.path().join("ci"), 256, SMALL_LOG).unwrap();
+        let ci = ColdIndex::open(
+            dir.path().join("ci"),
+            ColdIndexConfig {
+                index_buckets: 256,
+                log: SMALL_LOG,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let mut s = ci.try_start_session().unwrap();
         for i in 0..400u64 {
             let h = i.hash();
@@ -423,8 +431,16 @@ fn cold_index_cold_store_and_f2_async_wait_and_future() {
 
     // 2. ColdStoreSession complete_pending_wait & complete_pending_future
     {
-        let cs =
-            ColdStore::<u64, u64>::open(&dir.path().join("cs"), 256, SMALL_LOG, SMALL_LOG).unwrap();
+        let cs = ColdStore::<u64, u64>::open(
+            dir.path().join("cs"),
+            ColdStoreConfig {
+                index_buckets: 256,
+                index_log: SMALL_LOG,
+                data_log: SMALL_LOG,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let mut s = cs.try_start_session().unwrap();
         for k in 0..300u64 {
             let mut op = U64Op::new(k, k * 7);
@@ -572,7 +588,7 @@ fn refresh_callback_reentrancy_unwind_and_f2_forwarding() {
 #[cfg(feature = "stats")]
 #[test]
 fn stats_serde_latency_histogram_and_maintenance_stats() {
-    use raster::core::LatencyHistogram;
+    use raster::LatencyHistogram;
 
     // Empty histogram percentiles return 0.
     let empty = LatencyHistogram::default();

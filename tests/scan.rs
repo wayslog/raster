@@ -1,13 +1,11 @@
 //! Log scans over disk and memory, after FASTER `cc/test/*scan*`.
-use raster::core::address::Address;
-use raster::core::device::FileDevice;
-use raster::core::*;
+use raster::*;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[test]
 fn scan_rejects_out_of_page_ranges_before_reading_memory_or_disk() {
-    use raster::core::device::{Device, ReadCallback, WriteCallback};
+    use raster::device::{Device, ReadCallback, WriteCallback};
 
     #[derive(Default)]
     struct ReadCounter(AtomicU64);

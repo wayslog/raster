@@ -151,7 +151,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
 
     #[cfg(feature = "stats")]
     #[inline(always)]
-    pub(crate) fn stats_counters(&self) -> &crate::core::stats::StoreStatsCounters {
+    pub(crate) fn stats_counters(&self) -> &crate::stats::StoreStatsCounters {
         &self.stats
     }
 }

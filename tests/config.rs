@@ -1,4 +1,4 @@
-use raster::core::StoreConfig;
+use raster::StoreConfig;
 
 const CONFIG: &str = r#"
 [faster]
@@ -159,13 +159,13 @@ fn toml_and_direct_configuration_share_preallocation_defaults() {
     );
     assert_eq!(
         parsed.read_cache.unwrap().pre_allocate,
-        raster::core::ReadCacheConfig::default().pre_allocate
+        raster::ReadCacheConfig::default().pre_allocate
     );
 }
 
 #[test]
 fn parses_f2_log_geometry_and_compaction_budgets() {
-    use raster::core::f2::F2Config;
+    use raster::F2Config;
 
     let text = r#"
 [f2]
@@ -239,7 +239,7 @@ mutable_fraction = 0.5
 
 #[test]
 fn parses_device_options_and_validates_bounds() {
-    use raster::core::F2Config;
+    use raster::F2Config;
 
     let default_store = StoreConfig::from_toml_str(CONFIG).unwrap();
     assert!(!default_store.device.direct);
@@ -295,9 +295,9 @@ table_size = 1024
 in_mem_size_mb = 128
 "#;
     let f2 = F2Config::from_toml_str(f2_toml).unwrap();
-    assert!(f2.direct);
-    assert_eq!(f2.segment_bits, 18);
-    assert_eq!(f2.io_threads, 3);
+    assert!(f2.device.direct);
+    assert_eq!(f2.device.segment_bits, 18);
+    assert_eq!(f2.device.io_threads, 3);
     assert!(f2.hot_dir.as_os_str().is_empty());
     assert_eq!(f2.cold_dir, std::path::Path::new("cold"));
 

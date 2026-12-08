@@ -1,18 +1,18 @@
 //! Hidden pure-in-memory fuzzing entry points used by `fuzz/` targets and
 //! deterministic corruption smoke tests.
 
-use super::address::Address;
-use super::bytes::{AtomicSpanByte, SpanByte, SpanByteKey};
-use super::checksum::{checksum_word, crc32c};
-use super::f2::F2Config;
-use super::recovery::validate_page_bytes_raw;
-use super::scan::fuzz_decode_page_bytes_with;
-use super::store::StoreConfig;
 use crate::codec::{
     COLD_TOKEN_MAGIC, F2_CATALOG_MAGIC, F2Catalog, INDEX_MAGIC, IndexMetadata, LOG_MAGIC,
     LogMetadata, SESSION_MAGIC, SessionRecord, decode_cold_index_token,
 };
+use crate::common::checksum::{checksum_word, crc32c};
 use crate::index::checkpoint::stream::verify_ht_in_memory;
+use crate::log::scan::fuzz_decode_page_bytes_with;
+use crate::store::StoreConfig;
+use crate::store::recovery::validate_page_bytes_raw;
+use crate::tier::f2::F2Config;
+use crate::types::address::Address;
+use crate::types::bytes::{AtomicSpanByte, SpanByte, SpanByteKey};
 
 const METADATA_MAGICS: [u64; 5] = [
     INDEX_MAGIC,

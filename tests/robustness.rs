@@ -1,9 +1,6 @@
 //! Liveness under high mutable fractions and failed log flushes.
-use raster::core::LogConfig;
-use raster::core::Phase;
-use raster::core::device::{Device, FileDevice, ReadCallback, WriteCallback};
-use raster::core::kv::ValueSlot;
-use raster::core::*;
+use raster::device::{Device, FileDevice, ReadCallback, WriteCallback};
+use raster::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

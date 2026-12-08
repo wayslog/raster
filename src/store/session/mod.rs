@@ -93,12 +93,12 @@ impl<K: Key, V: Value> Drop for MarkedLockGuard<'_, K, V> {
 #[cfg(feature = "stats")]
 pub(crate) enum EntryStats {
     Local {
-        kind: crate::core::stats::StatsOpKind,
+        kind: crate::stats::StatsOpKind,
         iops: u32,
         invalidations: u32,
         started: Instant,
     },
-    External(std::rc::Rc<crate::core::stats::ColdOpTracker>),
+    External(std::rc::Rc<crate::stats::ColdOpTracker>),
 }
 
 pub(super) struct Entry<K, V> {
@@ -233,7 +233,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                     if collect {
                         self.store
                             .stats
-                            .record_sync(crate::core::stats::StatsOpKind::Read, 0, 0);
+                            .record_sync(crate::stats::StatsOpKind::Read, 0, 0);
                         if let Some(start) = op_start {
                             self.store
                                 .stats
@@ -307,7 +307,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
             op,
             lock_guard,
             #[cfg(feature = "stats")]
-            collect.then_some((crate::core::stats::StatsOpKind::Read, 0)),
+            collect.then_some((crate::stats::StatsOpKind::Read, 0)),
         ))
     }
 
@@ -342,7 +342,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                     #[cfg(feature = "stats")]
                     if collect {
                         self.store.stats.record_sync(
-                            crate::core::stats::StatsOpKind::Upsert,
+                            crate::stats::StatsOpKind::Upsert,
                             0,
                             invalidations,
                         );
@@ -364,7 +364,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                         op,
                         lock_guard,
                         #[cfg(feature = "stats")]
-                        collect.then_some((crate::core::stats::StatsOpKind::Upsert, invalidations)),
+                        collect.then_some((crate::stats::StatsOpKind::Upsert, invalidations)),
                     );
                 }
             }
@@ -428,7 +428,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                     #[cfg(feature = "stats")]
                     if collect {
                         self.store.stats.record_sync(
-                            crate::core::stats::StatsOpKind::Rmw,
+                            crate::stats::StatsOpKind::Rmw,
                             0,
                             invalidations,
                         );
@@ -497,7 +497,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
             op,
             lock_guard,
             #[cfg(feature = "stats")]
-            collect.then_some((crate::core::stats::StatsOpKind::Rmw, invalidations)),
+            collect.then_some((crate::stats::StatsOpKind::Rmw, invalidations)),
         ))
     }
 
@@ -550,7 +550,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                     #[cfg(feature = "stats")]
                     if collect {
                         self.store.stats.record_sync(
-                            crate::core::stats::StatsOpKind::Delete,
+                            crate::stats::StatsOpKind::Delete,
                             0,
                             invalidations,
                         );
@@ -572,7 +572,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                         op,
                         lock_guard,
                         #[cfg(feature = "stats")]
-                        collect.then_some((crate::core::stats::StatsOpKind::Delete, invalidations)),
+                        collect.then_some((crate::stats::StatsOpKind::Delete, invalidations)),
                     );
                 }
             }
@@ -621,7 +621,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                     #[cfg(feature = "stats")]
                     if collect {
                         self.store.stats.record_sync(
-                            crate::core::stats::StatsOpKind::ConditionalInsert,
+                            crate::stats::StatsOpKind::ConditionalInsert,
                             0,
                             invalidations,
                         );
@@ -655,7 +655,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                         lock_guard,
                         #[cfg(feature = "stats")]
                         collect.then_some((
-                            crate::core::stats::StatsOpKind::ConditionalInsert,
+                            crate::stats::StatsOpKind::ConditionalInsert,
                             invalidations,
                         )),
                     );

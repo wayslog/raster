@@ -4,13 +4,10 @@
 mod common;
 
 use common::varlen::{TestDirectory, VarKey, VarRequest, VarValue};
-use raster::core::LogConfig;
-use raster::core::cold_store::ColdStore;
-use raster::core::device::FileDevice;
-use raster::core::f2::{F2Kv, F2Session};
-use raster::core::{
-    DeleteContext, DeleteOptions, FasterKv, Key, KeyContext, ReadCacheConfig, ReadContext,
-    ReadOptions, RmwContext, Session, Status, StoreConfig, UpsertContext, ValueSlot,
+use raster::{
+    ColdStore, ColdStoreConfig, DeleteContext, DeleteOptions, F2Kv, F2Session, FasterKv,
+    FileDevice, Key, KeyContext, LogConfig, ReadCacheConfig, ReadContext, ReadOptions, RmwContext,
+    Session, Status, StoreConfig, UpsertContext, ValueSlot,
 };
 use std::cell::Cell;
 use std::rc::Rc;
@@ -96,7 +93,7 @@ fn read_u64(session: &mut Session<'_, u64, AtomicU64>, key: u64, serial: u64) ->
 fn drive_gc_and_drain(
     store: &FasterKv<u64, AtomicU64>,
     session: &mut Session<'_, u64, AtomicU64>,
-    target: raster::core::address::Address,
+    target: raster::Address,
 ) {
     let done = Arc::new(AtomicBool::new(false));
     let flag = done.clone();
@@ -275,7 +272,7 @@ fn concurrent_high_churn_reads_writes_deletes_and_gc_reclaims_overflow_buckets()
                 session.refresh();
                 std::thread::yield_now();
             }
-            while store.system_state().phase != raster::core::Phase::Rest {
+            while store.system_state().phase != raster::Phase::Rest {
                 session.complete_pending(false);
                 session.refresh();
             }
@@ -584,7 +581,16 @@ fn f2_tombstone_shadowing_intact_on_mutable_hot_overwrite_and_hot_gc_reclaims_ov
         memory_pages: 8,
         mutable_fraction: 0.5,
     };
-    let cold = ColdStore::<VarKey, VarValue>::open(&dir.0, 256, cold_log, cold_log).unwrap();
+    let cold = ColdStore::<VarKey, VarValue>::open(
+        &dir.0,
+        ColdStoreConfig {
+            index_buckets: 256,
+            index_log: cold_log,
+            data_log: cold_log,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let hot = FasterKv::<VarKey, VarValue>::open(StoreConfig {
         index_buckets: 16,
         filepath: Some(dir.0.join("hot")),
@@ -709,7 +715,16 @@ fn f2_concurrent_churn_delete_and_compact_hot_preserves_tombstones_and_reclaims_
         memory_pages: 8,
         mutable_fraction: 0.5,
     };
-    let cold = ColdStore::<VarKey, VarValue>::open(&dir.0, 256, log, log).unwrap();
+    let cold = ColdStore::<VarKey, VarValue>::open(
+        &dir.0,
+        ColdStoreConfig {
+            index_buckets: 256,
+            index_log: log,
+            data_log: log,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let hot = FasterKv::<VarKey, VarValue>::open(StoreConfig {
         index_buckets: 16,
         filepath: Some(dir.0.join("hot")),

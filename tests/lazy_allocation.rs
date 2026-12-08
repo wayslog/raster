@@ -1,9 +1,8 @@
 //! Integration and stress tests for lazy HybridLog frame allocation (`pre_allocate = false`).
-use raster::core::device::{FileDevice, NullDevice};
-use raster::core::guid::Guid;
-use raster::core::{
-    FasterKv, KeyContext, LogConfig, ReadCacheConfig, ReadContext, RmwContext, Status, StoreConfig,
-    UpsertContext, ValueSlot,
+use raster::device::{FileDevice, NullDevice};
+use raster::{
+    FasterKv, Guid, KeyContext, LogConfig, ReadCacheConfig, ReadContext, RmwContext, Status,
+    StoreConfig, UpsertContext, ValueSlot,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -163,7 +162,7 @@ fn concurrent_rollover_stress_lazy_allocation() {
     let threads = if cfg!(miri) { 2 } else { 8 };
     let keys_per_thread: u64 = if cfg!(miri) { 200 } else { 2000 };
     let _dir = (!cfg!(miri)).then(|| TempDir::new("raster-lazy-stress"));
-    let device: Arc<dyn raster::core::device::Device> = match _dir.as_ref() {
+    let device: Arc<dyn raster::device::Device> = match _dir.as_ref() {
         Some(dir) => Arc::new(FileDevice::open_with(dir.0.join("log"), 20, 4, false).unwrap()),
         None => Arc::new(NullDevice),
     };

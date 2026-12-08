@@ -767,7 +767,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         outcome: Outcome,
         op: impl PendingOp<K, V> + 'static,
         lock_guard: MarkedLockGuard<'_, K, V>,
-        #[cfg(feature = "stats")] tracked: Option<(crate::core::stats::StatsOpKind, u32)>,
+        #[cfg(feature = "stats")] tracked: Option<(crate::stats::StatsOpKind, u32)>,
     ) -> Status {
         #[cfg(feature = "stats")]
         let entry_stats = tracked.map(|(kind, invalidations)| {

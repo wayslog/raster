@@ -1,19 +1,15 @@
 #![cfg(feature = "stats")]
 
-use raster::core::LogConfig;
-use raster::core::address::Address;
-use raster::core::cold_index::{ColdIndex, ColdIndexEntry, ColdIndexOutcome, ColdIndexUpdate};
-use raster::core::cold_store::ColdStore;
-use raster::core::device::{Device, FileDevice, ReadCallback, WriteCallback};
-use raster::core::f2::F2Kv;
-use raster::core::guid::Guid;
-use raster::core::stats::{
+use raster::device::{Device, FileDevice, ReadCallback, WriteCallback};
+use raster::stats::{
     ColdIndexOpStats, ColdStoreStats, F2Stats, HashIndexOpStats, IoStats, OpStats, PER_REQ_BUCKETS,
     ReadCacheStats, StoreStats,
 };
-use raster::core::{
-    DeleteContext, DeleteOptions, FasterKv, Key, KeyContext, ReadCacheConfig, ReadContext,
-    RmwContext, Status, StoreConfig, UpsertContext, ValueSlot,
+use raster::{
+    Address, ColdIndex, ColdIndexConfig, ColdIndexEntry, ColdIndexOutcome, ColdIndexUpdate,
+    ColdStore, ColdStoreConfig, DeleteContext, DeleteOptions, F2Kv, FasterKv, Guid, Key,
+    KeyContext, LogConfig, ReadCacheConfig, ReadContext, RmwContext, Status, StoreConfig,
+    UpsertContext, ValueSlot,
 };
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -779,7 +775,7 @@ fn io_stats_tracks_file_device_buffered_and_direct() {
 #[cfg(all(target_os = "linux", feature = "io_uring", not(miri)))]
 #[test]
 fn io_stats_tracks_io_uring_device() {
-    use raster::core::IoUringDevice;
+    use raster::IoUringDevice;
 
     let probe_dir = temp_dir("io-uring-probe");
     let _probe_guard = TempDirGuard(probe_dir.clone());
@@ -846,7 +842,7 @@ fn io_stats_tracks_io_uring_device() {
         assert!(io.bytes_written >= 4096);
         assert!(io.read_count >= 1);
         if direct {
-            assert!(io.bytes_read >= raster::core::device::SECTOR);
+            assert!(io.bytes_read >= raster::device::SECTOR);
         } else {
             assert!(io.bytes_read > 0);
         }
@@ -860,7 +856,15 @@ fn io_stats_tracks_io_uring_device() {
 fn cold_index_op_stats_tracks_all_operations() {
     let dir = temp_dir("cold-index");
     let _guard = TempDirGuard(dir.clone());
-    let index = ColdIndex::open(&dir.join("ci"), 256, SMALL_LOG).unwrap();
+    let index = ColdIndex::open(
+        dir.join("ci"),
+        ColdIndexConfig {
+            index_buckets: 256,
+            log: SMALL_LOG,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     assert!(index.stats_collection_enabled());
 
     let mut session = index.try_start_session().unwrap();
@@ -966,8 +970,18 @@ fn cold_index_op_stats_tracks_all_operations() {
 fn cold_store_stats_separates_logical_ops_from_subreads_and_omits_data_hash_index() {
     let dir = temp_dir("cold-store");
     let _guard = TempDirGuard(dir.clone());
-    let cold_arc =
-        Arc::new(ColdStore::<u64, u64>::open(&dir.join("cs"), 64, SMALL_LOG, SMALL_LOG).unwrap());
+    let cold_arc = Arc::new(
+        ColdStore::<u64, u64>::open(
+            dir.join("cs"),
+            ColdStoreConfig {
+                index_buckets: 64,
+                index_log: SMALL_LOG,
+                data_log: SMALL_LOG,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
     let mut session = cold_arc.start_session();
 
     // 1 upsert + 1 read + 1 RMW (on existing) + 1 non-forced delete + 1 conditional_insert ok + 1 aborted.
@@ -1177,7 +1191,16 @@ fn f2_stats_routing_cross_tier_rmw_compaction_and_read_cache() {
             },
         },
     );
-    let cold = ColdStore::<u64, u64>::open(&dir.join("cold"), 64, SMALL_LOG, SMALL_LOG).unwrap();
+    let cold = ColdStore::<u64, u64>::open(
+        dir.join("cold"),
+        ColdStoreConfig {
+            index_buckets: 64,
+            index_log: SMALL_LOG,
+            data_log: SMALL_LOG,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let f2 = F2Kv::new(hot, cold);
     assert!(f2.stats_collection_enabled());
 

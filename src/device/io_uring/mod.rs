@@ -211,7 +211,7 @@ struct RingInner {
     reaper_tid: OnceLock<ThreadId>,
     pool: Arc<AlignedBufferPool>,
     #[cfg(feature = "stats")]
-    io_stats: crate::core::stats::IoStatsCounters,
+    io_stats: crate::stats::IoStatsCounters,
     // Declared last so `ptrs`, `sq`, `sq_submit`, and `cq` drop before `mappings`
     // unmaps rings and closes `fd`.
     mappings: RingMappings,
@@ -720,7 +720,7 @@ impl IoUringDevice {
             reaper_tid: OnceLock::new(),
             pool: AlignedBufferPool::new(),
             #[cfg(feature = "stats")]
-            io_stats: crate::core::stats::IoStatsCounters::default(),
+            io_stats: crate::stats::IoStatsCounters::default(),
             mappings,
         });
 
@@ -743,7 +743,7 @@ impl IoUringDevice {
 
     /// Returns cumulative I/O transfer statistics for this device.
     #[cfg(feature = "stats")]
-    pub fn io_stats(&self) -> crate::core::stats::IoStats {
+    pub fn io_stats(&self) -> crate::stats::IoStats {
         self.inner.io_stats.snapshot()
     }
 
@@ -835,7 +835,7 @@ impl Device for IoUringDevice {
     }
 
     #[cfg(feature = "stats")]
-    fn io_stats(&self) -> Option<crate::core::stats::IoStats> {
+    fn io_stats(&self) -> Option<crate::stats::IoStats> {
         Some(self.inner.io_stats.snapshot())
     }
 

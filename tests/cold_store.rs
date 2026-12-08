@@ -1,9 +1,7 @@
 mod common;
 
 use common::varlen::{TestDirectory, VarKey, VarRequest, VarValue};
-use raster::core::LogConfig;
-use raster::core::cold_store::ColdStore;
-use raster::core::{ReadContext, Status};
+use raster::{ColdStore, ColdStoreConfig, LogConfig, ReadContext, Status};
 
 #[test]
 fn evicted_variable_length_keys_with_one_slot_follow_the_data_chain() {
@@ -13,7 +11,16 @@ fn evicted_variable_length_keys_with_one_slot_follow_the_data_chain() {
         memory_pages: 4,
         mutable_fraction: 0.5,
     };
-    let store = ColdStore::<VarKey<true>, VarValue>::open(&directory.0, 1, log, log).unwrap();
+    let store = ColdStore::<VarKey<true>, VarValue>::open(
+        &directory.0,
+        ColdStoreConfig {
+            index_buckets: 1,
+            index_log: log,
+            data_log: log,
+            ..ColdStoreConfig::default()
+        },
+    )
+    .unwrap();
     let mut session = store.try_start_session().unwrap();
     for key in 0..64 {
         let mut op = VarRequest::<true>::new(key, 173, 391);

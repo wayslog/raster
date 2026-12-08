@@ -287,7 +287,7 @@ struct WindowsIocpInner {
     in_flight: AtomicUsize,
     closing: AtomicBool,
     #[cfg(feature = "stats")]
-    io_stats: crate::core::stats::IoStatsCounters,
+    io_stats: crate::stats::IoStatsCounters,
     // Declared last so `IocpHandle` drops after `segments` and all other fields.
     iocp: IocpHandle,
 }
@@ -695,7 +695,7 @@ impl WindowsIocpDevice {
             in_flight: AtomicUsize::new(0),
             closing: AtomicBool::new(false),
             #[cfg(feature = "stats")]
-            io_stats: crate::core::stats::IoStatsCounters::default(),
+            io_stats: crate::stats::IoStatsCounters::default(),
             iocp: IocpHandle(raw_iocp),
         });
 
@@ -831,7 +831,7 @@ impl WindowsIocpDevice {
     }
 
     #[cfg(feature = "stats")]
-    pub(crate) fn io_stats(&self) -> crate::core::stats::IoStats {
+    pub(crate) fn io_stats(&self) -> crate::stats::IoStats {
         self.inner.io_stats.snapshot()
     }
 

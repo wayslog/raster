@@ -1,0 +1,199 @@
+//! Bounded session-serial history persisted across F2 checkpoint generations.
+
+use crate::types::guid::Guid;
+use std::collections::{BTreeMap, HashSet, VecDeque};
+
+/// Default maximum number of session serials retained per F2 checkpoint epoch.
+pub const DEFAULT_MAX_COMPLETED_SESSIONS: usize = 1024;
+
+pub(crate) struct SessionHistory {
+    pub(crate) completed: BTreeMap<Guid, (u64, u64)>,
+    pub(crate) order: VecDeque<(u64, Guid)>,
+    pub(crate) next_seq: u64,
+    pub(crate) max_completed: usize,
+    evicted_count: u64,
+    pub(crate) resumable: BTreeMap<Guid, u64>,
+}
+
+impl Default for SessionHistory {
+    fn default() -> Self {
+        Self::with_max_completed(DEFAULT_MAX_COMPLETED_SESSIONS)
+    }
+}
+
+pub(crate) struct SessionSnapshot {
+    /// Completed sessions sorted by `seq` ascending (newest last).
+    completed: Vec<(u64, Guid, u64)>,
+    /// Un-resumed recovered sessions carried forward from prior recovery.
+    resumable: BTreeMap<Guid, u64>,
+    pub(crate) snapshot_seq: u64,
+    max_completed: usize,
+}
+
+pub(crate) struct MergedSessions {
+    pub(crate) sessions: BTreeMap<Guid, u64>,
+    remove_from_resumable: Vec<Guid>,
+    pub(crate) evicted: u64,
+}
+
+impl SessionSnapshot {
+    pub(crate) fn merge(
+        &self,
+        participating: impl IntoIterator<Item = (Guid, u64)>,
+    ) -> MergedSessions {
+        let mut sessions = BTreeMap::new();
+        let mut superseded = HashSet::new();
+        let mut remove_from_resumable = Vec::new();
+        let mut evicted = 0u64;
+
+        // Priority 1: Active participating sessions are always persisted.
+        for (guid, serial) in participating {
+            sessions.insert(guid, serial);
+            superseded.insert(guid);
+            if self.resumable.contains_key(&guid) {
+                remove_from_resumable.push(guid);
+            }
+        }
+
+        // Priority 2: Recently completed sessions, newest `seq` first.
+        for &(_seq, guid, serial) in self.completed.iter().rev() {
+            if !superseded.insert(guid) {
+                continue;
+            }
+            if self.resumable.contains_key(&guid) {
+                remove_from_resumable.push(guid);
+            }
+            if sessions.len() < self.max_completed {
+                sessions.insert(guid, serial);
+            } else {
+                evicted = evicted.saturating_add(1);
+            }
+        }
+
+        // Priority 3: Un-resumed recovered sessions carried forward.
+        for (&guid, &serial) in &self.resumable {
+            if !superseded.insert(guid) {
+                continue;
+            }
+            if sessions.len() < self.max_completed {
+                sessions.insert(guid, serial);
+            } else {
+                evicted = evicted.saturating_add(1);
+                remove_from_resumable.push(guid);
+            }
+        }
+
+        MergedSessions {
+            sessions,
+            remove_from_resumable,
+            evicted,
+        }
+    }
+}
+
+impl SessionHistory {
+    pub(crate) fn with_max_completed(max_completed: usize) -> Self {
+        let limit = if max_completed == 0 {
+            DEFAULT_MAX_COMPLETED_SESSIONS
+        } else {
+            max_completed
+        };
+        Self {
+            completed: BTreeMap::new(),
+            order: VecDeque::new(),
+            next_seq: 0,
+            max_completed: limit,
+            evicted_count: 0,
+            resumable: BTreeMap::new(),
+        }
+    }
+
+    pub(crate) fn evicted_count(&self) -> u64 {
+        self.evicted_count
+    }
+
+    pub(crate) fn record(&mut self, guid: Guid, serial: u64) {
+        self.resumable.remove(&guid);
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.completed.insert(guid, (serial, seq));
+        self.order.push_back((seq, guid));
+        while self.completed.len() > self.max_completed {
+            let Some((old_seq, old_guid)) = self.order.pop_front() else {
+                break;
+            };
+            if self
+                .completed
+                .get(&old_guid)
+                .is_some_and(|&(_, current_seq)| current_seq == old_seq)
+            {
+                self.completed.remove(&old_guid);
+                self.evicted_count = self.evicted_count.saturating_add(1);
+            }
+        }
+        if self.order.len() > self.max_completed.saturating_mul(2) {
+            self.order.retain(|&(seq, guid)| {
+                self.completed
+                    .get(&guid)
+                    .is_some_and(|&(_, current_seq)| current_seq == seq)
+            });
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn snapshot_completed(&self) -> BTreeMap<Guid, u64> {
+        self.completed
+            .iter()
+            .map(|(&guid, &(serial, _))| (guid, serial))
+            .collect()
+    }
+
+    pub(crate) fn snapshot_for_checkpoint(&self) -> SessionSnapshot {
+        let mut completed: Vec<(u64, Guid, u64)> = self
+            .completed
+            .iter()
+            .map(|(&guid, &(serial, seq))| (seq, guid, serial))
+            .collect();
+        completed.sort_unstable_by_key(|&(seq, _, _)| seq);
+        SessionSnapshot {
+            completed,
+            resumable: self.resumable.clone(),
+            snapshot_seq: self.next_seq,
+            max_completed: self.max_completed,
+        }
+    }
+
+    pub(crate) fn clear_completed(&mut self) {
+        self.completed.clear();
+        self.order.clear();
+    }
+
+    pub(crate) fn clear_completed_up_to(&mut self, snapshot_seq: u64) {
+        self.completed
+            .retain(|_, &mut (_, seq)| seq >= snapshot_seq);
+        self.order.retain(|&(seq, guid)| {
+            seq >= snapshot_seq
+                && self
+                    .completed
+                    .get(&guid)
+                    .is_some_and(|&(_, current_seq)| current_seq == seq)
+        });
+    }
+
+    pub(crate) fn commit_checkpoint(
+        &mut self,
+        snapshot_seq: u64,
+        merged: &MergedSessions,
+        quiescent: bool,
+    ) {
+        if quiescent {
+            self.clear_completed();
+        } else {
+            self.clear_completed_up_to(snapshot_seq);
+        }
+        for guid in &merged.remove_from_resumable {
+            self.resumable.remove(guid);
+        }
+        self.evicted_count = self.evicted_count.saturating_add(merged.evicted);
+    }
+}

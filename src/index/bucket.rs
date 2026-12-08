@@ -118,7 +118,7 @@ pub struct Slot<'a> {
     atomic: NonNull<AtomicU64>,
     pub entry: Entry,
     #[cfg(feature = "stats")]
-    stats: Option<&'a crate::core::stats::HashIndexStatsCounters>,
+    stats: Option<&'a crate::stats::IndexOpCounters>,
     _table: PhantomData<&'a Table>,
 }
 
@@ -136,10 +136,7 @@ impl<'a> Slot<'a> {
 
     #[cfg(feature = "stats")]
     #[inline(always)]
-    pub(super) fn with_stats(
-        mut self,
-        stats: &'a crate::core::stats::HashIndexStatsCounters,
-    ) -> Self {
+    pub(super) fn with_stats(mut self, stats: &'a crate::stats::IndexOpCounters) -> Self {
         self.stats = Some(stats);
         self
     }

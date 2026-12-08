@@ -1,6 +1,5 @@
 //! Direct-engine resident benchmark paired line by line with tools/performance/memory.cc.
-use raster::core::LogConfig;
-use raster::core::*;
+use raster::*;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 

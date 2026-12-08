@@ -118,7 +118,7 @@ pub(crate) struct FasterKvCore<K: Key, V: Value> {
     /// Optional callback invoked at the end of `Session::refresh()`.
     refresh_callback: std::sync::Mutex<Option<RefreshCallback>>,
     #[cfg(feature = "stats")]
-    pub(in crate::store) stats: Box<crate::core::stats::StoreStatsCounters>,
+    pub(in crate::store) stats: Box<crate::stats::StoreStatsCounters>,
     _types: PhantomData<Types<K, V>>,
 }
 
@@ -128,31 +128,31 @@ pub(crate) struct FasterKvCore<K: Key, V: Value> {
 /// primitives are sealed from external safe code:
 ///
 /// ```compile_fail
-/// use raster::core::{Address, FasterKv, StoreConfig};
+/// use raster::{Address, FasterKv, StoreConfig};
 /// let store = FasterKv::<u64, u64>::new(StoreConfig::default());
 /// store.hlog.head.store(Address::new(0, 0));
 /// ```
 ///
 /// ```compile_fail
-/// use raster::core::{Address, FasterKv, StoreConfig};
+/// use raster::{Address, FasterKv, StoreConfig};
 /// let store = FasterKv::<u64, u64>::new(StoreConfig::default());
 /// store.hlog.safe_head.store(Address::MAX);
 /// ```
 ///
 /// ```compile_fail
-/// use raster::core::{Address, FasterKv, StoreConfig};
+/// use raster::{Address, FasterKv, StoreConfig};
 /// let store = FasterKv::<u64, u64>::new(StoreConfig::default());
 /// store.hlog.read_only.store(Address::new(0, 64));
 /// ```
 ///
 /// ```compile_fail
-/// use raster::core::{Address, FasterKv, StoreConfig};
+/// use raster::{Address, FasterKv, StoreConfig};
 /// let store = FasterKv::<u64, u64>::new(StoreConfig::default());
 /// store.hlog.flushed_until.store(Address::MAX);
 /// ```
 ///
 /// ```compile_fail
-/// use raster::core::{Address, FasterKv, StoreConfig};
+/// use raster::{Address, FasterKv, StoreConfig};
 /// let store = FasterKv::<u64, u64>::new(StoreConfig::default());
 /// store.hlog.truncate(Address::new(1, 0), Box::new(|_| {}));
 /// ```
@@ -348,7 +348,7 @@ impl<K: Key, V: Value> FasterKv<K, V> {
     }
 
     #[cfg(feature = "stats")]
-    pub fn stats(&self) -> crate::core::stats::StoreStats {
+    pub fn stats(&self) -> crate::stats::StoreStats {
         self.inner.store_stats()
     }
 
@@ -368,17 +368,17 @@ impl<K: Key, V: Value> FasterKv<K, V> {
     }
 
     #[cfg(feature = "stats")]
-    pub fn read_cache_stats(&self) -> Option<crate::core::stats::ReadCacheStats> {
+    pub fn read_cache_stats(&self) -> Option<crate::stats::ReadCacheStats> {
         self.inner.read_cache_stats()
     }
 
     #[cfg(feature = "stats")]
-    pub fn hash_index_op_stats(&self) -> crate::core::stats::HashIndexOpStats {
+    pub fn hash_index_op_stats(&self) -> crate::stats::HashIndexOpStats {
         self.inner.hash_index_op_stats()
     }
 
     #[cfg(feature = "stats")]
-    pub fn io_stats(&self) -> Option<crate::core::stats::IoStats> {
+    pub fn io_stats(&self) -> Option<crate::stats::IoStats> {
         self.inner.io_stats()
     }
 
@@ -667,7 +667,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     }
 
     #[cfg(feature = "stats")]
-    pub(crate) fn store_stats(&self) -> crate::core::stats::StoreStats {
+    pub(crate) fn store_stats(&self) -> crate::stats::StoreStats {
         self.stats.snapshot(
             self.index.op_stats(),
             self.read_cache.as_ref().map(|rc| rc.stats()),
@@ -686,17 +686,17 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     }
 
     #[cfg(feature = "stats")]
-    pub(crate) fn read_cache_stats(&self) -> Option<crate::core::stats::ReadCacheStats> {
+    pub(crate) fn read_cache_stats(&self) -> Option<crate::stats::ReadCacheStats> {
         self.read_cache.as_ref().map(|rc| rc.stats())
     }
 
     #[cfg(feature = "stats")]
-    pub(crate) fn hash_index_op_stats(&self) -> crate::core::stats::HashIndexOpStats {
+    pub(crate) fn hash_index_op_stats(&self) -> crate::stats::HashIndexOpStats {
         self.index.op_stats()
     }
 
     #[cfg(feature = "stats")]
-    pub(crate) fn io_stats(&self) -> Option<crate::core::stats::IoStats> {
+    pub(crate) fn io_stats(&self) -> Option<crate::stats::IoStats> {
         self.hlog.device_io_stats()
     }
 

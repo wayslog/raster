@@ -64,7 +64,7 @@ pub trait Device: Send + Sync + 'static {
 
     /// Returns cumulative I/O transfer statistics for this device when supported.
     #[cfg(feature = "stats")]
-    fn io_stats(&self) -> Option<crate::core::stats::IoStats> {
+    fn io_stats(&self) -> Option<crate::stats::IoStats> {
         None
     }
 

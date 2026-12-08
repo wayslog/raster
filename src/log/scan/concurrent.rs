@@ -261,7 +261,7 @@ impl<'a, K: Key, V: Value> ConcurrentLogPageIterator<'a, K, V> {
 /// worker via [`ConcurrentLogPageIterator::worker`].
 ///
 /// ```compile_fail
-/// use raster::core::ConcurrentLogWorker;
+/// use raster::ConcurrentLogWorker;
 /// fn assert_sync<T: Sync>() {}
 /// fn check() {
 ///     assert_sync::<ConcurrentLogWorker<'_, '_, u64, u64>>();
@@ -322,7 +322,7 @@ impl<'i, 'a, K: Key, V: Value> ConcurrentLogWorker<'i, 'a, K, V> {
     /// worker from advancing before releasing its current page guard:
     ///
     /// ```compile_fail
-    /// use raster::core::{ConcurrentLogPageIterator, FasterKv, address::Address};
+    /// use raster::{Address, ConcurrentLogPageIterator, FasterKv};
     /// fn hold_page(iter: &ConcurrentLogPageIterator<'_, u64, u64>) {
     ///     let mut worker = iter.worker().unwrap();
     ///     let p1 = worker.next_page().unwrap().unwrap();

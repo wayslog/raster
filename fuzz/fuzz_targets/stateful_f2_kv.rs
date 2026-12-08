@@ -2,7 +2,7 @@
 
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
-use raster::core::{
+use raster::{
     Address, AtomicSpanByte, BytesDelete, BytesRead, BytesRmw, BytesUpsert, F2CheckpointPhase,
     F2CompactionOptions, F2Config, F2Kv, F2Session, Key, LogConfig, PausedF2Session, Phase,
     ReadCacheConfig, SpanByte, SpanByteKey, Status, Value,
@@ -147,8 +147,8 @@ fn make_f2_config(root: PathBuf, input: &F2FuzzInput) -> F2Config {
         memory_pages: 4,
         mutable_fraction: 0.5,
     };
-    cfg.segment_bits = 14; // 16 KiB segments -> rapid truncation
-    cfg.io_threads = 1;
+    cfg.device.segment_bits = 14; // 16 KiB segments -> rapid truncation
+    cfg.device.io_threads = 1;
     cfg.hot_read_cache = if input.enable_rc {
         Some(ReadCacheConfig {
             pre_allocate: false,

@@ -404,10 +404,7 @@ mod unit_tests {
     #[test]
     fn op_stats_track_find_create_update_clear_reload_and_store() {
         let index = HashIndex::new(4);
-        assert_eq!(
-            index.op_stats(),
-            crate::core::stats::HashIndexOpStats::default()
-        );
+        assert_eq!(index.op_stats(), crate::stats::HashIndexOpStats::default());
 
         let h1 = 1u64 << TAG_SHIFT;
         let h2 = 2u64 << TAG_SHIFT | 1;
@@ -445,10 +442,7 @@ mod unit_tests {
 
         index.enable_stats_collection();
         index.reset_op_stats();
-        assert_eq!(
-            index.op_stats(),
-            crate::core::stats::HashIndexOpStats::default()
-        );
+        assert_eq!(index.op_stats(), crate::stats::HashIndexOpStats::default());
     }
 }
 

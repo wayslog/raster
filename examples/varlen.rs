@@ -2,8 +2,7 @@
 //! Usage: varlen OP THREADS KEYS COUNT SAMPLE_STRIDE DIR MIN_VALUE MAX_VALUE
 mod bench_support;
 use bench_support::{Sample, Samples};
-use raster::core::LogConfig;
-use raster::core::*;
+use raster::*;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};

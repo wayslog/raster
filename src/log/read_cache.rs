@@ -1,8 +1,8 @@
 //! In-memory read-cache log container and configuration (FASTER `read_cache.h`).
 
 use super::{HybridLog, LogConfig};
-use crate::core::epoch::LightEpoch;
 use crate::device::NullDevice;
+use crate::store::epoch::LightEpoch;
 use crate::types::address::Address;
 use std::sync::{Arc, Mutex};
 
@@ -35,7 +35,7 @@ pub(crate) struct ReadCache {
     /// Cache-log address below which eviction has unlinked every record.
     pub(crate) evicted_to: Mutex<Address>,
     #[cfg(feature = "stats")]
-    pub(crate) stats: crate::core::stats::ReadCacheStatsCounters,
+    pub(crate) stats: crate::stats::ReadCacheStatsCounters,
 }
 
 impl ReadCache {
@@ -52,7 +52,7 @@ impl ReadCache {
             log,
             evicted_to: Mutex::new(start),
             #[cfg(feature = "stats")]
-            stats: crate::core::stats::ReadCacheStatsCounters::default(),
+            stats: crate::stats::ReadCacheStatsCounters::default(),
         }
     }
 
@@ -67,7 +67,7 @@ impl ReadCache {
     }
 
     #[cfg(feature = "stats")]
-    pub(crate) fn stats(&self) -> crate::core::stats::ReadCacheStats {
+    pub(crate) fn stats(&self) -> crate::stats::ReadCacheStats {
         self.stats.snapshot()
     }
 

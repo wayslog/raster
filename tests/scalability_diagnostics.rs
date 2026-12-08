@@ -4,7 +4,7 @@
 //! - RAII idle session pause/resume (`Session::pause` / `F2Session::pause`)
 //! - Stalled-session & epoch-lag diagnostics (`epoch_diagnostics`, `checkpoint_pending_sessions`)
 
-use raster::core::{
+use raster::{
     Address, DeleteContext, F2CheckpointPhase, F2Config, F2Kv, FasterKv, Guid, KeyContext,
     LogConfig, MAX_CONFIGURABLE_SLOTS, MAX_SESSIONS, ReadContext, RmwContext, Status, StoreConfig,
     UpsertContext, ValueSlot,
@@ -117,8 +117,8 @@ fn small_f2_config(root: &Path, max_sessions: usize) -> F2Config {
     cfg.hot_log = small_log();
     cfg.cold_log = small_log();
     cfg.cold_index_log = small_log();
-    cfg.segment_bits = 14;
-    cfg.io_threads = 2;
+    cfg.device.segment_bits = 14;
+    cfg.device.io_threads = 2;
     cfg.max_sessions = max_sessions;
     cfg
 }

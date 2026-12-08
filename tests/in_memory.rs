@@ -1,6 +1,5 @@
 //! Resident-store behavior, ported from FASTER `cc/test/in_memory_test.cc`.
-use raster::core::LogConfig;
-use raster::core::*;
+use raster::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 type Store = FasterKv<u64, AtomicU64>;

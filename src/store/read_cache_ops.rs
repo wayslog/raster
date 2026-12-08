@@ -924,7 +924,7 @@ mod tests {
         assert_eq!(session.read(&mut req, 3), Status::Ok);
         assert_eq!(
             store.inner.cache().stats(),
-            crate::core::stats::ReadCacheStats::default()
+            crate::stats::ReadCacheStats::default()
         );
         store.inner.cache().enable_stats_collection();
     }

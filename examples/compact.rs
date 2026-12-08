@@ -1,8 +1,7 @@
 //! Compaction benchmark paired with tools/performance/compact.cc.
 //! Usage: compact THREADS KEYS DIR
 mod bench_support;
-use raster::core::LogConfig;
-use raster::core::*;
+use raster::*;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};

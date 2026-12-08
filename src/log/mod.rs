@@ -15,9 +15,9 @@ mod tests;
 
 pub(crate) use storage::HybridLogStorage;
 
-use crate::core::epoch::LightEpoch;
 use crate::device::Device;
 use crate::device::buffer_pool::AlignedBufferPool;
+use crate::store::epoch::LightEpoch;
 use crate::types::address::{Address, AtomicAddress};
 use std::alloc::Layout;
 use std::ptr::NonNull;
@@ -377,8 +377,8 @@ impl HybridLog {
             // owns at most one outstanding reservation. Include the initial page and one
             // boundary-crossing public CAS: (4096 + 64 + 2) * 32 MiB << 2 TiB (41-bit offset).
             assert!(
-                ((crate::core::epoch::MAX_CONFIGURABLE_SLOTS as u64
-                    + crate::core::epoch::HELPER_SLOTS as u64
+                ((crate::store::epoch::MAX_CONFIGURABLE_SLOTS as u64
+                    + crate::store::epoch::HELPER_SLOTS as u64
                     + 2)
                     << Address::OFFSET_BITS)
                     < (1 << TAIL_OFFSET_BITS)
@@ -672,7 +672,7 @@ impl HybridLog {
     }
 
     #[cfg(feature = "stats")]
-    pub(crate) fn device_io_stats(&self) -> Option<crate::core::stats::IoStats> {
+    pub(crate) fn device_io_stats(&self) -> Option<crate::stats::IoStats> {
         self.device.io_stats()
     }
 

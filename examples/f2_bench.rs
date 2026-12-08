@@ -1,12 +1,8 @@
 //! Buffered / O_DIRECT F2 benchmark paired with tools/performance/f2.cc.
 mod bench_support;
-use raster::core::LogConfig;
-use raster::core::address::Address;
-use raster::core::cold_store::ColdStore;
-use raster::core::f2::{F2Config, F2Kv};
-use raster::core::{CheckpointDirs, LogMetadata};
-use raster::core::{
-    DeviceOptions, FasterKv, Key, KeyContext, ReadContext, RmwContext, Status, StoreConfig,
+use raster::{
+    Address, CheckpointDirs, ColdStore, ColdStoreConfig, DeviceOptions, F2Config, F2Kv, FasterKv,
+    Key, KeyContext, LogConfig, LogMetadata, ReadContext, RmwContext, Status, StoreConfig,
     UpsertContext, Value, ValueSlot,
 };
 use std::cell::Cell;
@@ -127,13 +123,16 @@ fn run<const N: usize>(root: &Path, records: u64, requests: u64, rmw: bool, thre
         io_backend,
         ..DeviceOptions::default()
     };
-    let cold = ColdStore::<BenchKey, Payload<N>>::open_with_options(
-        &root.join("cold"),
-        BUCKETS,
-        LOG,
-        cold_options,
-        LOG,
-        cold_options,
+    let cold = ColdStore::<BenchKey, Payload<N>>::open(
+        root.join("cold"),
+        ColdStoreConfig {
+            index_buckets: BUCKETS,
+            index_log: LOG,
+            index_device: cold_options,
+            data_log: LOG,
+            data_device: cold_options,
+            ..ColdStoreConfig::default()
+        },
     )
     .unwrap();
     {
@@ -269,9 +268,12 @@ fn migrate(root: &Path, threads: usize) {
         hot_log: LOG,
         cold_log: LOG,
         cold_index_log: LOG,
-        direct,
-        io_threads,
-        io_backend,
+        device: DeviceOptions {
+            direct,
+            io_threads,
+            io_backend,
+            ..DeviceOptions::default()
+        },
         ..F2Config::new(root)
     };
     let mut store = Store::open(config.clone()).unwrap();

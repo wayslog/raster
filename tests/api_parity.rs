@@ -1,7 +1,7 @@
 mod common;
 
 use common::varlen::{TestDirectory, VarKey, VarRequest, VarValue};
-use raster::core::{
+use raster::{
     Action, Address, AutoCompaction, AutoCompactionConfig, ColdIndex, ColdIndexEntry,
     ColdIndexOutcome, ColdIndexResult, ColdIndexSession, ColdIndexUpdate, ColdStore,
     ColdStoreSession, CompactionResult, ConfigError, DeleteContext, DeleteOptions, Device,
@@ -185,7 +185,7 @@ fn faster_hash_matches_cpp_reference_vectors() {
 
 #[test]
 fn top_level_core_reexports_compile_and_work() {
-    // Exercise type-level accessibility of all raster::core top-level re-exports.
+    // Exercise type-level accessibility of all raster top-level re-exports.
     let _: Option<Address> = None;
     let _: Option<AutoCompaction> = None;
     let _: Option<AutoCompactionConfig> = None;
@@ -306,7 +306,16 @@ fn cold_store_and_f2_custom_guid_sessions_and_recovery() {
         memory_pages: 4,
         mutable_fraction: 0.5,
     };
-    let cold = ColdStore::<u64, AtomicU64>::open(&cold_dir.0, 64, log, log).unwrap();
+    let cold = ColdStore::<u64, AtomicU64>::open(
+        &cold_dir.0,
+        raster::ColdStoreConfig {
+            index_buckets: 64,
+            index_log: log,
+            data_log: log,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let g = Guid(42);
     let s = cold.start_session_with_guid(g);
     assert_eq!(s.guid(), g);
@@ -518,9 +527,12 @@ fn store_config_and_f2_config_device_options_and_validation() {
         hot_log: log,
         cold_log: log,
         cold_index_log: log,
-        direct: f2_direct,
-        segment_bits: 12,
-        io_threads: 2,
+        device: DeviceOptions {
+            direct: f2_direct,
+            segment_bits: 12,
+            io_threads: 2,
+            ..DeviceOptions::default()
+        },
         ..F2Config::new(&f2_dir.0)
     };
     let f2 = F2Kv::<u64, AtomicU64>::open(f2_cfg).unwrap();
@@ -954,9 +966,9 @@ fn f2_config_with_cpp_defaults_matches_cpp_constants() {
     let cfg = F2Config::with_cpp_defaults("/tmp/f2-cpp-defaults");
     assert_eq!(cfg.hot_log.mutable_fraction, 0.6);
     assert_eq!(cfg.cold_log.mutable_fraction, 0.0);
-    assert!(!cfg.direct);
-    assert_eq!(cfg.segment_bits, 30);
-    assert_eq!(cfg.io_threads, 8);
+    assert!(!cfg.device.direct);
+    assert_eq!(cfg.device.segment_bits, 30);
+    assert_eq!(cfg.device.io_threads, 8);
 
     let hot = cfg
         .hot_compaction
@@ -987,7 +999,18 @@ fn cold_store_rmw_fixed_varlen_options_collisions_and_concurrency() {
         memory_pages: 4,
         mutable_fraction: 0.5,
     };
-    let store = Arc::new(ColdStore::<u64, AtomicU64>::open(&dir.0, 64, log, log).unwrap());
+    let store = Arc::new(
+        ColdStore::<u64, AtomicU64>::open(
+            &dir.0,
+            raster::ColdStoreConfig {
+                index_buckets: 64,
+                index_log: log,
+                data_log: log,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
     {
         let mut s = store.start_session();
         let mut serial = 0u64;
@@ -1136,7 +1159,16 @@ fn cold_store_rmw_fixed_varlen_options_collisions_and_concurrency() {
 
     // Variable-length value growth + hash-collision slot sharing (1 bucket).
     let var_dir = TestDirectory::new("api-cold-rmw-varlen");
-    let var_store = ColdStore::<VarKey<true>, VarValue>::open(&var_dir.0, 1, log, log).unwrap();
+    let var_store = ColdStore::<VarKey<true>, VarValue>::open(
+        &var_dir.0,
+        raster::ColdStoreConfig {
+            index_buckets: 1,
+            index_log: log,
+            data_log: log,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let mut vs = var_store.start_session();
     for key in 0..16u64 {
         let mut req = VarRequest::<true>::new(key, 73, 32);

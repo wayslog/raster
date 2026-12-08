@@ -1,5 +1,5 @@
-//! Checkpoint artifacts and layout (FASTER `checkpoint_state.h`,
-//! `file_system_disk.h`):
+//! Offline checkpoint inspection and CRC32C verification (FASTER
+//! `checkpoint_state.h`, `file_system_disk.h`):
 //!
 //! ```text
 //! <root>/index-checkpoints/<token>/{info.dat, ht.dat, ofb.dat}
@@ -8,23 +8,28 @@
 //!
 //! Files are little-endian fixed fields after a magic word, written to a
 //! temporary name, synced and renamed so a crash never leaves a torn file.
-use super::guid::Guid;
+
+pub mod cli;
+pub mod format;
+
+#[cfg(test)]
+pub(crate) use crate::codec::write_cold_index_token;
 pub(crate) use crate::codec::{
     COLD_TOKEN_MAGIC, F2_CATALOG_MAGIC, F2Catalog, F2Component, F2Generation, INDEX_MAGIC,
     LOG_MAGIC, SESSION_MAGIC, decode_cold_index_token, invalid, peek_magic, read_bounded_metadata,
-    read_cold_index_token, write_cold_index_token,
+    read_cold_index_token,
 };
 pub use crate::codec::{IndexMetadata, LogMetadata, SessionRecord};
 use crate::index::checkpoint::stream::verify_ht_file;
 use crate::index::checkpoint::{
     CHECKPOINT_MAGIC as HT_MAGIC_V1, CHECKPOINT_MAGIC_V2 as HT_MAGIC_V2,
 };
+pub use crate::store::checkpoint_dirs::CheckpointDirs;
+use crate::types::guid::Guid;
 use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-
-pub use crate::store::checkpoint_dirs::CheckpointDirs;
 
 /// Classification of an inspected checkpoint artifact.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

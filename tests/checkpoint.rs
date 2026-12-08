@@ -1,7 +1,5 @@
 //! CPR checkpoints and recovery, after FASTER `cc/test/recovery_test.h`.
-use raster::core::LogConfig;
-use raster::core::Phase;
-use raster::core::*;
+use raster::*;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -367,19 +365,19 @@ fn recover_prefix(threads: u64, name: &str) {
 /// Diagnostic: prints every log record of `key` from the segment file.
 fn dump_key(
     dir: &std::path::Path,
-    token: raster::core::guid::Guid,
+    token: raster::Guid,
     key: u64,
-    guids: &[raster::core::guid::Guid],
+    guids: &[raster::Guid],
     serials: &[u64],
     keys: u64,
 ) {
-    use raster::core::{CheckpointDirs, IndexMetadata, LogMetadata};
+    use raster::{CheckpointDirs, IndexMetadata, LogMetadata};
     let dirs = CheckpointDirs {
         root: dir.join("checkpoints"),
     };
     let index = IndexMetadata::read(&dirs.index(token)).unwrap();
     let log = LogMetadata::read(&dirs.log(token)).unwrap();
-    let addr = |a: raster::core::address::Address| (a.page(), a.offset());
+    let addr = |a: raster::Address| (a.page(), a.offset());
     eprintln!(
         "start={:?} final={:?} serials={serials:?}",
         addr(index.checkpoint_start_address),

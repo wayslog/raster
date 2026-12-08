@@ -1,8 +1,11 @@
 use super::*;
-use crate::core::device::NullDevice;
+use crate::device::{DeviceOptions, NullDevice};
+use crate::log::{FIRST_VALID_OFFSET, LogConfig};
+use crate::types::address::Address;
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Barrier, Mutex};
 
 const LOG: LogConfig = LogConfig {
@@ -10,6 +13,14 @@ const LOG: LogConfig = LogConfig {
     memory_pages: 4,
     mutable_fraction: 0.5,
 };
+
+fn test_config(buckets: u64) -> ColdIndexConfig {
+    ColdIndexConfig {
+        index_buckets: buckets,
+        log: LOG,
+        ..ColdIndexConfig::default()
+    }
+}
 
 struct TempDir(PathBuf);
 
@@ -52,7 +63,7 @@ fn fill(session: &mut ColdIndexSession<'_>) {
 #[test]
 fn slots_and_outer_tags_remain_distinct() {
     let dir = TempDir::new();
-    let index = ColdIndex::open(&dir.0, 256, LOG).unwrap();
+    let index = ColdIndex::open(&dir.0, test_config(256)).unwrap();
     let mut session = index.try_start_session().unwrap();
     let other_slot = 1 << 51;
     let other_tag = 1 << 48;
@@ -104,7 +115,7 @@ fn slots_and_outer_tags_remain_distinct() {
 #[test]
 fn competing_publishers_preserve_the_observed_winner() {
     let dir = TempDir::new();
-    let index = ColdIndex::open(&dir.0, 256, LOG).unwrap();
+    let index = ColdIndex::open(&dir.0, test_config(256)).unwrap();
     {
         let mut session = index.try_start_session().unwrap();
         assert_eq!(
@@ -167,7 +178,7 @@ fn record_completion(result: &Cell<Option<ColdIndexResult>>, outcome: ColdIndexR
 fn evicted_chunks_complete_updates_and_recover() {
     let dir = TempDir::new();
     let (token, guid) = {
-        let index = ColdIndex::open(&dir.0, 256, LOG).unwrap();
+        let index = ColdIndex::open(&dir.0, test_config(256)).unwrap();
         let mut session = index.try_start_session().unwrap();
         let other_slot = 1 << 51;
         for (serial, hash, offset) in [(0, 0, 64), (1, other_slot, 72)] {
@@ -223,7 +234,7 @@ fn evicted_chunks_complete_updates_and_recover() {
     };
 
     // Recovery restores the persisted table size and its chunk routing.
-    let mut index = ColdIndex::open(&dir.0, 512, LOG).unwrap();
+    let mut index = ColdIndex::open(&dir.0, test_config(512)).unwrap();
     assert_eq!(index.recover(token).unwrap().sessions, [guid]);
     let (mut session, serial) = index.continue_session(guid).unwrap();
     assert_eq!(serial, 132);
@@ -245,18 +256,7 @@ fn evicted_chunks_complete_updates_and_recover() {
 
 #[test]
 fn evicted_read_errors_complete_once() {
-    let index = ColdIndex {
-        store: FasterKv::with_device(
-            StoreConfig {
-                index_buckets: 256,
-                log: LOG,
-                ..StoreConfig::default()
-            },
-            Arc::new(NullDevice),
-        ),
-        #[cfg(feature = "stats")]
-        stats: Arc::default(),
-    };
+    let index = ColdIndex::with_device(test_config(256), None, Arc::new(NullDevice)).unwrap();
     let mut session = index.try_start_session().unwrap();
     assert_eq!(
         session.update(0, ColdIndexUpdate::Set(Address::new(0, 64)), 1, immediate),
@@ -274,7 +274,7 @@ fn evicted_read_errors_complete_once() {
 #[test]
 fn read_only_resident_chunk_is_copied_on_update() {
     let dir = TempDir::new();
-    let index = ColdIndex::open(&dir.0, 256, LOG).unwrap();
+    let index = ColdIndex::open(&dir.0, test_config(256)).unwrap();
     let mut session = index.try_start_session().unwrap();
     let other_slot = 1 << 51;
     for (serial, hash, offset) in [(0, 0, 64), (1, other_slot, 72)] {
@@ -315,7 +315,7 @@ fn read_only_resident_chunk_is_copied_on_update() {
 #[test]
 fn reclaim_prefix_stops_at_the_earliest_live_chunk() {
     let dir = TempDir::new();
-    let index = ColdIndex::open(&dir.0, 256, LOG).unwrap();
+    let index = ColdIndex::open(&dir.0, test_config(256)).unwrap();
     let mut session = index.try_start_session().unwrap();
     fill(&mut session);
     let original = index.store.hlog().begin.load();
@@ -356,7 +356,20 @@ fn reclaim_prefix_stops_at_the_earliest_live_chunk() {
 #[test]
 fn compact_prefix_relocates_untouched_chunks_and_reclaims_inner_table() {
     let dir = TempDir::new();
-    let index = ColdIndex::open_with_segment_bits(&dir.0, 256, LOG, 12).unwrap();
+    let index = ColdIndex::open(
+        &dir.0,
+        ColdIndexConfig {
+            index_buckets: 256,
+            log: LOG,
+            device: DeviceOptions {
+                segment_bits: 12,
+                io_threads: 2,
+                ..DeviceOptions::default()
+            },
+            ..ColdIndexConfig::default()
+        },
+    )
+    .unwrap();
     let mut session = index.try_start_session().unwrap();
     assert_eq!(
         session.update(0, ColdIndexUpdate::Set(Address::new(0, 64)), 1, immediate),
@@ -390,7 +403,7 @@ fn concurrent_lookup_during_compact_prefix_never_returns_phantom_not_found() {
     use std::sync::atomic::AtomicBool;
 
     let dir = TempDir::new();
-    let index = Arc::new(ColdIndex::open(&dir.0, 256, LOG).unwrap());
+    let index = Arc::new(ColdIndex::open(&dir.0, test_config(256)).unwrap());
     {
         let mut session = index.try_start_session().unwrap();
         for key in 0..=128u64 {

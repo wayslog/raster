@@ -1,7 +1,5 @@
 //! Hash index growth, after FASTER's GrowIndex tests.
-use raster::core::LogConfig;
-use raster::core::device::FileDevice;
-use raster::core::*;
+use raster::*;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;

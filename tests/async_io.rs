@@ -5,8 +5,8 @@
 //! - Linux `io_uring` `Device`, `FasterKv`, and `F2Kv` end-to-end coverage
 mod common;
 
-use raster::core::device::{ReadCallback, SECTOR, WriteCallback};
-use raster::core::{
+use raster::device::{ReadCallback, SECTOR, WriteCallback};
+use raster::{
     ConfigError, DEFAULT_MAX_PENDING_IOS, DeleteContext, Device, F2Config, Guid, IoBackend,
     KeyContext, LogConfig, ReadContext, RmwContext, Status, StoreConfig, UpsertContext, ValueSlot,
 };
@@ -229,7 +229,7 @@ impl Device for QueuedMemoryDevice {
 
 #[test]
 fn pending_io_throttling_single_writer_exact_cap_and_disable() {
-    use raster::core::FasterKv;
+    use raster::FasterKv;
 
     let device = QueuedMemoryDevice::new();
     let store = FasterKv::<u64, AtomicU64>::with_device(
@@ -355,7 +355,7 @@ fn pending_io_throttling_single_writer_exact_cap_and_disable() {
 
 #[test]
 fn pending_io_throttling_concurrent_readers_bounded_and_epoch_drains() {
-    use raster::core::FasterKv;
+    use raster::FasterKv;
 
     let device = QueuedMemoryDevice::new();
     let store = Arc::new(FasterKv::<u64, AtomicU64>::with_device(
@@ -563,14 +563,14 @@ fn toml_parses_io_backend_and_max_pending_ios() {
         "#,
     )
     .unwrap();
-    assert_eq!(f2_cfg.io_backend, IoBackend::IoUring);
-    assert_eq!(f2_cfg.max_pending_ios, 32);
+    assert_eq!(f2_cfg.device.io_backend, IoBackend::IoUring);
+    assert_eq!(f2_cfg.device.max_pending_ios, 32);
     assert!(f2_cfg.hot_dir.as_os_str().is_empty());
 }
 
 #[test]
 fn memory_only_store_allows_io_uring_config_with_null_device() {
-    use raster::core::FasterKv;
+    use raster::FasterKv;
 
     // `filepath: None` must always use `NullDevice` regardless of `io_backend`.
     let store = FasterKv::<u64, AtomicU64>::open(StoreConfig {
@@ -601,7 +601,7 @@ fn memory_only_store_allows_io_uring_config_with_null_device() {
 #[cfg(not(all(target_os = "linux", feature = "io_uring", not(miri))))]
 #[test]
 fn file_backed_io_uring_returns_unsupported_when_unavailable() {
-    use raster::core::FasterKv;
+    use raster::FasterKv;
 
     let dir = std::env::temp_dir().join(format!("raster-uring-unsupported-{}", std::process::id()));
     let res = FasterKv::<u64, AtomicU64>::open(StoreConfig {
@@ -627,7 +627,7 @@ fn file_backed_io_uring_returns_unsupported_when_unavailable() {
 #[cfg(not(miri))]
 mod disk_tests {
     use super::*;
-    use raster::core::F2Kv;
+    use raster::F2Kv;
     use std::path::PathBuf;
 
     struct TempDir(PathBuf);
@@ -652,7 +652,7 @@ mod disk_tests {
 
     #[test]
     fn file_device_rejects_u64_max_offset_overflow() {
-        use raster::core::FileDevice;
+        use raster::FileDevice;
         use std::sync::mpsc;
 
         let dir = TempDir::new("file-overflow");
@@ -696,7 +696,10 @@ mod disk_tests {
                 hot_log: log,
                 cold_log: log,
                 cold_index_log: log,
-                max_pending_ios: 1,
+                device: raster::DeviceOptions {
+                    max_pending_ios: 1,
+                    ..Default::default()
+                },
                 ..F2Config::new(&dir.0)
             })
             .unwrap(),
@@ -752,7 +755,7 @@ mod disk_tests {
     #[test]
     fn direct_device_widens_varlen_read_to_single_sector_io() {
         use crate::common::varlen::{VarKey, VarRequest, VarValue};
-        use raster::core::{FasterKv, FileDevice, NullDevice};
+        use raster::{FasterKv, FileDevice, NullDevice};
 
         struct DirectCountingDevice {
             file: FileDevice,
@@ -876,7 +879,7 @@ mod disk_tests {
     #[cfg(all(target_os = "linux", feature = "io_uring"))]
     mod linux_io_uring {
         use super::*;
-        use raster::core::{FasterKv, IoUringDevice, ReadCacheConfig};
+        use raster::{FasterKv, IoUringDevice, ReadCacheConfig};
         use std::sync::mpsc;
 
         fn io_uring_available() -> bool {
@@ -1367,9 +1370,12 @@ mod disk_tests {
                 hot_log: log,
                 cold_log: log,
                 cold_index_log: log,
-                io_backend: IoBackend::IoUring,
-                max_pending_ios: 16,
-                segment_bits: 14,
+                device: raster::DeviceOptions {
+                    io_backend: IoBackend::IoUring,
+                    max_pending_ios: 16,
+                    segment_bits: 14,
+                    ..Default::default()
+                },
                 hot_read_cache: Some(ReadCacheConfig {
                     log,
                     pre_allocate: false,
@@ -1446,9 +1452,12 @@ mod disk_tests {
                 hot_log: mem_hot_log,
                 cold_log: log,
                 cold_index_log: log,
-                io_backend: IoBackend::IoUring,
-                max_pending_ios: 8,
-                segment_bits: 14,
+                device: raster::DeviceOptions {
+                    io_backend: IoBackend::IoUring,
+                    max_pending_ios: 8,
+                    segment_bits: 14,
+                    ..Default::default()
+                },
                 ..F2Config::new(&mem_dir.0)
             })
             .unwrap();

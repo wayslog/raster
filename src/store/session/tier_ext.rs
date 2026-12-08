@@ -112,7 +112,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         ctx: &mut C,
         entry: Address,
         begin: Address,
-        #[cfg(feature = "stats")] tracker: Option<std::rc::Rc<crate::core::stats::ColdOpTracker>>,
+        #[cfg(feature = "stats")] tracker: Option<std::rc::Rc<crate::stats::ColdOpTracker>>,
     ) -> ControlFlow<Status>
     where
         C: ReadContext<K, V> + Clone + 'static,
@@ -358,9 +358,9 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                     let tracked = collect.then(|| {
                         self.store
                             .stats
-                            .record_pending_start(crate::core::stats::StatsOpKind::Rmw);
+                            .record_pending_start(crate::stats::StatsOpKind::Rmw);
                         EntryStats::Local {
-                            kind: crate::core::stats::StatsOpKind::Rmw,
+                            kind: crate::stats::StatsOpKind::Rmw,
                             iops: 0,
                             invalidations: *invalidations,
                             started: Instant::now(),
@@ -498,7 +498,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         &mut self,
         hash: u64,
         marked: bool,
-        #[cfg(feature = "stats")] tracked: Option<(crate::core::stats::StatsOpKind, u32)>,
+        #[cfg(feature = "stats")] tracked: Option<(crate::stats::StatsOpKind, u32)>,
     ) -> u64 {
         let id = self.next_id;
         self.next_id += 1;

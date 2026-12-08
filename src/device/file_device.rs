@@ -35,7 +35,7 @@ struct FileInner {
     segments: SegmentCache,
     pool: Arc<AlignedBufferPool>,
     #[cfg(feature = "stats")]
-    io_stats: crate::core::stats::IoStatsCounters,
+    io_stats: crate::stats::IoStatsCounters,
 }
 
 struct SendPtr(*const u8);
@@ -194,7 +194,7 @@ impl FileDevice {
                     segments: SegmentCache::empty_stub(directory, max_open_segments),
                     pool: AlignedBufferPool::new(),
                     #[cfg(feature = "stats")]
-                    io_stats: crate::core::stats::IoStatsCounters::default(),
+                    io_stats: crate::stats::IoStatsCounters::default(),
                 }),
                 queue,
                 workers: Vec::new(),
@@ -245,7 +245,7 @@ impl FileDevice {
                 segments: SegmentCache::new(directory, max_open_segments),
                 pool: AlignedBufferPool::new(),
                 #[cfg(feature = "stats")]
-                io_stats: crate::core::stats::IoStatsCounters::default(),
+                io_stats: crate::stats::IoStatsCounters::default(),
             }),
             queue,
             workers,
@@ -265,7 +265,7 @@ impl FileDevice {
 
     /// Returns cumulative I/O transfer statistics for this device.
     #[cfg(feature = "stats")]
-    pub fn io_stats(&self) -> crate::core::stats::IoStats {
+    pub fn io_stats(&self) -> crate::stats::IoStats {
         #[cfg(all(windows, not(miri)))]
         if let Some(iocp) = &self.windows_iocp {
             return iocp.io_stats();
@@ -415,7 +415,7 @@ impl Device for FileDevice {
     }
 
     #[cfg(feature = "stats")]
-    fn io_stats(&self) -> Option<crate::core::stats::IoStats> {
+    fn io_stats(&self) -> Option<crate::stats::IoStats> {
         Some(self.io_stats())
     }
 
@@ -487,7 +487,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("raster-device-stats-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let device = Arc::new(FileDevice::open_with(&dir, 13, 2, false).unwrap());
-        assert_eq!(device.io_stats(), crate::core::stats::IoStats::default());
+        assert_eq!(device.io_stats(), crate::stats::IoStats::default());
         assert!(Device::io_stats(device.as_ref()).is_some());
         assert!(NullDevice.io_stats().is_none());
 
@@ -547,7 +547,7 @@ mod tests {
         assert_eq!(device.io_stats().bytes_read, 256);
 
         Device::reset_io_stats(device.as_ref());
-        assert_eq!(device.io_stats(), crate::core::stats::IoStats::default());
+        assert_eq!(device.io_stats(), crate::stats::IoStats::default());
 
         drop(device);
         std::fs::remove_dir_all(dir).unwrap();
@@ -622,7 +622,7 @@ mod tests {
         }
 
         #[cfg(feature = "stats")]
-        assert_eq!(device.io_stats(), crate::core::stats::IoStats::default());
+        assert_eq!(device.io_stats(), crate::stats::IoStats::default());
 
         drop(device);
         std::fs::remove_dir_all(dir).unwrap();
@@ -696,7 +696,7 @@ mod tests {
             assert_eq!(stats.read_count, 9);
             assert_eq!(stats.bytes_read, 1024 + 8 * 512);
             Device::reset_io_stats(device.as_ref());
-            assert_eq!(device.io_stats(), crate::core::stats::IoStats::default());
+            assert_eq!(device.io_stats(), crate::stats::IoStats::default());
         }
 
         let (tx, rx) = mpsc::channel();

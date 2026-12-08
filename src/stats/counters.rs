@@ -1,478 +1,12 @@
-//! Opt-in runtime operation, cache, index, and device I/O statistics
-//! (FASTER `STATISTICS` and `IO_STATISTICS`).
-//!
-//! This module is compiled only when the `stats` Cargo feature is enabled.
-//! When `stats` is disabled, all counters, fields, and hooks are compiled out
-//! with zero layout or hot-path overhead.
-
-use serde::Serialize;
+//! Crate-internal atomic counter containers for `stats` telemetry.
+use super::histogram::{LATENCY_BUCKETS, LatencyHistogram};
+use super::snapshots::{
+    ColdIndexOpStats, ConditionalInsertStats, HashIndexOpStats, IoStats, MaintenanceStats, OpStats,
+    PER_REQ_BUCKETS, ReadCacheStats, StoreStats,
+};
 use std::cell::Cell;
-use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
-
-/// Number of per-request histogram buckets (`0, 1, 2, 3, 4, 5+`), matching
-/// C++ FASTER `kPerReqResolution = 6`.
-pub const PER_REQ_BUCKETS: usize = 6;
-
-/// Number of power-of-two microsecond latency histogram buckets:
-/// - bucket `0`: `< 1 µs`
-/// - bucket `i` (`1..=14`): `[2^(i-1), 2^i) µs`
-/// - bucket `15`: `>= 16_384 µs`
-pub const LATENCY_BUCKETS: usize = 16;
-
-/// Power-of-two microsecond latency histogram for completed operations.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
-pub struct LatencyHistogram {
-    pub buckets: [u64; LATENCY_BUCKETS],
-}
-
-impl LatencyHistogram {
-    /// Upper bound in microseconds represented by `bucket`.
-    #[inline]
-    pub const fn bucket_upper_us(bucket: usize) -> u64 {
-        if bucket == 0 {
-            1
-        } else if bucket < LATENCY_BUCKETS - 1 {
-            1u64 << bucket
-        } else {
-            1u64 << (LATENCY_BUCKETS - 1)
-        }
-    }
-
-    /// Maps a duration in microseconds to its bucket index (`0..LATENCY_BUCKETS`).
-    #[inline]
-    pub const fn bucket_for_us(us: u64) -> usize {
-        if us == 0 {
-            0
-        } else {
-            let bits = (u64::BITS - us.leading_zeros()) as usize;
-            if bits >= LATENCY_BUCKETS {
-                LATENCY_BUCKETS - 1
-            } else {
-                bits
-            }
-        }
-    }
-
-    /// Total number of recorded latency samples.
-    pub fn count(&self) -> u64 {
-        self.buckets.iter().sum()
-    }
-
-    /// Approximate upper-bound latency in microseconds for percentile `pct` in
-    /// `[0.0, 100.0]`. Returns `0` when no samples have been recorded.
-    pub fn percentile_us(&self, pct: f64) -> u64 {
-        let total = self.count();
-        if total == 0 {
-            return 0;
-        }
-        let clamped = pct.clamp(0.0, 100.0);
-        let rank = ((total as f64) * (clamped / 100.0)).ceil().max(1.0) as u64;
-        let mut cumulative = 0u64;
-        for (idx, &count) in self.buckets.iter().enumerate() {
-            cumulative = cumulative.saturating_add(count);
-            if cumulative >= rank {
-                return Self::bucket_upper_us(idx);
-            }
-        }
-        Self::bucket_upper_us(LATENCY_BUCKETS - 1)
-    }
-
-    /// Approximate 50th percentile latency in microseconds (`0` if empty).
-    pub fn p50_us(&self) -> u64 {
-        self.percentile_us(50.0)
-    }
-
-    /// Approximate 95th percentile latency in microseconds (`0` if empty).
-    pub fn p95_us(&self) -> u64 {
-        self.percentile_us(95.0)
-    }
-
-    /// Approximate 99th percentile latency in microseconds (`0` if empty).
-    pub fn p99_us(&self) -> u64 {
-        self.percentile_us(99.0)
-    }
-}
-
-/// Checkpoint and compaction operational counters.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
-pub struct MaintenanceStats {
-    pub checkpoints_started: u64,
-    pub checkpoints_succeeded: u64,
-    pub checkpoints_failed: u64,
-    pub checkpoint_total_us: u64,
-    pub compactions_completed: u64,
-    pub compactions_failed: u64,
-    pub compaction_bytes_reclaimed: u64,
-}
-
-/// Device-level I/O counters matching C++ FASTER `IO_STATISTICS`.
-///
-/// Covers `HybridLog` [`super::device::Device`] transfers (`FileDevice` and
-/// `IoUringDevice`); out-of-band checkpoint metadata files are not included.
-/// Always active when compiled with `--features stats`, independent of
-/// `disable_stats_collection()`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
-pub struct IoStats {
-    pub write_count: u64,
-    pub bytes_written: u64,
-    pub read_count: u64,
-    pub bytes_read: u64,
-}
-
-impl fmt::Display for IoStats {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(f, "Write Count\t: {}", self.write_count)?;
-        writeln!(f, "Bytes Written\t: {}", self.bytes_written)?;
-        writeln!(f, "Read Count\t: {}", self.read_count)?;
-        writeln!(f, "Bytes Read\t: {}", self.bytes_read)
-    }
-}
-
-/// Per-operation request, I/O, and record-invalidation counters.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
-pub struct OpStats {
-    pub total: u64,
-    pub sync: u64,
-    pub pending: u64,
-    pub iops: u64,
-    pub per_req_iops: [u64; PER_REQ_BUCKETS],
-    pub per_req_record_invalidations: [u64; PER_REQ_BUCKETS],
-}
-
-/// Conditional-insert counters (used by log compaction).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
-pub struct ConditionalInsertStats {
-    pub op: OpStats,
-    pub copied: u64,
-}
-
-/// Runtime per-operation counters for the in-memory `HashIndex`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
-pub struct HashIndexOpStats {
-    pub find_entry_calls: u64,
-    pub find_entry_success_count: u64,
-    pub find_or_create_entry_calls: u64,
-    pub try_update_entry_calls: u64,
-    pub try_update_entry_success_count: u64,
-    pub update_entry_calls: u64,
-}
-
-impl fmt::Display for HashIndexOpStats {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(f, "FindEntry Calls\t: {}", self.find_entry_calls)?;
-        if self.find_entry_calls > 0 {
-            writeln!(
-                f,
-                "Status::Ok (%)\t: {:.2}",
-                pct(self.find_entry_success_count, self.find_entry_calls)
-            )?;
-        }
-        writeln!(
-            f,
-            "FindOrCreateEntry Calls\t: {}",
-            self.find_or_create_entry_calls
-        )?;
-        writeln!(f, "TryUpdateEntry Calls\t: {}", self.try_update_entry_calls)?;
-        if self.try_update_entry_calls > 0 {
-            writeln!(
-                f,
-                "Status::Ok (%)\t: {:.2}",
-                pct(
-                    self.try_update_entry_success_count,
-                    self.try_update_entry_calls
-                )
-            )?;
-        }
-        writeln!(f, "UpdateEntry Calls\t: {}", self.update_entry_calls)
-    }
-}
-
-/// Runtime counters for `ReadCache`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
-pub struct ReadCacheStats {
-    pub read_calls: u64,
-    pub read_success_count: u64,
-    pub read_copy_to_tail_calls: u64,
-    pub read_copy_to_tail_success_count: u64,
-    pub try_insert_calls: u64,
-    pub try_insert_success_count: u64,
-    pub evicted_records_count: u64,
-    pub evicted_records_invalid: u64,
-}
-
-impl fmt::Display for ReadCacheStats {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(f, "Read Calls\t: {}", self.read_calls)?;
-        writeln!(
-            f,
-            "Status::Ok (%)\t: {:.2}",
-            pct(self.read_success_count, self.read_calls)
-        )?;
-        writeln!(
-            f,
-            "\nRead [CopyToTail] Calls: {}",
-            self.read_copy_to_tail_calls
-        )?;
-        writeln!(
-            f,
-            "Status::Ok (%)\t: {:.2}",
-            pct(
-                self.read_copy_to_tail_success_count,
-                self.read_copy_to_tail_calls
-            )
-        )?;
-        writeln!(f, "\nTryInsert Calls\t: {}", self.try_insert_calls)?;
-        writeln!(
-            f,
-            "Status::Ok (%)\t: {:.2}",
-            pct(self.try_insert_success_count, self.try_insert_calls)
-        )?;
-        writeln!(f, "\nEvicted Records\t: {}", self.evicted_records_count)?;
-        writeln!(
-            f,
-            "Invalid (%)\t: {:.2}",
-            pct(self.evicted_records_invalid, self.evicted_records_count)
-        )
-    }
-}
-
-/// Complete statistics snapshot for a single `FasterKv` store.
-///
-/// Note: `refresh_time_ns` includes `special_phases_time_ns` because
-/// `handle_special_phases` executes within `Session::refresh`, matching C++ FASTER.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
-pub struct StoreStats {
-    pub reads: OpStats,
-    pub upserts: OpStats,
-    pub rmws: OpStats,
-    pub deletes: OpStats,
-    pub conditional_inserts: ConditionalInsertStats,
-    pub refresh_time_ns: u64,
-    pub special_phases_time_ns: u64,
-    pub throttling_time_ns: u64,
-    pub latency: LatencyHistogram,
-    pub maintenance: MaintenanceStats,
-    pub hash_index: HashIndexOpStats,
-    pub read_cache: Option<ReadCacheStats>,
-    pub io: Option<IoStats>,
-}
-
-impl StoreStats {
-    fn fmt_with_options(
-        &self,
-        f: &mut fmt::Formatter<'_>,
-        include_hash_index: bool,
-    ) -> fmt::Result {
-        fmt_op_section(f, "==== READS ====", &self.reads, false, None)?;
-        writeln!(f)?;
-        fmt_op_section(f, "==== UPSERTS ====", &self.upserts, true, None)?;
-        writeln!(f)?;
-        fmt_op_section(f, "==== RMWs ====", &self.rmws, true, None)?;
-        writeln!(f)?;
-        fmt_op_section(f, "==== DELETES ====", &self.deletes, true, None)?;
-        writeln!(f)?;
-        fmt_op_section(
-            f,
-            "=== Conditional Inserts ===",
-            &self.conditional_inserts.op,
-            true,
-            Some(self.conditional_inserts.copied),
-        )?;
-        writeln!(f, "\n=== Misc ===")?;
-        writeln!(
-            f,
-            "Refresh()\t\tTime Spent\t: {} ms",
-            self.refresh_time_ns / 1_000_000
-        )?;
-        writeln!(
-            f,
-            "HandleSpecialPhases() Time Spent\t: {} ms",
-            self.special_phases_time_ns / 1_000_000
-        )?;
-        writeln!(
-            f,
-            "Throttling\t\tTime Spent\t: {} ms",
-            self.throttling_time_ns / 1_000_000
-        )?;
-
-        if include_hash_index {
-            writeln!(f, "\n ########## HASH INDEX #########")?;
-            write!(f, "{}", self.hash_index)?;
-            writeln!(f, " ########## ---------- #########")?;
-        }
-
-        if let Some(rc) = &self.read_cache {
-            writeln!(f, "\n ########## READ CACHE #########")?;
-            write!(f, "{rc}")?;
-            writeln!(f, " ########## ---------- #########")?;
-        }
-
-        if let Some(io) = &self.io {
-            writeln!(f, "\n ########## IO STATISTICS #########")?;
-            write!(f, "{io}")?;
-            writeln!(f, " ########## ------------- #########")?;
-        }
-        Ok(())
-    }
-}
-
-impl fmt::Display for StoreStats {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.fmt_with_options(f, true)
-    }
-}
-
-/// Statistics snapshot for `ColdIndex` (outer chunk-slot operations plus inner `FasterKv`).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
-pub struct ColdIndexOpStats {
-    pub find_entry_calls: u64,
-    pub find_entry_success_count: u64,
-    pub find_or_create_entry_calls: u64,
-    pub try_update_entry_calls: u64,
-    pub try_update_entry_success_count: u64,
-    pub update_entry_calls: u64,
-    pub store: StoreStats,
-}
-
-impl fmt::Display for ColdIndexOpStats {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(f, "FindEntry Calls\t: {}", self.find_entry_calls)?;
-        if self.find_entry_calls > 0 {
-            writeln!(
-                f,
-                "Status::Ok (%)\t: {:.2}",
-                pct(self.find_entry_success_count, self.find_entry_calls)
-            )?;
-        }
-        writeln!(
-            f,
-            "FindOrCreateEntry Calls\t: {}",
-            self.find_or_create_entry_calls
-        )?;
-        writeln!(f, "TryUpdateEntry Calls\t: {}", self.try_update_entry_calls)?;
-        if self.try_update_entry_calls > 0 {
-            writeln!(
-                f,
-                "Status::Ok (%)\t: {:.2}",
-                pct(
-                    self.try_update_entry_success_count,
-                    self.try_update_entry_calls
-                )
-            )?;
-        }
-        writeln!(f, "UpdateEntry Calls\t: {}\n", self.update_entry_calls)?;
-        writeln!(f, "==== COLD-INDEX ====")?;
-        write!(f, "{}", self.store)
-    }
-}
-
-/// Statistics snapshot for `ColdStore` (cold index + cold data log).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
-pub struct ColdStoreStats {
-    pub cold_index: ColdIndexOpStats,
-    pub data: StoreStats,
-}
-
-impl fmt::Display for ColdStoreStats {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.data.fmt_with_options(f, false)?;
-        writeln!(f, "\n ########## COLD INDEX #########")?;
-        write!(f, "{}", self.cold_index)?;
-        writeln!(f, " ########## ---------- #########")
-    }
-}
-
-/// Statistics snapshot for `F2Kv` (hot store + cold store + session history).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
-pub struct F2Stats {
-    pub hot: StoreStats,
-    pub cold: ColdStoreStats,
-    pub maintenance: MaintenanceStats,
-    /// Cumulative number of session serials evicted from F2 `SessionHistory`
-    /// due to `F2Config::max_completed_sessions`.
-    pub session_history_evictions: u64,
-}
-
-impl fmt::Display for F2Stats {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(f, "\n**************** HOT  LOG ****************")?;
-        write!(f, "{}", self.hot)?;
-        writeln!(f, "**************** -------- ****************")?;
-        writeln!(f, "\n**************** COLD LOG ****************")?;
-        write!(f, "{}", self.cold)?;
-        writeln!(f, "**************** -------- ****************")?;
-        writeln!(
-            f,
-            "Session History Evictions\t: {}",
-            self.session_history_evictions
-        )
-    }
-}
-
-fn pct(numerator: u64, denominator: u64) -> f64 {
-    if denominator == 0 {
-        0.0
-    } else {
-        (numerator as f64 / denominator as f64) * 100.0
-    }
-}
-
-fn fmt_op_section(
-    f: &mut fmt::Formatter<'_>,
-    header: &str,
-    op: &OpStats,
-    include_invalidations: bool,
-    copied: Option<u64>,
-) -> fmt::Result {
-    writeln!(f, "{header}")?;
-    writeln!(f, "Total Requests Served\t: {}", op.total)?;
-    if op.total > 0 {
-        writeln!(f, "Sync Requests (%)\t: {:.2}", pct(op.sync, op.total))?;
-        writeln!(f, "\nTotal I/O operations\t: {}", op.iops)?;
-        writeln!(
-            f,
-            "I/O Op Per Request\t: {:.2}",
-            op.iops as f64 / op.total as f64
-        )?;
-        if let Some(copied) = copied {
-            writeln!(f, "Records Copied (%)\t: {:.2}", pct(copied, op.total))?;
-        }
-        fmt_histogram(f, &op.per_req_iops, "I/O ops")?;
-        if include_invalidations {
-            fmt_histogram(f, &op.per_req_record_invalidations, "Record Invalidations")?;
-        }
-    }
-    Ok(())
-}
-
-fn fmt_histogram(
-    f: &mut fmt::Formatter<'_>,
-    buckets: &[u64; PER_REQ_BUCKETS],
-    prefix: &str,
-) -> fmt::Result {
-    const ALL_DOTS: u64 = 60;
-    let sum: u64 = buckets.iter().sum();
-    if sum == 0 {
-        return Ok(());
-    }
-    for (i, &count) in buckets.iter().enumerate() {
-        let suffix = if i + 1 == PER_REQ_BUCKETS { '+' } else { ' ' };
-        let dots = ((count.saturating_mul(ALL_DOTS)) / sum) as usize;
-        writeln!(
-            f,
-            "{i}{suffix} {prefix} [{count:10}] {{{:6.2}%}}: {}",
-            pct(count, sum),
-            "*".repeat(dots)
-        )?;
-    }
-    Ok(())
-}
-
-// ============================================================================
-// Crate-internal atomic counter containers
-// ============================================================================
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StatsOpKind {
@@ -852,7 +386,8 @@ impl Drop for DurationGuard<'_> {
     }
 }
 
-pub(crate) struct HashIndexStatsCounters {
+/// Unified index operation counters shared by `HashIndex` and `ColdIndex`.
+pub(crate) struct IndexOpCounters {
     collect: AtomicBool,
     find_entry_calls: AtomicU64,
     find_entry_success_count: AtomicU64,
@@ -862,7 +397,7 @@ pub(crate) struct HashIndexStatsCounters {
     update_entry_calls: AtomicU64,
 }
 
-impl Default for HashIndexStatsCounters {
+impl Default for IndexOpCounters {
     fn default() -> Self {
         Self {
             collect: AtomicBool::new(true),
@@ -876,7 +411,7 @@ impl Default for HashIndexStatsCounters {
     }
 }
 
-impl HashIndexStatsCounters {
+impl IndexOpCounters {
     #[inline]
     pub(crate) fn enabled(&self) -> bool {
         self.collect.load(Ordering::Relaxed)
@@ -889,41 +424,71 @@ impl HashIndexStatsCounters {
     #[inline]
     pub(crate) fn record_find(&self, found: bool) {
         if self.enabled() {
-            self.find_entry_calls.fetch_add(1, Ordering::Relaxed);
+            self.record_find_call();
             if found {
-                self.find_entry_success_count
-                    .fetch_add(1, Ordering::Relaxed);
+                self.record_find_success();
             }
         }
+    }
+
+    #[inline]
+    pub(crate) fn record_find_call(&self) {
+        self.find_entry_calls.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn record_find_success(&self) {
+        self.find_entry_success_count
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     #[inline]
     pub(crate) fn record_find_or_create(&self) {
         if self.enabled() {
-            self.find_or_create_entry_calls
-                .fetch_add(1, Ordering::Relaxed);
+            self.record_find_or_create_unchecked();
         }
+    }
+
+    #[inline]
+    pub(crate) fn record_find_or_create_unchecked(&self) {
+        self.find_or_create_entry_calls
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     #[inline]
     pub(crate) fn record_try_update(&self, ok: bool) {
         if self.enabled() {
-            self.try_update_entry_calls.fetch_add(1, Ordering::Relaxed);
+            self.record_try_update_call();
             if ok {
-                self.try_update_entry_success_count
-                    .fetch_add(1, Ordering::Relaxed);
+                self.record_try_update_success();
             }
         }
     }
 
     #[inline]
+    pub(crate) fn record_try_update_call(&self) {
+        self.try_update_entry_calls.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn record_try_update_success(&self) {
+        self.try_update_entry_success_count
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
     pub(crate) fn record_update(&self) {
         if self.enabled() {
-            self.update_entry_calls.fetch_add(1, Ordering::Relaxed);
+            self.record_update_unchecked();
         }
     }
 
-    pub(crate) fn snapshot(&self) -> HashIndexOpStats {
+    #[inline]
+    pub(crate) fn record_update_unchecked(&self) {
+        self.update_entry_calls.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn snapshot_hash_index(&self) -> HashIndexOpStats {
         HashIndexOpStats {
             find_entry_calls: self.find_entry_calls.load(Ordering::Relaxed),
             find_entry_success_count: self.find_entry_success_count.load(Ordering::Relaxed),
@@ -933,6 +498,20 @@ impl HashIndexStatsCounters {
                 .try_update_entry_success_count
                 .load(Ordering::Relaxed),
             update_entry_calls: self.update_entry_calls.load(Ordering::Relaxed),
+        }
+    }
+
+    pub(crate) fn snapshot_cold_index(&self, store: StoreStats) -> ColdIndexOpStats {
+        ColdIndexOpStats {
+            find_entry_calls: self.find_entry_calls.load(Ordering::Relaxed),
+            find_entry_success_count: self.find_entry_success_count.load(Ordering::Relaxed),
+            find_or_create_entry_calls: self.find_or_create_entry_calls.load(Ordering::Relaxed),
+            try_update_entry_calls: self.try_update_entry_calls.load(Ordering::Relaxed),
+            try_update_entry_success_count: self
+                .try_update_entry_success_count
+                .load(Ordering::Relaxed),
+            update_entry_calls: self.update_entry_calls.load(Ordering::Relaxed),
+            store,
         }
     }
 
@@ -1048,98 +627,6 @@ impl ReadCacheStatsCounters {
         self.try_insert_success_count.store(0, Ordering::Relaxed);
         self.evicted_records_count.store(0, Ordering::Relaxed);
         self.evicted_records_invalid.store(0, Ordering::Relaxed);
-    }
-}
-
-pub(crate) struct ColdIndexStatsCounters {
-    collect: AtomicBool,
-    find_entry_calls: AtomicU64,
-    find_entry_success_count: AtomicU64,
-    find_or_create_entry_calls: AtomicU64,
-    try_update_entry_calls: AtomicU64,
-    try_update_entry_success_count: AtomicU64,
-    update_entry_calls: AtomicU64,
-}
-
-impl Default for ColdIndexStatsCounters {
-    fn default() -> Self {
-        Self {
-            collect: AtomicBool::new(true),
-            find_entry_calls: AtomicU64::new(0),
-            find_entry_success_count: AtomicU64::new(0),
-            find_or_create_entry_calls: AtomicU64::new(0),
-            try_update_entry_calls: AtomicU64::new(0),
-            try_update_entry_success_count: AtomicU64::new(0),
-            update_entry_calls: AtomicU64::new(0),
-        }
-    }
-}
-
-impl ColdIndexStatsCounters {
-    #[inline]
-    pub(crate) fn enabled(&self) -> bool {
-        self.collect.load(Ordering::Relaxed)
-    }
-
-    pub(crate) fn set_enabled(&self, enabled: bool) {
-        self.collect.store(enabled, Ordering::Relaxed);
-    }
-
-    #[inline]
-    pub(crate) fn record_find_call(&self) {
-        self.find_entry_calls.fetch_add(1, Ordering::Relaxed);
-    }
-
-    #[inline]
-    pub(crate) fn record_find_success(&self) {
-        self.find_entry_success_count
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    #[inline]
-    pub(crate) fn record_find_or_create(&self) {
-        self.find_or_create_entry_calls
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    #[inline]
-    pub(crate) fn record_try_update_call(&self) {
-        self.try_update_entry_calls.fetch_add(1, Ordering::Relaxed);
-    }
-
-    #[inline]
-    pub(crate) fn record_try_update_success(&self) {
-        self.try_update_entry_success_count
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    #[inline]
-    pub(crate) fn record_update(&self) {
-        self.update_entry_calls.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub(crate) fn snapshot(&self, store: StoreStats) -> ColdIndexOpStats {
-        ColdIndexOpStats {
-            find_entry_calls: self.find_entry_calls.load(Ordering::Relaxed),
-            find_entry_success_count: self.find_entry_success_count.load(Ordering::Relaxed),
-            find_or_create_entry_calls: self.find_or_create_entry_calls.load(Ordering::Relaxed),
-            try_update_entry_calls: self.try_update_entry_calls.load(Ordering::Relaxed),
-            try_update_entry_success_count: self
-                .try_update_entry_success_count
-                .load(Ordering::Relaxed),
-            update_entry_calls: self.update_entry_calls.load(Ordering::Relaxed),
-            store,
-        }
-    }
-
-    pub(crate) fn reset(&self) {
-        self.find_entry_calls.store(0, Ordering::Relaxed);
-        self.find_entry_success_count.store(0, Ordering::Relaxed);
-        self.find_or_create_entry_calls.store(0, Ordering::Relaxed);
-        self.try_update_entry_calls.store(0, Ordering::Relaxed);
-        self.try_update_entry_success_count
-            .store(0, Ordering::Relaxed);
-        self.update_entry_calls.store(0, Ordering::Relaxed);
     }
 }
 

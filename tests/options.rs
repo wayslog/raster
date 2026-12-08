@@ -1,6 +1,6 @@
 mod common;
 use common::varlen::{self as variable, TestDirectory};
-use raster::core::*;
+use raster::*;
 
 #[test]
 fn operation_options_preserve_default_behavior_and_control_missing_keys() {
@@ -139,7 +139,7 @@ fn diagnostics_count_sessions_and_primary_bucket_chains() {
 
 #[test]
 fn operation_options_survive_cache_and_checkpoint_transitions() {
-    use raster::core::Phase;
+    use raster::Phase;
     for cache in [false, true] {
         let dir = TestDirectory::new(if cache {
             "options-cpr-cache"

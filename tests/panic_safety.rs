@@ -4,17 +4,12 @@
 //!   or double-invoke `LogCallback` (`SIGABRT`).
 //! - Panicking `Device::write_async` / `Device::read_async` / worker jobs do not hang teardown.
 
-use raster::core::address::Address;
-use raster::core::cold_store::ColdStore;
-use raster::core::device::{Device, FileDevice, ReadCallback, WriteCallback};
-use raster::core::f2::{F2Config, F2Kv};
-use raster::core::guid::Guid;
-use raster::core::kv::{
-    DeleteContext, Key, KeyContext, ReadContext, RmwContext, UpsertContext, ValueSlot,
+use raster::device::{Device, FileDevice, ReadCallback, WriteCallback};
+use raster::{
+    Address, ColdStore, ColdStoreConfig, DeleteContext, F2Config, F2Kv, FasterKv, Guid, Key,
+    KeyContext, LogBuffering, LogConfig, ReadCacheConfig, ReadContext, RmwContext, Status,
+    StoreConfig, UpsertContext, ValueSlot,
 };
-use raster::core::read_cache::ReadCacheConfig;
-use raster::core::scan::LogBuffering;
-use raster::core::{FasterKv, LogConfig, Status, StoreConfig};
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -237,7 +232,7 @@ unsafe impl UpsertContext<VarKey, u64> for VarOp {
 }
 
 fn read_u64(
-    session: &mut raster::core::Session<'_, u64, AtomicU64>,
+    session: &mut raster::Session<'_, u64, AtomicU64>,
     key: u64,
     serial: u64,
 ) -> Option<u64> {
@@ -537,16 +532,19 @@ fn panic_in_cold_store_read_on_complete_unwinds_cleanly() {
     let dir = TempDir::new("read-cb-cold");
     let cold = ColdStore::<u64, AtomicU64>::open(
         dir.path(),
-        64,
-        LogConfig {
-            page_bits: 12,
-            memory_pages: 4,
-            mutable_fraction: 0.5,
-        },
-        LogConfig {
-            page_bits: 12,
-            memory_pages: 4,
-            mutable_fraction: 0.5,
+        ColdStoreConfig {
+            index_buckets: 64,
+            index_log: LogConfig {
+                page_bits: 12,
+                memory_pages: 4,
+                mutable_fraction: 0.5,
+            },
+            data_log: LogConfig {
+                page_bits: 12,
+                memory_pages: 4,
+                mutable_fraction: 0.5,
+            },
+            ..Default::default()
         },
     )
     .unwrap();

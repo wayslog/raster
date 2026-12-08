@@ -1,9 +1,5 @@
 //! Read cache, after FASTER's read-cache tests.
-use raster::core::LogConfig;
-use raster::core::Phase;
-use raster::core::address::Address;
-use raster::core::device::FileDevice;
-use raster::core::*;
+use raster::*;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;

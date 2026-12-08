@@ -195,7 +195,7 @@ mod unit_tests {
 
     #[test]
     fn all_session_slots_and_public_cas_keep_the_tail_offset_bounded() {
-        use crate::core::epoch::MAX_SLOTS;
+        use crate::store::epoch::MAX_SLOTS;
         let (epoch, log) = small_log();
         log.tail
             .0
@@ -257,8 +257,8 @@ mod unit_tests {
 
     #[test]
     fn panicking_page_wait_cancels_reservation_before_slot_reuse() {
-        use crate::core::epoch::MAX_SLOTS;
-        use crate::core::store::{FasterKv, StoreConfig};
+        use crate::store::epoch::MAX_SLOTS;
+        use crate::store::{FasterKv, StoreConfig};
 
         let store = FasterKv::<u64, u64>::with_device(
             StoreConfig {
@@ -307,7 +307,7 @@ mod unit_tests {
 
     #[test]
     fn blocked_store_reservations_remain_bounded_until_a_new_page_opens() {
-        use crate::core::store::{FasterKv, StoreConfig};
+        use crate::store::{FasterKv, StoreConfig};
         use std::time::{Duration, Instant};
 
         const WRITERS: usize = 4;
@@ -860,7 +860,7 @@ mod flush_tests {
 
     #[test]
     fn max_page_exhaustion_returns_out_of_memory_without_panicking_or_corrupting_tail() {
-        use crate::core::store::{FasterKv, Status, StoreConfig};
+        use crate::store::{FasterKv, Status, StoreConfig};
         use crate::types::kv::{
             DeleteContext, KeyContext, ReadContext, RmwContext, UpsertContext, ValueSlot,
         };

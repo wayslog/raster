@@ -4,8 +4,8 @@
 //! - Automatic cleanup of failed single-store `FasterKv` & standalone `ColdStore` checkpoint dirs
 //! - Explicit `prune_checkpoints_except` on `FasterKv` and `ColdStore` (including in-flight safety)
 
-use raster::core::device::{Device, ReadCallback, WriteCallback};
-use raster::core::{
+use raster::device::{Device, ReadCallback, WriteCallback};
+use raster::{
     ColdStore, DEFAULT_MAX_COMPLETED_SESSIONS, DeleteContext, F2Config, F2Kv, FasterKv, Guid,
     KeyContext, LogConfig, ReadContext, RmwContext, Status, StoreConfig, UpsertContext, ValueSlot,
 };
@@ -117,8 +117,8 @@ fn small_f2_config(root: &Path, max_completed_sessions: usize) -> F2Config {
     cfg.hot_log = small_log();
     cfg.cold_log = small_log();
     cfg.cold_index_log = small_log();
-    cfg.segment_bits = 14;
-    cfg.io_threads = 2;
+    cfg.device.segment_bits = 14;
+    cfg.device.io_threads = 2;
     cfg.max_completed_sessions = max_completed_sessions;
     cfg
 }
@@ -563,7 +563,7 @@ fn single_store_prune_checkpoints_except_and_in_flight_protection() {
         dev.clone(),
     ));
 
-    let run_ckpt = |session: &mut raster::core::Session<'_, u64, AtomicU64>| -> Guid {
+    let run_ckpt = |session: &mut raster::Session<'_, u64, AtomicU64>| -> Guid {
         let done = Arc::new(Mutex::new(None));
         let done_cb = done.clone();
         let tok = store
@@ -667,8 +667,16 @@ fn single_store_prune_checkpoints_except_and_in_flight_protection() {
 #[test]
 fn cold_store_prune_checkpoints_except_and_corrupt_token_guard() {
     let dir = TempDir::new("cold_prune");
-    let mut cold =
-        ColdStore::<u64, AtomicU64>::open(dir.path(), 256, small_log(), small_log()).unwrap();
+    let mut cold = ColdStore::<u64, AtomicU64>::open(
+        dir.path(),
+        raster::ColdStoreConfig {
+            index_buckets: 256,
+            index_log: small_log(),
+            data_log: small_log(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
 
     let mut tokens = Vec::new();
     for round in 1..=3u64 {
@@ -694,8 +702,16 @@ fn cold_store_prune_checkpoints_except_and_corrupt_token_guard() {
 
     // Verify kept checkpoint recovers cleanly.
     drop(cold);
-    let mut reopened =
-        ColdStore::<u64, AtomicU64>::open(dir.path(), 256, small_log(), small_log()).unwrap();
+    let mut reopened = ColdStore::<u64, AtomicU64>::open(
+        dir.path(),
+        raster::ColdStoreConfig {
+            index_buckets: 256,
+            index_log: small_log(),
+            data_log: small_log(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
     reopened.recover(tokens[2]).unwrap();
     {
         let mut s = reopened.try_start_session().unwrap();

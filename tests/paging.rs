@@ -1,7 +1,5 @@
 //! Larger-than-memory behavior, after FASTER `cc/test/paging_test.h`.
-use raster::core::LogConfig;
-use raster::core::device::FileDevice;
-use raster::core::*;
+use raster::*;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;

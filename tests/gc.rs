@@ -1,8 +1,5 @@
 //! Log truncation with ShiftBeginAddress, after FASTER's GC tests.
-use raster::core::LogConfig;
-use raster::core::address::Address;
-use raster::core::device::FileDevice;
-use raster::core::*;
+use raster::*;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};

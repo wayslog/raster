@@ -1,10 +1,10 @@
 mod common;
 
 use common::varlen::{TestDirectory, VarKey, VarRequest, VarValue};
-use raster::core::LogConfig;
-use raster::core::cold_store::ColdStore;
-use raster::core::f2::{F2Kv, F2Session};
-use raster::core::{DeleteOptions, FasterKv, ReadCacheConfig, ReadContext, Status, StoreConfig};
+use raster::{
+    ColdStore, ColdStoreConfig, DeleteOptions, F2Kv, F2Session, FasterKv, LogConfig,
+    ReadCacheConfig, ReadContext, Status, StoreConfig,
+};
 
 type Store = F2Kv<VarKey, VarValue>;
 
@@ -14,7 +14,16 @@ fn seeded_store(dir: &TestDirectory, seed_hot: bool) -> Store {
         memory_pages: 4,
         mutable_fraction: 0.5,
     };
-    let cold = ColdStore::open(&dir.0, 256, log, log).unwrap();
+    let cold = ColdStore::open(
+        &dir.0,
+        ColdStoreConfig {
+            index_buckets: 256,
+            index_log: log,
+            data_log: log,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     {
         let mut session = cold.try_start_session().unwrap();
         for key in 0..128 {
@@ -203,9 +212,9 @@ fn disk_hot_tombstones_stop_reads_and_seed_rmw_from_absence() {
 
 mod inline_value {
     use super::TestDirectory;
-    use raster::core::{
-        FasterKv, KeyContext, LogConfig, RmwContext, Status, StoreConfig, UpsertContext, Value,
-        ValueSlot, cold_store::ColdStore, f2::F2Kv,
+    use raster::{
+        ColdStore, ColdStoreConfig, F2Kv, FasterKv, KeyContext, LogConfig, RmwContext, Status,
+        StoreConfig, UpsertContext, Value, ValueSlot,
     };
 
     struct Inline(u64);
@@ -272,7 +281,16 @@ mod inline_value {
             memory_pages: 4,
             mutable_fraction: 0.5,
         };
-        let cold = ColdStore::open(&dir.0, 256, log, log).unwrap();
+        let cold = ColdStore::open(
+            &dir.0,
+            ColdStoreConfig {
+                index_buckets: 256,
+                index_log: log,
+                data_log: log,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         {
             let mut session = cold.try_start_session().unwrap();
             for key in 0..1024 {
@@ -372,8 +390,8 @@ fn pending_rmw_restarts_when_migration_clears_its_hot_index_slot() {
 
 #[test]
 fn failed_migration_keeps_the_source_boundary_and_can_retry() {
-    use raster::core::address::Address;
-    use raster::core::device::{Device, FileDevice, ReadCallback, WriteCallback};
+    use raster::Address;
+    use raster::device::{Device, FileDevice, ReadCallback, WriteCallback};
     use std::io;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -423,7 +441,19 @@ fn failed_migration_keeps_the_source_boundary_and_can_retry() {
         device.clone(),
     );
     let begin = hot.begin_address();
-    let store = F2Kv::new(hot, ColdStore::open(&dir.0, 256, log, log).unwrap());
+    let store = F2Kv::new(
+        hot,
+        ColdStore::open(
+            &dir.0,
+            ColdStoreConfig {
+                index_buckets: 256,
+                index_log: log,
+                data_log: log,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
     let mut session = store.try_start_session().unwrap();
     for key in 0..128 {
         let mut request = VarRequest::<false>::new(key, 73, 400);
@@ -450,8 +480,8 @@ fn failed_migration_keeps_the_source_boundary_and_can_retry() {
 
 #[test]
 fn background_compaction_advances_both_configured_layers() {
-    use raster::core::address::Address;
-    use raster::core::auto_compact::AutoCompactionConfig;
+    use raster::Address;
+    use raster::AutoCompactionConfig;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
@@ -494,7 +524,16 @@ fn pending_cold_collision_chain_survives_compaction_cutoff() {
         memory_pages: 4,
         mutable_fraction: 0.5,
     };
-    let cold = ColdStore::<VarKey<true>, VarValue>::open(&dir.0, 1, log, log).unwrap();
+    let cold = ColdStore::<VarKey<true>, VarValue>::open(
+        &dir.0,
+        ColdStoreConfig {
+            index_buckets: 1,
+            index_log: log,
+            data_log: log,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     {
         let mut session = cold.try_start_session().unwrap();
         for key in 0..40 {
@@ -544,7 +583,16 @@ fn seeded_cold_store(
         memory_pages: 4,
         mutable_fraction: 0.5,
     };
-    let cold = ColdStore::open(&dir.0, 256, log, log).unwrap();
+    let cold = ColdStore::open(
+        &dir.0,
+        ColdStoreConfig {
+            index_buckets: 256,
+            index_log: log,
+            data_log: log,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     {
         let mut session = cold.try_start_session().unwrap();
         for key in 0..keys {
@@ -739,7 +787,16 @@ fn f2_read_cache_preserves_colliding_hot_chain() {
         memory_pages: 4,
         mutable_fraction: 0.5,
     };
-    let cold = ColdStore::<VarKey<true>, VarValue>::open(&dir.0, 1, log, log).unwrap();
+    let cold = ColdStore::<VarKey<true>, VarValue>::open(
+        &dir.0,
+        ColdStoreConfig {
+            index_buckets: 1,
+            index_log: log,
+            data_log: log,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     {
         let mut session = cold.try_start_session().unwrap();
         for key in 0..64u64 {
@@ -818,7 +875,16 @@ fn f2_read_cache_async_hot_disk_miss_caches_cold_read() {
         memory_pages: 4,
         mutable_fraction: 0.5,
     };
-    let cold = ColdStore::<VarKey<true>, VarValue>::open(&dir.0, 1, log, log).unwrap();
+    let cold = ColdStore::<VarKey<true>, VarValue>::open(
+        &dir.0,
+        ColdStoreConfig {
+            index_buckets: 1,
+            index_log: log,
+            data_log: log,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     {
         let mut session = cold.try_start_session().unwrap();
         for key in 0..64u64 {
@@ -881,7 +947,7 @@ fn f2_read_cache_async_hot_disk_miss_caches_cold_read() {
 
 #[test]
 fn f2_read_cache_survives_compact_hot_and_recovers_from_checkpoint() {
-    use raster::core::f2::F2Config;
+    use raster::F2Config;
 
     let dir = TestDirectory::new("f2-rc-compact-ckpt");
     let log = LogConfig {
@@ -1073,7 +1139,7 @@ fn f2_read_cache_concurrent_reads_writes_and_compaction_remain_monotonic() {
 }
 
 fn run_multi_worker_routing(workers: usize, hot_read_cache: bool, auto_compaction: bool) {
-    use raster::core::auto_compact::AutoCompactionConfig;
+    use raster::AutoCompactionConfig;
     use std::sync::{Arc, Barrier};
     use std::time::Duration;
 
@@ -1085,7 +1151,16 @@ fn run_multi_worker_routing(workers: usize, hot_read_cache: bool, auto_compactio
         mutable_fraction: 0.5,
     };
     let total_seed = 16 + (workers as u64) * 32;
-    let cold = ColdStore::open(&dir.0, 256, log, log).unwrap();
+    let cold = ColdStore::open(
+        &dir.0,
+        ColdStoreConfig {
+            index_buckets: 256,
+            index_log: log,
+            data_log: log,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     {
         let mut session = cold.try_start_session().unwrap();
         for key in 0..total_seed {
@@ -1370,11 +1445,11 @@ fn multi_worker_concurrent_ops_with_explicit_hot_and_cold_compaction() {
 
 mod atomic_migration {
     use super::TestDirectory;
-    use raster::core::LogConfig;
-    use raster::core::f2::{F2Config, F2Kv, F2Session};
-    use raster::core::{
+    use raster::LogConfig;
+    use raster::{
         DeleteContext, Key, KeyContext, ReadContext, Status, UpsertContext, Value, ValueSlot,
     };
+    use raster::{F2Config, F2Kv, F2Session};
     use std::cell::Cell;
     use std::rc::Rc;
     use std::sync::Barrier;
