@@ -1267,9 +1267,12 @@ mod disk_tests {
                 index_buckets: 256,
                 filepath: Some(dir.0.join("log")),
                 checkpoint_dir: Some(dir.0.join("checkpoints")),
-                io_backend: IoBackend::IoUring,
-                max_pending_ios: 16,
-                segment_bits: 14,
+                device: raster::DeviceOptions {
+                    io_backend: IoBackend::IoUring,
+                    max_pending_ios: 16,
+                    segment_bits: 14,
+                    ..Default::default()
+                },
                 log: LogConfig {
                     page_bits: 12,
                     memory_pages: 4,

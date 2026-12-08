@@ -251,11 +251,13 @@ enum OpKind {
         buffer: PooledAlignedBuffer,
         skip: usize,
         requested_len: usize,
+        #[cfg(feature = "stats")]
         total_len: usize,
         done: Option<ReadCallback>,
     },
     Write {
         data: *const u8,
+        #[cfg(feature = "stats")]
         total_len: usize,
         done: Option<WriteCallback>,
     },
@@ -269,13 +271,6 @@ unsafe impl Send for IoOp {}
 impl IoOp {
     fn is_read(&self) -> bool {
         matches!(self.kind, OpKind::Read { .. })
-    }
-
-    fn total_len(&self) -> usize {
-        match &self.kind {
-            OpKind::Read { total_len, .. } => *total_len,
-            OpKind::Write { total_len, .. } => *total_len,
-        }
     }
 }
 
@@ -344,13 +339,12 @@ impl WindowsIocpInner {
                 buffer,
                 skip,
                 requested_len,
+                #[cfg(feature = "stats")]
                 total_len,
                 done,
             } => {
                 #[cfg(feature = "stats")]
                 let total = *total_len;
-                #[cfg(not(feature = "stats"))]
-                let _ = total_len;
                 let data = buffer.as_slice()[*skip..*skip + *requested_len].to_vec();
                 let cb = done.take().expect("read callback");
                 drop(op);
@@ -360,12 +354,13 @@ impl WindowsIocpInner {
                 cb(Ok(data));
             }
             OpKind::Write {
-                total_len, done, ..
+                #[cfg(feature = "stats")]
+                total_len,
+                done,
+                ..
             } => {
                 #[cfg(feature = "stats")]
                 let total = *total_len;
-                #[cfg(not(feature = "stats"))]
-                let _ = total_len;
                 let cb = done.take().expect("write callback");
                 drop(op);
                 #[cfg(feature = "stats")]
@@ -759,6 +754,7 @@ impl WindowsIocpDevice {
             current_file: None,
             kind: OpKind::Write {
                 data,
+                #[cfg(feature = "stats")]
                 total_len: len,
                 done: Some(done),
             },
@@ -799,6 +795,7 @@ impl WindowsIocpDevice {
                 buffer,
                 skip: plan.head_skip,
                 requested_len: plan.requested_len,
+                #[cfg(feature = "stats")]
                 total_len: plan.aligned_len,
                 done: Some(done),
             },

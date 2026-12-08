@@ -77,11 +77,13 @@ enum OpKind {
         buffer: PooledAlignedBuffer,
         skip: usize,
         requested_len: usize,
+        #[cfg(feature = "stats")]
         total_len: usize,
         done: Option<ReadCallback>,
     },
     Write {
         data: *const u8,
+        #[cfg(feature = "stats")]
         total_len: usize,
         done: Option<WriteCallback>,
     },
@@ -770,6 +772,7 @@ impl Device for IoUringDevice {
             current_file: None,
             kind: OpKind::Write {
                 data,
+                #[cfg(feature = "stats")]
                 total_len: len,
                 done: Some(done),
             },
@@ -807,6 +810,7 @@ impl Device for IoUringDevice {
                 buffer,
                 skip,
                 requested_len: len,
+                #[cfg(feature = "stats")]
                 total_len,
                 done: Some(done),
             },
