@@ -35,9 +35,9 @@ jobs:
         shell: bash
         run: |
           cargo test -Z build-std --target x86_64-unknown-linux-gnu --lib -- \
-            core::epoch::tests \
-            core::index::tests \
-            core::hlog::tests
+            store::epoch::tests \
+            index::tests \
+            log::tests
           cargo test -Z build-std --target x86_64-unknown-linux-gnu --test index_gc_reclaim
           cargo test -Z build-std --target x86_64-unknown-linux-gnu --test in_memory
 

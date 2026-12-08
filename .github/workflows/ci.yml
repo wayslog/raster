@@ -70,13 +70,18 @@ jobs:
         run: |
           cargo miri test --locked --test safety
           cargo miri test --locked --lib -- \
-            core::address \
-            core::checksum \
-            core::record \
-            core::state \
-            core::buffer_pool \
-            core::epoch \
-            core::pending \
-            core::checkpoint_locks \
-            core::scan::tests::multi_page_ring_reuse_and_double_buffering_under_miri \
-            core::f2::compaction::tests::migration_words_owned_over_64_bytes_preserves_full_provenance
+            types::address \
+            types::record \
+            types::bytes \
+            common::checksum \
+            common::reclaim \
+            device::aligned_buf \
+            device::buffer_pool \
+            device::piece_io \
+            store::state \
+            store::epoch \
+            store::session::pending \
+            store::checkpoint_locks \
+            store::auto_compact \
+            log::scan::concurrent::tests::multi_page_ring_reuse_and_double_buffering_under_miri \
+            tier::f2::migrate::tests::migration_words_owned_over_64_bytes_preserves_full_provenance
