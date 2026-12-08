@@ -5,9 +5,8 @@ use raster::core::device::{
     DEFAULT_MAX_OPEN_SEGMENTS, Device, DeviceOptions, FileDevice, ReadCallback, WriteCallback,
 };
 use raster::core::{
-    Address, AlignedBufferPool, ColdStore, DEFAULT_MAX_POOL_BYTES, DeleteContext, F2Config, F2Kv,
-    FasterKv, KeyContext, LogConfig, ReadCacheConfig, ReadContext, RmwContext, Status, StoreConfig,
-    UpsertContext, ValueSlot,
+    Address, ColdStore, DeleteContext, F2Config, F2Kv, FasterKv, KeyContext, LogConfig,
+    ReadCacheConfig, ReadContext, RmwContext, Status, StoreConfig, UpsertContext, ValueSlot,
 };
 use std::io;
 use std::path::PathBuf;
@@ -501,23 +500,6 @@ in_mem_size_mb = 128
     drop(f2_session);
     drop(f2);
     let _ = std::fs::remove_dir_all(&f2_dir);
-}
-
-#[test]
-fn buffer_pool_default_and_custom_byte_caps_bound_memory() {
-    let pool = AlignedBufferPool::with_max_bytes(4 * 1024 * 1024);
-    let buffers: Vec<_> = (0..12).map(|_| pool.acquire(1024 * 1024)).collect();
-    drop(buffers);
-    assert!(pool.cached_bytes() <= 4 * 1024 * 1024);
-    assert_eq!(pool.total_pooled(), 4);
-
-    let default_pool = AlignedBufferPool::new();
-    let big: Vec<_> = (0..5)
-        .map(|_| default_pool.acquire(32 * 1024 * 1024))
-        .collect();
-    drop(big);
-    assert!(default_pool.cached_bytes() <= DEFAULT_MAX_POOL_BYTES);
-    assert_eq!(default_pool.total_pooled(), 2);
 }
 
 #[test]

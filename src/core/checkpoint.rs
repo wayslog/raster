@@ -8,54 +8,22 @@
 //!
 //! Files are little-endian fixed fields after a magic word, written to a
 //! temporary name, synced and renamed so a crash never leaves a torn file.
-use super::address::Address;
 use super::checksum::Crc32c;
 use super::guid::Guid;
-use std::collections::{BTreeMap, HashSet};
+pub(crate) use crate::codec::{
+    COLD_TOKEN_MAGIC, F2_CATALOG_MAGIC, F2Catalog, F2Component, F2Generation, INDEX_MAGIC,
+    LOG_MAGIC, SESSION_MAGIC, decode_cold_index_token, invalid, peek_magic, read_bounded_metadata,
+    read_cold_index_token, write_cold_index_token,
+};
+pub use crate::codec::{IndexMetadata, LogMetadata, SessionRecord};
+use std::collections::HashSet;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
-const INDEX_MAGIC: u64 = 0x5241_5354_4552_4932; // "RASTERI2"
-const LOG_MAGIC: u64 = 0x5241_5354_4552_4C32; // "RASTERL2"
-const SESSION_MAGIC: u64 = 0x5241_5354_4552_5332; // "RASTERS2"
-const COLD_TOKEN_MAGIC: u64 = 0x5241_5354_4552_4332; // "RASTERC2"
-const F2_CATALOG_MAGIC: u64 = 0x5241_5354_4552_4632; // "RASTERF2"
-const F2_CATALOG_FORMAT: u64 = 2;
 const HT_MAGIC_V1: u64 = 0x5241_5354_4552_4854; // "RASTERHT"
 const HT_MAGIC_V2: u64 = 0x5241_5354_4552_4832; // "RASTERH2"
 const HT_HEADER_SIZE_V2: usize = 4096;
-/// Upper bound on in-memory reads of metadata/catalog files during offline
-/// inspection so malformed or sparse files cannot trigger OOM allocations.
-const MAX_METADATA_FILE_BYTES: u64 = 16 * 1024 * 1024;
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct IndexMetadata {
-    pub version: u32,
-    pub table_size: u64,
-    pub ofb_count: u64,
-    pub log_begin_address: Address,
-    pub checkpoint_start_address: Address,
-    pub ht_crc: u32,
-    pub ofb_crc: u32,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct LogMetadata {
-    pub use_snapshot_file: bool,
-    pub version: u32,
-    pub flushed_address: Address,
-    pub final_address: Address,
-    pub sessions: Vec<Guid>,
-}
-
-/// Persisted state of one session: its serial at the version switch.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct SessionRecord {
-    pub guid: Guid,
-    pub serial: u64,
-    pub version: u32,
-}
 
 #[derive(Clone, Debug)]
 pub struct CheckpointDirs {
@@ -174,228 +142,6 @@ impl CheckpointDirs {
     }
 }
 
-pub(crate) struct Encoder(Vec<u8>);
-impl Encoder {
-    pub(crate) fn new(magic: u64) -> Self {
-        Self(magic.to_le_bytes().to_vec())
-    }
-    pub(crate) fn u64(mut self, v: u64) -> Self {
-        self.0.extend_from_slice(&v.to_le_bytes());
-        self
-    }
-    pub(crate) fn u128(mut self, v: u128) -> Self {
-        self.0.extend_from_slice(&v.to_le_bytes());
-        self
-    }
-
-    pub(crate) fn into_checked_bytes(mut self) -> Vec<u8> {
-        let crc = super::checksum::crc32c(&self.0);
-        self.0
-            .extend_from_slice(&super::checksum::checksum_word(crc).to_le_bytes());
-        self.0
-    }
-}
-
-pub(crate) struct Decoder<'a>(&'a [u8]);
-impl<'a> Decoder<'a> {
-    pub(crate) fn new_checked(bytes: &'a [u8]) -> io::Result<Self> {
-        if bytes.len() < 16 {
-            return Err(invalid("truncated checkpoint file"));
-        }
-        let (payload, trailer) = bytes.split_at(bytes.len() - 8);
-        let stored = u64::from_le_bytes(trailer.try_into().expect("8 bytes"));
-        let expected = super::checksum::checksum_word(super::checksum::crc32c(payload));
-        if stored != expected {
-            return Err(invalid("checkpoint file checksum mismatch"));
-        }
-        Ok(Self(payload))
-    }
-
-    pub(crate) fn remaining(&self) -> usize {
-        self.0.len()
-    }
-
-    fn take<const N: usize>(&mut self) -> io::Result<[u8; N]> {
-        if self.0.len() < N {
-            return Err(invalid("truncated checkpoint file"));
-        }
-        let (head, rest) = self.0.split_at(N);
-        self.0 = rest;
-        Ok(head.try_into().expect("length checked"))
-    }
-    pub(crate) fn u64(&mut self) -> io::Result<u64> {
-        self.take::<8>().map(u64::from_le_bytes)
-    }
-    pub(crate) fn u128(&mut self) -> io::Result<u128> {
-        self.take::<16>().map(u128::from_le_bytes)
-    }
-    pub(crate) fn u32_from_u64(&mut self) -> io::Result<u32> {
-        u32::try_from(self.u64()?).map_err(|_| invalid("checkpoint field overflows u32"))
-    }
-    pub(crate) fn magic(&mut self, magic: u64) -> io::Result<()> {
-        if self.u64()? == magic {
-            Ok(())
-        } else {
-            Err(invalid("unexpected checkpoint file type"))
-        }
-    }
-    pub(crate) fn finish(self) -> io::Result<()> {
-        if self.0.is_empty() {
-            Ok(())
-        } else {
-            Err(invalid("trailing bytes in checkpoint file"))
-        }
-    }
-}
-
-fn invalid(message: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message.to_string())
-}
-
-/// Writes `bytes` to `path` atomically and durably.
-pub fn write_durable(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let temporary = path.with_extension("tmp");
-    let mut file = fs::File::create(&temporary)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(&temporary, path)?;
-    super::file_io::sync_dir(super::file_io::parent_dir(path))?;
-    Ok(())
-}
-
-/// Writes a checksummed `cold-index-token` pairing file atomically and durably.
-pub(crate) fn write_cold_index_token(path: &Path, token: Guid) -> io::Result<()> {
-    let bytes = Encoder::new(COLD_TOKEN_MAGIC)
-        .u128(token.0)
-        .into_checked_bytes();
-    write_durable(path, &bytes)
-}
-
-/// Reads and verifies a checksummed `cold-index-token` pairing file.
-pub(crate) fn read_cold_index_token(path: &Path) -> io::Result<Guid> {
-    let bytes = read_bounded_metadata(path)?;
-    let mut d = Decoder::new_checked(&bytes)?;
-    d.magic(COLD_TOKEN_MAGIC)?;
-    let token = Guid(d.u128()?);
-    d.finish()?;
-    Ok(token)
-}
-
-impl IndexMetadata {
-    pub fn write(&self, dir: &Path) -> io::Result<()> {
-        let bytes = Encoder::new(INDEX_MAGIC)
-            .u64(self.version as u64)
-            .u64(self.table_size)
-            .u64(self.ofb_count)
-            .u64(self.log_begin_address.control())
-            .u64(self.checkpoint_start_address.control())
-            .u64(self.ht_crc as u64)
-            .u64(self.ofb_crc as u64)
-            .into_checked_bytes();
-        write_durable(&dir.join("info.dat"), &bytes)
-    }
-    pub fn read(dir: &Path) -> io::Result<Self> {
-        let bytes = read_bounded_metadata(&dir.join("info.dat"))?;
-        let mut d = Decoder::new_checked(&bytes)?;
-        d.magic(INDEX_MAGIC)?;
-        let decode_addr = |d: &mut Decoder<'_>| -> io::Result<Address> {
-            let raw = d.u64()?;
-            if raw > Address::MAX.control() {
-                return Err(invalid("address exceeds 48-bit range"));
-            }
-            Ok(Address::from_control(raw))
-        };
-        let meta = Self {
-            version: d.u32_from_u64()?,
-            table_size: d.u64()?,
-            ofb_count: d.u64()?,
-            log_begin_address: decode_addr(&mut d)?,
-            checkpoint_start_address: decode_addr(&mut d)?,
-            ht_crc: d.u32_from_u64()?,
-            ofb_crc: d.u32_from_u64()?,
-        };
-        d.finish()?;
-        Ok(meta)
-    }
-}
-
-impl LogMetadata {
-    pub fn write(&self, dir: &Path) -> io::Result<()> {
-        let mut e = Encoder::new(LOG_MAGIC)
-            .u64(self.use_snapshot_file as u64)
-            .u64(self.version as u64)
-            .u64(self.flushed_address.control())
-            .u64(self.final_address.control())
-            .u64(self.sessions.len() as u64);
-        for guid in &self.sessions {
-            e = e.u128(guid.0);
-        }
-        write_durable(&dir.join("info.dat"), &e.into_checked_bytes())
-    }
-    pub fn read(dir: &Path) -> io::Result<Self> {
-        let bytes = read_bounded_metadata(&dir.join("info.dat"))?;
-        let mut d = Decoder::new_checked(&bytes)?;
-        d.magic(LOG_MAGIC)?;
-        let decode_addr = |d: &mut Decoder<'_>| -> io::Result<Address> {
-            let raw = d.u64()?;
-            if raw > Address::MAX.control() {
-                return Err(invalid("address exceeds 48-bit range"));
-            }
-            Ok(Address::from_control(raw))
-        };
-        let use_snapshot_file = d.u64()? != 0;
-        let version = d.u32_from_u64()?;
-        let flushed_address = decode_addr(&mut d)?;
-        let final_address = decode_addr(&mut d)?;
-        let count = d.u64()?;
-        if count > (d.remaining() / 16) as u64 {
-            return Err(invalid("session count exceeds checkpoint file length"));
-        }
-        let mut sessions = Vec::with_capacity(count as usize);
-        for _ in 0..count {
-            sessions.push(Guid(d.u128()?));
-        }
-        d.finish()?;
-        Ok(Self {
-            use_snapshot_file,
-            version,
-            flushed_address,
-            final_address,
-            sessions,
-        })
-    }
-}
-
-impl SessionRecord {
-    fn path(dir: &Path, guid: Guid) -> PathBuf {
-        dir.join(format!("{guid}.dat"))
-    }
-    pub fn write(&self, dir: &Path) -> io::Result<()> {
-        let bytes = Encoder::new(SESSION_MAGIC)
-            .u128(self.guid.0)
-            .u64(self.serial)
-            .u64(self.version as u64)
-            .into_checked_bytes();
-        write_durable(&Self::path(dir, self.guid), &bytes)
-    }
-    pub fn read(dir: &Path, guid: Guid) -> io::Result<Self> {
-        let bytes = read_bounded_metadata(&Self::path(dir, guid))?;
-        let mut d = Decoder::new_checked(&bytes)?;
-        d.magic(SESSION_MAGIC)?;
-        let record = Self {
-            guid: Guid(d.u128()?),
-            serial: d.u64()?,
-            version: d.u32_from_u64()?,
-        };
-        d.finish()?;
-        if record.guid != guid {
-            return Err(invalid("session file belongs to another session"));
-        }
-        Ok(record)
-    }
-}
-
 /// Classification of an inspected checkpoint artifact.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArtifactKind {
@@ -447,91 +193,6 @@ pub struct InspectReport {
     pub target: PathBuf,
     pub valid: bool,
     pub artifacts: Vec<ArtifactReport>,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct InspectedF2Component {
-    token: Guid,
-    version: u64,
-    page_bits: u64,
-    begin: Address,
-    end: Address,
-}
-
-#[derive(Clone, Debug)]
-struct InspectedF2Generation {
-    token: Guid,
-    hot: InspectedF2Component,
-    cold: InspectedF2Component,
-    index: InspectedF2Component,
-    sessions: BTreeMap<Guid, u64>,
-}
-
-pub(crate) struct InspectedF2Catalog {
-    current: InspectedF2Generation,
-    previous: Option<InspectedF2Generation>,
-}
-
-fn decode_f2_component(input: &mut Decoder<'_>) -> io::Result<InspectedF2Component> {
-    let token = Guid(input.u128()?);
-    let version = input.u64()?;
-    let page_bits = input.u64()?;
-    let begin = input.u64()?;
-    let end = input.u64()?;
-    if begin > end || end > Address::MAX.control() || page_bits > 48 {
-        return Err(invalid("invalid F2 component address range or page_bits"));
-    }
-    Ok(InspectedF2Component {
-        token,
-        version,
-        page_bits,
-        begin: Address::from_control(begin),
-        end: Address::from_control(end),
-    })
-}
-
-fn decode_f2_generation(input: &mut Decoder<'_>) -> io::Result<InspectedF2Generation> {
-    let token = Guid(input.u128()?);
-    let hot = decode_f2_component(input)?;
-    let cold = decode_f2_component(input)?;
-    let index = decode_f2_component(input)?;
-    let count = input.u64()?;
-    if count > (input.remaining() / 24) as u64 {
-        return Err(invalid("F2 generation session count exceeds file length"));
-    }
-    let mut sessions = BTreeMap::new();
-    for _ in 0..count {
-        if sessions.insert(Guid(input.u128()?), input.u64()?).is_some() {
-            return Err(invalid("duplicate session GUID in F2 generation"));
-        }
-    }
-    Ok(InspectedF2Generation {
-        token,
-        hot,
-        cold,
-        index,
-        sessions,
-    })
-}
-
-pub(crate) fn decode_f2_catalog_bytes(bytes: &[u8]) -> io::Result<InspectedF2Catalog> {
-    let mut input = Decoder::new_checked(bytes)?;
-    input.magic(F2_CATALOG_MAGIC)?;
-    if input.u64()? != F2_CATALOG_FORMAT {
-        return Err(invalid("unsupported F2 catalog format"));
-    }
-    let count = input.u64()?;
-    if !(1..=2).contains(&count) {
-        return Err(invalid("invalid F2 catalog generation count"));
-    }
-    let current = decode_f2_generation(&mut input)?;
-    let previous = if count == 2 {
-        Some(decode_f2_generation(&mut input)?)
-    } else {
-        None
-    };
-    input.finish()?;
-    Ok(InspectedF2Catalog { current, previous })
 }
 
 fn part_bucket_range(buckets: u64, part: usize, parts: usize) -> std::ops::Range<u64> {
@@ -710,36 +371,10 @@ where
     })
 }
 
-fn peek_magic(path: &Path) -> io::Result<u64> {
-    let mut file = fs::File::open(path)?;
-    let mut magic = [0u8; 8];
-    file.read_exact(&mut magic)?;
-    Ok(u64::from_le_bytes(magic))
-}
-
-pub(crate) fn read_bounded_metadata(path: &Path) -> io::Result<Vec<u8>> {
-    let file = fs::File::open(path)?;
-    let len = file.metadata()?.len();
-    if len > MAX_METADATA_FILE_BYTES {
-        return Err(invalid(
-            "checkpoint metadata file exceeds maximum allowed size",
-        ));
-    }
-    let mut buf = Vec::with_capacity(len.min(MAX_METADATA_FILE_BYTES) as usize);
-    file.take(MAX_METADATA_FILE_BYTES + 1)
-        .read_to_end(&mut buf)?;
-    if buf.len() as u64 > MAX_METADATA_FILE_BYTES {
-        return Err(invalid(
-            "checkpoint metadata file exceeds maximum allowed size",
-        ));
-    }
-    Ok(buf)
-}
-
 fn format_f2_catalog_report(
     path: &Path,
-    result: io::Result<InspectedF2Catalog>,
-) -> (ArtifactReport, Option<InspectedF2Catalog>) {
+    result: io::Result<F2Catalog>,
+) -> (ArtifactReport, Option<F2Catalog>) {
     match result {
         Ok(catalog) => {
             let mut details = vec![
@@ -882,7 +517,7 @@ fn inspect_file(path: &Path) -> ArtifactReport {
     };
 
     match magic {
-        INDEX_MAGIC => match inspect_index_metadata_bytes(&bytes) {
+        INDEX_MAGIC => match IndexMetadata::decode_bytes(&bytes) {
             Ok(meta) => ArtifactReport {
                 path: path.to_path_buf(),
                 kind: ArtifactKind::IndexMetadata,
@@ -917,7 +552,7 @@ fn inspect_file(path: &Path) -> ArtifactReport {
                 details: Vec::new(),
             },
         },
-        LOG_MAGIC => match inspect_log_metadata_bytes(&bytes) {
+        LOG_MAGIC => match LogMetadata::decode_bytes(&bytes) {
             Ok(meta) => {
                 let valid = !meta.use_snapshot_file && meta.flushed_address >= meta.final_address;
                 let error = if meta.use_snapshot_file {
@@ -957,7 +592,7 @@ fn inspect_file(path: &Path) -> ArtifactReport {
                 details: Vec::new(),
             },
         },
-        SESSION_MAGIC => match inspect_session_record_bytes(&bytes) {
+        SESSION_MAGIC => match SessionRecord::decode_bytes(&bytes) {
             Ok(rec) => ArtifactReport {
                 path: path.to_path_buf(),
                 kind: ArtifactKind::SessionRecord,
@@ -982,7 +617,7 @@ fn inspect_file(path: &Path) -> ArtifactReport {
                 details: Vec::new(),
             },
         },
-        COLD_TOKEN_MAGIC => match inspect_cold_token_bytes(&bytes) {
+        COLD_TOKEN_MAGIC => match decode_cold_index_token(&bytes) {
             Ok(token) => ArtifactReport {
                 path: path.to_path_buf(),
                 kind: ArtifactKind::ColdIndexToken,
@@ -1000,84 +635,9 @@ fn inspect_file(path: &Path) -> ArtifactReport {
                 details: Vec::new(),
             },
         },
-        F2_CATALOG_MAGIC => format_f2_catalog_report(path, decode_f2_catalog_bytes(&bytes)).0,
+        F2_CATALOG_MAGIC => format_f2_catalog_report(path, F2Catalog::decode_bytes(&bytes)).0,
         _ => unreachable!(),
     }
-}
-
-pub(crate) fn inspect_cold_token_bytes(bytes: &[u8]) -> io::Result<Guid> {
-    let mut d = Decoder::new_checked(bytes)?;
-    d.magic(COLD_TOKEN_MAGIC)?;
-    let token = Guid(d.u128()?);
-    d.finish()?;
-    Ok(token)
-}
-
-pub(crate) fn inspect_index_metadata_bytes(bytes: &[u8]) -> io::Result<IndexMetadata> {
-    let mut d = Decoder::new_checked(bytes)?;
-    d.magic(INDEX_MAGIC)?;
-    let decode_addr = |d: &mut Decoder<'_>| -> io::Result<Address> {
-        let raw = d.u64()?;
-        if raw > Address::MAX.control() {
-            return Err(invalid("address exceeds 48-bit range"));
-        }
-        Ok(Address::from_control(raw))
-    };
-    let meta = IndexMetadata {
-        version: d.u32_from_u64()?,
-        table_size: d.u64()?,
-        ofb_count: d.u64()?,
-        log_begin_address: decode_addr(&mut d)?,
-        checkpoint_start_address: decode_addr(&mut d)?,
-        ht_crc: d.u32_from_u64()?,
-        ofb_crc: d.u32_from_u64()?,
-    };
-    d.finish()?;
-    Ok(meta)
-}
-
-pub(crate) fn inspect_log_metadata_bytes(bytes: &[u8]) -> io::Result<LogMetadata> {
-    let mut d = Decoder::new_checked(bytes)?;
-    d.magic(LOG_MAGIC)?;
-    let decode_addr = |d: &mut Decoder<'_>| -> io::Result<Address> {
-        let raw = d.u64()?;
-        if raw > Address::MAX.control() {
-            return Err(invalid("address exceeds 48-bit range"));
-        }
-        Ok(Address::from_control(raw))
-    };
-    let use_snapshot_file = d.u64()? != 0;
-    let version = d.u32_from_u64()?;
-    let flushed_address = decode_addr(&mut d)?;
-    let final_address = decode_addr(&mut d)?;
-    let count = d.u64()?;
-    if count > (d.remaining() / 16) as u64 {
-        return Err(invalid("session count exceeds checkpoint file length"));
-    }
-    let mut sessions = Vec::with_capacity(count as usize);
-    for _ in 0..count {
-        sessions.push(Guid(d.u128()?));
-    }
-    d.finish()?;
-    Ok(LogMetadata {
-        use_snapshot_file,
-        version,
-        flushed_address,
-        final_address,
-        sessions,
-    })
-}
-
-pub(crate) fn inspect_session_record_bytes(bytes: &[u8]) -> io::Result<SessionRecord> {
-    let mut d = Decoder::new_checked(bytes)?;
-    d.magic(SESSION_MAGIC)?;
-    let rec = SessionRecord {
-        guid: Guid(d.u128()?),
-        serial: d.u64()?,
-        version: d.u32_from_u64()?,
-    };
-    d.finish()?;
-    Ok(rec)
 }
 
 fn inspect_index_checkpoint_dir(dir: &Path) -> ArtifactReport {
@@ -1297,7 +857,7 @@ fn inspect_store_root(root: &Path, artifacts: &mut Vec<ArtifactReport>) -> io::R
 fn verify_f2_component_dirs(
     label: &str,
     dirs: &CheckpointDirs,
-    comp: InspectedF2Component,
+    comp: F2Component,
     expected_paired_index: Option<Guid>,
     artifacts: &mut Vec<ArtifactReport>,
 ) {
@@ -1420,7 +980,7 @@ fn find_f2_component_checkpoint_root(root: &Path, default_rel: &Path, token: Gui
 fn inspect_f2_root(root: &Path, artifacts: &mut Vec<ArtifactReport>) {
     let catalog_path = root.join("f2-checkpoints");
     let (catalog_report, catalog) = match read_bounded_metadata(&catalog_path) {
-        Ok(bytes) => format_f2_catalog_report(&catalog_path, decode_f2_catalog_bytes(&bytes)),
+        Ok(bytes) => format_f2_catalog_report(&catalog_path, F2Catalog::decode_bytes(&bytes)),
         Err(err) => (
             ArtifactReport {
                 path: catalog_path.clone(),
@@ -1437,10 +997,9 @@ fn inspect_f2_root(root: &Path, artifacts: &mut Vec<ArtifactReport>) {
     let Some(catalog) = catalog else {
         return;
     };
-    let generations: Vec<(&str, &InspectedF2Generation)> =
-        std::iter::once(("current", &catalog.current))
-            .chain(catalog.previous.iter().map(|g| ("previous", g)))
-            .collect();
+    let generations: Vec<(&str, &F2Generation)> = std::iter::once(("current", &catalog.current))
+        .chain(catalog.previous.iter().map(|g| ("previous", g)))
+        .collect();
     for (gen_label, generation) in generations {
         let hot_dirs = CheckpointDirs {
             root: find_f2_component_checkpoint_root(
@@ -1544,6 +1103,8 @@ pub fn inspect_path(path: &Path) -> io::Result<InspectReport> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codec::{Encoder, write_durable};
+    use crate::types::address::Address;
 
     #[test]
     fn metadata_round_trips_and_rejects_corruption() {

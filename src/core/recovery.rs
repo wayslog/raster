@@ -2,7 +2,6 @@
 //! `RestoreHybridLog`, `ContinueSession`).
 use super::address::Address;
 use super::checkpoint::{IndexMetadata, LogMetadata, SessionRecord};
-use super::device::AlignedBuffer;
 use super::guid::Guid;
 use super::kv::{Key, Value};
 use super::record::Layout;
@@ -10,6 +9,7 @@ use super::record::page_frame::{RawFrameStep, decode_raw_frame};
 use super::session::Session;
 use super::state::{Action, Phase, SystemState, is_next_record_version};
 use super::store::{FasterKv, FasterKvCore, Status};
+use crate::device::aligned_buf::AlignedBuf;
 use std::sync::mpsc;
 
 /// What a successful recovery restored.
@@ -250,11 +250,11 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         let bytes = if input.as_ptr().align_offset(align) == 0 {
             input.as_mut_slice()
         } else {
-            let buffer = aligned.insert(AlignedBuffer::new(
+            let buffer = aligned.insert(AlignedBuf::new_direct(
                 input.len().next_multiple_of(super::device::SECTOR as usize),
             ));
-            buffer.as_mut()[..input.len()].copy_from_slice(&input);
-            &mut buffer.as_mut()[..input.len()]
+            buffer.as_mut_slice()[..input.len()].copy_from_slice(&input);
+            &mut buffer.as_mut_slice()[..input.len()]
         };
         let mut offset = if start.page() == page {
             start.offset() as usize
@@ -328,8 +328,8 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
 
     fn write_page_prefix(&self, page: u64, bytes: &[u8]) -> Result<(), Status> {
         let mut aligned =
-            AlignedBuffer::new(bytes.len().next_multiple_of(super::device::SECTOR as usize));
-        aligned.as_mut()[..bytes.len()].copy_from_slice(bytes);
+            AlignedBuf::new_direct(bytes.len().next_multiple_of(super::device::SECTOR as usize));
+        aligned.as_mut_slice()[..bytes.len()].copy_from_slice(bytes);
         let (tx, rx) = mpsc::channel();
         let data = aligned.as_ptr();
         let len = aligned.len();
@@ -445,11 +445,11 @@ pub(crate) fn validate_page_bytes_raw<K: Key, V: Value>(
     let bytes: &mut [u8] = if input.as_ptr().align_offset(align) == 0 {
         input
     } else {
-        let buffer = aligned.insert(AlignedBuffer::new(
+        let buffer = aligned.insert(AlignedBuf::new_direct(
             input.len().next_multiple_of(super::device::SECTOR as usize),
         ));
-        buffer.as_mut()[..input.len()].copy_from_slice(input);
-        &mut buffer.as_mut()[..input.len()]
+        buffer.as_mut_slice()[..input.len()].copy_from_slice(input);
+        &mut buffer.as_mut_slice()[..input.len()]
     };
     let mut offset = start_offset;
     let len = bytes.len();

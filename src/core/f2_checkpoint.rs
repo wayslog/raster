@@ -1,10 +1,13 @@
 //! Quiescent and concurrent non-blocking checkpoints of the hot log, cold data log, and cold index.
 
 use super::{Address, F2Kv, F2KvCore, Guid, Key, Session, Status, Value};
-use crate::core::auto_compact::AutoCompactionConfig;
-use crate::core::checkpoint::{
-    CheckpointDirs, Decoder, Encoder, IndexMetadata, LogMetadata, write_durable,
+#[cfg(test)]
+use crate::codec::{
+    Encoder, F2_CATALOG_FORMAT as FORMAT, F2_CATALOG_MAGIC as MAGIC, write_durable,
 };
+use crate::codec::{F2Catalog as Catalog, F2Component as Component, F2Generation as Generation};
+use crate::core::auto_compact::AutoCompactionConfig;
+use crate::core::checkpoint::{CheckpointDirs, IndexMetadata, LogMetadata};
 use crate::core::cold_store::ColdStore;
 use crate::core::cpr::LogCallback;
 use crate::core::device::{
@@ -21,8 +24,6 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-const MAGIC: u64 = 0x5241_5354_4552_4632; // "RASTERF2"
-const FORMAT: u64 = 2;
 /// Default maximum number of session serials retained per F2 checkpoint epoch.
 pub const DEFAULT_MAX_COMPLETED_SESSIONS: usize = 1024;
 /// Internal alias preserved for existing tests.
@@ -1226,7 +1227,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             },
             previous: old.map(|catalog| catalog.current),
         };
-        if let Err(status) = catalog.write(&path) {
+        if let Err(status) = catalog.write_status(&path) {
             cleanup_all();
             return Err(status);
         }
@@ -1689,7 +1690,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
                 },
                 previous: old.map(|catalog| catalog.current),
             };
-            if let Err(status) = catalog.write(&path) {
+            if let Err(status) = catalog.write_status(&path) {
                 cleanup_all();
                 return Err(status);
             }
@@ -1784,7 +1785,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
                 current: generation.clone(),
                 previous: None,
             };
-            updated.write(&path)?;
+            updated.write_status(&path)?;
             updated
         } else {
             catalog
@@ -2013,16 +2014,17 @@ fn sync_checkpoint_dirs(dirs: &CheckpointDirs, root: &Path) -> io::Result<()> {
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Component {
-    token: Guid,
-    version: u64,
-    page_bits: u64,
-    begin: Address,
-    end: Address,
+trait ComponentExt: Sized {
+    fn read(dirs: &CheckpointDirs, hlog: &HybridLog, token: Guid) -> Result<Self, Status>;
+    fn read_with_start(
+        dirs: &CheckpointDirs,
+        hlog: &HybridLog,
+        token: Guid,
+    ) -> Result<(Self, Address), Status>;
+    fn verify(self, dirs: &CheckpointDirs, log: &HybridLog) -> Result<(), Status>;
 }
 
-impl Component {
+impl ComponentExt for Component {
     fn read(dirs: &CheckpointDirs, hlog: &HybridLog, token: Guid) -> Result<Self, Status> {
         Self::read_with_start(dirs, hlog, token).map(|(component, _)| component)
     }
@@ -2065,127 +2067,21 @@ impl Component {
         }
         Ok(())
     }
-
-    fn encode(self, output: Encoder) -> Encoder {
-        output
-            .u128(self.token.0)
-            .u64(self.version)
-            .u64(self.page_bits)
-            .u64(self.begin.control())
-            .u64(self.end.control())
-    }
-
-    fn decode(input: &mut Decoder<'_>) -> io::Result<Self> {
-        let token = Guid(input.u128()?);
-        let version = input.u64()?;
-        let page_bits = input.u64()?;
-        let begin = input.u64()?;
-        let end = input.u64()?;
-        if begin > end || end > Address::MAX.control() {
-            return Err(corruption());
-        }
-        Ok(Self {
-            token,
-            version,
-            page_bits,
-            begin: Address::from_control(begin),
-            end: Address::from_control(end),
-        })
-    }
 }
 
-#[derive(Clone)]
-struct Generation {
-    token: Guid,
-    hot: Component,
-    cold: Component,
-    index: Component,
-    sessions: BTreeMap<Guid, u64>,
+trait CatalogExt: Sized {
+    fn read(path: &Path) -> Result<Option<Self>, Status>;
+    fn write_status(&self, path: &Path) -> Result<(), Status>;
 }
 
-impl Generation {
-    fn encode(&self, output: Encoder) -> Encoder {
-        let output = self.hot.encode(output.u128(self.token.0));
-        let output = self.cold.encode(output);
-        let output = self.index.encode(output).u64(self.sessions.len() as u64);
-        self.sessions.iter().fold(output, |output, (guid, serial)| {
-            output.u128(guid.0).u64(*serial)
-        })
-    }
-
-    fn decode(input: &mut Decoder<'_>) -> io::Result<Self> {
-        let token = Guid(input.u128()?);
-        let hot = Component::decode(input)?;
-        let cold = Component::decode(input)?;
-        let index = Component::decode(input)?;
-        let mut sessions = BTreeMap::new();
-        let count = input.u64()?;
-        if count > (input.remaining() / 24) as u64 {
-            return Err(corruption());
-        }
-        for _ in 0..count {
-            if sessions.insert(Guid(input.u128()?), input.u64()?).is_some() {
-                return Err(corruption());
-            }
-        }
-        Ok(Self {
-            token,
-            hot,
-            cold,
-            index,
-            sessions,
-        })
-    }
-}
-
-struct Catalog {
-    current: Generation,
-    previous: Option<Generation>,
-}
-
-impl Catalog {
+impl CatalogExt for Catalog {
     fn read(path: &Path) -> Result<Option<Self>, Status> {
-        let bytes = match crate::core::checkpoint::read_bounded_metadata(path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(read_error(error)),
-        };
-        let decoded = (|| {
-            let mut input = Decoder::new_checked(&bytes)?;
-            input.magic(MAGIC)?;
-            if input.u64()? != FORMAT {
-                return Err(corruption());
-            }
-            let count = input.u64()?;
-            if !(1..=2).contains(&count) {
-                return Err(corruption());
-            }
-            let current = Generation::decode(&mut input)?;
-            let previous = if count == 2 {
-                Some(Generation::decode(&mut input)?)
-            } else {
-                None
-            };
-            input.finish()?;
-            Ok(Self { current, previous })
-        })();
-        decoded.map(Some).map_err(read_error)
+        Self::read_optional(path).map_err(read_error)
     }
 
-    fn write(&self, path: &Path) -> Result<(), Status> {
-        let mut output = Encoder::new(MAGIC)
-            .u64(FORMAT)
-            .u64(if self.previous.is_some() { 2 } else { 1 });
-        output = self.current.encode(output);
-        if let Some(previous) = &self.previous {
-            output = previous.encode(output);
-        }
-        write_durable(path, &output.into_checked_bytes()).map_err(|_| Status::IoError)
+    fn write_status(&self, path: &Path) -> Result<(), Status> {
+        self.write(path).map_err(|_| Status::IoError)
     }
-}
-
-fn corruption() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, "invalid F2 checkpoint catalog")
 }
 
 fn read_error(error: io::Error) -> Status {

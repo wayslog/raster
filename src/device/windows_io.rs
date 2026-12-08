@@ -1,13 +1,15 @@
-//! Windows IOCP asynchronous direct-I/O backend for [`super::device::FileDevice`].
+//! Windows IOCP asynchronous direct-I/O backend for [`super::FileDevice`].
 //!
 //! Uses direct Win32 `kernel32` FFI bindings (`CreateIoCompletionPort`,
 //! `GetQueuedCompletionStatus`, `PostQueuedCompletionStatus`, `ReadFile`,
 //! `WriteFile`, `GetFileInformationByHandleEx`, `CloseHandle`) with zero
 //! external crate dependencies so offline `--locked` builds stay self-contained.
 
+use super::aligned_buf::AlignedBuf;
 use super::buffer_pool::{AlignedBufferPool, PooledAlignedBuffer};
-use super::device::{AlignedBuffer, ReadCallback, SECTOR, WriteCallback, validate_device_params};
-use super::file_io::{CachedSegment, SegmentCache, write_all_at};
+use super::piece_io::{DirectReadPlan, PieceAdvance, SegmentPieceCursor};
+use super::segment_cache::{CachedSegment, SegmentCache, write_all_at};
+use super::{ReadCallback, SECTOR, WriteCallback, validate_device_params};
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -166,7 +168,7 @@ pub(crate) fn probe_direct(directory: &Path) -> Option<u64> {
 
     // Verify a 512-byte aligned write from a 4096-byte aligned buffer succeeds
     // under `FILE_FLAG_NO_BUFFERING`.
-    let aligned = AlignedBuffer::new(effective_sector as usize);
+    let aligned = AlignedBuf::new_direct(effective_sector as usize);
     // SAFETY: `aligned.as_ptr()` points to `effective_sector` initialized bytes.
     let write_slice =
         unsafe { std::slice::from_raw_parts(aligned.as_ptr(), effective_sector as usize) };
@@ -238,8 +240,7 @@ impl Drop for InFlightGuard<'_> {
 #[repr(C)]
 struct IoOp {
     overlapped: Overlapped,
-    base_offset: u64,
-    bytes_done: usize,
+    cursor: SegmentPieceCursor,
     piece_len: usize,
     current_file: Option<Arc<CachedSegment>>,
     kind: OpKind,
@@ -286,7 +287,7 @@ struct WindowsIocpInner {
     in_flight: AtomicUsize,
     closing: AtomicBool,
     #[cfg(feature = "stats")]
-    io_stats: super::stats::IoStatsCounters,
+    io_stats: crate::core::stats::IoStatsCounters,
     // Declared last so `IocpHandle` drops after `segments` and all other fields.
     iocp: IocpHandle,
 }
@@ -382,14 +383,14 @@ impl WindowsIocpInner {
     }
 
     fn submit_piece(&self, mut op: Box<IoOp>, guard: InFlightGuard<'_>, reuse_file: bool) {
-        let segment_size = 1u64 << self.segment_bits;
-        let at = op.base_offset + op.bytes_done as u64;
-        let seg_idx = at >> self.segment_bits;
-        let in_segment = at & (segment_size - 1);
-        let remaining = op.total_len() - op.bytes_done;
-        let piece_len = (segment_size - in_segment)
-            .min(remaining as u64)
-            .min(MAX_WIN32_RW as u64) as usize;
+        let piece = op
+            .cursor
+            .current_piece()
+            .expect("submit_piece called with remaining bytes");
+        let seg_idx = piece.segment_index;
+        let in_segment = piece.in_segment_offset;
+        let piece_len = piece.len;
+        let bytes_done = piece.buffer_offset;
 
         let handle = if reuse_file && let Some(seg) = op.current_file.as_ref() {
             seg.file.as_raw_handle()
@@ -408,7 +409,6 @@ impl WindowsIocpInner {
         };
 
         op.piece_len = piece_len;
-        let bytes_done = op.bytes_done;
         enum IoBuf {
             Read(*mut c_void),
             Write(*const c_void),
@@ -520,41 +520,33 @@ impl WindowsIocpInner {
         }
 
         let transferred = bytes as usize;
-        if transferred == 0 {
-            let kind = if op.is_read() {
-                io::ErrorKind::UnexpectedEof
-            } else {
-                io::ErrorKind::WriteZero
-            };
-            self.fail_op(op, guard, io::Error::from(kind));
-            return;
-        }
-
-        if transferred > op.piece_len {
-            self.fail_op(
-                op,
-                guard,
-                io::Error::other("IOCP returned more bytes than requested"),
-            );
-            return;
-        }
-
-        if op.is_read()
-            && transferred < op.piece_len
-            && !(transferred as u64).is_multiple_of(self.effective_sector)
-        {
-            // Short direct read ending mid-sector means EOF was reached; retrying
-            // at an unaligned offset would fail with `ERROR_INVALID_PARAMETER`.
-            self.fail_op(op, guard, io::Error::from(io::ErrorKind::UnexpectedEof));
-            return;
-        }
-
-        let prev_seg = (op.base_offset + op.bytes_done as u64) >> self.segment_bits;
-        op.bytes_done += transferred;
-        if op.bytes_done < op.total_len() {
-            let next_seg = (op.base_offset + op.bytes_done as u64) >> self.segment_bits;
-            let same_segment = prev_seg == next_seg;
-            if !same_segment {
+        let step = match op.cursor.advance(
+            op.piece_len,
+            transferred,
+            op.is_read(),
+            Some(self.effective_sector),
+        ) {
+            Ok(step) => step,
+            Err(err) => {
+                self.fail_op(op, guard, err);
+                return;
+            }
+        };
+        match step {
+            PieceAdvance::Continue { same_segment } => {
+                if !same_segment {
+                    if !op.is_read()
+                        && let Some(seg) = op.current_file.as_ref()
+                        && let Err(err) = seg.finish_write()
+                    {
+                        self.fail_op(op, guard, err);
+                        return;
+                    }
+                    op.current_file = None;
+                }
+                self.submit_piece(op, guard, same_segment);
+            }
+            PieceAdvance::Finished => {
                 if !op.is_read()
                     && let Some(seg) = op.current_file.as_ref()
                     && let Err(err) = seg.finish_write()
@@ -562,18 +554,8 @@ impl WindowsIocpInner {
                     self.fail_op(op, guard, err);
                     return;
                 }
-                op.current_file = None;
+                self.succeed_op(op, guard);
             }
-            self.submit_piece(op, guard, same_segment);
-        } else {
-            if !op.is_read()
-                && let Some(seg) = op.current_file.as_ref()
-                && let Err(err) = seg.finish_write()
-            {
-                self.fail_op(op, guard, err);
-                return;
-            }
-            self.succeed_op(op, guard);
         }
     }
 
@@ -679,7 +661,7 @@ struct WorkerThread {
 }
 
 /// Windows IOCP-backed unbuffered storage implementation used by
-/// [`super::device::FileDevice`] when `direct = true`.
+/// [`super::FileDevice`] when `direct = true`.
 pub(crate) struct WindowsIocpDevice {
     inner: Arc<WindowsIocpInner>,
     workers: Vec<WorkerThread>,
@@ -713,7 +695,7 @@ impl WindowsIocpDevice {
             in_flight: AtomicUsize::new(0),
             closing: AtomicBool::new(false),
             #[cfg(feature = "stats")]
-            io_stats: super::stats::IoStatsCounters::default(),
+            io_stats: crate::core::stats::IoStatsCounters::default(),
             iocp: IocpHandle(raw_iocp),
         });
 
@@ -749,12 +731,11 @@ impl WindowsIocpDevice {
         if len == 0 {
             return done(Ok(()));
         }
-        if offset.checked_add(len as u64).is_none() {
-            return done(Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "write offset overflow",
-            )));
-        }
+        let cursor =
+            match SegmentPieceCursor::new(offset, len, self.inner.segment_bits, MAX_WIN32_RW) {
+                Ok(cursor) => cursor,
+                Err(err) => return done(Err(err)),
+            };
         let sector = self.inner.effective_sector;
         if !offset.is_multiple_of(sector)
             || !(len as u64).is_multiple_of(sector)
@@ -773,8 +754,7 @@ impl WindowsIocpDevice {
                 offset_high: 0,
                 h_event: std::ptr::null_mut(),
             },
-            base_offset: offset,
-            bytes_done: 0,
+            cursor,
             piece_len: 0,
             current_file: None,
             kind: OpKind::Write {
@@ -790,25 +770,20 @@ impl WindowsIocpDevice {
         if len == 0 {
             return done(Ok(Vec::new()));
         }
-        let sector = self.inner.effective_sector;
-        let start = offset & !(sector - 1);
-        let Some(end) = offset
-            .checked_add(len as u64)
-            .and_then(|v| v.checked_next_multiple_of(sector))
-        else {
-            return done(Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "direct read offset overflow",
-            )));
+        let plan = match DirectReadPlan::compute(offset, len, self.inner.effective_sector) {
+            Ok(plan) => plan,
+            Err(err) => return done(Err(err)),
         };
-        let Ok(total_len) = usize::try_from(end - start) else {
-            return done(Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "direct read length overflow",
-            )));
+        let cursor = match SegmentPieceCursor::new(
+            plan.aligned_start,
+            plan.aligned_len,
+            self.inner.segment_bits,
+            MAX_WIN32_RW,
+        ) {
+            Ok(cursor) => cursor,
+            Err(err) => return done(Err(err)),
         };
-        let skip = (offset - start) as usize;
-        let buffer = self.inner.pool.acquire(total_len);
+        let buffer = self.inner.pool.acquire(plan.aligned_len);
         let op = Box::new(IoOp {
             overlapped: Overlapped {
                 internal: 0,
@@ -817,15 +792,14 @@ impl WindowsIocpDevice {
                 offset_high: 0,
                 h_event: std::ptr::null_mut(),
             },
-            base_offset: start,
-            bytes_done: 0,
+            cursor,
             piece_len: 0,
             current_file: None,
             kind: OpKind::Read {
                 buffer,
-                skip,
-                requested_len: len,
-                total_len,
+                skip: plan.head_skip,
+                requested_len: plan.requested_len,
+                total_len: plan.aligned_len,
                 done: Some(done),
             },
         });
@@ -857,7 +831,7 @@ impl WindowsIocpDevice {
     }
 
     #[cfg(feature = "stats")]
-    pub(crate) fn io_stats(&self) -> super::stats::IoStats {
+    pub(crate) fn io_stats(&self) -> crate::core::stats::IoStats {
         self.inner.io_stats.snapshot()
     }
 

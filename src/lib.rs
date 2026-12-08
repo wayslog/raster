@@ -81,9 +81,18 @@
 //!    (callers keep `data..data + len` valid until the callback runs); implementations
 //!    must return exactly `len` initialized bytes or `Err` from `read_async`.
 
+pub(crate) mod codec;
 pub(crate) mod common;
 pub mod core;
+pub mod device;
 pub mod types;
 
 pub use common::notify::{CompletePendingFuture, PendingSession};
+#[cfg(all(target_os = "linux", feature = "io_uring", not(miri)))]
+pub use device::IoUringDevice;
+pub use device::{
+    DEFAULT_MAX_OPEN_SEGMENTS, DEFAULT_MAX_PENDING_IOS, Device, DeviceOptions, FileDevice,
+    IoBackend, MAX_IO_THREADS, MAX_SEGMENT_BITS, MIN_SEGMENT_BITS, NullDevice, ReadCallback,
+    SECTOR, WriteCallback,
+};
 pub use types::*;

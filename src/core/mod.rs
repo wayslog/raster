@@ -1,6 +1,6 @@
 pub use crate::types::address;
 pub mod auto_compact;
-pub mod buffer_pool;
+pub(crate) use crate::device::buffer_pool;
 pub use crate::types::bytes;
 pub mod checkpoint;
 pub(crate) mod checkpoint_locks;
@@ -10,10 +10,10 @@ pub mod cold_store;
 mod compact;
 pub mod config;
 pub(crate) mod cpr;
-pub mod device;
+pub use crate::device;
 pub(crate) mod epoch;
 pub mod f2;
-pub(crate) mod file_io;
+pub(crate) use crate::device::segment_cache as file_io;
 #[doc(hidden)]
 pub mod fuzz_support;
 pub(crate) mod gc;
@@ -22,7 +22,7 @@ pub use crate::types::guid;
 pub(crate) mod hlog;
 pub(crate) mod index;
 #[cfg(all(target_os = "linux", feature = "io_uring", not(miri)))]
-pub mod io_uring;
+pub use crate::device::io_uring;
 pub use crate::types::kv;
 mod maintenance;
 pub(crate) use crate::common::observe;
@@ -37,13 +37,10 @@ pub(crate) mod state;
 #[cfg(feature = "stats")]
 pub mod stats;
 pub(crate) mod store;
-#[cfg(all(windows, not(miri)))]
-pub(crate) mod windows_io;
 
 pub use crate::common::notify::{CompletePendingFuture, PendingSession};
 pub use address::Address;
 pub use auto_compact::{AutoCompaction, AutoCompactionConfig};
-pub use buffer_pool::{AlignedBufferPool, DEFAULT_MAX_POOL_BYTES, PooledAlignedBuffer};
 pub use bytes::{
     AtomicSpanByte, BytesDelete, BytesRead, BytesRmw, BytesUpsert, SpanByte, SpanByteKey,
 };

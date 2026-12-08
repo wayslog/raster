@@ -3,13 +3,17 @@
 //! Uses direct Linux syscalls (`io_uring_setup` / `io_uring_enter`) and ring
 //! `mmap` buffers with zero external crate dependencies so offline `--locked`
 //! builds stay self-contained.
+
+mod direct_writer;
+mod sys;
+
+pub(crate) use direct_writer::DirectWriter;
+
 use super::buffer_pool::{AlignedBufferPool, PooledAlignedBuffer};
-use super::device::{
-    DEFAULT_MAX_OPEN_SEGMENTS, Device, ReadCallback, SECTOR, WriteCallback, validate_device_params,
-};
-use super::file_io::{CachedSegment, SegmentCache};
+use super::piece_io::{DirectReadPlan, PieceAdvance, SegmentPieceCursor, apply_linux_direct_flag};
+use super::segment_cache::{CachedSegment, DEFAULT_MAX_OPEN_SEGMENTS, SegmentCache};
+use super::{Device, ReadCallback, SECTOR, WriteCallback, validate_device_params};
 use std::collections::VecDeque;
-use std::ffi::{c_int, c_long, c_ulong, c_void};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
@@ -17,305 +21,16 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{JoinHandle, ThreadId};
+use sys::{
+    EAGAIN, EBUSY, EINTR, IORING_ENTER_GETEVENTS, IORING_OP_NOP, IORING_OP_READ, IORING_OP_WRITE,
+    IORING_SQ_CQ_OVERFLOW, IoUringCqe, IoUringParams, IoUringSqe, MAX_RW_COUNT, RingMappings,
+    io_uring_enter, io_uring_setup,
+};
 
-const SYS_IO_URING_SETUP: c_long = 425;
-const SYS_IO_URING_ENTER: c_long = 426;
-
-const EINTR: i32 = 4;
-const EAGAIN: i32 = 11;
-const EBUSY: i32 = 16;
-
-const PROT_READ: c_int = 0x1;
-const PROT_WRITE: c_int = 0x2;
-const MAP_SHARED: c_int = 0x01;
-const MAP_POPULATE: c_int = 0x08000;
-const MAP_FAILED: *mut c_void = (!0usize) as *mut c_void;
-
-const IORING_OFF_SQ_RING: i64 = 0;
-const IORING_OFF_CQ_RING: i64 = 0x8000_0000;
-const IORING_OFF_SQES: i64 = 0x1000_0000;
-
-const IORING_ENTER_GETEVENTS: u32 = 1 << 0;
-const IORING_FEAT_SINGLE_MMAP: u32 = 1 << 0;
-const IORING_SQ_CQ_OVERFLOW: u32 = 1 << 1;
-
-const IORING_OP_NOP: u8 = 0;
-const IORING_OP_FSYNC: u8 = 3;
-const IORING_OP_READ: u8 = 22;
-const IORING_OP_WRITE: u8 = 23;
-
-/// Linux `MAX_RW_COUNT` cap so SQE `len` never overflows `u32` or kernel limits.
-const MAX_RW_COUNT: usize = 0x7fff_f000;
 /// Submission queue depth requested from `io_uring_setup`.
 const RING_ENTRIES: u32 = 1024;
 /// Sentinel `user_data` used for shutdown and neutralized SQE NOPs.
 const SHUTDOWN_USER_DATA: u64 = 0;
-
-#[repr(C)]
-#[derive(Default)]
-#[allow(dead_code)]
-struct IoSqringOffsets {
-    head: u32,
-    tail: u32,
-    ring_mask: u32,
-    ring_entries: u32,
-    flags: u32,
-    dropped: u32,
-    array: u32,
-    resv1: u32,
-    user_addr: u64,
-}
-
-#[repr(C)]
-#[derive(Default)]
-#[allow(dead_code)]
-struct IoCqringOffsets {
-    head: u32,
-    tail: u32,
-    ring_mask: u32,
-    ring_entries: u32,
-    overflow: u32,
-    cqes: u32,
-    flags: u32,
-    resv1: u32,
-    user_addr: u64,
-}
-
-#[repr(C)]
-#[derive(Default)]
-#[allow(dead_code)]
-struct IoUringParams {
-    sq_entries: u32,
-    cq_entries: u32,
-    flags: u32,
-    sq_thread_cpu: u32,
-    sq_thread_idle: u32,
-    features: u32,
-    wq_fd: u32,
-    resv: [u32; 3],
-    sq_off: IoSqringOffsets,
-    cq_off: IoCqringOffsets,
-}
-
-#[repr(C)]
-#[allow(dead_code)]
-struct IoUringSqe {
-    opcode: u8,
-    flags: u8,
-    ioprio: u16,
-    fd: i32,
-    off: u64,
-    addr: u64,
-    len: u32,
-    rw_flags: u32,
-    user_data: u64,
-    buf_index: u16,
-    personality: u16,
-    splice_fd_in: i32,
-    addr3: u64,
-    __pad2: [u64; 1],
-}
-
-#[repr(C)]
-#[allow(dead_code)]
-struct IoUringCqe {
-    user_data: u64,
-    res: i32,
-    flags: u32,
-}
-
-const _: () = {
-    assert!(std::mem::size_of::<IoSqringOffsets>() == 40);
-    assert!(std::mem::size_of::<IoCqringOffsets>() == 40);
-    assert!(std::mem::size_of::<IoUringParams>() == 120);
-    assert!(std::mem::size_of::<IoUringSqe>() == 64);
-    assert!(std::mem::size_of::<IoUringCqe>() == 16);
-};
-
-unsafe extern "C" {
-    fn syscall(num: c_long, ...) -> c_long;
-    fn mmap(
-        addr: *mut c_void,
-        length: usize,
-        prot: c_int,
-        flags: c_int,
-        fd: c_int,
-        offset: i64,
-    ) -> *mut c_void;
-    fn munmap(addr: *mut c_void, length: usize) -> c_int;
-    fn close(fd: c_int) -> c_int;
-}
-
-fn io_uring_setup(entries: u32, params: &mut IoUringParams) -> io::Result<c_int> {
-    // SAFETY: `params` is a valid, properly aligned `IoUringParams` buffer
-    // initialized by the caller for `io_uring_setup(2)`.
-    let ret = unsafe {
-        syscall(
-            SYS_IO_URING_SETUP,
-            entries as c_ulong,
-            params as *mut IoUringParams,
-        )
-    };
-    if ret < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(ret as c_int)
-    }
-}
-
-fn io_uring_enter(fd: c_int, to_submit: u32, min_complete: u32, flags: u32) -> io::Result<u32> {
-    // SAFETY: `fd` is an open io_uring descriptor owned by `RingMappings`.
-    // All 6 arguments are passed explicitly per the Linux `io_uring_enter(2)` ABI
-    // (null sigset pointer and zero sigset size).
-    let ret = unsafe {
-        syscall(
-            SYS_IO_URING_ENTER,
-            fd as c_long,
-            to_submit as c_ulong,
-            min_complete as c_ulong,
-            flags as c_ulong,
-            std::ptr::null::<u8>(),
-            0usize,
-        )
-    };
-    if ret < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(ret as u32)
-    }
-}
-
-/// Owns the `io_uring` file descriptor and its `mmap` regions, releasing them
-/// cleanly on error during initialization and on final drop.
-struct RingMappings {
-    fd: c_int,
-    sq_ptr: *mut u8,
-    sq_len: usize,
-    cq_ptr: *mut u8,
-    /// `0` when `IORING_FEAT_SINGLE_MMAP` shares the SQ mapping, avoiding double-`munmap`.
-    cq_len: usize,
-    sqes_ptr: *mut u8,
-    sqes_len: usize,
-}
-
-// SAFETY: The file descriptor and `mmap` regions are kernel-shared ring buffers
-// synchronized via `SqState` / `CqState` mutexes and release/acquire atomics.
-unsafe impl Send for RingMappings {}
-// SAFETY: See above.
-unsafe impl Sync for RingMappings {}
-
-impl RingMappings {
-    fn map(fd: c_int, params: &IoUringParams) -> io::Result<Self> {
-        let mut mappings = Self {
-            fd,
-            sq_ptr: std::ptr::null_mut(),
-            sq_len: 0,
-            cq_ptr: std::ptr::null_mut(),
-            cq_len: 0,
-            sqes_ptr: std::ptr::null_mut(),
-            sqes_len: 0,
-        };
-
-        let sring_sz =
-            params.sq_off.array as usize + params.sq_entries as usize * std::mem::size_of::<u32>();
-        let cring_sz = params.cq_off.cqes as usize
-            + params.cq_entries as usize * std::mem::size_of::<IoUringCqe>();
-        let single_mmap = (params.features & IORING_FEAT_SINGLE_MMAP) != 0;
-        let sq_map_len = if single_mmap {
-            sring_sz.max(cring_sz)
-        } else {
-            sring_sz
-        };
-
-        // SAFETY: Mapping the kernel SQ ring for open descriptor `fd`.
-        let sq_raw = unsafe {
-            mmap(
-                std::ptr::null_mut(),
-                sq_map_len,
-                PROT_READ | PROT_WRITE,
-                MAP_SHARED | MAP_POPULATE,
-                fd,
-                IORING_OFF_SQ_RING,
-            )
-        };
-        if sq_raw == MAP_FAILED {
-            return Err(io::Error::last_os_error());
-        }
-        mappings.sq_ptr = sq_raw.cast::<u8>();
-        mappings.sq_len = sq_map_len;
-
-        if single_mmap {
-            mappings.cq_ptr = mappings.sq_ptr;
-            mappings.cq_len = 0;
-        } else {
-            // SAFETY: Mapping the separate kernel CQ ring for open descriptor `fd`.
-            let cq_raw = unsafe {
-                mmap(
-                    std::ptr::null_mut(),
-                    cring_sz,
-                    PROT_READ | PROT_WRITE,
-                    MAP_SHARED | MAP_POPULATE,
-                    fd,
-                    IORING_OFF_CQ_RING,
-                )
-            };
-            if cq_raw == MAP_FAILED {
-                return Err(io::Error::last_os_error());
-            }
-            mappings.cq_ptr = cq_raw.cast::<u8>();
-            mappings.cq_len = cring_sz;
-        }
-
-        let sqes_sz = params.sq_entries as usize * std::mem::size_of::<IoUringSqe>();
-        // SAFETY: Mapping the kernel SQE array for open descriptor `fd`.
-        let sqes_raw = unsafe {
-            mmap(
-                std::ptr::null_mut(),
-                sqes_sz,
-                PROT_READ | PROT_WRITE,
-                MAP_SHARED | MAP_POPULATE,
-                fd,
-                IORING_OFF_SQES,
-            )
-        };
-        if sqes_raw == MAP_FAILED {
-            return Err(io::Error::last_os_error());
-        }
-        mappings.sqes_ptr = sqes_raw.cast::<u8>();
-        mappings.sqes_len = sqes_sz;
-
-        Ok(mappings)
-    }
-}
-
-impl Drop for RingMappings {
-    fn drop(&mut self) {
-        if !self.sqes_ptr.is_null() && self.sqes_len > 0 {
-            // SAFETY: `sqes_ptr` was mapped with `sqes_len` in `RingMappings::map`.
-            unsafe {
-                munmap(self.sqes_ptr.cast::<c_void>(), self.sqes_len);
-            }
-        }
-        if !self.cq_ptr.is_null() && self.cq_len > 0 {
-            // SAFETY: `cq_ptr` was separately mapped with `cq_len` (`cq_len == 0` for single mmap).
-            unsafe {
-                munmap(self.cq_ptr.cast::<c_void>(), self.cq_len);
-            }
-        }
-        if !self.sq_ptr.is_null() && self.sq_len > 0 {
-            // SAFETY: `sq_ptr` was mapped with `sq_len` in `RingMappings::map`.
-            unsafe {
-                munmap(self.sq_ptr.cast::<c_void>(), self.sq_len);
-            }
-        }
-        if self.fd >= 0 {
-            // SAFETY: `fd` is owned exclusively by this `RingMappings`.
-            unsafe {
-                close(self.fd);
-            }
-        }
-    }
-}
 
 struct RingPtrs {
     sq_head: *const AtomicU32,
@@ -373,8 +88,7 @@ enum OpKind {
 }
 
 struct OpState {
-    base_offset: u64,
-    bytes_done: usize,
+    cursor: SegmentPieceCursor,
     piece_len: usize,
     /// Keeps the active segment descriptor open until the kernel CQE returns.
     current_file: Option<Arc<CachedSegment>>,
@@ -390,14 +104,8 @@ impl OpState {
         matches!(self.kind, OpKind::Read { .. })
     }
 
-    fn total_len(&self) -> usize {
-        match &self.kind {
-            OpKind::Read { total_len, .. } | OpKind::Write { total_len, .. } => *total_len,
-        }
-    }
-
     fn opcode_and_addr(&mut self) -> (u8, u64) {
-        let done = self.bytes_done;
+        let done = self.cursor.bytes_done();
         match &mut self.kind {
             OpKind::Read { buffer, .. } => {
                 // SAFETY: `done < total_len <= buffer.len()`.
@@ -503,7 +211,7 @@ struct RingInner {
     reaper_tid: OnceLock<ThreadId>,
     pool: Arc<AlignedBufferPool>,
     #[cfg(feature = "stats")]
-    io_stats: super::stats::IoStatsCounters,
+    io_stats: crate::core::stats::IoStatsCounters,
     // Declared last so `ptrs`, `sq`, `sq_submit`, and `cq` drop before `mappings`
     // unmaps rings and closes `fd`.
     mappings: RingMappings,
@@ -517,14 +225,7 @@ impl RingInner {
             .write(true)
             .create(create)
             .truncate(false);
-        if self.direct {
-            use std::os::unix::fs::OpenOptionsExt;
-            #[cfg(target_arch = "aarch64")]
-            const O_DIRECT: i32 = 0o200000;
-            #[cfg(not(target_arch = "aarch64"))]
-            const O_DIRECT: i32 = 0o40000;
-            options.custom_flags(O_DIRECT);
-        }
+        apply_linux_direct_flag(&mut options, self.direct);
         options.open(path)
     }
 
@@ -674,14 +375,13 @@ impl RingInner {
     }
 
     fn submit_piece(&self, mut op: Box<OpState>, mut guard: InFlightGuard<'_>, reuse_file: bool) {
-        let segment_size = 1u64 << self.segment_bits;
-        let at = op.base_offset + op.bytes_done as u64;
-        let seg_idx = at >> self.segment_bits;
-        let in_segment = at & (segment_size - 1);
-        let remaining = op.total_len() - op.bytes_done;
-        let piece_len = (segment_size - in_segment)
-            .min(remaining as u64)
-            .min(MAX_RW_COUNT as u64) as usize;
+        let piece = op
+            .cursor
+            .current_piece()
+            .expect("submit_piece called with remaining bytes");
+        let seg_idx = piece.segment_index;
+        let in_segment = piece.in_segment_offset;
+        let piece_len = piece.len;
 
         let raw_fd = if reuse_file && let Some(seg) = op.current_file.as_ref() {
             seg.file.as_raw_fd()
@@ -818,43 +518,38 @@ impl RingInner {
             op.finish_err(io::Error::from_raw_os_error(-res));
             return;
         }
-        if res == 0 {
-            let kind = if op.is_read() {
-                io::ErrorKind::UnexpectedEof
-            } else {
-                io::ErrorKind::WriteZero
-            };
-            guard.release_now();
-            op.finish_err(io::Error::from(kind));
-            return;
-        }
 
         let transferred = res as usize;
-        if transferred > op.piece_len {
-            guard.release_now();
-            op.finish_err(io::Error::other(
-                "io_uring returned more bytes than requested",
-            ));
-            return;
-        }
-        if op.is_read()
-            && self.direct
-            && transferred < op.piece_len
-            && !transferred.is_multiple_of(SECTOR as usize)
-        {
-            // A short `O_DIRECT` read ending mid-sector means EOF was reached;
-            // re-submitting at an unaligned offset would fail with EINVAL.
-            guard.release_now();
-            op.finish_err(io::Error::from(io::ErrorKind::UnexpectedEof));
-            return;
-        }
+        let step = match op.cursor.advance(
+            op.piece_len,
+            transferred,
+            op.is_read(),
+            self.direct.then_some(SECTOR),
+        ) {
+            Ok(step) => step,
+            Err(err) => {
+                guard.release_now();
+                op.finish_err(err);
+                return;
+            }
+        };
 
-        let prev_seg = (op.base_offset + op.bytes_done as u64) >> self.segment_bits;
-        op.bytes_done += transferred;
-        if op.bytes_done < op.total_len() {
-            let next_seg = (op.base_offset + op.bytes_done as u64) >> self.segment_bits;
-            let same_segment = prev_seg == next_seg;
-            if !same_segment {
+        match step {
+            PieceAdvance::Continue { same_segment } => {
+                if !same_segment {
+                    if !op.is_read()
+                        && let Some(seg) = op.current_file.as_ref()
+                        && let Err(err) = seg.finish_write()
+                    {
+                        guard.release_now();
+                        op.finish_err(err);
+                        return;
+                    }
+                    op.current_file = None;
+                }
+                self.submit_piece(op, guard, same_segment);
+            }
+            PieceAdvance::Finished => {
                 if !op.is_read()
                     && let Some(seg) = op.current_file.as_ref()
                     && let Err(err) = seg.finish_write()
@@ -863,29 +558,18 @@ impl RingInner {
                     op.finish_err(err);
                     return;
                 }
-                op.current_file = None;
-            }
-            self.submit_piece(op, guard, same_segment);
-        } else {
-            if !op.is_read()
-                && let Some(seg) = op.current_file.as_ref()
-                && let Err(err) = seg.finish_write()
-            {
                 guard.release_now();
-                op.finish_err(err);
-                return;
-            }
-            guard.release_now();
-            #[cfg(feature = "stats")]
-            match &op.kind {
-                OpKind::Read { total_len, .. } => {
-                    self.io_stats.record_read(*total_len as u64);
+                #[cfg(feature = "stats")]
+                match &op.kind {
+                    OpKind::Read { total_len, .. } => {
+                        self.io_stats.record_read(*total_len as u64);
+                    }
+                    OpKind::Write { total_len, .. } => {
+                        self.io_stats.record_write(*total_len as u64);
+                    }
                 }
-                OpKind::Write { total_len, .. } => {
-                    self.io_stats.record_write(*total_len as u64);
-                }
+                op.finish_ok();
             }
-            op.finish_ok();
         }
     }
 
@@ -905,7 +589,7 @@ impl RingInner {
     }
 }
 
-/// Linux `io_uring`-backed segmented storage device.
+/// Asynchronous segmented file device backed by Linux `io_uring`.
 pub struct IoUringDevice {
     inner: Arc<RingInner>,
     reaper: Option<JoinHandle<()>>,
@@ -1036,7 +720,7 @@ impl IoUringDevice {
             reaper_tid: OnceLock::new(),
             pool: AlignedBufferPool::new(),
             #[cfg(feature = "stats")]
-            io_stats: super::stats::IoStatsCounters::default(),
+            io_stats: crate::core::stats::IoStatsCounters::default(),
             mappings,
         });
 
@@ -1059,7 +743,7 @@ impl IoUringDevice {
 
     /// Returns cumulative I/O transfer statistics for this device.
     #[cfg(feature = "stats")]
-    pub fn io_stats(&self) -> super::stats::IoStats {
+    pub fn io_stats(&self) -> crate::core::stats::IoStats {
         self.inner.io_stats.snapshot()
     }
 
@@ -1075,15 +759,13 @@ impl Device for IoUringDevice {
         if len == 0 {
             return done(Ok(()));
         }
-        if offset.checked_add(len as u64).is_none() {
-            return done(Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "write offset overflow",
-            )));
-        }
+        let cursor =
+            match SegmentPieceCursor::new(offset, len, self.inner.segment_bits, MAX_RW_COUNT) {
+                Ok(cursor) => cursor,
+                Err(err) => return done(Err(err)),
+            };
         let op = Box::new(OpState {
-            base_offset: offset,
-            bytes_done: 0,
+            cursor,
             piece_len: 0,
             current_file: None,
             kind: OpKind::Write {
@@ -1100,30 +782,25 @@ impl Device for IoUringDevice {
             return done(Ok(Vec::new()));
         }
         let (base_offset, skip, total_len) = if self.inner.direct {
-            let start = offset & !(SECTOR - 1);
-            let Some(end) = offset
-                .checked_add(len as u64)
-                .and_then(|v| v.checked_next_multiple_of(SECTOR))
-            else {
-                return done(Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "direct read offset overflow",
-                )));
-            };
-            (start, (offset - start) as usize, (end - start) as usize)
-        } else {
-            if offset.checked_add(len as u64).is_none() {
-                return done(Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "read offset overflow",
-                )));
+            match DirectReadPlan::compute(offset, len, SECTOR) {
+                Ok(plan) => (plan.aligned_start, plan.head_skip, plan.aligned_len),
+                Err(err) => return done(Err(err)),
             }
+        } else {
             (offset, 0, len)
+        };
+        let cursor = match SegmentPieceCursor::new(
+            base_offset,
+            total_len,
+            self.inner.segment_bits,
+            MAX_RW_COUNT,
+        ) {
+            Ok(cursor) => cursor,
+            Err(err) => return done(Err(err)),
         };
         let buffer = self.inner.pool.acquire(total_len);
         let op = Box::new(OpState {
-            base_offset,
-            bytes_done: 0,
+            cursor,
             piece_len: 0,
             current_file: None,
             kind: OpKind::Read {
@@ -1158,7 +835,7 @@ impl Device for IoUringDevice {
     }
 
     #[cfg(feature = "stats")]
-    fn io_stats(&self) -> Option<super::stats::IoStats> {
+    fn io_stats(&self) -> Option<crate::core::stats::IoStats> {
         Some(self.inner.io_stats.snapshot())
     }
 
@@ -1195,253 +872,11 @@ impl Drop for IoUringDevice {
     }
 }
 
-/// Single-threaded, zero-background-thread `io_uring` writer used to overlap
-/// CPU chunk encoding with asynchronous `O_DIRECT` file writes (e.g. index checkpoints).
-pub(crate) struct DirectWriter {
-    file_fd: c_int,
-    sq_head: *const AtomicU32,
-    sq_tail: *const AtomicU32,
-    sq_mask: u32,
-    sq_entries: u32,
-    sq_array: *mut u32,
-    sqes: *mut IoUringSqe,
-    cq_head: *const AtomicU32,
-    cq_tail: *const AtomicU32,
-    cq_mask: u32,
-    cqes: *const IoUringCqe,
-    local_tail: u32,
-    in_flight: usize,
-    // Declared last so `Drop` drains all in-flight CQEs before `mappings` unmaps and closes `fd`.
-    mappings: RingMappings,
-}
-
-// SAFETY: `DirectWriter` uniquely owns its `RingMappings` and all raw ring
-// pointers point into those mappings; callers serialize `&mut self` access.
-unsafe impl Send for DirectWriter {}
-
-impl DirectWriter {
-    pub(crate) fn new(file_fd: c_int) -> io::Result<Self> {
-        let mut params = IoUringParams::default();
-        let fd = io_uring_setup(16, &mut params)?;
-        let mappings = RingMappings::map(fd, &params)?;
-        // SAFETY: Offsets in `params.sq_off` and `params.cq_off` were populated by
-        // the kernel for `mappings.sq_ptr` and `mappings.cq_ptr`.
-        unsafe {
-            let sq_head = mappings
-                .sq_ptr
-                .add(params.sq_off.head as usize)
-                .cast::<AtomicU32>();
-            let sq_tail = mappings
-                .sq_ptr
-                .add(params.sq_off.tail as usize)
-                .cast::<AtomicU32>();
-            let sq_mask = *mappings
-                .sq_ptr
-                .add(params.sq_off.ring_mask as usize)
-                .cast::<u32>();
-            let sq_entries = *mappings
-                .sq_ptr
-                .add(params.sq_off.ring_entries as usize)
-                .cast::<u32>();
-            let sq_array = mappings
-                .sq_ptr
-                .add(params.sq_off.array as usize)
-                .cast::<u32>();
-            let sqes = mappings.sqes_ptr.cast::<IoUringSqe>();
-            let local_tail = (*sq_tail).load(Ordering::Relaxed);
-            let cq_head = mappings
-                .cq_ptr
-                .add(params.cq_off.head as usize)
-                .cast::<AtomicU32>();
-            let cq_tail = mappings
-                .cq_ptr
-                .add(params.cq_off.tail as usize)
-                .cast::<AtomicU32>();
-            let cq_mask = *mappings
-                .cq_ptr
-                .add(params.cq_off.ring_mask as usize)
-                .cast::<u32>();
-            let cqes = mappings
-                .cq_ptr
-                .add(params.cq_off.cqes as usize)
-                .cast::<IoUringCqe>();
-            Ok(Self {
-                file_fd,
-                sq_head,
-                sq_tail,
-                sq_mask,
-                sq_entries,
-                sq_array,
-                sqes,
-                cq_head,
-                cq_tail,
-                cq_mask,
-                cqes,
-                local_tail,
-                in_flight: 0,
-                mappings,
-            })
-        }
-    }
-
-    pub(crate) fn in_flight(&self) -> usize {
-        self.in_flight
-    }
-
-    /// Submits one asynchronous `IORING_OP_WRITE` on `self.file_fd`.
-    ///
-    /// # Safety
-    /// The caller must keep `ptr..ptr + len` valid and unmodified until the
-    /// matching completion for `slot_id` is returned by [`Self::wait_one`] or
-    /// [`Self::try_complete_one`] (or [`Self`] is dropped, which drains all
-    /// in-flight CQEs first).
-    pub(crate) unsafe fn submit_write(
-        &mut self,
-        offset: u64,
-        ptr: *const u8,
-        len: usize,
-        slot_id: u64,
-    ) -> io::Result<()> {
-        debug_assert!(len > 0 && len <= MAX_RW_COUNT);
-        // SAFETY: Caller guarantees buffer lifetime until CQE completion or drop.
-        unsafe { self.submit_sqe_raw(IORING_OP_WRITE, offset, ptr as u64, len as u32, slot_id) }
-    }
-
-    /// Submits one asynchronous `IORING_OP_FSYNC` on `self.file_fd`.
-    pub(crate) fn submit_fsync(&mut self, slot_id: u64) -> io::Result<()> {
-        // SAFETY: `IORING_OP_FSYNC` references no user memory buffer.
-        unsafe { self.submit_sqe_raw(IORING_OP_FSYNC, 0, 0, 0, slot_id) }
-    }
-
-    unsafe fn submit_sqe_raw(
-        &mut self,
-        opcode: u8,
-        offset: u64,
-        addr: u64,
-        len: u32,
-        slot_id: u64,
-    ) -> io::Result<()> {
-        debug_assert!(self.in_flight < self.sq_entries as usize);
-        // SAFETY: `sq_head` points into the live SQ mapping; single-threaded owner.
-        let khead = unsafe { (*self.sq_head).load(Ordering::Acquire) };
-        if self.local_tail.wrapping_sub(khead) >= self.sq_entries {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "direct writer SQ full",
-            ));
-        }
-        let tail = self.local_tail;
-        let idx = tail & self.sq_mask;
-        // SAFETY: `idx < self.sq_entries` and we have exclusive access to `self`.
-        unsafe {
-            let sqe = self.sqes.add(idx as usize);
-            std::ptr::write_bytes(sqe, 0, 1);
-            (*sqe).opcode = opcode;
-            (*sqe).fd = self.file_fd;
-            (*sqe).off = offset;
-            (*sqe).addr = addr;
-            (*sqe).len = len;
-            (*sqe).user_data = slot_id;
-            *self.sq_array.add(idx as usize) = idx;
-            let next_tail = tail.wrapping_add(1);
-            self.local_tail = next_tail;
-            (*self.sq_tail).store(next_tail, Ordering::Release);
-        }
-        loop {
-            match io_uring_enter(self.mappings.fd, 1, 0, 0) {
-                Ok(submitted) if submitted >= 1 => {
-                    self.in_flight += 1;
-                    return Ok(());
-                }
-                Ok(_) => {
-                    // SAFETY: `sq_head` points into the live SQ mapping.
-                    let khead_now = unsafe { (*self.sq_head).load(Ordering::Acquire) };
-                    if (khead_now.wrapping_sub(self.local_tail) as i32) >= 0 {
-                        self.in_flight += 1;
-                        return Ok(());
-                    }
-                    std::thread::yield_now();
-                }
-                Err(err) if err.raw_os_error() == Some(EINTR) => continue,
-                Err(err) => {
-                    // Roll back unconsumed SQE so caller can safely free its buffer.
-                    // SAFETY: `sq_head`/`sq_tail` point into the live SQ mapping.
-                    let khead_now = unsafe { (*self.sq_head).load(Ordering::Acquire) };
-                    if (khead_now.wrapping_sub(self.local_tail) as i32) >= 0 {
-                        self.in_flight += 1;
-                        return Ok(());
-                    }
-                    self.local_tail = tail;
-                    // SAFETY: Without SQPOLL, the kernel only reads `sq_tail` during
-                    // `io_uring_enter`, and `&mut self` guarantees exclusive access.
-                    unsafe { (*self.sq_tail).store(tail, Ordering::Release) };
-                    return Err(err);
-                }
-            }
-        }
-    }
-
-    /// Reaps one completed CQE without making a syscall if the CQ ring is empty.
-    pub(crate) fn try_complete_one(&mut self) -> io::Result<Option<(u64, usize)>> {
-        // SAFETY: `cq_head` and `cq_tail` point into the live CQ mapping.
-        let (head, tail) = unsafe {
-            (
-                (*self.cq_head).load(Ordering::Relaxed),
-                (*self.cq_tail).load(Ordering::Acquire),
-            )
-        };
-        if head == tail {
-            return Ok(None);
-        }
-        let idx = (head & self.cq_mask) as usize;
-        // SAFETY: `idx < cq_entries` and kernel published the CQE before `cq_tail`.
-        let (user_data, res) = unsafe {
-            let cqe = &*self.cqes.add(idx);
-            (cqe.user_data, cqe.res)
-        };
-        // SAFETY: Release store publishes consumption of the CQE to the kernel.
-        unsafe { (*self.cq_head).store(head.wrapping_add(1), Ordering::Release) };
-        self.in_flight -= 1;
-        if res < 0 {
-            return Err(io::Error::from_raw_os_error(-res));
-        }
-        Ok(Some((user_data, res as usize)))
-    }
-
-    pub(crate) fn wait_one(&mut self) -> io::Result<(u64, usize)> {
-        debug_assert!(self.in_flight > 0);
-        loop {
-            if let Some(done) = self.try_complete_one()? {
-                return Ok(done);
-            }
-            if let Err(err) = io_uring_enter(self.mappings.fd, 0, 1, IORING_ENTER_GETEVENTS) {
-                let raw = err.raw_os_error();
-                if raw != Some(EINTR) && raw != Some(EAGAIN) {
-                    return Err(err);
-                }
-            }
-        }
-    }
-}
-
-impl Drop for DirectWriter {
-    fn drop(&mut self) {
-        while self.in_flight > 0 {
-            let before = self.in_flight;
-            if self.wait_one().is_err() && self.in_flight == before {
-                // Only abort draining if `io_uring_enter` itself failed; CQE-level
-                // I/O errors already decremented `in_flight` and must keep draining
-                // any remaining in-flight writes before caller buffers are freed.
-                break;
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::aligned_buf::AlignedBuf;
+    use super::sys::close;
     use super::*;
-    use crate::core::device::AlignedBuffer;
     use std::sync::mpsc;
 
     fn io_uring_available() -> bool {
@@ -1476,8 +911,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let device = IoUringDevice::open_with(&dir, 13, false).unwrap();
 
-        let mut data = AlignedBuffer::new(12_288);
-        for (i, byte) in data.as_mut().iter_mut().enumerate() {
+        let mut data = AlignedBuf::new_direct(12_288);
+        for (i, byte) in data.as_mut_slice().iter_mut().enumerate() {
             *byte = (i.wrapping_mul(31) ^ 0x5A) as u8;
         }
 
@@ -1496,7 +931,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         device.read_async(8000, 300, Box::new(move |r| tx.send(r).unwrap()));
         let read = rx.recv().unwrap().unwrap();
-        assert_eq!(read, &data.as_mut()[3904..4204]);
+        assert_eq!(read, &data.as_slice()[3904..4204]);
 
         // Zero-length read and write short-circuit cleanly.
         let (tx, rx) = mpsc::channel();
@@ -1527,9 +962,9 @@ mod tests {
 
         {
             let dev = IoUringDevice::open_with_options(&dir, seg_bits, false, max_open).unwrap();
-            let mut buf = AlignedBuffer::new(512);
+            let mut buf = AlignedBuf::new_direct(512);
             for seg in 0..16u64 {
-                buf.as_mut()[..8].copy_from_slice(&seg.to_le_bytes());
+                buf.as_mut_slice()[..8].copy_from_slice(&seg.to_le_bytes());
                 let (tx, rx) = mpsc::channel();
                 // SAFETY: `buf` stays alive and unmodified until `rx.recv()` completes.
                 unsafe {

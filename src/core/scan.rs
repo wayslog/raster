@@ -13,6 +13,7 @@ use super::epoch::{LightEpoch, SlotId};
 use super::kv::{Key, Value};
 use super::record::{Layout, RawFrameStep, Record, RecordInfo, decode_raw_frame};
 use super::store::{FasterKv, FasterKvCore, Status};
+use crate::device::aligned_buf::UninitAlignedBuf;
 use std::cell::{Cell, UnsafeCell};
 use std::io;
 use std::marker::PhantomData;
@@ -182,74 +183,24 @@ impl LogBuffering {
     }
 }
 
-/// Owned 64-byte (or 4 KiB) aligned buffer for copied/read log pages.
-///
-/// Exposes raw `*mut u8` provenance without creating `&[u64]` or `&mut [u64]`
-/// slices over the allocation, keeping interior-mutable `Value` types (such as
-/// `AtomicU64`) sound under Stacked Borrows / Miri.
-struct AlignedPageBuf {
-    ptr: *mut u8,
-    cap: usize,
-    align: usize,
-}
-
-// SAFETY: `AlignedPageBuf` uniquely owns its heap allocation.
-unsafe impl Send for AlignedPageBuf {}
-// SAFETY: `AlignedPageBuf` has no interior mutability on its own; shared
-// references never mutate the buffer without external synchronization.
-unsafe impl Sync for AlignedPageBuf {}
+/// Owned 64-byte (or 4 KiB) aligned buffer for copied/read log pages, backed
+/// by [`UninitAlignedBuf`] to preserve `SharedReadWrite` provenance under Miri.
+struct AlignedPageBuf(UninitAlignedBuf);
 
 impl AlignedPageBuf {
+    #[inline]
     fn new() -> Self {
-        Self {
-            ptr: std::ptr::null_mut(),
-            cap: 0,
-            align: 64,
-        }
+        Self(UninitAlignedBuf::empty(64))
     }
 
+    #[inline]
     fn ensure_capacity(&mut self, needed: usize, page_size: usize) {
-        if needed == 0 || self.cap >= needed {
-            return;
-        }
-        let target = needed.max(page_size).next_multiple_of(64);
-        let align = if target >= 4096 { 4096 } else { 64 };
-        let layout =
-            std::alloc::Layout::from_size_align(target, align).expect("scan page buffer layout");
-        // SAFETY: `target` is non-zero and `align` is a valid power of two.
-        // Every reader only accesses `0..valid_bytes`, which is always written
-        // via `copy_nonoverlapping` before the frame becomes readable.
-        let new_ptr = unsafe { std::alloc::alloc(layout) };
-        if new_ptr.is_null() {
-            std::alloc::handle_alloc_error(layout);
-        }
-        self.dealloc();
-        self.ptr = new_ptr;
-        self.cap = target;
-        self.align = align;
+        self.0.ensure_page_capacity(needed, page_size);
     }
 
     #[inline(always)]
     fn as_ptr(&self) -> *mut u8 {
-        self.ptr
-    }
-
-    fn dealloc(&mut self) {
-        if !self.ptr.is_null() && self.cap > 0 {
-            let layout = std::alloc::Layout::from_size_align(self.cap, self.align)
-                .expect("scan page buffer layout");
-            // SAFETY: `ptr` was allocated in `ensure_capacity` with this layout.
-            unsafe { std::alloc::dealloc(self.ptr, layout) };
-            self.ptr = std::ptr::null_mut();
-            self.cap = 0;
-            self.align = 64;
-        }
-    }
-}
-
-impl Drop for AlignedPageBuf {
-    fn drop(&mut self) {
-        self.dealloc();
+        self.0.as_raw_ptr()
     }
 }
 

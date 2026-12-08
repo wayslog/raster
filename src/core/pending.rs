@@ -6,6 +6,7 @@ use super::kv::{DeleteContext, Key, KeyContext, ReadContext, RmwContext, UpsertC
 use super::record::{Layout, Record};
 use super::store::{FasterKvCore, OpMode, Outcome, Status};
 use crate::common::reclaim::{DiskPin, pin_for_disk};
+use crate::device::aligned_buf::AlignedBuf;
 use std::sync::atomic::Ordering;
 
 /// Releases an old-side checkpoint lock freshly acquired during `Phase::Prepare`
@@ -26,36 +27,9 @@ pub(crate) fn unlock_discarded_old_lock<K: Key, V: Value>(
     }
 }
 
-/// Owned device bytes aligned to `align` (`8..=64`) with enough initialized
-/// padding for record copies.
-struct DiskBuffer {
-    bytes: Vec<u8>,
-    align: usize,
-}
-
-impl DiskBuffer {
-    fn from_bytes(mut bytes: Vec<u8>, align: usize) -> Self {
-        debug_assert!(align.is_power_of_two() && (8..=64).contains(&align));
-        let padded = bytes.len().next_multiple_of(align);
-        bytes.resize(padded, 0);
-        if padded > 0 && bytes.as_ptr().align_offset(align) != 0 {
-            // Reserve enough initialized space to align within the same allocation.
-            bytes.resize(padded + align - 1, 0);
-            let offset = bytes.as_ptr().align_offset(align);
-            bytes.copy_within(..padded, offset);
-        }
-        Self { bytes, align }
-    }
-
-    fn as_mut_ptr(&mut self) -> *mut u8 {
-        let ptr = self.bytes.as_mut_ptr();
-        ptr.wrapping_add(ptr.align_offset(self.align))
-    }
-}
-
 /// A record read from the device, owned in record-aligned, padded memory.
 pub(crate) struct DiskRecord {
-    buffer: DiskBuffer,
+    buffer: AlignedBuf,
     len: usize,
     pub address: Address,
 }
@@ -69,7 +43,7 @@ impl DiskRecord {
     pub fn new_aligned(bytes: Vec<u8>, address: Address, align: usize) -> Self {
         let len = bytes.len();
         Self {
-            buffer: DiskBuffer::from_bytes(bytes, align),
+            buffer: AlignedBuf::from_bytes_padded(&bytes, align),
             len,
             address,
         }
@@ -79,7 +53,7 @@ impl DiskRecord {
         &mut self,
         page_size: u64,
     ) -> Result<Record<K, V>, DiskError> {
-        debug_assert!(self.buffer.align >= Layout::<K, V>::RECORD_ALIGN);
+        debug_assert!(self.buffer.align() >= Layout::<K, V>::RECORD_ALIGN);
         let limit = page_size.saturating_sub(self.address.offset()) as usize;
         if self.len < 8 {
             return Err(DiskError::Corruption);

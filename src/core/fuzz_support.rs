@@ -3,30 +3,31 @@
 
 use super::address::Address;
 use super::bytes::{AtomicSpanByte, SpanByte, SpanByteKey};
-use super::checkpoint::{
-    decode_f2_catalog_bytes, inspect_cold_token_bytes, inspect_index_metadata_bytes,
-    inspect_log_metadata_bytes, inspect_session_record_bytes, verify_ht_in_memory,
-};
+use super::checkpoint::verify_ht_in_memory;
 use super::checksum::{checksum_word, crc32c};
 use super::f2::F2Config;
 use super::recovery::validate_page_bytes_raw;
 use super::scan::fuzz_decode_page_bytes_with;
 use super::store::StoreConfig;
+use crate::codec::{
+    COLD_TOKEN_MAGIC, F2_CATALOG_MAGIC, F2Catalog, INDEX_MAGIC, IndexMetadata, LOG_MAGIC,
+    LogMetadata, SESSION_MAGIC, SessionRecord, decode_cold_index_token,
+};
 
 const METADATA_MAGICS: [u64; 5] = [
-    0x5241_5354_4552_4932, // RASTERI2
-    0x5241_5354_4552_4C32, // RASTERL2
-    0x5241_5354_4552_5332, // RASTERS2
-    0x5241_5354_4552_4332, // RASTERC2
-    0x5241_5354_4552_4632, // RASTERF2
+    INDEX_MAGIC,
+    LOG_MAGIC,
+    SESSION_MAGIC,
+    COLD_TOKEN_MAGIC,
+    F2_CATALOG_MAGIC,
 ];
 
 fn run_all_metadata_decoders(bytes: &[u8]) {
-    let _ = inspect_index_metadata_bytes(bytes);
-    let _ = inspect_log_metadata_bytes(bytes);
-    let _ = inspect_session_record_bytes(bytes);
-    let _ = inspect_cold_token_bytes(bytes);
-    let _ = decode_f2_catalog_bytes(bytes);
+    let _ = IndexMetadata::decode_bytes(bytes);
+    let _ = LogMetadata::decode_bytes(bytes);
+    let _ = SessionRecord::decode_bytes(bytes);
+    let _ = decode_cold_index_token(bytes);
+    let _ = F2Catalog::decode_bytes(bytes);
 }
 
 fn wrap_with_crc(magic: Option<u64>, payload: &[u8]) -> Vec<u8> {

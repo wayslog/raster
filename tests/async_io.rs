@@ -5,12 +5,10 @@
 //! - Linux `io_uring` `Device`, `FasterKv`, and `F2Kv` end-to-end coverage
 mod common;
 
-use raster::core::buffer_pool::MAX_BUFFERS_PER_LEVEL;
 use raster::core::device::{ReadCallback, SECTOR, WriteCallback};
 use raster::core::{
-    AlignedBufferPool, ConfigError, DEFAULT_MAX_PENDING_IOS, DeleteContext, Device, F2Config, Guid,
-    IoBackend, KeyContext, LogConfig, ReadContext, RmwContext, Status, StoreConfig, UpsertContext,
-    ValueSlot,
+    ConfigError, DEFAULT_MAX_PENDING_IOS, DeleteContext, Device, F2Config, Guid, IoBackend,
+    KeyContext, LogConfig, ReadContext, RmwContext, Status, StoreConfig, UpsertContext, ValueSlot,
 };
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -227,47 +225,6 @@ impl Device for QueuedMemoryDevice {
             false
         }
     }
-}
-
-#[test]
-fn aligned_buffer_pool_reuse_caps_and_zero_tail() {
-    let pool = AlignedBufferPool::new();
-    let mut b = pool.acquire(100);
-    assert_eq!(b.len(), 100);
-    assert_eq!(b.capacity(), SECTOR as usize);
-    assert_eq!(b.as_ptr() as usize % SECTOR as usize, 0);
-    b.as_mut_slice().fill(0xCD);
-    let original_ptr = b.as_ptr();
-    drop(b);
-    assert_eq!(pool.pooled_count(0), 1);
-
-    let mut reused = pool.acquire(SECTOR as usize);
-    assert_eq!(reused.as_ptr(), original_ptr);
-    reused.zero_tail(64);
-    assert!(reused.as_slice()[..64].iter().all(|&x| x == 0xCD));
-    assert!(reused.as_slice()[64..].iter().all(|&x| x == 0));
-    drop(reused);
-
-    // Cap enforcement.
-    let count = MAX_BUFFERS_PER_LEVEL + 8;
-    let bufs: Vec<_> = (0..count).map(|_| pool.acquire(2048)).collect();
-    drop(bufs);
-    assert_eq!(pool.pooled_count(2), MAX_BUFFERS_PER_LEVEL);
-
-    // Buffer outliving caller's Arc<AlignedBufferPool>.
-    let transient = AlignedBufferPool::new();
-    let mut survivor = transient.acquire(4096);
-    survivor.as_mut_slice().fill(0x42);
-    drop(transient);
-    assert!(survivor.as_slice().iter().all(|&x| x == 0x42));
-    drop(survivor);
-}
-
-#[test]
-#[should_panic(expected = "aligned buffer size overflow")]
-fn aligned_buffer_pool_oversized_overflow_panics_cleanly() {
-    let pool = AlignedBufferPool::new();
-    let _ = pool.acquire(usize::MAX);
 }
 
 #[test]
@@ -938,6 +895,28 @@ mod disk_tests {
             file.is_ok()
         }
 
+        #[repr(align(4096))]
+        struct AlignedTestBuf(Vec<[u8; 4096]>);
+
+        impl AlignedTestBuf {
+            fn new(bytes: usize) -> Self {
+                assert!(bytes.is_multiple_of(4096));
+                Self(vec![[0u8; 4096]; bytes / 4096])
+            }
+            fn len(&self) -> usize {
+                self.0.len() * 4096
+            }
+            fn as_ptr(&self) -> *const u8 {
+                self.0.as_ptr().cast::<u8>()
+            }
+            fn as_slice(&self) -> &[u8] {
+                self.0.as_flattened()
+            }
+            fn as_mut_slice(&mut self) -> &mut [u8] {
+                self.0.as_flattened_mut()
+            }
+        }
+
         #[test]
         fn io_uring_device_buffered_and_direct_round_trip() {
             if !io_uring_available() {
@@ -949,8 +928,7 @@ mod disk_tests {
                     continue;
                 }
                 let device = IoUringDevice::open_with(&dir.0, 13, direct).unwrap();
-                let pool = AlignedBufferPool::new();
-                let mut payload = pool.acquire(16_384);
+                let mut payload = AlignedTestBuf::new(16_384);
                 for (i, byte) in payload.as_mut_slice().iter_mut().enumerate() {
                     *byte = (i.wrapping_mul(17) ^ 0xA5) as u8;
                 }
@@ -1017,8 +995,7 @@ mod disk_tests {
             }
             let dir = TempDir::new("uring-truncate");
             let device = Arc::new(IoUringDevice::open_with(&dir.0, 12, false).unwrap());
-            let pool = AlignedBufferPool::new();
-            let mut payload = pool.acquire(12_288);
+            let mut payload = AlignedTestBuf::new(12_288);
             for (i, b) in payload.as_mut_slice().iter_mut().enumerate() {
                 *b = (i as u8).wrapping_add(1);
             }
@@ -1124,8 +1101,7 @@ mod disk_tests {
             }
             let dir = TempDir::new("uring-stress");
             let device = Arc::new(IoUringDevice::open_with(&dir.0, 15, false).unwrap());
-            let pool = AlignedBufferPool::new();
-            let mut payload = pool.acquire(32_768);
+            let mut payload = AlignedTestBuf::new(32_768);
             for (i, b) in payload.as_mut_slice().iter_mut().enumerate() {
                 *b = (i.wrapping_mul(13) ^ 0x3C) as u8;
             }
@@ -1185,8 +1161,7 @@ mod disk_tests {
                     continue;
                 }
                 let device = Arc::new(IoUringDevice::open_with(&dir.0, 15, direct).unwrap());
-                let pool = AlignedBufferPool::new();
-                let mut payload = pool.acquire(65_536);
+                let mut payload = AlignedTestBuf::new(65_536);
                 for (i, b) in payload.as_mut_slice().iter_mut().enumerate() {
                     *b = (i.wrapping_mul(29) ^ 0x6D) as u8;
                 }

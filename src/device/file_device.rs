@@ -1,81 +1,16 @@
-//! Storage devices (FASTER `device/*`).
-//!
-//! Devices run I/O asynchronously and invoke the completion callback on an I/O
-//! thread. Callbacks must only touch thread-safe state.
+//! Cross-platform segmented file storage device (`FileDevice`).
+
 use super::buffer_pool::AlignedBufferPool;
-use super::file_io::{CachedSegment, SegmentCache};
+use super::piece_io::{DirectReadPlan, SegmentPieceCursor, apply_linux_direct_flag};
+use super::segment_cache::{
+    CachedSegment, DEFAULT_MAX_OPEN_SEGMENTS, SegmentCache, read_exact_at, write_all_at,
+};
+use super::{Device, ReadCallback, SECTOR, WriteCallback, validate_device_params};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-
-pub use super::file_io::DEFAULT_MAX_OPEN_SEGMENTS;
-
-pub type WriteCallback = Box<dyn FnOnce(io::Result<()>) + Send>;
-pub type ReadCallback = Box<dyn FnOnce(io::Result<Vec<u8>>) + Send>;
-
-pub trait Device: Send + Sync + 'static {
-    /// Writes `len` bytes from `data` at `offset`.
-    ///
-    /// # Safety
-    /// `data..data + len` must stay valid and unmodified until `done` runs.
-    unsafe fn write_async(&self, offset: u64, data: *const u8, len: usize, done: WriteCallback);
-    /// Completes with exactly len initialized bytes, or an I/O error. The
-    /// engine treats a successful short read as UnexpectedEof, not a retry.
-    fn read_async(&self, offset: u64, len: usize, done: ReadCallback);
-    /// Makes completed writes durable before publishing a joint checkpoint.
-    fn sync(&self) -> io::Result<()> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "device cannot sync writes",
-        ))
-    }
-
-    /// Drops storage below `offset`; `done` receives the offset actually
-    /// truncated to (it may be lower, e.g. a segment boundary). Callers must
-    /// ensure no I/O below `offset` is in flight.
-    fn truncate(&self, offset: u64, done: Box<dyn FnOnce(u64) + Send>) {
-        let _ = offset;
-        done(0);
-    }
-
-    /// Opportunistically reaps completed asynchronous I/Os on the calling thread.
-    /// Returns `true` if at least one completion was processed.
-    fn try_complete(&self) -> bool {
-        false
-    }
-
-    /// Returns `true` when the device already widens reads to [`SECTOR`] boundaries (e.g. `O_DIRECT`).
-    fn is_direct(&self) -> bool {
-        false
-    }
-
-    /// Returns cumulative I/O transfer statistics for this device when supported.
-    #[cfg(feature = "stats")]
-    fn io_stats(&self) -> Option<super::stats::IoStats> {
-        None
-    }
-
-    /// Resets cumulative I/O transfer statistics for this device.
-    #[cfg(feature = "stats")]
-    fn reset_io_stats(&self) {}
-}
-
-/// Discards writes; reads complete with an error because nothing was stored.
-pub struct NullDevice;
-
-impl Device for NullDevice {
-    unsafe fn write_async(&self, _: u64, _: *const u8, _: usize, done: WriteCallback) {
-        done(Ok(()));
-    }
-    fn read_async(&self, _: u64, _: usize, done: ReadCallback) {
-        done(Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "null device stores nothing",
-        )));
-    }
-}
 
 type Job = Box<dyn FnOnce() + Send>;
 
@@ -100,7 +35,7 @@ struct FileInner {
     segments: SegmentCache,
     pool: Arc<AlignedBufferPool>,
     #[cfg(feature = "stats")]
-    io_stats: super::stats::IoStatsCounters,
+    io_stats: crate::core::stats::IoStatsCounters,
 }
 
 struct SendPtr(*const u8);
@@ -112,110 +47,6 @@ impl SendPtr {
     }
 }
 
-/// Alignment and length granularity of unbuffered I/O.
-pub const SECTOR: u64 = 512;
-
-/// Minimum allowed `segment_bits` (512-byte sector alignment for `O_DIRECT`).
-pub const MIN_SEGMENT_BITS: u32 = 9;
-/// Maximum allowed `segment_bits` (avoids shift overflow).
-pub const MAX_SEGMENT_BITS: u32 = 62;
-/// Maximum allowed `io_threads` for `FileDevice`.
-pub const MAX_IO_THREADS: usize = 256;
-/// Default maximum concurrent in-flight async reads per store (`0` disables throttling).
-pub const DEFAULT_MAX_PENDING_IOS: usize = 128;
-
-/// Asynchronous storage I/O backend selection.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum IoBackend {
-    /// Portable worker-thread backend (`FileDevice`).
-    #[default]
-    ThreadPool,
-    /// Linux kernel `io_uring` asynchronous backend (`IoUringDevice`).
-    IoUring,
-}
-
-/// Device and frame allocation options for file-backed stores.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DeviceOptions {
-    /// Allocate and zero all log frames upfront when `true`; lazily on demand when `false`.
-    pub pre_allocate: bool,
-    /// Enable unbuffered direct I/O (`O_DIRECT` on Linux, `FILE_FLAG_NO_BUFFERING` on Windows). Default: `false`.
-    pub direct: bool,
-    /// log2 of segment file size in bytes (range `9..=62`). Default: `30` (1 GiB).
-    pub segment_bits: u32,
-    /// Number of I/O worker threads (range `1..=256`). Default: `8`.
-    pub io_threads: usize,
-    /// Asynchronous I/O backend. Default: `IoBackend::ThreadPool`.
-    pub io_backend: IoBackend,
-    /// Maximum concurrent in-flight async reads per store (`0` disables throttling).
-    pub max_pending_ios: usize,
-    /// Maximum open segment file descriptors retained per device (`0` uses [`DEFAULT_MAX_OPEN_SEGMENTS`]).
-    pub max_open_segments: usize,
-}
-
-impl Default for DeviceOptions {
-    fn default() -> Self {
-        Self {
-            pre_allocate: false,
-            direct: false,
-            segment_bits: 30,
-            io_threads: 8,
-            io_backend: IoBackend::ThreadPool,
-            max_pending_ios: DEFAULT_MAX_PENDING_IOS,
-            max_open_segments: DEFAULT_MAX_OPEN_SEGMENTS,
-        }
-    }
-}
-
-pub(crate) fn open_device(dir: &Path, options: DeviceOptions) -> io::Result<Arc<dyn Device>> {
-    match options.io_backend {
-        IoBackend::ThreadPool => Ok(Arc::new(FileDevice::open_with_options(
-            dir,
-            options.segment_bits,
-            options.io_threads,
-            options.direct,
-            options.max_open_segments,
-        )?)),
-        IoBackend::IoUring => {
-            #[cfg(all(target_os = "linux", feature = "io_uring", not(miri)))]
-            {
-                Ok(Arc::new(super::io_uring::IoUringDevice::open_with_options(
-                    dir,
-                    options.segment_bits,
-                    options.direct,
-                    options.max_open_segments,
-                )?))
-            }
-            #[cfg(not(all(target_os = "linux", feature = "io_uring", not(miri))))]
-            {
-                let _ = dir;
-                Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "io_uring backend requires Linux with the `io_uring` Cargo feature",
-                ))
-            }
-        }
-    }
-}
-
-pub(crate) fn validate_device_params(segment_bits: u32, io_threads: usize) -> io::Result<()> {
-    if !(MIN_SEGMENT_BITS..=MAX_SEGMENT_BITS).contains(&segment_bits) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "segment_bits must be between {MIN_SEGMENT_BITS} and {MAX_SEGMENT_BITS}, got {segment_bits}"
-            ),
-        ));
-    }
-    if !(1..=MAX_IO_THREADS).contains(&io_threads) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("io_threads must be between 1 and {MAX_IO_THREADS}, got {io_threads}"),
-        ));
-    }
-    Ok(())
-}
-
 impl FileInner {
     fn open_segment_file(&self, path: &Path, create: bool) -> io::Result<File> {
         let mut options = OpenOptions::new();
@@ -224,15 +55,7 @@ impl FileInner {
             .write(true)
             .create(create)
             .truncate(false);
-        #[cfg(target_os = "linux")]
-        if self.direct {
-            use std::os::unix::fs::OpenOptionsExt;
-            #[cfg(target_arch = "aarch64")]
-            const O_DIRECT: i32 = 0o200000;
-            #[cfg(not(target_arch = "aarch64"))]
-            const O_DIRECT: i32 = 0o40000;
-            options.custom_flags(O_DIRECT);
-        }
+        apply_linux_direct_flag(&mut options, self.direct);
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt;
@@ -260,21 +83,16 @@ impl FileInner {
         create: bool,
         mut f: impl FnMut(&CachedSegment, u64, usize, usize) -> io::Result<()>,
     ) -> io::Result<()> {
-        if offset.checked_add(len as u64).is_none() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "device offset overflow",
-            ));
-        }
-        let segment_size = 1u64 << self.segment_bits;
-        let mut done = 0usize;
-        while done < len {
-            let at = offset + done as u64;
-            let in_segment = at & (segment_size - 1);
-            let piece = (segment_size - in_segment).min((len - done) as u64) as usize;
-            let seg = self.segment(at >> self.segment_bits, create)?;
-            f(&seg, in_segment, done, piece)?;
-            done += piece;
+        let mut cursor = SegmentPieceCursor::new(offset, len, self.segment_bits, usize::MAX)?;
+        while let Some(piece) = cursor.current_piece() {
+            let seg = self.segment(piece.segment_index, create)?;
+            f(
+                &seg,
+                piece.in_segment_offset,
+                piece.buffer_offset,
+                piece.len,
+            )?;
+            let _ = cursor.advance(piece.len, piece.len, false, None)?;
         }
         Ok(())
     }
@@ -286,79 +104,29 @@ impl FileInner {
         if !self.direct {
             let mut buffer = vec![0u8; len];
             self.for_each_piece(offset, len, false, |seg, at, from, piece| {
-                super::file_io::read_exact_at(&seg.file, &mut buffer[from..from + piece], at)
+                read_exact_at(&seg.file, &mut buffer[from..from + piece], at)
             })?;
             #[cfg(feature = "stats")]
             self.io_stats.record_read(len as u64);
             return Ok(buffer);
         }
-        let start = offset & !(SECTOR - 1);
-        let end = offset
-            .checked_add(len as u64)
-            .and_then(|v| v.checked_next_multiple_of(SECTOR))
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "direct read offset overflow")
-            })?;
-        let total = (end - start) as usize;
-        let mut aligned = self.pool.acquire(total);
-        self.for_each_piece(start, total, false, |seg, at, from, piece| {
-            super::file_io::read_exact_at(
-                &seg.file,
-                &mut aligned.as_mut_slice()[from..from + piece],
-                at,
-            )
-        })?;
+        let plan = DirectReadPlan::compute(offset, len, SECTOR)?;
+        let mut aligned = self.pool.acquire(plan.aligned_len);
+        self.for_each_piece(
+            plan.aligned_start,
+            plan.aligned_len,
+            false,
+            |seg, at, from, piece| {
+                read_exact_at(
+                    &seg.file,
+                    &mut aligned.as_mut_slice()[from..from + piece],
+                    at,
+                )
+            },
+        )?;
         #[cfg(feature = "stats")]
-        self.io_stats.record_read(total as u64);
-        let skip = (offset - start) as usize;
-        Ok(aligned.as_slice()[skip..skip + len].to_vec())
-    }
-}
-
-/// Sector-aligned, zero-initialized heap buffer for unbuffered I/O.
-pub(crate) struct AlignedBuffer {
-    ptr: *mut u8,
-    layout: std::alloc::Layout,
-}
-
-impl AlignedBuffer {
-    pub(crate) fn new(len: usize) -> Self {
-        let align = (SECTOR as usize).max(4096);
-        let layout = std::alloc::Layout::from_size_align(len, align).expect("buffer layout");
-        if len == 0 {
-            return Self {
-                ptr: std::ptr::NonNull::dangling().as_ptr(),
-                layout,
-            };
-        }
-        // SAFETY: `len > 0` and `align` is a power of two.
-        let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
-        if ptr.is_null() {
-            std::alloc::handle_alloc_error(layout);
-        }
-        Self { ptr, layout }
-    }
-    pub(crate) fn len(&self) -> usize {
-        self.layout.size()
-    }
-    pub(crate) fn as_ptr(&self) -> *const u8 {
-        self.ptr
-    }
-    pub(crate) fn as_mut(&mut self) -> &mut [u8] {
-        // SAFETY: owned, initialized allocation of `len` bytes (or dangling for len == 0).
-        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.layout.size()) }
-    }
-}
-
-// SAFETY: the buffer is uniquely owned heap memory.
-unsafe impl Send for AlignedBuffer {}
-
-impl Drop for AlignedBuffer {
-    fn drop(&mut self) {
-        if self.layout.size() > 0 {
-            // SAFETY: allocated in `new` with this non-zero layout.
-            unsafe { std::alloc::dealloc(self.ptr, self.layout) };
-        }
+        self.io_stats.record_read(plan.aligned_len as u64);
+        Ok(aligned.as_slice()[plan.head_skip..plan.head_skip + plan.requested_len].to_vec())
     }
 }
 
@@ -426,7 +194,7 @@ impl FileDevice {
                     segments: SegmentCache::empty_stub(directory, max_open_segments),
                     pool: AlignedBufferPool::new(),
                     #[cfg(feature = "stats")]
-                    io_stats: super::stats::IoStatsCounters::default(),
+                    io_stats: crate::core::stats::IoStatsCounters::default(),
                 }),
                 queue,
                 workers: Vec::new(),
@@ -436,7 +204,7 @@ impl FileDevice {
 
         let actual_direct = requested_direct && cfg!(target_os = "linux");
         if direct && !actual_direct {
-            super::observe::trace_warn!(
+            crate::common::observe::trace_warn!(
                 directory = ?directory,
                 "direct I/O requested but unavailable on this platform/filesystem; falling back to buffered I/O"
             );
@@ -477,7 +245,7 @@ impl FileDevice {
                 segments: SegmentCache::new(directory, max_open_segments),
                 pool: AlignedBufferPool::new(),
                 #[cfg(feature = "stats")]
-                io_stats: super::stats::IoStatsCounters::default(),
+                io_stats: crate::core::stats::IoStatsCounters::default(),
             }),
             queue,
             workers,
@@ -497,7 +265,7 @@ impl FileDevice {
 
     /// Returns cumulative I/O transfer statistics for this device.
     #[cfg(feature = "stats")]
-    pub fn io_stats(&self) -> super::stats::IoStats {
+    pub fn io_stats(&self) -> crate::core::stats::IoStats {
         #[cfg(all(windows, not(miri)))]
         if let Some(iocp) = &self.windows_iocp {
             return iocp.io_stats();
@@ -546,7 +314,7 @@ impl Device for FileDevice {
             let result = self
                 .inner
                 .for_each_piece(offset, len, true, |seg, at, from, piece| {
-                    super::file_io::write_all_at(&seg.file, &bytes[from..from + piece], at)?;
+                    write_all_at(&seg.file, &bytes[from..from + piece], at)?;
                     seg.finish_write()
                 });
             #[cfg(feature = "stats")]
@@ -570,7 +338,7 @@ impl Device for FileDevice {
             // SAFETY: the caller keeps the buffer valid until `done` runs.
             let bytes = unsafe { std::slice::from_raw_parts(data.get(), len) };
             let result = inner.for_each_piece(offset, len, true, |seg, at, from, piece| {
-                super::file_io::write_all_at(&seg.file, &bytes[from..from + piece], at)?;
+                write_all_at(&seg.file, &bytes[from..from + piece], at)?;
                 seg.finish_write()
             });
             #[cfg(feature = "stats")]
@@ -647,7 +415,7 @@ impl Device for FileDevice {
     }
 
     #[cfg(feature = "stats")]
-    fn io_stats(&self) -> Option<super::stats::IoStats> {
+    fn io_stats(&self) -> Option<crate::core::stats::IoStats> {
         Some(self.io_stats())
     }
 
@@ -669,6 +437,9 @@ impl Drop for FileDevice {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "stats")]
+    use super::super::NullDevice;
+    use super::super::aligned_buf::AlignedBuf;
     use super::*;
     use std::sync::mpsc;
 
@@ -677,8 +448,8 @@ mod tests {
             std::env::temp_dir().join(format!("raster-device-{direct}-{}", std::process::id()));
         let device = FileDevice::open_with(&dir, 13, 2, direct).unwrap();
         // Sector-aligned source buffer and offset, as page flushes are.
-        let mut data = AlignedBuffer::new(12_288);
-        for (i, byte) in data.as_mut().iter_mut().enumerate() {
+        let mut data = AlignedBuf::new_direct(12_288);
+        for (i, byte) in data.as_mut_slice().iter_mut().enumerate() {
             *byte = i as u8;
         }
         let (tx, rx) = mpsc::channel();
@@ -686,7 +457,7 @@ mod tests {
         unsafe {
             device.write_async(
                 4096,
-                data.ptr,
+                data.as_ptr(),
                 data.len(),
                 Box::new(move |r| tx.send(r).unwrap()),
             )
@@ -695,7 +466,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         // Unaligned read spanning a segment boundary.
         device.read_async(8000, 300, Box::new(move |r| tx.send(r).unwrap()));
-        assert_eq!(rx.recv().unwrap().unwrap(), &data.as_mut()[3904..4204]);
+        assert_eq!(rx.recv().unwrap().unwrap(), &data.as_slice()[3904..4204]);
         drop(device);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -716,7 +487,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("raster-device-stats-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let device = Arc::new(FileDevice::open_with(&dir, 13, 2, false).unwrap());
-        assert_eq!(device.io_stats(), super::super::stats::IoStats::default());
+        assert_eq!(device.io_stats(), crate::core::stats::IoStats::default());
         assert!(Device::io_stats(device.as_ref()).is_some());
         assert!(NullDevice.io_stats().is_none());
 
@@ -776,7 +547,7 @@ mod tests {
         assert_eq!(device.io_stats().bytes_read, 256);
 
         Device::reset_io_stats(device.as_ref());
-        assert_eq!(device.io_stats(), super::super::stats::IoStats::default());
+        assert_eq!(device.io_stats(), crate::core::stats::IoStats::default());
 
         drop(device);
         std::fs::remove_dir_all(dir).unwrap();
@@ -833,7 +604,7 @@ mod tests {
             return;
         }
 
-        let buf = AlignedBuffer::new(1024);
+        let buf = AlignedBuf::new_direct(1024);
         // SAFETY: `buf` owns 1024 bytes, so `add(1)` is in-bounds for 512 bytes.
         let unaligned_ptr = unsafe { buf.as_ptr().add(1) };
         for (offset, ptr, len) in [
@@ -851,7 +622,7 @@ mod tests {
         }
 
         #[cfg(feature = "stats")]
-        assert_eq!(device.io_stats(), super::super::stats::IoStats::default());
+        assert_eq!(device.io_stats(), crate::core::stats::IoStats::default());
 
         drop(device);
         std::fs::remove_dir_all(dir).unwrap();
@@ -870,8 +641,8 @@ mod tests {
             return;
         }
 
-        let mut data = AlignedBuffer::new(12_288);
-        for (i, byte) in data.as_mut().iter_mut().enumerate() {
+        let mut data = AlignedBuf::new_direct(12_288);
+        for (i, byte) in data.as_mut_slice().iter_mut().enumerate() {
             *byte = (i.wrapping_mul(7) ^ 0x5A) as u8;
         }
 
@@ -890,7 +661,7 @@ mod tests {
 
         let (tx, rx) = mpsc::channel();
         device.read_async(8000, 300, Box::new(move |r| tx.send(r).unwrap()));
-        assert_eq!(rx.recv().unwrap().unwrap(), &data.as_mut()[3904..4204]);
+        assert_eq!(rx.recv().unwrap().unwrap(), &data.as_slice()[3904..4204]);
 
         let done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (tx, rx) = mpsc::channel();
@@ -914,7 +685,7 @@ mod tests {
             }
         }
         for (i, res) in rx.iter() {
-            assert_eq!(res.unwrap(), &data.as_mut()[i * 512..(i + 1) * 512]);
+            assert_eq!(res.unwrap(), &data.as_slice()[i * 512..(i + 1) * 512]);
         }
 
         #[cfg(feature = "stats")]
@@ -925,7 +696,7 @@ mod tests {
             assert_eq!(stats.read_count, 9);
             assert_eq!(stats.bytes_read, 1024 + 8 * 512);
             Device::reset_io_stats(device.as_ref());
-            assert_eq!(device.io_stats(), super::super::stats::IoStats::default());
+            assert_eq!(device.io_stats(), crate::core::stats::IoStats::default());
         }
 
         let (tx, rx) = mpsc::channel();
@@ -951,7 +722,7 @@ mod tests {
             return;
         }
 
-        let data = AlignedBuffer::new(4096);
+        let data = AlignedBuf::new_direct(4096);
         let (tx, rx) = mpsc::channel();
         // SAFETY: `data` outlives the wait below.
         unsafe {

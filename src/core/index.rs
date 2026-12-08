@@ -644,102 +644,8 @@ const CHECKPOINT_MAGIC: u64 = 0x5241_5354_4552_4854; // "RASTERHT"
 const CHECKPOINT_MAGIC_V2: u64 = 0x5241_5354_4552_4832; // "RASTERH2"
 const HEADER_SIZE_V2: usize = 4096;
 
-/// 4096-byte aligned, zero-initialized buffer for `O_DIRECT` header and read I/O.
-struct AlignedDirectBuf {
-    ptr: NonNull<u8>,
-    layout: std::alloc::Layout,
-}
-
-// SAFETY: `AlignedDirectBuf` uniquely owns its heap allocation and frees it on `Drop`.
-unsafe impl Send for AlignedDirectBuf {}
-
-impl AlignedDirectBuf {
-    fn new(size: usize) -> Self {
-        assert!(size > 0 && size.is_multiple_of(HEADER_SIZE_V2));
-        let layout = std::alloc::Layout::from_size_align(size, HEADER_SIZE_V2)
-            .expect("direct checkpoint buffer layout overflow");
-        // SAFETY: `size > 0` and `HEADER_SIZE_V2` is a power of two.
-        let raw = unsafe { std::alloc::alloc_zeroed(layout) };
-        let ptr = NonNull::new(raw).unwrap_or_else(|| std::alloc::handle_alloc_error(layout));
-        Self { ptr, layout }
-    }
-
-    fn as_mut_slice(&mut self, len: usize) -> &mut [u8] {
-        assert!(len <= self.layout.size());
-        // SAFETY: `self.ptr` points to `self.layout.size()` zero-initialized bytes
-        // exclusively owned by `self` for `&mut self`.
-        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), len) }
-    }
-
-    #[cfg(target_endian = "little")]
-    fn as_u64_slice(&self, words: usize) -> &[u64] {
-        assert!(words * 8 <= self.layout.size());
-        // SAFETY: `self.ptr` is 4096-byte aligned (a multiple of `align_of::<u64>()`)
-        // and points to `self.layout.size()` zero-initialized bytes.
-        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr().cast::<u64>(), words) }
-    }
-}
-
-impl Drop for AlignedDirectBuf {
-    fn drop(&mut self) {
-        // SAFETY: `self.ptr` was allocated with `self.layout` via the global allocator.
-        unsafe { std::alloc::dealloc(self.ptr.as_ptr(), self.layout) };
-    }
-}
-
-/// 4096-byte aligned, uninitialized buffer for write-before-read `O_DIRECT`
-/// chunk encoding, avoiding upfront kernel page-zeroing while preventing safe
-/// reads of uninitialized memory.
-struct UninitDirectBuf {
-    ptr: NonNull<u8>,
-    layout: std::alloc::Layout,
-}
-
-// SAFETY: `UninitDirectBuf` uniquely owns its heap allocation and frees it on `Drop`.
-unsafe impl Send for UninitDirectBuf {}
-
-impl UninitDirectBuf {
-    fn new(size: usize) -> Self {
-        assert!(size > 0 && size.is_multiple_of(HEADER_SIZE_V2));
-        let layout = std::alloc::Layout::from_size_align(size, HEADER_SIZE_V2)
-            .expect("direct checkpoint buffer layout overflow");
-        // SAFETY: `size > 0` and `HEADER_SIZE_V2` is a power of two.
-        let raw = unsafe { std::alloc::alloc(layout) };
-        let ptr = NonNull::new(raw).unwrap_or_else(|| std::alloc::handle_alloc_error(layout));
-        Self { ptr, layout }
-    }
-
-    /// # Safety
-    /// Caller must have initialized the first `len` bytes of the buffer.
-    unsafe fn as_slice_init(&self, len: usize) -> &[u8] {
-        assert!(len <= self.layout.size());
-        // SAFETY: Caller guarantees `0..len` are initialized and `len <= layout.size()`.
-        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), len) }
-    }
-
-    #[cfg(not(target_endian = "little"))]
-    fn as_mut_uninit_slice(&mut self, len: usize) -> &mut [std::mem::MaybeUninit<u8>] {
-        assert!(len <= self.layout.size());
-        // SAFETY: `MaybeUninit<u8>` imposes no initialization requirement and
-        // `self.ptr` points to `self.layout.size()` exclusively owned bytes.
-        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr().cast(), len) }
-    }
-
-    #[cfg(target_endian = "little")]
-    fn as_mut_uninit_u64_slice(&mut self, words: usize) -> &mut [std::mem::MaybeUninit<u64>] {
-        assert!(words * 8 <= self.layout.size());
-        // SAFETY: `self.ptr` is 4096-byte aligned (a multiple of `align_of::<u64>()`)
-        // and `MaybeUninit<u64>` imposes no initialization requirement.
-        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr().cast(), words) }
-    }
-}
-
-impl Drop for UninitDirectBuf {
-    fn drop(&mut self) {
-        // SAFETY: `self.ptr` was allocated with `self.layout` via the global allocator.
-        unsafe { std::alloc::dealloc(self.ptr.as_ptr(), self.layout) };
-    }
-}
+use crate::device::aligned_buf::{AlignedBuf, UninitAlignedBuf};
+use crate::device::piece_io::apply_linux_direct_flag;
 
 /// Result of writing a hash-index checkpoint: total overflow buckets written
 /// plus combined per-part CRC32C digests for `ht.dat` (body) and `ofb.<p>.dat`.
@@ -805,7 +711,7 @@ pub(crate) struct AsyncDirectIndexCheckpoint {
     // Declared FIRST so `DirectWriter::drop` drains all in-flight kernel SQEs/CQEs
     // before `bufs` and `ht_file` are dropped.
     writer: super::io_uring::DirectWriter,
-    bufs: [UninitDirectBuf; 2],
+    bufs: [UninitAlignedBuf; 2],
     pending: [Option<(u64, usize)>; 2],
     ht_file: File,
     ht_path: std::path::PathBuf,
@@ -851,8 +757,8 @@ impl AsyncDirectIndexCheckpoint {
         let part_len = table.buckets.len() / parts;
         let buf_bytes = (part_len.min(Self::DIRECT_CHUNK_BUCKETS) * 64).max(HEADER_SIZE_V2);
         let bufs = [
-            UninitDirectBuf::new(buf_bytes),
-            UninitDirectBuf::new(buf_bytes),
+            UninitAlignedBuf::new_direct(buf_bytes),
+            UninitAlignedBuf::new_direct(buf_bytes),
         ];
         let mut state = Self {
             writer,
@@ -1003,18 +909,10 @@ fn fill_v2_header(buf: &mut [u8], buckets: u64, parts: usize) {
 
 #[cfg(all(target_os = "linux", not(miri)))]
 fn open_direct_ht(ht: &Path) -> io::Result<Option<File>> {
-    use std::os::unix::fs::OpenOptionsExt;
-    #[cfg(target_arch = "aarch64")]
-    const O_DIRECT: i32 = 0o200000;
-    #[cfg(not(target_arch = "aarch64"))]
-    const O_DIRECT: i32 = 0o40000;
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .custom_flags(O_DIRECT)
-        .open(ht)
-    {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    apply_linux_direct_flag(&mut opts, true);
+    match opts.open(ht) {
         Ok(file) => Ok(Some(file)),
         Err(err) if err.kind() == io::ErrorKind::InvalidInput => Ok(None),
         Err(err) => Err(err),
@@ -1023,21 +921,16 @@ fn open_direct_ht(ht: &Path) -> io::Result<Option<File>> {
 
 #[cfg(not(all(target_os = "linux", not(miri))))]
 fn open_direct_ht(_ht: &Path) -> io::Result<Option<File>> {
+    let _ = apply_linux_direct_flag;
     Ok(None)
 }
 
 #[cfg(all(target_os = "linux", not(miri)))]
 fn open_direct_ht_read(ht: &Path) -> io::Result<Option<File>> {
-    use std::os::unix::fs::OpenOptionsExt;
-    #[cfg(target_arch = "aarch64")]
-    const O_DIRECT: i32 = 0o200000;
-    #[cfg(not(target_arch = "aarch64"))]
-    const O_DIRECT: i32 = 0o40000;
-    match std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(O_DIRECT)
-        .open(ht)
-    {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    apply_linux_direct_flag(&mut opts, true);
+    match opts.open(ht) {
         Ok(file) => Ok(Some(file)),
         Err(err) if err.kind() == io::ErrorKind::InvalidInput => Ok(None),
         Err(err) => Err(err),
@@ -1097,8 +990,8 @@ impl Table {
         let Some(file) = open_direct_ht(ht)? else {
             return Ok(None);
         };
-        let mut header = AlignedDirectBuf::new(HEADER_SIZE_V2);
-        let bytes = header.as_mut_slice(HEADER_SIZE_V2);
+        let mut header = AlignedBuf::new_direct(HEADER_SIZE_V2);
+        let bytes = header.as_mut_prefix(HEADER_SIZE_V2);
         fill_v2_header(bytes, self.buckets(), parts);
         match super::file_io::write_all_at(&file, bytes, 0) {
             Ok(()) => Ok(Some(file)),
@@ -1122,8 +1015,8 @@ impl Table {
         // Declare `bufs` strictly before any async `DirectWriter` so `DirectWriter::drop`
         // drains all in-flight kernel writes before `bufs` are deallocated.
         let mut bufs = [
-            UninitDirectBuf::new(buf_bytes),
-            UninitDirectBuf::new(buf_bytes),
+            UninitAlignedBuf::new_direct(buf_bytes),
+            UninitAlignedBuf::new_direct(buf_bytes),
         ];
 
         #[cfg(all(target_os = "linux", feature = "io_uring", not(miri)))]
@@ -1388,7 +1281,7 @@ impl Table {
 
     fn encode_chunk_direct(
         chunk: &[Bucket],
-        buf: &mut UninitDirectBuf,
+        buf: &mut UninitAlignedBuf,
         resolve: Option<Resolve<'_>>,
         count: &mut u64,
         overflow: &mut Vec<u64>,
@@ -1566,7 +1459,7 @@ impl Table {
             const DIRECT_CHUNK_BUCKETS: usize = 1 << 16;
             let part_len = self.buckets.len() / parts;
             let buf_bytes = (part_len.min(DIRECT_CHUNK_BUCKETS) * 64).max(HEADER_SIZE_V2);
-            let mut direct_buf = AlignedDirectBuf::new(buf_bytes);
+            let mut direct_buf = AlignedBuf::new_direct(buf_bytes);
             let mut direct_failed = false;
             let mut offset = HEADER_SIZE_V2 as u64;
             'parts: for part in 0..parts {
@@ -1577,7 +1470,7 @@ impl Table {
                     self.buckets[self.part_range(part, parts)].chunks(DIRECT_CHUNK_BUCKETS)
                 {
                     let byte_len = buckets.len() * 64;
-                    let slice = direct_buf.as_mut_slice(byte_len);
+                    let slice = direct_buf.as_mut_prefix(byte_len);
                     match super::file_io::read_exact_at(&direct_ht, slice, offset) {
                         Ok(()) => {}
                         Err(err)
@@ -2675,8 +2568,8 @@ mod checkpoint_tests {
         assert!(table.buckets.len() >= 64);
         let parts = table.checkpoint_parts();
         let ht_file = File::create(ht)?;
-        let mut header = AlignedDirectBuf::new(HEADER_SIZE_V2);
-        let bytes = header.as_mut_slice(HEADER_SIZE_V2);
+        let mut header = AlignedBuf::new_direct(HEADER_SIZE_V2);
+        let bytes = header.as_mut_prefix(HEADER_SIZE_V2);
         fill_v2_header(bytes, table.buckets(), parts);
         crate::core::file_io::write_all_at(&ht_file, bytes, 0)?;
         let summary = table.write_checkpoint_v2_parts(&ht_file, ofb, parts, Some(resolve))?;

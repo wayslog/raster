@@ -4,7 +4,7 @@
 //! bytes) with a per-level retention cap matching FASTER C++'s
 //! `NativeSectorAlignedBufferPool`. Returned buffers are kept until dropped or
 //! evicted when a bucket reaches `MAX_BUFFERS_PER_LEVEL`.
-use super::device::SECTOR;
+use super::SECTOR;
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -18,11 +18,11 @@ const BUFFER_ALIGN: usize = if (SECTOR as usize) > 4096 {
 };
 
 /// Number of power-of-two size classes (`SECTOR << level`, from 512 B up to 1 TiB).
-pub const LEVELS: usize = 32;
+pub(crate) const LEVELS: usize = 32;
 /// Maximum cached buffers retained per size class (matches `kMaxSegmentsPerLevel`).
-pub const MAX_BUFFERS_PER_LEVEL: usize = 256;
+pub(crate) const MAX_BUFFERS_PER_LEVEL: usize = 256;
 /// Default total byte budget retained across all size classes in a pool (64 MiB).
-pub const DEFAULT_MAX_POOL_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const DEFAULT_MAX_POOL_BYTES: usize = 64 * 1024 * 1024;
 
 #[repr(align(128))]
 struct Padded<T>(T);
@@ -35,7 +35,7 @@ unsafe impl Send for BufferPtr {}
 
 /// Thread-safe pool of sector-aligned heap buffers partitioned by power-of-two
 /// size classes with a bounded total byte budget.
-pub struct AlignedBufferPool {
+pub(crate) struct AlignedBufferPool {
     buckets: [Padded<Mutex<Vec<BufferPtr>>>; LEVELS],
     cached_bytes: AtomicUsize,
     max_bytes: usize,
@@ -57,17 +57,19 @@ impl AlignedBufferPool {
     }
 
     /// Creates a new empty buffer pool with [`DEFAULT_MAX_POOL_BYTES`] retention budget.
-    pub fn new() -> Arc<Self> {
+    pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self::default())
     }
 
     /// Creates a new empty buffer pool retaining at most `max_bytes` across all levels.
-    pub fn with_max_bytes(max_bytes: usize) -> Arc<Self> {
+    #[cfg(test)]
+    pub(crate) fn with_max_bytes(max_bytes: usize) -> Arc<Self> {
         Arc::new(Self::new_inner(max_bytes))
     }
 
     /// Total bytes currently retained in idle pooled buffers across all levels.
-    pub fn cached_bytes(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn cached_bytes(&self) -> usize {
         self.cached_bytes.load(Ordering::Acquire)
     }
 
@@ -75,7 +77,7 @@ impl AlignedBufferPool {
     ///
     /// Reused buffers may contain bytes from prior uses; callers that require
     /// zeroed padding must initialize or call [`PooledAlignedBuffer::zero_tail`].
-    pub fn acquire(self: &Arc<Self>, min_bytes: usize) -> PooledAlignedBuffer {
+    pub(crate) fn acquire(self: &Arc<Self>, min_bytes: usize) -> PooledAlignedBuffer {
         let len = min_bytes.max(1);
         let sector = SECTOR as usize;
         let sectors = len.div_ceil(sector);
@@ -182,7 +184,8 @@ impl AlignedBufferPool {
     }
 
     /// Number of buffers currently cached at `level` (`0` if `level >= LEVELS`).
-    pub fn pooled_count(&self, level: usize) -> usize {
+    #[cfg(test)]
+    pub(crate) fn pooled_count(&self, level: usize) -> usize {
         if level >= LEVELS {
             return 0;
         }
@@ -194,7 +197,8 @@ impl AlignedBufferPool {
     }
 
     /// Total number of buffers currently cached across all levels.
-    pub fn total_pooled(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn total_pooled(&self) -> usize {
         (0..LEVELS).map(|level| self.pooled_count(level)).sum()
     }
 }
@@ -224,7 +228,7 @@ impl Drop for AlignedBufferPool {
 ///
 /// Automatically returns its allocation to the pool on drop (or frees it if the
 /// level is full, the bucket mutex is poisoned, or the buffer was oversized).
-pub struct PooledAlignedBuffer {
+pub(crate) struct PooledAlignedBuffer {
     ptr: NonNull<u8>,
     layout: Layout,
     level: usize,
@@ -238,19 +242,26 @@ unsafe impl Send for PooledAlignedBuffer {}
 impl PooledAlignedBuffer {
     /// Raw read pointer to the start of the sector-aligned buffer.
     #[inline]
-    pub fn as_ptr(&self) -> *const u8 {
+    pub(crate) fn as_ptr(&self) -> *const u8 {
         self.ptr.as_ptr()
     }
 
     /// Raw write pointer to the start of the sector-aligned buffer.
+    #[cfg_attr(
+        not(any(
+            all(windows, not(miri)),
+            all(target_os = "linux", feature = "io_uring", not(miri))
+        )),
+        allow(dead_code)
+    )]
     #[inline]
-    pub fn as_mut_ptr(&mut self) -> *mut u8 {
+    pub(crate) fn as_mut_ptr(&mut self) -> *mut u8 {
         self.ptr.as_ptr()
     }
 
     /// Shared view of the requested `len()` bytes.
     #[inline]
-    pub fn as_slice(&self) -> &[u8] {
+    pub(crate) fn as_slice(&self) -> &[u8] {
         // SAFETY: `self.ptr` points to an initialized allocation of at least
         // `self.len` bytes (allocated via `alloc_zeroed`) owned exclusively by `self`.
         unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
@@ -258,34 +269,30 @@ impl PooledAlignedBuffer {
 
     /// Mutable view of the requested `len()` bytes.
     #[inline]
-    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
         // SAFETY: `self.ptr` points to an initialized allocation of at least
         // `self.len` bytes owned exclusively by `self`.
         unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
     }
 
     /// Usable byte length requested when acquiring this buffer (`>= 1`).
+    #[cfg(test)]
     #[inline]
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.len
     }
 
-    /// Always `false`, because acquired buffers have usable length `>= 1`.
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
     /// Full sector-aligned allocation capacity in bytes (`>= len()`).
+    #[cfg(test)]
     #[inline]
-    pub fn capacity(&self) -> usize {
+    pub(crate) fn capacity(&self) -> usize {
         self.layout.size()
     }
 
     /// Zeroes bytes `[from..self.len())` using raw pointer writes so callers
     /// that also pass `as_ptr()` to async I/O keep clean raw-pointer provenance.
     #[inline]
-    pub fn zero_tail(&mut self, from: usize) {
+    pub(crate) fn zero_tail(&mut self, from: usize) {
         assert!(
             from <= self.len,
             "zero_tail offset {from} exceeds buffer length {}",
@@ -431,5 +438,29 @@ mod tests {
         drop(b);
         assert_eq!(pool.cached_bytes(), 0);
         assert_eq!(pool.total_pooled(), 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "aligned buffer size overflow")]
+    fn oversized_overflow_panics_cleanly() {
+        let pool = AlignedBufferPool::new();
+        let _ = pool.acquire(usize::MAX);
+    }
+
+    #[test]
+    fn default_and_custom_byte_caps_bound_memory() {
+        let pool = AlignedBufferPool::with_max_bytes(4 * 1024 * 1024);
+        let buffers: Vec<_> = (0..12).map(|_| pool.acquire(1024 * 1024)).collect();
+        drop(buffers);
+        assert!(pool.cached_bytes() <= 4 * 1024 * 1024);
+        assert_eq!(pool.total_pooled(), 4);
+
+        let default_pool = AlignedBufferPool::new();
+        let big: Vec<_> = (0..5)
+            .map(|_| default_pool.acquire(32 * 1024 * 1024))
+            .collect();
+        drop(big);
+        assert!(default_pool.cached_bytes() <= DEFAULT_MAX_POOL_BYTES);
+        assert_eq!(default_pool.total_pooled(), 2);
     }
 }
