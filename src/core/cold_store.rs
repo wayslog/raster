@@ -10,27 +10,29 @@ use super::cold_index::{
     ColdIndex, ColdIndexEntry, ColdIndexOutcome, ColdIndexResult, ColdIndexSession, ColdIndexUpdate,
 };
 use super::device::DeviceOptions;
-use super::f2::DiskPin;
 use super::guid::Guid;
 use super::hlog::LogConfig;
 use super::record::AlignedUninitBlock;
 use super::recovery::RecoveryInfo;
-use super::session::PendingNotifier;
 use super::{
     DeleteContext, DeleteOptions, FasterKv, Key, KeyContext, ReadContext, RmwContext, RmwOptions,
     Session, Status, StoreConfig, UpsertContext, Value, ValueSlot,
 };
+use crate::common::notify::{
+    __sealed::PendingDriver, CompletePendingFuture, ContinuationQueue, PendingNotifier,
+    drive_pending_wait,
+};
+use crate::common::reclaim::{DiskPin, pin_log};
+use crate::types::kv::delegate_key_context;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::future::Future;
 use std::io;
 use std::ops::ControlFlow;
 use std::path::Path;
-use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex};
-use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::task::Waker;
+use std::time::Duration;
 
 #[derive(Default)]
 struct InFlightColdCheckpoint {
@@ -334,7 +336,7 @@ impl<K: Key, V: Value> ColdStore<K, V> {
         Ok(ColdStoreSession {
             index,
             data,
-            ready: Rc::default(),
+            ready: ContinuationQueue::default(),
             pending_index_ops: Rc::default(),
             next_index_op: 0,
             cold_data_pin: None,
@@ -697,29 +699,7 @@ enum Mutation {
 #[derive(Clone)]
 struct Tombstone<C>(C);
 
-// SAFETY: The wrapped context owns the key and supplies all shallow-key operations.
-unsafe impl<K: Key, C: DeleteContext<K>> KeyContext<K> for Tombstone<C> {
-    fn key(&self) -> &K {
-        self.0.key()
-    }
-    fn key_hash(&self) -> u64 {
-        self.0.key_hash()
-    }
-    fn key_size(&self) -> u32 {
-        self.0.key_size()
-    }
-    fn key_equals(&self, key: &K) -> bool {
-        self.0.key_equals(key)
-    }
-    unsafe fn key_equals_ptr(&self, key: *const K) -> bool {
-        // SAFETY: caller guarantees a complete, aligned, initialized key.
-        unsafe { self.0.key_equals_ptr(key) }
-    }
-    unsafe fn write_key(&self, dst: *mut K) {
-        // SAFETY: The caller supplies the unpublished key allocation.
-        unsafe { self.0.write_key(dst) };
-    }
-}
+delegate_key_context!([K: Key, C: DeleteContext<K>] Tombstone<C> => |self| self.0);
 
 // SAFETY: The value initializes its own empty representation at the size
 // selected by the delete context. Cold writes always append.
@@ -744,29 +724,7 @@ struct Presence<C, F> {
     complete: F,
 }
 
-// SAFETY: All key operations use the owned, cloneable request.
-unsafe impl<K: Key, C: KeyContext<K>, F> KeyContext<K> for Presence<C, F> {
-    fn key(&self) -> &K {
-        self.ctx.key()
-    }
-    fn key_hash(&self) -> u64 {
-        self.ctx.key_hash()
-    }
-    fn key_size(&self) -> u32 {
-        self.ctx.key_size()
-    }
-    fn key_equals(&self, key: &K) -> bool {
-        self.ctx.key_equals(key)
-    }
-    unsafe fn key_equals_ptr(&self, key: *const K) -> bool {
-        // SAFETY: caller guarantees a complete, aligned, initialized key.
-        unsafe { self.ctx.key_equals_ptr(key) }
-    }
-    unsafe fn write_key(&self, dst: *mut K) {
-        // SAFETY: The caller supplies the unpublished key allocation.
-        unsafe { self.ctx.write_key(dst) };
-    }
-}
+delegate_key_context!([K: Key, C: KeyContext<K>, F] Presence<C, F> => |self| self.ctx);
 
 impl<K: Key, V: Value, C: KeyContext<K>, F: FnMut(&mut C, Status)> ReadContext<K, V>
     for Presence<C, F>
@@ -785,30 +743,7 @@ struct ColdRmwRead<C, F> {
     complete: F,
 }
 
-// SAFETY: The owned context supplies the complete key or all shallow-key
-// operations, and its clone retains the key for deferred completion.
-unsafe impl<K: Key, C: KeyContext<K>, F> KeyContext<K> for ColdRmwRead<C, F> {
-    fn key(&self) -> &K {
-        self.ctx.key()
-    }
-    fn key_hash(&self) -> u64 {
-        self.ctx.key_hash()
-    }
-    fn key_size(&self) -> u32 {
-        self.ctx.key_size()
-    }
-    fn key_equals(&self, key: &K) -> bool {
-        self.ctx.key_equals(key)
-    }
-    unsafe fn key_equals_ptr(&self, key: *const K) -> bool {
-        // SAFETY: caller guarantees a complete, aligned, initialized key.
-        unsafe { self.ctx.key_equals_ptr(key) }
-    }
-    unsafe fn write_key(&self, dst: *mut K) {
-        // SAFETY: The caller supplies the unpublished key allocation.
-        unsafe { self.ctx.write_key(dst) };
-    }
-}
+delegate_key_context!([K: Key, C: KeyContext<K>, F] ColdRmwRead<C, F> => |self| self.ctx);
 
 impl<K: Key, V: Value, C: KeyContext<K>, F: FnMut(&mut C, Vec<AlignedUninitBlock>, Status)>
     ReadContext<K, V> for ColdRmwRead<C, F>
@@ -846,36 +781,8 @@ struct ColdReadCallback<C, F> {
     complete: F,
 }
 
-// SAFETY: The owned context supplies the complete key or all shallow-key
-// operations, and its clone retains the key for deferred completion.
 #[cfg(feature = "stats")]
-unsafe impl<K: Key, C: KeyContext<K>, F> KeyContext<K> for ColdReadCallback<C, F> {
-    fn key(&self) -> &K {
-        self.ctx.as_ref().expect("live cold read").key()
-    }
-    fn key_hash(&self) -> u64 {
-        self.ctx.as_ref().expect("live cold read").key_hash()
-    }
-    fn key_size(&self) -> u32 {
-        self.ctx.as_ref().expect("live cold read").key_size()
-    }
-    fn key_equals(&self, key: &K) -> bool {
-        self.ctx.as_ref().expect("live cold read").key_equals(key)
-    }
-    unsafe fn key_equals_ptr(&self, key: *const K) -> bool {
-        // SAFETY: caller guarantees a complete, aligned, initialized key.
-        unsafe {
-            self.ctx
-                .as_ref()
-                .expect("live cold read")
-                .key_equals_ptr(key)
-        }
-    }
-    unsafe fn write_key(&self, dst: *mut K) {
-        // SAFETY: The caller supplies the unpublished key allocation.
-        unsafe { self.ctx.as_ref().expect("live cold read").write_key(dst) };
-    }
-}
+delegate_key_context!([K: Key, C: KeyContext<K>, F] ColdReadCallback<C, F> => |self| self.ctx.as_ref().expect("live cold read"));
 
 #[cfg(feature = "stats")]
 impl<K: Key, V: Value, C: ReadContext<K, V>, F: FnMut(C, Status)> ReadContext<K, V>
@@ -907,7 +814,7 @@ type PendingIndexOp<K, V> = Box<dyn FnOnce(&mut ColdStoreSession<'_, K, V>, Cold
 pub struct ColdStoreSession<'a, K: Key, V: Value> {
     index: ColdIndexSession<'a>,
     data: Session<'a, K, V>,
-    ready: Rc<RefCell<Vec<Continuation<K, V>>>>,
+    ready: ContinuationQueue<Continuation<K, V>>,
     pending_index_ops: Rc<RefCell<HashMap<u64, PendingIndexOp<K, V>>>>,
     next_index_op: u64,
     cold_data_pin: Option<DiskPin<'a>>,
@@ -930,7 +837,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
     }
 
     pub(crate) fn has_queued_ready_or_retry(&self) -> bool {
-        !self.ready.borrow().is_empty() || self.index.has_retry() || self.data.has_retry()
+        !self.ready.is_empty() || self.index.has_retry() || self.data.has_retry()
     }
 
     pub(crate) fn set_disk_pins(&mut self, data_pin: DiskPin<'a>, index_pin: DiskPin<'a>) {
@@ -942,7 +849,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
     pub(crate) fn has_pending(&self) -> bool {
         self.index.pending_count() != 0
             || self.data.pending_count() != 0
-            || !self.ready.borrow().is_empty()
+            || !self.ready.is_empty()
             || !self.pending_index_ops.borrow().is_empty()
     }
 
@@ -1002,7 +909,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
             let cb_tracker = tracker.clone();
             let result = self.with_index(|index| {
                 index.lookup(ctx.key_hash(), serial, move |result| {
-                    ready.borrow_mut().push(Box::new(move |session| {
+                    ready.push(Box::new(move |session| {
                         let status = if retry_flag.get() {
                             session.read_inner(
                                 &mut pending,
@@ -1046,7 +953,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
                     tracker.mark_pending(&self.data.store().stats);
                 }
                 if let Some(pin) = self.cold_data_pin {
-                    let (b_data, freshly_pinned) = super::f2::pin_log(pin, &self.data.store().hlog);
+                    let (b_data, freshly_pinned) = pin_log(pin, &self.data.store().hlog.begin);
                     if freshly_pinned
                         && (self.data.store().hlog.begin.load() != b_data || b_data != begin_before)
                     {
@@ -1076,7 +983,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
         ctx: &mut C,
         result: ColdIndexResult,
         begin: Address,
-        #[cfg(feature = "stats")] ready: &Rc<RefCell<Vec<Continuation<K, V>>>>,
+        #[cfg(feature = "stats")] ready: &ContinuationQueue<Continuation<K, V>>,
         #[cfg(feature = "stats")] tracker: Option<Rc<super::stats::ColdOpTracker>>,
     ) -> ControlFlow<Status>
     where
@@ -1094,7 +1001,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
                             ctx: Some(ctx.clone()),
                             complete: move |mut pending: C, status| {
                                 let cb_tracker = cb_tracker.clone();
-                                ready.borrow_mut().push(Box::new(move |session| {
+                                ready.push(Box::new(move |session| {
                                     cb_tracker.finish(&session.data.store().stats, false);
                                     pending.on_complete(status);
                                 }));
@@ -1202,7 +1109,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
         let cb_tracker = tracker.clone();
         let result = self.with_index(|index| {
             index.lookup(ctx.key_hash(), serial, move |result| {
-                ready.borrow_mut().push(Box::new(move |session| {
+                ready.push(Box::new(move |session| {
                     let status = session.rmw_after_index(
                         &mut pending,
                         serial,
@@ -1292,7 +1199,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
                             let mut pending = ctx.clone();
                             #[cfg(feature = "stats")]
                             let cb_tracker = cb_tracker.clone();
-                            ready.borrow_mut().push(Box::new(move |session| {
+                            ready.push(Box::new(move |session| {
                                 let status = session.rmw_after_read(
                                     &mut pending,
                                     expected,
@@ -1485,7 +1392,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
                 ColdIndexUpdate::CompareExchange { expected, address },
                 serial,
                 move |result| {
-                    ready.borrow_mut().push(Box::new(move |session| {
+                    ready.push(Box::new(move |session| {
                         let status = match session.finish_publication(
                             address,
                             result,
@@ -1630,7 +1537,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
         let pending_ops = self.pending_index_ops.clone();
         let callback = move |result| {
             let pending_ops_exec = pending_ops.clone();
-            ready.borrow_mut().push(Box::new(move |session| {
+            ready.push(Box::new(move |session| {
                 let op = pending_ops_exec.borrow_mut().remove(&op_id);
                 if let Some(op) = op {
                     op(session, result);
@@ -1758,7 +1665,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
                 let mut pending = ctx.clone();
                 #[cfg(feature = "stats")]
                 let cb_tracker = cb_tracker.clone();
-                ready.borrow_mut().push(Box::new(move |session| {
+                ready.push(Box::new(move |session| {
                     let status = if status == Status::Ok {
                         let mutation = Mutation::Delete { force: false };
                         match session.publish_record(
@@ -1944,34 +1851,13 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
             let index_before = self.index.pending_count();
             let data_before = self.data.pending_count();
             let index_done = self.with_index(|index| index.complete_pending(false));
-            let ready = std::mem::take(&mut *self.ready.borrow_mut());
-            let ran_ready = !ready.is_empty();
-            if ran_ready {
-                struct RestoreReady<K: Key, V: Value> {
-                    queue: Rc<RefCell<Vec<Continuation<K, V>>>>,
-                    remaining: std::vec::IntoIter<Continuation<K, V>>,
-                }
-                impl<K: Key, V: Value> Drop for RestoreReady<K, V> {
-                    fn drop(&mut self) {
-                        if self.remaining.len() > 0 {
-                            self.queue.borrow_mut().extend(&mut self.remaining);
-                        }
-                    }
-                }
-                let mut cursor = RestoreReady {
-                    queue: self.ready.clone(),
-                    remaining: ready.into_iter(),
-                };
-                for resume in cursor.remaining.by_ref() {
-                    resume(self);
-                }
-            }
+            let ran_ready = self.ready.clone().drain_with(|resume| resume(self));
             let data_done = self.with_data(|data| data.complete_pending(false));
             if index_done
                 && self.index.pending_count() == 0
                 && data_done
                 && self.data.pending_count() == 0
-                && self.ready.borrow().is_empty()
+                && self.ready.is_empty()
                 && self.pending_index_ops.borrow().is_empty()
             {
                 return true;
@@ -1982,7 +1868,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
             let progressed = ran_ready
                 || self.index.pending_count() != index_before
                 || self.data.pending_count() != data_before
-                || !self.ready.borrow().is_empty();
+                || !self.ready.is_empty();
             if progressed {
                 spins = 0;
             } else if spins < MAX_SPIN_ITERS {
@@ -1998,53 +1884,20 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
     /// Returns `true` when all pending operations finish and both layers are at
     /// `Phase::Rest`; returns `false` if `timeout` elapses first.
     pub fn complete_pending_wait(&mut self, timeout: Option<Duration>) -> bool {
-        let deadline = timeout.and_then(|dur| Instant::now().checked_add(dur));
-        loop {
-            let before_seq = self.notifier.seq();
-            if self.complete_pending(false) {
-                return true;
-            }
-            if timeout == Some(Duration::ZERO) {
-                return false;
-            }
-            let remaining = match deadline {
-                Some(dl) => match dl.checked_duration_since(Instant::now()) {
-                    Some(rem) if !rem.is_zero() => Some(rem),
-                    _ => return false,
-                },
-                None => None,
-            };
-            if self.notifier.seq() != before_seq {
-                continue;
-            }
-            if self.has_queued_ready_or_retry() {
-                std::thread::yield_now();
-                continue;
-            }
-            if self.in_checkpoint() {
-                let step = remaining.map_or(Duration::from_millis(1), |r| {
-                    r.min(Duration::from_millis(1))
-                });
-                self.notifier.wait_timeout(before_seq, Some(step));
-            } else if self.has_in_flight_disk_io() {
-                self.notifier.wait_timeout(before_seq, remaining);
-            } else {
-                std::thread::yield_now();
-            }
-        }
+        drive_pending_wait(self, timeout)
     }
 
-    /// Runtime-agnostic [`Future`] driving pending cold-store operations via
+    /// Runtime-agnostic [`std::future::Future`] driving pending cold-store operations via
     /// [`std::task::Waker`] notifications from async device I/O callbacks.
-    pub fn complete_pending_future(&mut self) -> ColdStoreCompletePendingFuture<'_, 'a, K, V> {
-        ColdStoreCompletePendingFuture { session: self }
+    pub fn complete_pending_future(&mut self) -> CompletePendingFuture<'_, Self> {
+        CompletePendingFuture::new(self)
     }
 }
 
 impl<K: Key, V: Value> Drop for ColdStoreSession<'_, K, V> {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            self.ready.borrow_mut().clear();
+            self.ready.clear();
             self.pending_index_ops.borrow_mut().clear();
         } else {
             self.complete_pending(true);
@@ -2052,36 +1905,37 @@ impl<K: Key, V: Value> Drop for ColdStoreSession<'_, K, V> {
     }
 }
 
-/// Runtime-agnostic [`Future`] returned by [`ColdStoreSession::complete_pending_future`].
-pub struct ColdStoreCompletePendingFuture<'s, 'a, K: Key, V: Value> {
-    session: &'s mut ColdStoreSession<'a, K, V>,
-}
-
-impl<K: Key, V: Value> Future for ColdStoreCompletePendingFuture<'_, '_, K, V> {
-    type Output = ();
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let session = &mut *self.session;
-        session.notifier.register_waker(cx.waker());
-        let before_seq = session.notifier.seq();
-        if session.complete_pending(false) {
-            session.notifier.clear_waker();
-            return Poll::Ready(());
-        }
-        if session.notifier.seq() != before_seq
-            || session.has_queued_ready_or_retry()
-            || session.in_checkpoint()
-            || !session.has_in_flight_disk_io()
-        {
-            cx.waker().wake_by_ref();
-        }
-        Poll::Pending
+impl<K: Key, V: Value> PendingDriver for ColdStoreSession<'_, K, V> {
+    fn register_waker(&self, waker: &Waker) {
+        self.notifier.register_waker(waker);
     }
-}
 
-impl<K: Key, V: Value> Drop for ColdStoreCompletePendingFuture<'_, '_, K, V> {
-    fn drop(&mut self) {
-        self.session.notifier.clear_waker();
+    fn clear_waker(&self) {
+        self.notifier.clear_waker();
+    }
+
+    fn notifier_seq(&self) -> u64 {
+        self.notifier.seq()
+    }
+
+    fn wait_notifier(&self, seen_seq: u64, timeout: Option<Duration>) {
+        self.notifier.wait_timeout(seen_seq, timeout);
+    }
+
+    fn step_nonblocking(&mut self) -> bool {
+        self.complete_pending(false)
+    }
+
+    fn should_yield_immediately(&self) -> bool {
+        self.has_queued_ready_or_retry()
+    }
+
+    fn in_phase_barrier(&self) -> bool {
+        self.in_checkpoint()
+    }
+
+    fn has_in_flight_disk_io(&self) -> bool {
+        ColdStoreSession::has_in_flight_disk_io(self)
     }
 }
 

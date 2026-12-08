@@ -5,7 +5,8 @@ use super::checkpoint::{IndexMetadata, LogMetadata, SessionRecord};
 use super::device::AlignedBuffer;
 use super::guid::Guid;
 use super::kv::{Key, Value};
-use super::record::{Layout, Record, RecordInfo};
+use super::record::Layout;
+use super::record::page_frame::{RawFrameStep, decode_raw_frame};
 use super::session::Session;
 use super::state::{Action, Phase, SystemState, is_next_record_version};
 use super::store::{FasterKv, FasterKvCore, Status};
@@ -19,8 +20,6 @@ pub struct RecoveryInfo {
     /// Sessions that can resume with `continue_session`.
     pub sessions: Vec<Guid>,
 }
-
-const INVALID_BIT: u64 = 1 << 61;
 
 type ReplayUpdate<'a> = dyn FnMut(u64, Address) -> Result<(), Status> + 'a;
 
@@ -266,77 +265,60 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             return Err(Status::Corruption);
         }
         let mut changed = false;
-        while offset + 8 <= bytes.len() {
-            let header = u64::from_le_bytes(bytes[offset..offset + 8].try_into().expect("8 bytes"));
-            if header == 0 {
-                if bytes[offset + 8..].iter().any(|&b| b != 0) {
-                    return Err(Status::Corruption);
-                }
-                break;
-            }
-            let info = RecordInfo::from_word(header);
-            if info.is_skip() {
-                let skip = info.skip_size();
-                if skip < align || !skip.is_multiple_of(align) || skip > bytes.len() - offset {
-                    return Err(Status::Corruption);
-                }
-                offset += skip;
-                continue;
-            }
-            // SAFETY: aligned page storage with a complete header at offset.
-            let record = unsafe { Record::<K, V>::from_ptr(bytes.as_mut_ptr().add(offset)) };
-            // SAFETY: required_bytes checks each header before inspecting it.
-            let required =
-                unsafe { record.required_bytes(bytes.len() - offset, bytes.len() - offset) }
-                    .map_err(|_| Status::Corruption)?;
-            if required > bytes.len() - offset {
-                return Err(Status::Corruption);
-            }
-            // SAFETY: the size headers are available and bounded above.
-            let size = unsafe { record.size() } as usize;
-            if size < align || !size.is_multiple_of(align) || size > bytes.len() - offset {
-                return Err(Status::Corruption);
-            }
-            let address = Address::new(page, offset as u64);
-            if !self.valid_previous(info.previous(), address) {
-                return Err(Status::Corruption);
-            }
-            if !info.invalid() {
-                if !is_next_record_version(info.version(), version)
-                    && !info.tombstone()
-                    // SAFETY: complete aligned value lies within `bytes`.
-                    && !unsafe { V::validate_persisted_ptr(record.value_ptr()) }
-                {
-                    return Err(Status::Corruption);
-                }
-                // SAFETY: the complete inline key is available in aligned memory.
-                let hash = unsafe { K::hash_ptr(record.key_ptr()) };
-                if !is_next_record_version(info.version(), version) {
-                    if let Some(replay) = replay.as_deref_mut() {
-                        replay(hash, address)?;
-                    } else {
-                        self.index.find_or_create(hash).store(address);
+        let len = bytes.len();
+        let base_ptr = bytes.as_mut_ptr();
+        loop {
+            // SAFETY: `base_ptr` is aligned to `RECORD_ALIGN` over `len` initialized bytes.
+            match unsafe { decode_raw_frame::<K, V>(base_ptr, len, &mut offset) } {
+                RawFrameStep::Skip { .. } => continue,
+                RawFrameStep::EndOfPage { .. } => break,
+                RawFrameStep::Corruption => return Err(Status::Corruption),
+                RawFrameStep::Record {
+                    offset: rec_off,
+                    info,
+                    record,
+                    ..
+                } => {
+                    let address = Address::new(page, rec_off as u64);
+                    if !self.valid_previous(info.previous(), address) {
+                        return Err(Status::Corruption);
                     }
-                } else {
-                    let invalid = header | INVALID_BIT;
-                    bytes[offset..offset + 8].copy_from_slice(&invalid.to_le_bytes());
-                    changed = true;
-                    if info.previous() < start {
-                        if let Some(replay) = replay.as_deref_mut() {
-                            replay(hash, info.previous())?;
-                        } else if info.previous() == Address::INVALID {
-                            // Clear any existing entry pointing into the invalidated
-                            // v+1 chain without creating a zombie `Address::INVALID` slot.
-                            if let Some(slot) = self.index.find(hash) {
-                                let _ = slot.try_clear();
+                    if !info.invalid() {
+                        if !is_next_record_version(info.version(), version)
+                            && !info.tombstone()
+                            // SAFETY: complete aligned value lies within `bytes`.
+                            && !unsafe { V::validate_persisted_ptr(record.value_ptr()) }
+                        {
+                            return Err(Status::Corruption);
+                        }
+                        // SAFETY: the complete inline key is available in aligned memory.
+                        let hash = unsafe { K::hash_ptr(record.key_ptr()) };
+                        if !is_next_record_version(info.version(), version) {
+                            if let Some(replay) = replay.as_deref_mut() {
+                                replay(hash, address)?;
+                            } else {
+                                self.index.find_or_create(hash).store(address);
                             }
                         } else {
-                            self.index.find_or_create(hash).store(info.previous());
+                            record.set_invalid();
+                            changed = true;
+                            if info.previous() < start {
+                                if let Some(replay) = replay.as_deref_mut() {
+                                    replay(hash, info.previous())?;
+                                } else if info.previous() == Address::INVALID {
+                                    // Clear any existing entry pointing into the invalidated
+                                    // v+1 chain without creating a zombie `Address::INVALID` slot.
+                                    if let Some(slot) = self.index.find(hash) {
+                                        let _ = slot.try_clear();
+                                    }
+                                } else {
+                                    self.index.find_or_create(hash).store(info.previous());
+                                }
+                            }
                         }
                     }
                 }
             }
-            offset += size;
         }
         if changed {
             self.write_page_prefix(page, bytes)?;
@@ -470,53 +452,42 @@ pub(crate) fn validate_page_bytes_raw<K: Key, V: Value>(
         &mut buffer.as_mut()[..input.len()]
     };
     let mut offset = start_offset;
-    while offset + 8 <= bytes.len() {
-        let header = u64::from_le_bytes(bytes[offset..offset + 8].try_into().expect("8 bytes"));
-        if header == 0 {
-            if bytes[offset + 8..].iter().any(|&b| b != 0) {
-                return Err(Status::Corruption);
+    let len = bytes.len();
+    let base_ptr = bytes.as_mut_ptr();
+    loop {
+        // SAFETY: `base_ptr` is aligned to `RECORD_ALIGN` over `len` initialized bytes.
+        match unsafe { decode_raw_frame::<K, V>(base_ptr, len, &mut offset) } {
+            RawFrameStep::Skip { .. } => continue,
+            RawFrameStep::EndOfPage {
+                null_sentinel,
+                trailing_sub_word,
+            } => {
+                if !null_sentinel && trailing_sub_word != 0 {
+                    return Err(Status::Corruption);
+                }
+                return Ok(());
             }
-            return Ok(());
-        }
-        let info = RecordInfo::from_word(header);
-        if info.is_skip() {
-            let skip = info.skip_size();
-            if skip < align || !skip.is_multiple_of(align) || skip > bytes.len() - offset {
-                return Err(Status::Corruption);
+            RawFrameStep::Corruption => return Err(Status::Corruption),
+            RawFrameStep::Record {
+                offset: rec_off,
+                info,
+                record,
+                ..
+            } => {
+                let address = Address::new(page, rec_off as u64);
+                if !valid_previous(info.previous(), address) {
+                    return Err(Status::Corruption);
+                }
+                if !info.invalid()
+                    && !info.tombstone()
+                    // SAFETY: complete aligned value lies within `bytes`.
+                    && !unsafe { V::validate_persisted_ptr(record.value_ptr()) }
+                {
+                    return Err(Status::Corruption);
+                }
             }
-            offset += skip;
-            continue;
         }
-        // SAFETY: aligned mutable page slice with a complete header at `offset`.
-        let record = unsafe { Record::<K, V>::from_ptr(bytes.as_mut_ptr().add(offset)) };
-        // SAFETY: required_bytes checks each header before inspecting it.
-        let required = unsafe { record.required_bytes(bytes.len() - offset, bytes.len() - offset) }
-            .map_err(|_| Status::Corruption)?;
-        if required > bytes.len() - offset {
-            return Err(Status::Corruption);
-        }
-        // SAFETY: the size headers are available and bounded above.
-        let size = unsafe { record.size() } as usize;
-        if size < align || !size.is_multiple_of(align) || size > bytes.len() - offset {
-            return Err(Status::Corruption);
-        }
-        let address = Address::new(page, offset as u64);
-        if !valid_previous(info.previous(), address) {
-            return Err(Status::Corruption);
-        }
-        if !info.invalid()
-            && !info.tombstone()
-            // SAFETY: complete aligned value lies within `bytes`.
-            && !unsafe { V::validate_persisted_ptr(record.value_ptr()) }
-        {
-            return Err(Status::Corruption);
-        }
-        offset += size;
     }
-    if offset != bytes.len() {
-        return Err(Status::Corruption);
-    }
-    Ok(())
 }
 
 #[cfg(test)]

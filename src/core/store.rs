@@ -16,18 +16,7 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 use std::sync::atomic::AtomicPtr;
 
-#[must_use]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Status {
-    Ok,
-    Pending,
-    NotFound,
-    Aborted,
-    OutOfMemory,
-    IoError,
-    Corruption,
-    InvalidArgument,
-}
+pub use crate::types::Status;
 
 #[derive(Clone, Debug)]
 pub struct StoreConfig {

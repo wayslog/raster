@@ -81,4 +81,9 @@
 //!    (callers keep `data..data + len` valid until the callback runs); implementations
 //!    must return exactly `len` initialized bytes or `Err` from `read_async`.
 
+pub(crate) mod common;
 pub mod core;
+pub mod types;
+
+pub use common::notify::{CompletePendingFuture, PendingSession};
+pub use types::*;

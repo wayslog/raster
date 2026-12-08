@@ -1,29 +1,31 @@
 //! Session routing across the hot store and cold data log.
 
-use super::address::{Address, AtomicAddress};
+use super::address::Address;
 use super::auto_compact::{AutoCompaction, AutoCompactionConfig};
 use super::cold_store::{ColdStore, ColdStoreSession};
 use super::guid::Guid;
-use super::hlog::{FIRST_VALID_OFFSET, HybridLog};
 use super::record::AlignedUninitBlock;
-use super::session::PendingNotifier;
 use super::state::Phase;
 use super::store::{OpMode, Outcome, RefreshCallback};
 use super::{
     DeleteContext, DeleteOptions, FasterKv, Key, KeyContext, ReadContext, RmwContext, Session,
     Status, UpsertContext, Value,
 };
+use crate::common::notify::{
+    __sealed::PendingDriver, CompletePendingFuture, ContinuationQueue, PendingNotifier,
+    drive_pending_wait,
+};
+use crate::common::reclaim::ReclaimTracker;
+use crate::types::kv::delegate_key_context;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashSet};
-use std::future::Future;
 use std::ops::ControlFlow;
-use std::pin::Pin;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Mutex, RwLock};
-use std::task::{Context, Poll};
+use std::task::Waker;
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[path = "f2_checkpoint.rs"]
 mod checkpoint;
@@ -99,142 +101,6 @@ impl<'a, K: Key, V: Value> PausedF2Session<'a, K, V> {
             Ok(session) => Ok(session),
             Err(status) => Err((self, status)),
         }
-    }
-}
-
-/// Per-log slow-path pin handle pairing a log's pin address with its slot's
-/// single-thread `pinned` summary flag.
-#[derive(Clone, Copy)]
-pub(crate) struct DiskPin<'a> {
-    address: &'a AtomicAddress,
-    pinned: &'a AtomicBool,
-}
-
-/// Pins `pin` to `log.begin` if not already pinned. Returns `(pinned_begin, freshly_pinned)`.
-#[cold]
-#[inline(never)]
-pub(crate) fn pin_log(pin: DiskPin<'_>, log: &HybridLog) -> (Address, bool) {
-    let existing = pin.address.load();
-    if existing != Address::MAX {
-        return (existing, false);
-    }
-    let begin = log.begin.load();
-    pin.address.store(begin);
-    pin.pinned.store(true, Ordering::Relaxed);
-    fence(Ordering::SeqCst);
-    (begin, true)
-}
-
-#[repr(align(128))]
-struct PinSlot {
-    in_use: AtomicBool,
-    /// Single-thread summary flag owned by the session holding this slot;
-    /// avoids `RefCell` borrows and pin scans on the resident fast path.
-    pinned: AtomicBool,
-    hot: AtomicAddress,
-    cold_data: AtomicAddress,
-    cold_index: AtomicAddress,
-}
-
-impl PinSlot {
-    fn new() -> Self {
-        Self {
-            in_use: AtomicBool::new(false),
-            pinned: AtomicBool::new(false),
-            hot: AtomicAddress::new(Address::MAX),
-            cold_data: AtomicAddress::new(Address::MAX),
-            cold_index: AtomicAddress::new(Address::MAX),
-        }
-    }
-
-    fn hot_pin(&self) -> DiskPin<'_> {
-        DiskPin {
-            address: &self.hot,
-            pinned: &self.pinned,
-        }
-    }
-
-    fn cold_data_pin(&self) -> DiskPin<'_> {
-        DiskPin {
-            address: &self.cold_data,
-            pinned: &self.pinned,
-        }
-    }
-
-    fn cold_index_pin(&self) -> DiskPin<'_> {
-        DiskPin {
-            address: &self.cold_index,
-            pinned: &self.pinned,
-        }
-    }
-}
-
-pub(super) struct ReclaimTracker {
-    slots: Box<[PinSlot]>,
-    deferred_truncate: AtomicBool,
-    truncate_state: Mutex<[Address; 3]>,
-}
-
-impl ReclaimTracker {
-    fn new(capacity: usize) -> Self {
-        let start = Address::new(0, FIRST_VALID_OFFSET);
-        Self {
-            slots: (0..capacity.max(1)).map(|_| PinSlot::new()).collect(),
-            deferred_truncate: AtomicBool::new(false),
-            truncate_state: Mutex::new([start; 3]),
-        }
-    }
-
-    fn reserve(&self) -> Option<usize> {
-        self.slots.iter().position(|slot| {
-            slot.in_use
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-        })
-    }
-
-    fn slot(&self, index: usize) -> &PinSlot {
-        &self.slots[index]
-    }
-
-    #[inline(always)]
-    fn is_pinned(&self, index: usize) -> bool {
-        self.slots[index].pinned.load(Ordering::Relaxed)
-    }
-
-    /// Clears any active pins on `index`. Returns `true` if a deferred
-    /// truncation is pending and the caller should invoke `try_truncate_logs`.
-    #[cold]
-    #[inline(never)]
-    fn clear_pins(&self, index: usize) -> bool {
-        let slot = &self.slots[index];
-        slot.hot.store(Address::MAX);
-        slot.cold_data.store(Address::MAX);
-        slot.cold_index.store(Address::MAX);
-        slot.pinned.store(false, Ordering::Relaxed);
-        fence(Ordering::SeqCst);
-        self.deferred_truncate.load(Ordering::Acquire)
-    }
-
-    fn release(&self, index: usize) -> bool {
-        let slot = &self.slots[index];
-        slot.hot.store(Address::MAX);
-        slot.cold_data.store(Address::MAX);
-        slot.cold_index.store(Address::MAX);
-        slot.pinned.store(false, Ordering::Relaxed);
-        slot.in_use.store(false, Ordering::Release);
-        fence(Ordering::SeqCst);
-        self.deferred_truncate.load(Ordering::Acquire)
-    }
-
-    fn min_pins(&self) -> [Address; 3] {
-        let mut mins = [Address::MAX; 3];
-        for slot in self.slots.iter() {
-            mins[0] = mins[0].min(slot.hot.load());
-            mins[1] = mins[1].min(slot.cold_data.load());
-            mins[2] = mins[2].min(slot.cold_index.load());
-        }
-        mins
     }
 }
 
@@ -800,7 +666,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
                 .as_ref()
                 .filter(|_| user)
                 .map(|p| &p.sessions),
-            ready: Rc::default(),
+            ready: ContinuationQueue::default(),
             notifier,
         })
     }
@@ -872,7 +738,7 @@ pub struct F2Session<'a, K: Key, V: Value> {
     pin_slot: Option<usize>,
     in_complete_pending: bool,
     history: Option<&'a Mutex<checkpoint::SessionHistory>>,
-    ready: Rc<RefCell<Vec<Continuation<K, V>>>>,
+    ready: ContinuationQueue<Continuation<K, V>>,
     notifier: Arc<PendingNotifier>,
 }
 
@@ -920,48 +786,7 @@ struct ColdCacheRead<C, F> {
     complete: F,
 }
 
-// SAFETY: The owned context supplies the complete key or all shallow-key
-// operations, and its clone retains the key for deferred completion.
-unsafe impl<K: Key, C: KeyContext<K>, F> KeyContext<K> for ColdCacheRead<C, F> {
-    fn key(&self) -> &K {
-        self.ctx.as_ref().expect("live cold cache read").key()
-    }
-
-    fn key_size(&self) -> u32 {
-        self.ctx.as_ref().expect("live cold cache read").key_size()
-    }
-
-    fn key_hash(&self) -> u64 {
-        self.ctx.as_ref().expect("live cold cache read").key_hash()
-    }
-
-    fn key_equals(&self, stored: &K) -> bool {
-        self.ctx
-            .as_ref()
-            .expect("live cold cache read")
-            .key_equals(stored)
-    }
-
-    unsafe fn key_equals_ptr(&self, stored: *const K) -> bool {
-        // SAFETY: caller guarantees a complete, aligned, initialized key.
-        unsafe {
-            self.ctx
-                .as_ref()
-                .expect("live cold cache read")
-                .key_equals_ptr(stored)
-        }
-    }
-
-    unsafe fn write_key(&self, dst: *mut K) {
-        // SAFETY: The caller supplies the unpublished key allocation.
-        unsafe {
-            self.ctx
-                .as_ref()
-                .expect("live cold cache read")
-                .write_key(dst);
-        }
-    }
-}
+delegate_key_context!([K: Key, C: KeyContext<K>, F] ColdCacheRead<C, F> => |self| self.ctx.as_ref().expect("live cold cache read"));
 
 impl<K: Key, V: Value, C: ReadContext<K, V>, F: FnMut(C, Vec<AlignedUninitBlock>, Status)>
     ReadContext<K, V> for ColdCacheRead<C, F>
@@ -1007,35 +832,7 @@ struct ColdValueRead<C, F> {
     complete: F,
 }
 
-// SAFETY: The owned context supplies the complete key or all shallow-key
-// operations, and its clone retains the key for deferred completion.
-unsafe impl<K: Key, C: KeyContext<K>, F> KeyContext<K> for ColdValueRead<C, F> {
-    fn key(&self) -> &K {
-        self.ctx.key()
-    }
-
-    fn key_size(&self) -> u32 {
-        self.ctx.key_size()
-    }
-
-    fn key_hash(&self) -> u64 {
-        self.ctx.key_hash()
-    }
-
-    fn key_equals(&self, stored: &K) -> bool {
-        self.ctx.key_equals(stored)
-    }
-
-    unsafe fn key_equals_ptr(&self, stored: *const K) -> bool {
-        // SAFETY: caller guarantees a complete, aligned, initialized key.
-        unsafe { self.ctx.key_equals_ptr(stored) }
-    }
-
-    unsafe fn write_key(&self, dst: *mut K) {
-        // SAFETY: The caller supplies the unpublished key allocation.
-        unsafe { self.ctx.write_key(dst) };
-    }
-}
+delegate_key_context!([K: Key, C: KeyContext<K>, F] ColdValueRead<C, F> => |self| self.ctx);
 
 impl<K: Key, V: Value, C: KeyContext<K>, F: FnMut(&mut C, Vec<AlignedUninitBlock>, Status)>
     ReadContext<K, V> for ColdValueRead<C, F>
@@ -1172,7 +969,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
                         return;
                     }
                     let mut pending = ctx.clone();
-                    ready.borrow_mut().push(Box::new(move |session| {
+                    ready.push(Box::new(move |session| {
                         let status = match snapshot {
                             Some(snapshot) => {
                                 session.read_cold_cached(&mut pending, serial, snapshot)
@@ -1207,7 +1004,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
             ctx: Some(ctx.clone()),
             words: Vec::new(),
             complete: move |mut pending: C, mut words: Vec<AlignedUninitBlock>, status| {
-                ready.borrow_mut().push(Box::new(move |session| {
+                ready.push(Box::new(move |session| {
                     if status == Status::Ok {
                         session.cache_cold_value(&pending, &mut words, snapshot);
                     }
@@ -1301,7 +1098,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
                     move |entry_id, begin, head, ctx, status| {
                         let mut pending = ctx.clone();
                         let expected = HotSnapshot { begin, head };
-                        ready.borrow_mut().push(Box::new(move |session| {
+                        ready.push(Box::new(move |session| {
                             session.continue_routed_rmw_after_hot(
                                 entry_id,
                                 &mut pending,
@@ -1410,7 +1207,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
             complete: move |ctx: &mut C, words: Vec<AlignedUninitBlock>, status| {
                 let mut pending = ctx.clone();
                 let entry_id_cb = entry_id_cb.clone();
-                ready.borrow_mut().push(Box::new(move |session| {
+                ready.push(Box::new(move |session| {
                     let entry_id = entry_id_cb.get().expect("parked routed RMW entry id");
                     session.continue_routed_rmw_after_cold(
                         entry_id,
@@ -1638,7 +1435,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
                             words: Vec::new(),
                             complete: move |ctx: &mut C, words: Vec<AlignedUninitBlock>, status| {
                                 let mut pending = ctx.clone();
-                                ready.borrow_mut().push(Box::new(move |session| {
+                                ready.push(Box::new(move |session| {
                                     session.continue_routed_rmw_after_cold(
                                         entry_id,
                                         &mut pending,
@@ -1800,7 +1597,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
                             move |id, begin, head, ctx, status| {
                                 let mut pending = ctx.clone();
                                 let expected = HotSnapshot { begin, head };
-                                ready.borrow_mut().push(Box::new(move |session| {
+                                ready.push(Box::new(move |session| {
                                     session.continue_routed_rmw_after_hot(
                                         id,
                                         &mut pending,
@@ -1859,7 +1656,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
                 marked,
                 Box::new(move || {
                     if let Some((mut ctx, words)) = state.borrow_mut().take() {
-                        ready.borrow_mut().push(Box::new(move |session| {
+                        ready.push(Box::new(move |session| {
                             session
                                 .try_publish_rmw_async(entry_id, &mut ctx, serial, expected, words);
                         }));
@@ -1883,29 +1680,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
     }
 
     fn drain_ready(&mut self) -> bool {
-        let ready = std::mem::take(&mut *self.ready.borrow_mut());
-        let progressed = !ready.is_empty();
-        if progressed {
-            struct RestoreReady<K: Key, V: Value> {
-                queue: Rc<RefCell<Vec<Continuation<K, V>>>>,
-                remaining: std::vec::IntoIter<Continuation<K, V>>,
-            }
-            impl<K: Key, V: Value> Drop for RestoreReady<K, V> {
-                fn drop(&mut self) {
-                    if self.remaining.len() > 0 {
-                        self.queue.borrow_mut().extend(&mut self.remaining);
-                    }
-                }
-            }
-            let mut cursor = RestoreReady {
-                queue: self.ready.clone(),
-                remaining: ready.into_iter(),
-            };
-            for resume in cursor.remaining.by_ref() {
-                resume(self);
-            }
-        }
-        progressed
+        self.ready.clone().drain_with(|resume| resume(self))
     }
 
     pub fn refresh(&mut self) {
@@ -1915,9 +1690,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
     }
 
     fn has_pending(&self) -> bool {
-        self.hot().pending_count() != 0
-            || self.cold().has_pending()
-            || !self.ready.borrow().is_empty()
+        self.hot().pending_count() != 0 || self.cold().has_pending() || !self.ready.is_empty()
     }
 
     #[inline(always)]
@@ -1964,7 +1737,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
             if hot_done
                 && guard.0.hot().pending_count() == 0
                 && cold_done
-                && guard.0.ready.borrow().is_empty()
+                && guard.0.ready.is_empty()
                 && (!guard.0.user || !guard.0.store.checkpoint.is_pending_for(guard.0.guid))
             {
                 break true;
@@ -2005,58 +1778,18 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
     /// Returns `true` when all pending operations and checkpoint phases finish;
     /// returns `false` if `timeout` elapses first.
     pub fn complete_pending_wait(&mut self, timeout: Option<Duration>) -> bool {
-        let deadline = timeout.and_then(|dur| Instant::now().checked_add(dur));
-        loop {
-            let before_seq = self.notifier.seq();
-            if self.complete_pending(false) {
-                return true;
-            }
-            if timeout == Some(Duration::ZERO) {
-                return false;
-            }
-            let remaining = match deadline {
-                Some(dl) => match dl.checked_duration_since(Instant::now()) {
-                    Some(rem) if !rem.is_zero() => Some(rem),
-                    _ => return false,
-                },
-                None => None,
-            };
-            if self.notifier.seq() != before_seq {
-                continue;
-            }
-            if !self.ready.borrow().is_empty()
-                || self.hot().has_retry()
-                || self.cold().has_queued_ready_or_retry()
-                || self.hot().growing()
-            {
-                std::thread::yield_now();
-                continue;
-            }
-            let in_ckpt = self.hot().in_checkpoint()
-                || self.cold().in_checkpoint()
-                || (self.user && self.store.checkpoint.is_pending_for(self.guid));
-            if in_ckpt {
-                let step = remaining.map_or(Duration::from_millis(1), |r| {
-                    r.min(Duration::from_millis(1))
-                });
-                self.notifier.wait_timeout(before_seq, Some(step));
-            } else if self.has_in_flight_disk_io() {
-                self.notifier.wait_timeout(before_seq, remaining);
-            } else {
-                std::thread::yield_now();
-            }
-        }
+        drive_pending_wait(self, timeout)
     }
 
-    /// Returns a runtime-agnostic [`Future`] driving pending hot/cold
+    /// Returns a runtime-agnostic [`std::future::Future`] driving pending hot/cold
     /// operations to completion via [`std::task::Waker`] notifications from
     /// async device I/O callbacks.
     ///
     /// `F2Session` remains thread-pinned (`!Send`); use inside a single-threaded
     /// executor or Tokio `LocalSet`. Dropping the future before completion
     /// clears its registered waker cleanly.
-    pub fn complete_pending_future(&mut self) -> F2CompletePendingFuture<'_, 'a, K, V> {
-        F2CompletePendingFuture { session: self }
+    pub fn complete_pending_future(&mut self) -> CompletePendingFuture<'_, Self> {
+        CompletePendingFuture::new(self)
     }
 
     /// Drives pending operations while an automatic background F2 compaction is running.
@@ -2101,7 +1834,7 @@ impl<K: Key, V: Value> Drop for F2Session<'_, K, V> {
         impl<K: Key, V: Value> Drop for CleanupGuard<'_, '_, K, V> {
             fn drop(&mut self) {
                 if !self.finished {
-                    self.session.ready.borrow_mut().clear();
+                    self.session.ready.clear();
                 }
                 {
                     let _gate = self.session.user.then(|| {
@@ -2206,41 +1939,41 @@ impl<K: Key, V: Value> Drop for F2Session<'_, K, V> {
     }
 }
 
-/// Runtime-agnostic [`Future`] returned by [`F2Session::complete_pending_future`].
-pub struct F2CompletePendingFuture<'s, 'a, K: Key, V: Value> {
-    session: &'s mut F2Session<'a, K, V>,
-}
-
-impl<K: Key, V: Value> Future for F2CompletePendingFuture<'_, '_, K, V> {
-    type Output = ();
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let session = &mut *self.session;
-        session.notifier.register_waker(cx.waker());
-        let before_seq = session.notifier.seq();
-        if session.complete_pending(false) {
-            session.notifier.clear_waker();
-            return Poll::Ready(());
-        }
-        let in_ckpt = session.hot().in_checkpoint()
-            || session.cold().in_checkpoint()
-            || (session.user && session.store.checkpoint.is_pending_for(session.guid));
-        if session.notifier.seq() != before_seq
-            || !session.ready.borrow().is_empty()
-            || session.hot().has_retry()
-            || session.cold().has_queued_ready_or_retry()
-            || session.hot().growing()
-            || in_ckpt
-            || !session.has_in_flight_disk_io()
-        {
-            cx.waker().wake_by_ref();
-        }
-        Poll::Pending
+impl<K: Key, V: Value> PendingDriver for F2Session<'_, K, V> {
+    fn register_waker(&self, waker: &Waker) {
+        self.notifier.register_waker(waker);
     }
-}
 
-impl<K: Key, V: Value> Drop for F2CompletePendingFuture<'_, '_, K, V> {
-    fn drop(&mut self) {
-        self.session.notifier.clear_waker();
+    fn clear_waker(&self) {
+        self.notifier.clear_waker();
+    }
+
+    fn notifier_seq(&self) -> u64 {
+        self.notifier.seq()
+    }
+
+    fn wait_notifier(&self, seen_seq: u64, timeout: Option<Duration>) {
+        self.notifier.wait_timeout(seen_seq, timeout);
+    }
+
+    fn step_nonblocking(&mut self) -> bool {
+        self.complete_pending(false)
+    }
+
+    fn should_yield_immediately(&self) -> bool {
+        !self.ready.is_empty()
+            || self.hot().has_retry()
+            || self.cold().has_queued_ready_or_retry()
+            || self.hot().growing()
+    }
+
+    fn in_phase_barrier(&self) -> bool {
+        self.hot().in_checkpoint()
+            || self.cold().in_checkpoint()
+            || (self.user && self.store.checkpoint.is_pending_for(self.guid))
+    }
+
+    fn has_in_flight_disk_io(&self) -> bool {
+        F2Session::has_in_flight_disk_io(self)
     }
 }

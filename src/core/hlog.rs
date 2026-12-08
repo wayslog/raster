@@ -15,8 +15,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
 const TAIL_OFFSET_BITS: u32 = 41;
-/// Offsets below this are never valid record addresses.
-pub const FIRST_VALID_OFFSET: u64 = 64;
+pub use crate::types::record::FIRST_VALID_OFFSET;
 
 #[derive(Clone, Copy, Debug)]
 pub struct LogConfig {

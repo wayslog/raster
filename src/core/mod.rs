@@ -1,10 +1,10 @@
-pub mod address;
+pub use crate::types::address;
 pub mod auto_compact;
 pub mod buffer_pool;
-pub mod bytes;
+pub use crate::types::bytes;
 pub mod checkpoint;
 pub(crate) mod checkpoint_locks;
-pub(crate) mod checksum;
+pub(crate) use crate::common::checksum;
 pub mod cold_index;
 pub mod cold_store;
 mod compact;
@@ -18,18 +18,18 @@ pub(crate) mod file_io;
 pub mod fuzz_support;
 pub(crate) mod gc;
 pub(crate) mod grow;
-pub mod guid;
+pub use crate::types::guid;
 pub(crate) mod hlog;
 pub(crate) mod index;
 #[cfg(all(target_os = "linux", feature = "io_uring", not(miri)))]
 pub mod io_uring;
-pub mod kv;
+pub use crate::types::kv;
 mod maintenance;
-pub(crate) mod observe;
-pub mod options;
+pub(crate) use crate::common::observe;
+pub use crate::types::options;
 mod pending;
 pub mod read_cache;
-pub(crate) mod record;
+pub(crate) use crate::types::record;
 pub mod recovery;
 pub mod scan;
 pub mod session;
@@ -40,6 +40,7 @@ pub(crate) mod store;
 #[cfg(all(windows, not(miri)))]
 pub(crate) mod windows_io;
 
+pub use crate::common::notify::{CompletePendingFuture, PendingSession};
 pub use address::Address;
 pub use auto_compact::{AutoCompaction, AutoCompactionConfig};
 pub use buffer_pool::{AlignedBufferPool, DEFAULT_MAX_POOL_BYTES, PooledAlignedBuffer};
@@ -51,10 +52,9 @@ pub use checkpoint::{
     SessionRecord, inspect_path,
 };
 pub use cold_index::{
-    ColdIndex, ColdIndexCompletePendingFuture, ColdIndexEntry, ColdIndexOutcome, ColdIndexResult,
-    ColdIndexSession, ColdIndexUpdate,
+    ColdIndex, ColdIndexEntry, ColdIndexOutcome, ColdIndexResult, ColdIndexSession, ColdIndexUpdate,
 };
-pub use cold_store::{ColdStore, ColdStoreCompletePendingFuture, ColdStoreSession};
+pub use cold_store::{ColdStore, ColdStoreSession};
 pub use compact::CompactionResult;
 pub use config::ConfigError;
 pub use cpr::{IndexCallback, LogCallback};
@@ -67,8 +67,8 @@ pub use epoch::{
 };
 pub use f2::{
     DEFAULT_LAZY_COMPACTION_WAIT, DEFAULT_MAX_COMPLETED_SESSIONS, F2CheckpointPhase,
-    F2CompactionOptions, F2CompletePendingFuture, F2Config, F2EpochDiagnostics,
-    F2IndexDistribution, F2Kv, F2Session, PausedF2Session,
+    F2CompactionOptions, F2Config, F2EpochDiagnostics, F2IndexDistribution, F2Kv, F2Session,
+    PausedF2Session,
 };
 pub use gc::{GcCompleteCallback, TruncateCallback};
 pub use grow::GrowCallback;
@@ -89,7 +89,7 @@ pub use scan::{
     ConcurrentLogPage, ConcurrentLogPageIterator, ConcurrentLogWorker, LogBuffering,
     LogRecordIterator, LogScanner, ScanPage, ScannedRecord,
 };
-pub use session::{CompletePendingFuture, PausedSession, Session};
+pub use session::{PausedSession, Session};
 pub use state::{Action, Phase, SystemState};
 #[cfg(feature = "stats")]
 pub use stats::{

@@ -2,29 +2,11 @@
 //! `InternalContinuePending*`). They run only on the owning session thread.
 use super::address::Address;
 use super::epoch::SlotId;
-use super::f2::DiskPin;
-use super::hlog::HybridLog;
 use super::kv::{DeleteContext, Key, KeyContext, ReadContext, RmwContext, UpsertContext, Value};
 use super::record::{Layout, Record};
 use super::store::{FasterKvCore, OpMode, Outcome, Status};
+use crate::common::reclaim::{DiskPin, pin_for_disk};
 use std::sync::atomic::Ordering;
-
-/// Pins `disk_pin` on the slow/disk path before issuing `read_async`.
-/// Returns `false` if `begin` advanced before a fresh pin took effect (or if
-/// `address` is already below the pinned floor), signalling the caller to retry.
-#[cold]
-#[inline(never)]
-pub(crate) fn pin_for_disk(
-    disk_pin: Option<DiskPin<'_>>,
-    hlog: &HybridLog,
-    address: Address,
-) -> bool {
-    let Some(pin) = disk_pin else {
-        return true;
-    };
-    let (pinned, freshly_pinned) = super::f2::pin_log(pin, hlog);
-    !((freshly_pinned && hlog.begin.load() != pinned) || address < pinned)
-}
 
 /// Releases an old-side checkpoint lock freshly acquired during `Phase::Prepare`
 /// when an `Outcome::Disk` attempt is discarded to retry after `pin_for_disk` / `pin_log`.
@@ -344,7 +326,7 @@ impl<K: Key, V: Value, C: ReadContext<K, V>, F: FnMut(&mut C, Status), const ABO
                     observed,
                     marked,
                 } => {
-                    if !pin_for_disk(disk_pin, &store.hlog, address) {
+                    if !pin_for_disk(disk_pin, &store.hlog.begin, address) {
                         unlock_discarded_old_lock(store, self.ctx.key_hash(), marked, mode);
                         continue;
                     }
@@ -441,7 +423,7 @@ impl<
         if let Outcome::Disk {
             address, marked, ..
         } = outcome
-            && !pin_for_disk(disk_pin, &store.hlog, address)
+            && !pin_for_disk(disk_pin, &store.hlog.begin, address)
         {
             unlock_discarded_old_lock(store, self.ctx.key_hash(), marked, mode);
             return self.retry(
@@ -475,7 +457,7 @@ impl<
             if let Outcome::Disk {
                 address, marked, ..
             } = outcome
-                && !pin_for_disk(disk_pin, &store.hlog, address)
+                && !pin_for_disk(disk_pin, &store.hlog.begin, address)
             {
                 unlock_discarded_old_lock(store, self.ctx.key_hash(), marked, mode);
                 continue;
@@ -578,7 +560,7 @@ impl<K: Key, V: Value, C: RmwContext<K, V>, F: FnMut(u64, Address, Address, &mut
         if let Outcome::Disk {
             address, marked, ..
         } = outcome
-            && !pin_for_disk(disk_pin, &store.hlog, address)
+            && !pin_for_disk(disk_pin, &store.hlog.begin, address)
         {
             unlock_discarded_old_lock(store, self.ctx.key_hash(), marked, mode);
             return self.retry(
@@ -617,7 +599,7 @@ impl<K: Key, V: Value, C: RmwContext<K, V>, F: FnMut(u64, Address, Address, &mut
             if let Outcome::Disk {
                 address, marked, ..
             } = outcome
-                && !pin_for_disk(disk_pin, &store.hlog, address)
+                && !pin_for_disk(disk_pin, &store.hlog.begin, address)
             {
                 unlock_discarded_old_lock(store, hash, marked, mode);
                 continue;

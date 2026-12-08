@@ -12,6 +12,8 @@
 //! overrides `key_size`, `write_key`, `key_hash`, and `key_equals`, so its
 //! `key()` need only return a header. Accessing a trailing payload requires
 //! unsafe pointer operations justified by the complete record allocation.
+
+use super::status::Status;
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU32, AtomicU64};
 
@@ -26,7 +28,7 @@ use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU32, AtomicU64};
 /// bytes must be restricted to complete keys supplied by the engine.
 ///
 /// ```compile_fail
-/// use raster::core::Key;
+/// use raster::Key;
 /// #[derive(PartialEq, Eq)]
 /// struct InvalidKey(u64);
 /// impl Key for InvalidKey {
@@ -95,7 +97,7 @@ pub unsafe trait Key: Eq + Sized + Send + Sync + 'static {
 /// must preserve the allocation size and the type's validity invariants.
 ///
 /// ```compile_fail
-/// use raster::core::{Value, ValueSlot};
+/// use raster::{Value, ValueSlot};
 /// struct InvalidValue(u64);
 /// impl Value for InvalidValue {
 ///     fn size(&self) -> u32 { 4096 }
@@ -123,7 +125,7 @@ pub unsafe trait Value: Sized + Send + Sync + 'static {
     /// Validates persisted/on-disk value invariants before exposing a record
     /// from disk reads, scans, or recovery. Default types accept all bit
     /// patterns; interior-mutable lock-bearing types (such as
-    /// [`crate::core::AtomicSpanByte`]) reject corrupted transient lock bits.
+    /// [`super::bytes::AtomicSpanByte`]) reject corrupted transient lock bits.
     ///
     /// # Safety
     /// `this` must be aligned for `Self` and point to a complete, initialized
@@ -191,7 +193,7 @@ impl<V> ValueSlot<'_, V> {
 /// data until completion. Methods must return normally rather than unwind.
 ///
 /// ```compile_fail
-/// use raster::core::KeyContext;
+/// use raster::KeyContext;
 /// struct InvalidContext(u64);
 /// impl KeyContext<u64> for InvalidContext {
 ///     fn key(&self) -> &u64 { &self.0 }
@@ -241,6 +243,43 @@ pub unsafe trait KeyContext<K: Key> {
     }
 }
 
+/// Forwards all six [`KeyContext`] methods to an inner `KeyContext<K>` field or expression.
+macro_rules! delegate_key_context {
+    ([$($generics:tt)*] $target:ty => |$this:ident| $inner:expr) => {
+        // SAFETY: The wrapped `KeyContext<K>` owns the key and upholds all
+        // shallow/deep key size, hash, equality, and write invariants.
+        unsafe impl<$($generics)*> $crate::types::kv::KeyContext<K> for $target {
+            #[inline(always)]
+            fn key(&$this) -> &K {
+                ($inner).key()
+            }
+            #[inline(always)]
+            fn key_hash(&$this) -> u64 {
+                ($inner).key_hash()
+            }
+            #[inline(always)]
+            fn key_size(&$this) -> u32 {
+                ($inner).key_size()
+            }
+            #[inline(always)]
+            fn key_equals(&$this, stored: &K) -> bool {
+                ($inner).key_equals(stored)
+            }
+            #[inline(always)]
+            unsafe fn key_equals_ptr(&$this, stored: *const K) -> bool {
+                // SAFETY: caller guarantees a complete, aligned, initialized key.
+                unsafe { ($inner).key_equals_ptr(stored) }
+            }
+            #[inline(always)]
+            unsafe fn write_key(&$this, dst: *mut K) {
+                // SAFETY: caller supplies an aligned, unpublished `key_size()` allocation.
+                unsafe { ($inner).write_key(dst) };
+            }
+        }
+    };
+}
+pub(crate) use delegate_key_context;
+
 pub trait ReadContext<K: Key, V: Value>: KeyContext<K> {
     fn get(&mut self, value: &V);
     fn get_atomic(&mut self, value: &V) {
@@ -260,7 +299,7 @@ pub trait ReadContext<K: Key, V: Value>: KeyContext<K> {
             self.get(value);
         }
     }
-    fn on_complete(&mut self, _status: crate::core::Status) {}
+    fn on_complete(&mut self, _status: Status) {}
 }
 
 /// # Safety
@@ -269,7 +308,7 @@ pub trait ReadContext<K: Key, V: Value>: KeyContext<K> {
 /// writes. Callbacks return normally, and pending clones uphold the same contract.
 ///
 /// ```compile_fail
-/// use raster::core::{KeyContext, UpsertContext, ValueSlot};
+/// use raster::{KeyContext, UpsertContext, ValueSlot};
 /// #[derive(Clone)]
 /// struct MissingInitialization(u64);
 /// unsafe impl KeyContext<u64> for MissingInitialization {
@@ -300,7 +339,7 @@ pub unsafe trait UpsertContext<K: Key, V: Value>: KeyContext<K> {
         // SAFETY: caller guarantees a complete, aligned, live mutable value.
         unsafe { self.put_atomic(&*value) }
     }
-    fn on_complete(&mut self, _status: crate::core::Status) {}
+    fn on_complete(&mut self, _status: Status) {}
 }
 
 /// # Safety
@@ -311,7 +350,7 @@ pub unsafe trait UpsertContext<K: Key, V: Value>: KeyContext<K> {
 /// return normally, and pending clones uphold the same contract.
 ///
 /// ```compile_fail
-/// use raster::core::{KeyContext, RmwContext, ValueSlot};
+/// use raster::{KeyContext, RmwContext, ValueSlot};
 /// #[derive(Clone)]
 /// struct MissingInitialization(u64);
 /// unsafe impl KeyContext<u64> for MissingInitialization {
@@ -371,7 +410,7 @@ pub unsafe trait RmwContext<K: Key, V: Value>: KeyContext<K> {
         // SAFETY: caller guarantees a complete, aligned, live mutable value.
         unsafe { self.rmw_atomic(&*value) }
     }
-    fn on_complete(&mut self, _status: crate::core::Status) {}
+    fn on_complete(&mut self, _status: Status) {}
 }
 
 /// # Safety
@@ -380,7 +419,7 @@ pub unsafe trait RmwContext<K: Key, V: Value>: KeyContext<K> {
 /// The size remains stable throughout the operation and its pending clones.
 ///
 /// ```compile_fail
-/// use raster::core::{DeleteContext, KeyContext};
+/// use raster::{DeleteContext, KeyContext};
 /// struct InvalidDelete(u64);
 /// unsafe impl KeyContext<u64> for InvalidDelete {
 ///     fn key(&self) -> &u64 { &self.0 }
@@ -396,7 +435,7 @@ pub unsafe trait DeleteContext<K: Key>: KeyContext<K> {
     fn value_size(&self) -> Option<u32> {
         None
     }
-    fn on_complete(&mut self, _status: crate::core::Status) {}
+    fn on_complete(&mut self, _status: Status) {}
 }
 
 macro_rules! values {

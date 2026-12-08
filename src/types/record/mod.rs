@@ -1,11 +1,18 @@
-//! Record header and inline layout (FASTER `record.h`).
+//! Record header, inline layout, and page-frame decoding (FASTER `record.h`).
+
+pub(crate) mod page_frame;
+pub(crate) use page_frame::{RawFrameStep, decode_raw_frame};
+
 use super::address::Address;
-use super::hlog::FIRST_VALID_OFFSET;
 use super::kv::{Key, KeyContext, Value, ValueSlot};
 use std::cell::UnsafeCell;
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+/// First valid record offset in page 0 (reserving a full 64-byte cache line so
+/// `Address::INVALID = 1` and maximum 64-byte record alignments never alias).
+pub const FIRST_VALID_OFFSET: u64 = 64;
 
 /// Maximum supported record alignment in bytes (`align_of::<K>()` and
 /// `align_of::<V>()` must not exceed `FIRST_VALID_OFFSET = 64`).
@@ -118,6 +125,14 @@ impl RecordInfo {
     #[inline(always)]
     pub fn from_word(word: u64) -> Self {
         Self(word)
+    }
+    #[inline(always)]
+    pub const fn to_word(self) -> u64 {
+        self.0
+    }
+    #[inline(always)]
+    pub fn with_invalid(self) -> Self {
+        Self(self.0 | Self::INVALID)
     }
     #[inline(always)]
     pub fn previous(self) -> Address {
@@ -515,8 +530,6 @@ mod tests {
         assert_eq!(info.previous(), Address::new(3, 64));
         assert_eq!(info.version(), 5);
         assert!(info.tombstone() && !info.invalid() && info.is_final());
-        // Published records never collide with the all-zero unused tail sentinel,
-        // even when `previous == INVALID` and the 13-bit version wraps to 0.
         assert!(!RecordInfo::new(Address::INVALID, 0, false).is_null());
         assert!(!RecordInfo::new(Address::INVALID, 8192, false).is_null());
     }
@@ -566,8 +579,6 @@ mod tests {
         assert!(skip.invalid() && skip.tombstone());
         assert_eq!(skip.skip_size(), 24);
 
-        // Disjoint from normal main-log records (even with INVALID + TOMBSTONE)
-        // and from read-cache records (which never set TOMBSTONE).
         assert!(!RecordInfo::new(Address::new(0, 64), 0, true).is_skip());
         assert!(!RecordInfo::new_cached(Address::INVALID, false).is_skip());
         assert!(!RecordInfo::new_cached(Address::new(1, 24), true).is_skip());

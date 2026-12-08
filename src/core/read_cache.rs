@@ -359,60 +359,56 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         let cache = self.cache();
         let mut evicted = cache.evicted_to.lock().unwrap_or_else(|e| e.into_inner());
         debug_assert!(*evicted >= from);
-        let min_size = Layout::<K, V>::min_io_size() as u64;
-        let align = Layout::<K, V>::RECORD_ALIGN as u64;
-        let page_size = cache.log.page_size();
+        let page_size = cache.log.page_size() as usize;
         let mut address = *evicted;
         while address < to {
-            if address.offset() + align > page_size {
-                address = Address::new(address.page() + 1, 0);
-                continue;
-            }
-            // SAFETY: the cache head has not passed `to` yet.
-            let record = unsafe { Record::<K, V>::from_ptr(cache.log.get(address)) };
-            let info = record.info();
-            if info.is_null() {
-                // Unused space at the end of the page.
-                address = Address::new(address.page() + 1, 0);
-                continue;
-            }
-            if info.is_skip() {
-                let skip = info.skip_size() as u64;
-                if skip < align
-                    || !skip.is_multiple_of(align)
-                    || address.offset() + skip > page_size
-                {
-                    address = Address::new(address.page() + 1, 0);
-                } else {
-                    address = address.add(skip);
-                }
-                continue;
-            }
-            if address.offset() + min_size > page_size {
-                address = Address::new(address.page() + 1, 0);
-                continue;
-            }
-            #[cfg(feature = "stats")]
-            cache.stats.record_evicted(info.invalid());
-            // Invalid records may still be linked (a writer invalidates
-            // before its own update), so unlink them as well.
-            // SAFETY: records below the read-only boundary are complete.
-            if let Some(mut slot) = self.index.find(unsafe { K::hash_ptr(record.key_ptr()) }) {
-                let linked = address.to_read_cache();
-                while slot.entry.address() == linked {
-                    let unlinked = if info.previous() == Address::INVALID {
-                        slot.try_clear()
-                    } else {
-                        slot.try_update(info.previous())
-                    };
-                    if unlinked {
-                        break;
+            let page = address.page();
+            let page_end = if page == to.page() {
+                to.offset() as usize
+            } else {
+                page_size
+            };
+            let base_ptr = cache.log.get(Address::new(page, 0));
+            let mut offset = address.offset() as usize;
+            while offset < page_end {
+                // SAFETY: the cache head has not passed `to` yet, `base_ptr` is
+                // page-aligned, and `offset` stays aligned to `RECORD_ALIGN`.
+                match unsafe {
+                    super::record::decode_raw_frame::<K, V>(base_ptr, page_end, &mut offset)
+                } {
+                    super::record::RawFrameStep::Skip { .. } => continue,
+                    super::record::RawFrameStep::Record {
+                        offset: rec_offset,
+                        info,
+                        record,
+                        ..
+                    } => {
+                        #[cfg(feature = "stats")]
+                        cache.stats.record_evicted(info.invalid());
+                        // Invalid records may still be linked (a writer invalidates
+                        // before its own update), so unlink them as well.
+                        // SAFETY: records below the read-only boundary are complete.
+                        let key_hash = unsafe { K::hash_ptr(record.key_ptr()) };
+                        if let Some(mut slot) = self.index.find(key_hash) {
+                            let linked = Address::new(page, rec_offset as u64).to_read_cache();
+                            while slot.entry.address() == linked {
+                                let unlinked = if info.previous() == Address::INVALID {
+                                    slot.try_clear()
+                                } else {
+                                    slot.try_update(info.previous())
+                                };
+                                if unlinked {
+                                    break;
+                                }
+                                slot = slot.reload();
+                            }
+                        }
                     }
-                    slot = slot.reload();
+                    super::record::RawFrameStep::EndOfPage { .. }
+                    | super::record::RawFrameStep::Corruption => break,
                 }
             }
-            // SAFETY: complete record in the cache region being evicted.
-            address = address.add(unsafe { record.size() } as u64);
+            address = Address::new(page + 1, 0);
         }
         *evicted = (*evicted).max(to);
     }

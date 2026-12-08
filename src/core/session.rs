@@ -8,7 +8,6 @@
 use super::address::Address;
 use super::checkpoint::SessionRecord;
 use super::epoch::SlotId;
-use super::f2::DiskPin;
 use super::guid::Guid;
 use super::kv::{DeleteContext, Key, ReadContext, RmwContext, UpsertContext, Value};
 use super::options::{DeleteOptions, ReadOptions, RmwOptions};
@@ -19,102 +18,21 @@ use super::pending::{
 use super::record::Layout;
 use super::state::{Action, Phase, SystemState};
 use super::store::{FasterKvCore, OpMode, Outcome, Status};
+use crate::common::notify::{
+    __sealed::PendingDriver, CompletePendingFuture, PendingNotifier, drive_pending_wait,
+};
+use crate::common::reclaim::{DiskPin, pin_for_disk, pin_log};
 use std::collections::HashMap;
-use std::future::Future;
 use std::io;
 use std::ops::ControlFlow;
-use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::task::{Context, Poll, Waker};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::Waker;
+use std::time::Duration;
+#[cfg(feature = "stats")]
+use std::time::Instant;
 
 type Response = (u64, io::Result<Vec<u8>>);
-
-#[derive(Default)]
-struct NotifyState {
-    seq: u64,
-    waker: Option<Waker>,
-}
-
-/// Cold-path completion notifier shared between a session (or F2 session trio)
-/// and its asynchronous device I/O callbacks. Never touched on synchronous hits.
-#[derive(Default)]
-pub(crate) struct PendingNotifier {
-    seq: AtomicU64,
-    state: Mutex<NotifyState>,
-    cvar: Condvar,
-}
-
-impl PendingNotifier {
-    #[inline]
-    pub(crate) fn seq(&self) -> u64 {
-        self.seq.load(Ordering::Acquire)
-    }
-
-    /// Signals that at least one asynchronous I/O response was enqueued.
-    ///
-    /// Drops the internal mutex strictly before calling `Waker::wake()` so an
-    /// executor waker can never deadlock on `PendingNotifier`.
-    pub(crate) fn notify(&self) {
-        let waker = {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.seq = guard.seq.wrapping_add(1);
-            self.seq.store(guard.seq, Ordering::Release);
-            let w = guard.waker.take();
-            self.cvar.notify_all();
-            w
-        };
-        if let Some(waker) = waker {
-            waker.wake();
-        }
-    }
-
-    /// Registers `waker` to be woken on the next [`Self::notify`], dropping
-    /// any replaced waker outside the lock.
-    pub(crate) fn register_waker(&self, waker: &Waker) {
-        let displaced = {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.waker.as_ref().is_some_and(|w| w.will_wake(waker)) {
-                None
-            } else {
-                guard.waker.replace(waker.clone())
-            }
-        };
-        drop(displaced);
-    }
-
-    /// Clears any registered waker (e.g. on `Future::drop`), dropping it outside the lock.
-    pub(crate) fn clear_waker(&self) {
-        let displaced = {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.waker.take()
-        };
-        drop(displaced);
-    }
-
-    /// Blocks until `seq != seen_seq` or `timeout` elapses (`None` waits unboundedly).
-    pub(crate) fn wait_timeout(&self, seen_seq: u64, timeout: Option<Duration>) {
-        if timeout == Some(Duration::ZERO) || self.seq() != seen_seq {
-            return;
-        }
-        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.seq != seen_seq {
-            return;
-        }
-        match timeout {
-            Some(dur) => {
-                let _ = self
-                    .cvar
-                    .wait_timeout(guard, dur)
-                    .unwrap_or_else(|e| e.into_inner());
-            }
-            None => {
-                drop(self.cvar.wait(guard).unwrap_or_else(|e| e.into_inner()));
-            }
-        }
-    }
-}
 
 struct PendingIoGuard(Arc<AtomicUsize>);
 
@@ -466,7 +384,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
 
     #[inline]
     fn pin_for_disk(&self, address: Address) -> bool {
-        super::pending::pin_for_disk(self.disk_pin, &self.store.hlog, address)
+        pin_for_disk(self.disk_pin, &self.store.hlog.begin, address)
     }
 
     #[inline(always)]
@@ -708,7 +626,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                     address, marked, ..
                 } => {
                     if let Some(pin) = self.disk_pin {
-                        let (b_data, freshly_pinned) = super::f2::pin_log(pin, &self.store.hlog);
+                        let (b_data, freshly_pinned) = pin_log(pin, &self.store.hlog.begin);
                         if (freshly_pinned
                             && (self.store.hlog.begin.load() != b_data || b_data != begin))
                             || entry < b_data
@@ -2232,53 +2150,19 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
     /// (as `FileDevice`, `IoUringDevice`, and `NullDevice` do) rather than
     /// requiring continuous `try_complete()` polling.
     pub fn complete_pending_wait(&mut self, timeout: Option<Duration>) -> bool {
-        let deadline = timeout.and_then(|dur| Instant::now().checked_add(dur));
-        loop {
-            let before_seq = self.notifier.seq();
-            self.drain_responses();
-            if self.refresh_and_retry() {
-                return true;
-            }
-            if timeout == Some(Duration::ZERO) {
-                return false;
-            }
-            let remaining = match deadline {
-                Some(dl) => match dl.checked_duration_since(Instant::now()) {
-                    Some(rem) if !rem.is_zero() => Some(rem),
-                    _ => return false,
-                },
-                None => None,
-            };
-            if self.notifier.seq() != before_seq {
-                continue;
-            }
-            if !self.retry.is_empty() || self.growing() {
-                std::thread::yield_now();
-                continue;
-            }
-            if self.in_checkpoint() {
-                let step = remaining.map_or(Duration::from_millis(1), |r| {
-                    r.min(Duration::from_millis(1))
-                });
-                self.notifier.wait_timeout(before_seq, Some(step));
-            } else if self.has_in_flight_disk_io() {
-                self.notifier.wait_timeout(before_seq, remaining);
-            } else {
-                std::thread::yield_now();
-            }
-        }
+        drive_pending_wait(self, timeout)
     }
 
-    /// Returns a runtime-agnostic [`Future`] that drives pending operations to
-    /// completion using [`std::task::Waker`] notifications from async device
-    /// I/O callbacks.
+    /// Returns a runtime-agnostic [`std::future::Future`] that drives pending
+    /// operations to completion using [`std::task::Waker`] notifications from
+    /// async device I/O callbacks.
     ///
     /// `Session` remains thread-pinned (`!Send`), matching ADR-0001; use this
     /// inside a single-threaded executor or Tokio `LocalSet` (or a dedicated
     /// worker thread for multi-threaded runtimes). Dropping the future before
     /// completion clears its registered waker cleanly.
-    pub fn complete_pending_future(&mut self) -> CompletePendingFuture<'_, 'a, K, V> {
-        CompletePendingFuture { session: self }
+    pub fn complete_pending_future(&mut self) -> CompletePendingFuture<'_, Self> {
+        CompletePendingFuture::new(self)
     }
 
     /// Drives pending operations and epoch/phase refreshes while an automatic
@@ -2380,40 +2264,36 @@ impl<K: Key, V: Value> Drop for Session<'_, K, V> {
     }
 }
 
-/// Runtime-agnostic [`Future`] returned by [`Session::complete_pending_future`].
-///
-/// Registers the polling task's [`Waker`] on the session's async I/O notifier
-/// before draining pending work, sleeping with zero CPU while waiting on device
-/// I/O and yielding cooperatively when retries or checkpoint/grow transitions
-/// are active. Dropping the future before completion clears the registered waker.
-pub struct CompletePendingFuture<'s, 'a, K: Key, V: Value> {
-    session: &'s mut Session<'a, K, V>,
-}
-
-impl<K: Key, V: Value> Future for CompletePendingFuture<'_, '_, K, V> {
-    type Output = ();
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let session = &mut *self.session;
-        session.notifier.register_waker(cx.waker());
-        let before_seq = session.notifier.seq();
-        if session.complete_pending(false) {
-            session.notifier.clear_waker();
-            return Poll::Ready(());
-        }
-        if session.notifier.seq() != before_seq
-            || !session.retry.is_empty()
-            || session.in_checkpoint()
-            || !session.has_in_flight_disk_io()
-        {
-            cx.waker().wake_by_ref();
-        }
-        Poll::Pending
+impl<K: Key, V: Value> PendingDriver for Session<'_, K, V> {
+    fn register_waker(&self, waker: &Waker) {
+        self.notifier.register_waker(waker);
     }
-}
 
-impl<K: Key, V: Value> Drop for CompletePendingFuture<'_, '_, K, V> {
-    fn drop(&mut self) {
-        self.session.notifier.clear_waker();
+    fn clear_waker(&self) {
+        self.notifier.clear_waker();
+    }
+
+    fn notifier_seq(&self) -> u64 {
+        self.notifier.seq()
+    }
+
+    fn wait_notifier(&self, seen_seq: u64, timeout: Option<Duration>) {
+        self.notifier.wait_timeout(seen_seq, timeout);
+    }
+
+    fn step_nonblocking(&mut self) -> bool {
+        self.complete_pending(false)
+    }
+
+    fn should_yield_immediately(&self) -> bool {
+        !self.retry.is_empty() || self.growing()
+    }
+
+    fn in_phase_barrier(&self) -> bool {
+        self.in_checkpoint()
+    }
+
+    fn has_in_flight_disk_io(&self) -> bool {
+        Session::has_in_flight_disk_io(self)
     }
 }

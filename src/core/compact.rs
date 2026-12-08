@@ -245,7 +245,7 @@ impl<K: Key, V: Value> PendingOp<K, V> for PendingCopy<K, V> {
         slot: &SlotId,
         mode: OpMode,
         disk: Option<DiskRecord>,
-        disk_pin: Option<super::f2::DiskPin<'_>>,
+        disk_pin: Option<crate::common::reclaim::DiskPin<'_>>,
         #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Step {
         let Some(mut disk) = disk else {
@@ -303,7 +303,7 @@ impl<K: Key, V: Value> PendingOp<K, V> for PendingCopy<K, V> {
         store: &FasterKvCore<K, V>,
         slot: &SlotId,
         mode: OpMode,
-        _: Option<super::f2::DiskPin<'_>>,
+        _: Option<crate::common::reclaim::DiskPin<'_>>,
         #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Step {
         #[cfg(feature = "stats")]

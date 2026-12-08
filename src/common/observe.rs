@@ -9,15 +9,15 @@
 macro_rules! trace_consume {
     ($key:ident = %$val:expr, $($rest:tt)*) => {{
         let _ = &$val;
-        $crate::core::observe::trace_consume!($($rest)*);
+        $crate::common::observe::trace_consume!($($rest)*);
     }};
     ($key:ident = ?$val:expr, $($rest:tt)*) => {{
         let _ = &$val;
-        $crate::core::observe::trace_consume!($($rest)*);
+        $crate::common::observe::trace_consume!($($rest)*);
     }};
     ($key:ident = $val:expr, $($rest:tt)*) => {{
         let _ = &$val;
-        $crate::core::observe::trace_consume!($($rest)*);
+        $crate::common::observe::trace_consume!($($rest)*);
     }};
     ($msg:literal $(, $arg:expr)* $(,)?) => {{
         $(let _ = &$arg;)*
@@ -35,7 +35,7 @@ macro_rules! trace_warn {
 #[cfg(not(feature = "tracing"))]
 macro_rules! trace_warn {
     ($($tt:tt)*) => {{
-        $crate::core::observe::trace_consume!($($tt)*);
+        $crate::common::observe::trace_consume!($($tt)*);
     }};
 }
 
@@ -49,7 +49,7 @@ macro_rules! trace_info {
 #[cfg(not(feature = "tracing"))]
 macro_rules! trace_info {
     ($($tt:tt)*) => {{
-        $crate::core::observe::trace_consume!($($tt)*);
+        $crate::common::observe::trace_consume!($($tt)*);
     }};
 }
 
@@ -63,7 +63,7 @@ macro_rules! trace_debug {
 #[cfg(not(feature = "tracing"))]
 macro_rules! trace_debug {
     ($($tt:tt)*) => {{
-        $crate::core::observe::trace_consume!($($tt)*);
+        $crate::common::observe::trace_consume!($($tt)*);
     }};
 }
 

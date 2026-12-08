@@ -3,7 +3,6 @@
 use super::address::Address;
 use super::cpr::{IndexCallback, LogCallback};
 use super::device::DeviceOptions;
-use super::f2::DiskPin;
 use super::guid::Guid;
 use super::hlog::{FIRST_VALID_OFFSET, LogConfig};
 use super::recovery::RecoveryInfo;
@@ -11,6 +10,8 @@ use super::{
     FasterKv, Key, KeyContext, ReadContext, RmwContext, RmwOptions, Session, Status, StoreConfig,
     Value, ValueSlot,
 };
+use crate::common::notify::{__sealed::PendingDriver, CompletePendingFuture, PendingNotifier};
+use crate::common::reclaim::DiskPin;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -348,19 +349,37 @@ pub struct ColdIndexSession<'a> {
     stats: std::sync::Arc<super::stats::ColdIndexStatsCounters>,
 }
 
-/// Runtime-agnostic `Future` driving pending operations on a [`ColdIndexSession`].
-pub struct ColdIndexCompletePendingFuture<'s, 'a> {
-    inner: super::session::CompletePendingFuture<'s, 'a, ChunkKey, Chunk>,
-}
+impl PendingDriver for ColdIndexSession<'_> {
+    fn register_waker(&self, waker: &std::task::Waker) {
+        PendingDriver::register_waker(&self.session, waker);
+    }
 
-impl std::future::Future for ColdIndexCompletePendingFuture<'_, '_> {
-    type Output = ();
+    fn clear_waker(&self) {
+        PendingDriver::clear_waker(&self.session);
+    }
 
-    fn poll(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Self::Output> {
-        std::pin::Pin::new(&mut self.inner).poll(cx)
+    fn notifier_seq(&self) -> u64 {
+        PendingDriver::notifier_seq(&self.session)
+    }
+
+    fn wait_notifier(&self, seen_seq: u64, timeout: Option<std::time::Duration>) {
+        PendingDriver::wait_notifier(&self.session, seen_seq, timeout);
+    }
+
+    fn step_nonblocking(&mut self) -> bool {
+        PendingDriver::step_nonblocking(&mut self.session)
+    }
+
+    fn should_yield_immediately(&self) -> bool {
+        PendingDriver::should_yield_immediately(&self.session)
+    }
+
+    fn in_phase_barrier(&self) -> bool {
+        PendingDriver::in_phase_barrier(&self.session)
+    }
+
+    fn has_in_flight_disk_io(&self) -> bool {
+        PendingDriver::has_in_flight_disk_io(&self.session)
     }
 }
 
@@ -393,10 +412,7 @@ impl<'a> ColdIndexSession<'a> {
         self.session.set_disk_pin(pin);
     }
 
-    pub(crate) fn set_notifier(
-        &mut self,
-        notifier: std::sync::Arc<super::session::PendingNotifier>,
-    ) {
+    pub(crate) fn set_notifier(&mut self, notifier: std::sync::Arc<PendingNotifier>) {
         self.session.set_notifier(notifier);
     }
 
@@ -452,10 +468,8 @@ impl<'a> ColdIndexSession<'a> {
     }
 
     /// Runtime-agnostic `Future` driving pending cold-index operations via `Waker`.
-    pub fn complete_pending_future(&mut self) -> ColdIndexCompletePendingFuture<'_, 'a> {
-        ColdIndexCompletePendingFuture {
-            inner: self.session.complete_pending_future(),
-        }
+    pub fn complete_pending_future(&mut self) -> CompletePendingFuture<'_, Self> {
+        CompletePendingFuture::new(self)
     }
 
     /// Returns the outcome immediately or calls `complete` once after Pending.
