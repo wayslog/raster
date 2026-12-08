@@ -919,13 +919,20 @@ mod disk_tests {
             file.is_ok()
         }
 
-        #[repr(align(4096))]
-        struct AlignedTestBuf(Vec<[u8; 4096]>);
+        #[repr(C, align(4096))]
+        #[derive(Clone, Copy)]
+        struct AlignedPage([u8; 4096]);
+
+        const _: () = assert!(std::mem::size_of::<AlignedPage>() == 4096);
+
+        struct AlignedTestBuf(Vec<AlignedPage>);
 
         impl AlignedTestBuf {
             fn new(bytes: usize) -> Self {
                 assert!(bytes.is_multiple_of(4096));
-                Self(vec![[0u8; 4096]; bytes / 4096])
+                let buf = Self(vec![AlignedPage([0u8; 4096]); bytes / 4096]);
+                assert!((buf.as_ptr() as usize).is_multiple_of(4096));
+                buf
             }
             fn len(&self) -> usize {
                 self.0.len() * 4096
@@ -934,10 +941,15 @@ mod disk_tests {
                 self.0.as_ptr().cast::<u8>()
             }
             fn as_slice(&self) -> &[u8] {
-                self.0.as_flattened()
+                // SAFETY: `AlignedPage` is `#[repr(C, align(4096))]` wrapping `[u8; 4096]`
+                // with verified size 4096 and no padding bytes.
+                unsafe { std::slice::from_raw_parts(self.as_ptr(), self.len()) }
             }
             fn as_mut_slice(&mut self) -> &mut [u8] {
-                self.0.as_flattened_mut()
+                let len = self.len();
+                // SAFETY: `AlignedPage` is `#[repr(C, align(4096))]` wrapping `[u8; 4096]`
+                // with verified size 4096 and no padding bytes; `&mut self` grants exclusive access.
+                unsafe { std::slice::from_raw_parts_mut(self.0.as_mut_ptr().cast::<u8>(), len) }
             }
         }
 
