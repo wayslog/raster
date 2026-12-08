@@ -1,19 +1,37 @@
 //! Pending operations (FASTER `AsyncIOContext`, retry requests and
-//! `InternalContinuePending*`). They run only on the owning session thread.
-use super::address::Address;
-use super::epoch::SlotId;
-use super::kv::{DeleteContext, Key, KeyContext, ReadContext, RmwContext, UpsertContext, Value};
-use super::record::{Layout, Record};
-use super::store::{FasterKvCore, OpMode, Outcome, Status};
+//! `InternalContinuePending*`) and session pending-I/O driving.
+//!
+//! Pending operations run only on the owning session thread.
+#[cfg(feature = "stats")]
+use super::EntryStats;
+use super::{Entry, MarkedLockGuard, PendingIoGuard, Response, Session};
+use crate::common::notify::{CompletePendingFuture, drive_pending_wait};
 use crate::common::reclaim::{DiskPin, pin_for_disk};
+use crate::device::SECTOR;
 use crate::device::aligned_buf::AlignedBuf;
+use crate::store::FasterKvCore;
+use crate::store::cpr_gate::OpMode;
+use crate::store::epoch::SlotId;
+use crate::store::ops::Outcome;
+use crate::store::state::{Action, Phase};
+use crate::types::address::Address;
+use crate::types::kv::{
+    DeleteContext, Key, KeyContext, ReadContext, RmwContext, UpsertContext, Value,
+};
+use crate::types::record::{Layout, Record};
+use crate::types::status::Status;
+use std::io;
+use std::sync::Mutex;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
+#[cfg(feature = "stats")]
+use std::time::Instant;
 
 /// Releases an old-side checkpoint lock freshly acquired during `Phase::Prepare`
 /// when an `Outcome::Disk` attempt is discarded to retry after `pin_for_disk` / `pin_log`.
 #[cold]
 #[inline(never)]
-pub(crate) fn unlock_discarded_old_lock<K: Key, V: Value>(
+pub(super) fn unlock_discarded_old_lock<K: Key, V: Value>(
     store: &FasterKvCore<K, V>,
     hash: u64,
     marked: bool,
@@ -193,7 +211,7 @@ fn lookup<K: Key, V: Value, C: KeyContext<K>>(
     }
 }
 
-pub(crate) struct PendingRead<C, F, const ABORT: bool> {
+pub(super) struct PendingRead<C, F, const ABORT: bool> {
     pub ctx: C,
     pub complete: F,
     /// Index entry seen when the read went to the device; the record found
@@ -229,7 +247,7 @@ impl<K: Key, V: Value, C: ReadContext<K, V>, F: FnMut(&mut C, Status), const ABO
         if self.cold_begin.is_none()
             && matches!(lookup, Lookup::Missing | Lookup::Failed(Status::IoError))
         {
-            let truncations = store.truncations.load(std::sync::atomic::Ordering::Acquire);
+            let truncations = store.truncations.load(Ordering::Acquire);
             if truncations != self.truncations {
                 self.truncations = truncations;
                 return Step::RetryLater {
@@ -320,7 +338,7 @@ impl<K: Key, V: Value, C: ReadContext<K, V>, F: FnMut(&mut C, Status), const ABO
     }
 }
 
-pub(crate) struct PendingRmw<C, F, const CREATE: bool, const ABORT: bool> {
+pub(super) struct PendingRmw<C, F, const CREATE: bool, const ABORT: bool> {
     pub ctx: C,
     pub complete: F,
     pub observed: Address,
@@ -460,7 +478,7 @@ impl<C, F: FnMut(&mut C, Status), const CREATE: bool, const ABORT: bool>
 /// When the hot lookup finishes with `NotFound` or `Aborted`, this hands off to
 /// `on_fallback` and returns `Step::Park` so the entry's version and any held
 /// old-side checkpoint lock stay alive in `hot.pending` across the cold-read handoff.
-pub(crate) struct PendingRoutedHotRmw<C, F> {
+pub(super) struct PendingRoutedHotRmw<C, F> {
     pub id: u64,
     pub ctx: C,
     pub on_fallback: F,
@@ -621,7 +639,7 @@ impl<C, F: FnMut(u64, Address, Address, &mut C, Status)> PendingRoutedHotRmw<C, 
 
 /// Placeholder entry kept in `Session::pending` while an external tier
 /// (F2 cold read or routed publish retry) finishes.
-pub(crate) struct PendingExternal {
+pub(super) struct PendingExternal {
     pub hash: u64,
     pub on_retry: Option<Box<dyn FnMut()>>,
 }
@@ -660,7 +678,7 @@ impl<K: Key, V: Value> PendingOp<K, V> for PendingExternal {
     }
 }
 
-pub(crate) struct PendingUpsert<C> {
+pub(super) struct PendingUpsert<C> {
     pub ctx: C,
 }
 
@@ -700,7 +718,7 @@ impl<K: Key, V: Value, C: UpsertContext<K, V>> PendingOp<K, V> for PendingUpsert
     }
 }
 
-pub(crate) struct PendingDelete<C, const FORCE: bool> {
+pub(super) struct PendingDelete<C, const FORCE: bool> {
     pub ctx: C,
 }
 
@@ -739,6 +757,521 @@ impl<K: Key, V: Value, C: DeleteContext<K>, const FORCE: bool> PendingOp<K, V>
             invalidations,
         );
         Step::from_outcome::<K, V>(outcome, |status| self.ctx.on_complete(status))
+    }
+}
+
+impl<'a, K: Key, V: Value> Session<'a, K, V> {
+    #[cold]
+    pub(super) fn suspend_tracked(
+        &mut self,
+        outcome: Outcome,
+        op: impl PendingOp<K, V> + 'static,
+        lock_guard: MarkedLockGuard<'_, K, V>,
+        #[cfg(feature = "stats")] tracked: Option<(crate::core::stats::StatsOpKind, u32)>,
+    ) -> Status {
+        #[cfg(feature = "stats")]
+        let entry_stats = tracked.map(|(kind, invalidations)| {
+            self.store.stats.record_pending_start(kind);
+            EntryStats::Local {
+                kind,
+                iops: 0,
+                invalidations,
+                started: Instant::now(),
+            }
+        });
+        self.suspend_with_entry_stats(
+            outcome,
+            op,
+            lock_guard,
+            #[cfg(feature = "stats")]
+            entry_stats,
+        )
+    }
+
+    #[cold]
+    pub(super) fn suspend_with_entry_stats(
+        &mut self,
+        outcome: Outcome,
+        op: impl PendingOp<K, V> + 'static,
+        lock_guard: MarkedLockGuard<'_, K, V>,
+        #[cfg(feature = "stats")] tracked: Option<EntryStats>,
+    ) -> Status {
+        let id = self.next_id;
+        self.next_id += 1;
+        let step = match outcome {
+            Outcome::Disk {
+                address, marked, ..
+            } => Step::Read {
+                address,
+                len: Layout::<K, V>::min_io_size(),
+                marked,
+            },
+            Outcome::RetryLater { marked } => Step::RetryLater { marked },
+            Outcome::Done(_) | Outcome::Shift => unreachable!("not a pending outcome"),
+        };
+        let entry = Entry {
+            op: Box::new(op),
+            version: self.version,
+            marked: lock_guard.armed,
+            awaiting_io: false,
+            address: Address::INVALID,
+            #[cfg(feature = "stats")]
+            tracked,
+        };
+        self.pending.insert(id, entry);
+        lock_guard.disarm();
+        self.advance(id, step);
+        Status::Pending
+    }
+
+    #[cold]
+    fn throttle_pending_io(&self) {
+        let limit = self.store.max_pending_ios;
+        if limit == 0 {
+            return;
+        }
+        #[cfg(feature = "stats")]
+        let _timer = self.store.stats.time_throttling();
+        while self.store.pending_ios.load(Ordering::Acquire) >= limit {
+            if !self.store.hlog.try_complete_device() {
+                std::thread::yield_now();
+            }
+            if self.is_epoch_protected() {
+                self.store.epoch.protect_and_drain(self.slot());
+            }
+        }
+    }
+
+    fn acquire_pending_io_guard(&self) -> PendingIoGuard {
+        let limit = self.store.max_pending_ios;
+        if limit == 0 {
+            self.store.pending_ios.fetch_add(1, Ordering::AcqRel);
+            return PendingIoGuard(self.store.pending_ios.clone());
+        }
+        let mut cur = self.store.pending_ios.load(Ordering::Acquire);
+        loop {
+            if cur >= limit {
+                self.throttle_pending_io();
+                cur = self.store.pending_ios.load(Ordering::Acquire);
+                continue;
+            }
+            match self.store.pending_ios.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return PendingIoGuard(self.store.pending_ios.clone()),
+                Err(observed) => cur = observed,
+            }
+        }
+    }
+
+    fn issue(&mut self, id: u64, address: Address, len: usize) {
+        #[cfg(feature = "stats")]
+        if let Some(entry) = self.pending.get_mut(&id) {
+            match entry.tracked.as_mut() {
+                Some(EntryStats::Local { kind, iops, .. }) => {
+                    *iops = iops.saturating_add(1);
+                    self.store.stats.record_io(*kind);
+                }
+                Some(EntryStats::External(tracker)) => {
+                    tracker.record_io(&self.store.stats);
+                }
+                None => {}
+            }
+        }
+        if let Some(entry) = self.pending.get_mut(&id) {
+            entry.awaiting_io = true;
+        }
+        let guard = self.acquire_pending_io_guard();
+        let responses = self.responses.clone();
+        let notifier = self.notifier.clone();
+        let read_len = if self.store.hlog.is_direct_device() {
+            let page_rem =
+                usize::try_from(self.store.hlog.page_size().saturating_sub(address.offset()))
+                    .unwrap_or(usize::MAX);
+            let sector_end = (address.offset() + len as u64).next_multiple_of(SECTOR);
+            usize::try_from(sector_end - address.offset())
+                .unwrap_or(usize::MAX)
+                .min(page_rem)
+                .max(len)
+        } else {
+            len
+        };
+        self.store.hlog.read_async(
+            address,
+            read_len,
+            Box::new(move |result| {
+                // Decrement pending I/O count strictly before making the response
+                // observable to `complete_pending`, while unwinding safely on panic.
+                drop(guard);
+                let result = result.and_then(|bytes| {
+                    if bytes.len() == read_len {
+                        Ok(bytes)
+                    } else {
+                        Err(io::Error::from(io::ErrorKind::UnexpectedEof))
+                    }
+                });
+                {
+                    responses
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push((id, result));
+                }
+                notifier.notify();
+            }),
+        );
+    }
+
+    fn issue_guarded(&mut self, id: u64, address: Address, len: usize) {
+        struct IssueGuard<'s, 'a, K: Key, V: Value> {
+            session: &'s mut Session<'a, K, V>,
+            id: u64,
+            armed: bool,
+        }
+        impl<K: Key, V: Value> Drop for IssueGuard<'_, '_, K, V> {
+            fn drop(&mut self) {
+                if self.armed
+                    && let Some(entry) = self.session.pending.remove(&self.id)
+                    && entry.marked
+                    && let Some(locks) = self.session.store.locks()
+                {
+                    locks.unlock_old(entry.op.hash());
+                }
+            }
+        }
+        let mut guard = IssueGuard {
+            session: self,
+            id,
+            armed: true,
+        };
+        guard.session.issue(id, address, len);
+        guard.armed = false;
+    }
+
+    pub(super) fn advance(&mut self, id: u64, step: Step) {
+        match step {
+            Step::Done => {
+                let entry = self.pending.remove(&id).expect("pending entry");
+                #[cfg(feature = "stats")]
+                if let Some(EntryStats::Local {
+                    kind,
+                    iops,
+                    invalidations,
+                    started,
+                }) = entry.tracked
+                {
+                    self.store
+                        .stats
+                        .record_pending_finish(kind, iops, invalidations);
+                    self.store
+                        .stats
+                        .latency
+                        .record_us(started.elapsed().as_micros().min(u64::MAX as u128) as u64);
+                }
+                if entry.marked {
+                    let locks = self
+                        .store
+                        .locks()
+                        .expect("marked requests outlive the checkpoint");
+                    locks.unlock_old(entry.op.hash());
+                }
+            }
+            Step::Read {
+                address,
+                len,
+                marked,
+            } => {
+                self.pending.get_mut(&id).expect("pending entry").marked |= marked;
+                self.pending.get_mut(&id).expect("pending entry").address = address;
+                self.issue_guarded(id, address, len);
+            }
+            Step::RetryLater { marked } => {
+                self.pending.get_mut(&id).expect("pending entry").marked |= marked;
+                self.retry.push(id);
+            }
+            Step::Park { marked } => {
+                self.pending.get_mut(&id).expect("pending entry").marked |= marked;
+            }
+        }
+    }
+
+    /// Mode for continuing `entry`: requests from the previous version keep
+    /// running as version-v operations under their old-side lock.
+    pub(super) fn entry_mode(&self, entry: &Entry<K, V>) -> OpMode {
+        if entry.version == self.version {
+            OpMode {
+                holds_old: entry.marked,
+                ..self.mode()
+            }
+        } else {
+            OpMode {
+                phase: Phase::Prepare,
+                plain: false,
+                version: entry.version,
+                holds_old: entry.marked,
+            }
+        }
+    }
+
+    /// Runs one pending entry while removing it from `self.pending` up front so
+    /// a panic inside a user completion callback never leaves a stranded entry
+    /// or leaked old-side checkpoint lock behind for `Session::drop`.
+    fn run_pending_entry(&mut self, id: u64, resume_disk: Option<Option<DiskRecord>>) {
+        let Some(mut entry) = self.pending.remove(&id) else {
+            return;
+        };
+        entry.awaiting_io = false;
+        struct UnwindLockGuard<'a, K: Key, V: Value> {
+            store: &'a FasterKvCore<K, V>,
+            hash: u64,
+            marked: bool,
+        }
+        impl<K: Key, V: Value> Drop for UnwindLockGuard<'_, K, V> {
+            fn drop(&mut self) {
+                if self.marked
+                    && let Some(locks) = self.store.locks()
+                {
+                    locks.unlock_old(self.hash);
+                }
+            }
+        }
+        let mode = self.entry_mode(&entry);
+        let slot = self.slot.as_ref().expect("live session");
+        let disk_pin = self.disk_pin;
+        let mut unwind = UnwindLockGuard {
+            store: self.store,
+            hash: entry.op.hash(),
+            marked: entry.marked,
+        };
+        #[cfg(feature = "stats")]
+        let mut invalidations = 0u32;
+        let step = match resume_disk {
+            Some(disk) => entry.op.resume(
+                self.store,
+                slot,
+                mode,
+                disk,
+                disk_pin,
+                #[cfg(feature = "stats")]
+                &mut invalidations,
+            ),
+            None => entry.op.retry(
+                self.store,
+                slot,
+                mode,
+                disk_pin,
+                #[cfg(feature = "stats")]
+                &mut invalidations,
+            ),
+        };
+        #[cfg(feature = "stats")]
+        if invalidations != 0
+            && let Some(EntryStats::Local {
+                invalidations: inv, ..
+            }) = entry.tracked.as_mut()
+        {
+            *inv = inv.saturating_add(invalidations);
+        }
+        unwind.marked = false;
+        match step {
+            Step::Done => {
+                #[cfg(feature = "stats")]
+                if let Some(EntryStats::Local {
+                    kind,
+                    iops,
+                    invalidations,
+                    started,
+                }) = entry.tracked
+                {
+                    self.store
+                        .stats
+                        .record_pending_finish(kind, iops, invalidations);
+                    self.store
+                        .stats
+                        .latency
+                        .record_us(started.elapsed().as_micros().min(u64::MAX as u128) as u64);
+                }
+                if entry.marked {
+                    let locks = self
+                        .store
+                        .locks()
+                        .expect("marked requests outlive the checkpoint");
+                    locks.unlock_old(entry.op.hash());
+                }
+            }
+            Step::Read {
+                address,
+                len,
+                marked,
+            } => {
+                entry.marked |= marked;
+                entry.address = address;
+                self.pending.insert(id, entry);
+                self.issue_guarded(id, address, len);
+            }
+            Step::RetryLater { marked } => {
+                entry.marked |= marked;
+                self.pending.insert(id, entry);
+                self.retry.push(id);
+            }
+            Step::Park { marked } => {
+                entry.marked |= marked;
+                self.pending.insert(id, entry);
+            }
+        }
+    }
+
+    /// Drains ready asynchronous disk responses without refreshing the state
+    /// machine or running queued retries. Returns `true` if at least one
+    /// response was processed. Used by `F2Session::complete_pending` so parked
+    /// routed RMWs hand off to cold reads before `WaitPending` checks
+    /// `self.pending`.
+    pub(crate) fn drain_responses(&mut self) -> bool {
+        if self.growing() {
+            self.heavy_enter();
+        }
+        struct RemainingResponses<'a> {
+            responses: &'a Mutex<Vec<Response>>,
+            remaining: std::vec::IntoIter<Response>,
+        }
+        impl Drop for RemainingResponses<'_> {
+            fn drop(&mut self) {
+                if self.remaining.len() > 0 {
+                    self.responses
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .extend(&mut self.remaining);
+                }
+            }
+        }
+        let mut progressed = false;
+        loop {
+            self.store.hlog.try_complete_device();
+            let batch =
+                std::mem::take(&mut *self.responses.lock().unwrap_or_else(|e| e.into_inner()));
+            if batch.is_empty() {
+                break;
+            }
+            progressed = true;
+            let responses = self.responses.clone();
+            let mut cursor = RemainingResponses {
+                responses: &responses,
+                remaining: batch.into_iter(),
+            };
+            // Staged record reads can complete synchronously. Drain their
+            // ready continuations before returning to the caller's work.
+            for (id, result) in cursor.remaining.by_ref() {
+                let address = self.pending.get(&id).map(|e| e.address);
+                if let Some(address) = address {
+                    let disk = result.ok().map(|bytes| {
+                        DiskRecord::new_aligned(bytes, address, Layout::<K, V>::RECORD_ALIGN)
+                    });
+                    self.run_pending_entry(id, Some(disk));
+                }
+            }
+        }
+        progressed
+    }
+
+    /// Refreshes the epoch/state machine and runs any queued `RetryLater` entries.
+    /// Returns true if no pending entries remain and the store is cleanly at REST.
+    pub(crate) fn refresh_and_retry(&mut self) -> bool {
+        self.refresh();
+        if self.growing() {
+            return false;
+        }
+        let mut remaining = std::mem::take(&mut self.retry).into_iter();
+        while let Some(id) = remaining.next() {
+            struct RestoreRetry<'a, 's, K: Key, V: Value> {
+                session: &'s mut Session<'a, K, V>,
+                remaining: &'s mut std::vec::IntoIter<u64>,
+                armed: bool,
+            }
+            impl<K: Key, V: Value> Drop for RestoreRetry<'_, '_, K, V> {
+                fn drop(&mut self) {
+                    if self.armed {
+                        self.session.retry.extend(&mut *self.remaining);
+                    }
+                }
+            }
+            let mut guard = RestoreRetry {
+                session: self,
+                remaining: &mut remaining,
+                armed: true,
+            };
+            guard.session.run_pending_entry(id, None);
+            guard.armed = false;
+        }
+        let global = self.store.state.load();
+        self.pending.is_empty()
+            && self.phase == Phase::Rest
+            && global.phase == Phase::Rest
+            && global.action == Action::None
+    }
+
+    /// Completes pending operations on this thread. With `wait`, blocks until
+    /// none remain and the session is back in REST. Returns true in that case.
+    pub fn complete_pending(&mut self, wait: bool) -> bool {
+        const MAX_SPIN_ITERS: u32 = 32;
+        let mut spins = 0u32;
+        loop {
+            let drained = self.drain_responses();
+            let pending_before = self.pending.len();
+            let phase_before = self.phase;
+            if self.refresh_and_retry() {
+                return true;
+            }
+            if !wait {
+                return false;
+            }
+            if drained || self.pending.len() != pending_before || self.phase != phase_before {
+                spins = 0;
+            }
+            if spins < MAX_SPIN_ITERS {
+                spins += 1;
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    /// Completes pending operations without CPU-spinning when waiting on
+    /// asynchronous device I/O, optionally bounding total wait time by `timeout`.
+    ///
+    /// Returns `true` when all pending operations have finished and the store
+    /// is at `Phase::Rest`; returns `false` if `timeout` elapsed first.
+    ///
+    /// Note: unlike [`Self::complete_pending`], this parks on a condition
+    /// variable when purely awaiting device I/O and therefore assumes the
+    /// configured [`crate::device::Device`] completes callbacks from an I/O thread
+    /// (as `FileDevice`, `IoUringDevice`, and `NullDevice` do) rather than
+    /// requiring continuous `try_complete()` polling.
+    pub fn complete_pending_wait(&mut self, timeout: Option<Duration>) -> bool {
+        drive_pending_wait(self, timeout)
+    }
+
+    /// Returns a runtime-agnostic [`std::future::Future`] that drives pending
+    /// operations to completion using [`std::task::Waker`] notifications from
+    /// async device I/O callbacks.
+    ///
+    /// `Session` remains thread-pinned (`!Send`), matching ADR-0001; use this
+    /// inside a single-threaded executor or Tokio `LocalSet` (or a dedicated
+    /// worker thread for multi-threaded runtimes). Dropping the future before
+    /// completion clears its registered waker cleanly.
+    pub fn complete_pending_future(&mut self) -> CompletePendingFuture<'_, Self> {
+        CompletePendingFuture::new(self)
+    }
+
+    /// Drives pending operations and epoch/phase refreshes while an automatic
+    /// background compaction is running.
+    pub fn complete_pending_compactions(&mut self) {
+        while self.store.auto_compaction_scheduled() {
+            self.complete_pending(false);
+            std::thread::yield_now();
+        }
     }
 }
 

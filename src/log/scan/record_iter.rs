@@ -4,8 +4,8 @@ use super::{
     AlignedPageBuf, DecodeStep, LogBuffering, ScannedRecord, copy_disk_slice, decode_next_record,
     page_slice, try_copy_resident_slice,
 };
-use crate::core::epoch::SlotId;
-use crate::core::store::FasterKv;
+use crate::store::FasterKv;
+use crate::store::epoch::SlotId;
 use crate::types::address::Address;
 use crate::types::kv::{Key, Value};
 use crate::types::status::Status;
@@ -80,8 +80,7 @@ impl<'a, K: Key, V: Value> LogRecordIterator<'a, K, V> {
         let begin = begin.max(store.begin_address());
         let until = until.min(store.safe_read_only_address());
         let initial_error = if begin < until
-            && (!store.inner.hlog.valid_record_boundary(begin)
-                || !store.inner.hlog.valid_address(until))
+            && (!store.hlog().valid_record_boundary(begin) || !store.hlog().valid_address(until))
         {
             Some(Status::InvalidArgument)
         } else {
@@ -90,7 +89,7 @@ impl<'a, K: Key, V: Value> LogRecordIterator<'a, K, V> {
         let frame_count = buffering.frame_count();
         let frames = (0..frame_count).map(|_| RecordFrame::new()).collect();
         let slot = if begin < until && initial_error.is_none() {
-            store.inner.epoch.reserve_helper()
+            store.epoch().reserve_helper()
         } else {
             None
         };
@@ -203,23 +202,23 @@ impl<'a, K: Key, V: Value> LogRecordIterator<'a, K, V> {
             return Ok(());
         }
         if self.slot.is_none() {
-            self.slot = self.store.inner.epoch.reserve_helper();
+            self.slot = self.store.epoch().reserve_helper();
         }
         let slot = self.slot.as_ref().ok_or(Status::OutOfMemory)?;
         let start = self.next_issue;
-        let page_size = self.store.inner.hlog.page_size();
+        let page_size = self.store.hlog().page_size();
         let (end, len) = page_slice(start, self.until, page_size);
         self.next_issue = end;
 
-        self.store.inner.epoch.protect_and_drain(slot);
+        self.store.epoch().protect_and_drain(slot);
         let resident = try_copy_resident_slice(
-            &self.store.inner.hlog,
+            self.store.hlog(),
             start,
             len,
             page_size as usize,
             &mut self.frames[idx].buf,
         );
-        self.store.inner.epoch.unprotect(slot);
+        self.store.epoch().unprotect(slot);
         if resident {
             self.frames[idx].state = FrameState::Ready {
                 base: start,
@@ -228,8 +227,7 @@ impl<'a, K: Key, V: Value> LogRecordIterator<'a, K, V> {
         } else {
             let (tx, rx) = mpsc::channel();
             self.store
-                .inner
-                .hlog
+                .hlog()
                 .read_async(start, len, Box::new(move |r| drop(tx.send(r))));
             self.frames[idx].state = FrameState::Pending {
                 base: start,
@@ -253,7 +251,7 @@ impl<'a, K: Key, V: Value> LogRecordIterator<'a, K, V> {
                 return Err(Status::IoError);
             }
         };
-        let page_size = self.store.inner.hlog.page_size() as usize;
+        let page_size = self.store.hlog().page_size() as usize;
         if let Err(err) = copy_disk_slice(&mut self.frames[self.active].buf, &bytes, len, page_size)
         {
             self.frames[self.active].state = FrameState::Error(err);
@@ -271,7 +269,7 @@ impl<'a, K: Key, V: Value> LogRecordIterator<'a, K, V> {
 impl<K: Key, V: Value> Drop for LogRecordIterator<'_, K, V> {
     fn drop(&mut self) {
         if let Some(slot) = self.slot.take() {
-            self.store.inner.epoch.release(slot);
+            self.store.epoch().release(slot);
         }
     }
 }

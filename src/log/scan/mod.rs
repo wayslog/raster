@@ -17,8 +17,8 @@ pub use record_iter::LogRecordIterator;
 pub use scanner::{LogScanner, ScanPage};
 
 use super::HybridLog;
-use crate::core::store::{FasterKv, FasterKvCore};
 use crate::device::aligned_buf::UninitAlignedBuf;
+use crate::store::{FasterKv, FasterKvCore};
 use crate::types::address::Address;
 use crate::types::bytes::{AtomicSpanByte, SpanByte, SpanByteKey};
 use crate::types::kv::{Key, Value};
@@ -316,9 +316,9 @@ pub(super) fn page_slice(start: Address, until: Address, page_size: u64) -> (Add
 
 impl<K: Key, V: Value> FasterKvCore<K, V> {
     pub(crate) fn scan(&self, begin: Address, until: Address) -> LogScanner<'_, K, V> {
-        let slot = self.epoch.reserve_helper();
-        let begin = begin.max(self.hlog.begin.load());
-        let until = until.min(self.hlog.safe_read_only());
+        let slot = self.epoch().reserve_helper();
+        let begin = begin.max(self.hlog().begin.load());
+        let until = until.min(self.hlog().safe_read_only());
         LogScanner {
             store: self,
             slot,
@@ -331,7 +331,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
 impl<K: Key, V: Value> FasterKv<K, V> {
     /// Scans records in `[begin, until)`, clamped to the valid, immutable log.
     pub fn scan(&self, begin: Address, until: Address) -> LogScanner<'_, K, V> {
-        self.inner.scan(begin, until)
+        self.core().scan(begin, until)
     }
 
     /// Streams immutable records in `[begin, until)` with the chosen buffering

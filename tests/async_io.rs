@@ -240,7 +240,10 @@ fn pending_io_throttling_single_writer_exact_cap_and_disable() {
                 memory_pages: 4,
                 mutable_fraction: 0.5,
             },
-            max_pending_ios: 4,
+            device: raster::DeviceOptions {
+                max_pending_ios: 4,
+                ..Default::default()
+            },
             ..StoreConfig::default()
         },
         device.clone(),
@@ -315,7 +318,10 @@ fn pending_io_throttling_single_writer_exact_cap_and_disable() {
                 memory_pages: 4,
                 mutable_fraction: 0.5,
             },
-            max_pending_ios: 0,
+            device: raster::DeviceOptions {
+                max_pending_ios: 0,
+                ..Default::default()
+            },
             ..StoreConfig::default()
         },
         device_unbounded.clone(),
@@ -360,7 +366,10 @@ fn pending_io_throttling_concurrent_readers_bounded_and_epoch_drains() {
                 memory_pages: 4,
                 mutable_fraction: 0.5,
             },
-            max_pending_ios: 4,
+            device: raster::DeviceOptions {
+                max_pending_ios: 4,
+                ..Default::default()
+            },
             ..StoreConfig::default()
         },
         device.clone(),
@@ -483,8 +492,11 @@ fn toml_parses_io_backend_and_max_pending_ios() {
         "#,
     )
     .unwrap();
-    assert_eq!(default_store.io_backend, IoBackend::ThreadPool);
-    assert_eq!(default_store.max_pending_ios, DEFAULT_MAX_PENDING_IOS);
+    assert_eq!(default_store.device.io_backend, IoBackend::ThreadPool);
+    assert_eq!(
+        default_store.device.max_pending_ios,
+        DEFAULT_MAX_PENDING_IOS
+    );
 
     let uring_store = StoreConfig::from_toml_str(
         r#"
@@ -499,8 +511,8 @@ fn toml_parses_io_backend_and_max_pending_ios() {
         "#,
     )
     .unwrap();
-    assert_eq!(uring_store.io_backend, IoBackend::IoUring);
-    assert_eq!(uring_store.max_pending_ios, 64);
+    assert_eq!(uring_store.device.io_backend, IoBackend::IoUring);
+    assert_eq!(uring_store.device.max_pending_ios, 64);
 
     let disabled_throttle = StoreConfig::from_toml_str(
         r#"
@@ -514,8 +526,8 @@ fn toml_parses_io_backend_and_max_pending_ios() {
         "#,
     )
     .unwrap();
-    assert_eq!(disabled_throttle.io_backend, IoBackend::ThreadPool);
-    assert_eq!(disabled_throttle.max_pending_ios, 0);
+    assert_eq!(disabled_throttle.device.io_backend, IoBackend::ThreadPool);
+    assert_eq!(disabled_throttle.device.max_pending_ios, 0);
 
     let bad_backend = StoreConfig::from_toml_str(
         r#"
@@ -564,8 +576,11 @@ fn memory_only_store_allows_io_uring_config_with_null_device() {
     let store = FasterKv::<u64, AtomicU64>::open(StoreConfig {
         index_buckets: 64,
         filepath: None,
-        io_backend: IoBackend::IoUring,
-        max_pending_ios: 16,
+        device: raster::DeviceOptions {
+            io_backend: IoBackend::IoUring,
+            max_pending_ios: 16,
+            ..Default::default()
+        },
         log: LogConfig {
             page_bits: 12,
             memory_pages: 4,
@@ -592,7 +607,10 @@ fn file_backed_io_uring_returns_unsupported_when_unavailable() {
     let res = FasterKv::<u64, AtomicU64>::open(StoreConfig {
         index_buckets: 64,
         filepath: Some(dir),
-        io_backend: IoBackend::IoUring,
+        device: raster::DeviceOptions {
+            io_backend: IoBackend::IoUring,
+            ..Default::default()
+        },
         log: LogConfig {
             page_bits: 12,
             memory_pages: 4,
@@ -774,7 +792,10 @@ mod disk_tests {
         let store = FasterKv::<VarKey, VarValue>::with_device(
             StoreConfig {
                 index_buckets: 1 << 12,
-                pre_allocate: true,
+                device: raster::DeviceOptions {
+                    pre_allocate: true,
+                    ..Default::default()
+                },
                 log: LogConfig {
                     page_bits: 12,
                     memory_pages: 4,

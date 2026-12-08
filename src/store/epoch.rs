@@ -3,7 +3,7 @@
 //! Sessions protect once and advance with `refresh`; operations never enter or
 //! leave the epoch. Deferred actions run once every protected slot has moved
 //! past the epoch in which they were registered.
-use super::guid::Guid;
+use crate::types::guid::Guid;
 use std::cell::UnsafeCell;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
@@ -121,7 +121,7 @@ impl LightEpoch {
     }
 
     /// Creates an epoch table with `user_slots` user session slots (clamped/defaulted
-    /// to `1..=MAX_CONFIGURABLE_SLOTS`) plus [`HELPER_SLOTS`] dedicated helper slots.
+    /// to `1..=MAX_CONFIGURABLE_SLOTS`) plus `HELPER_SLOTS` dedicated helper slots.
     pub fn with_user_slots(user_slots: usize) -> Self {
         let user_slots = if user_slots == 0 {
             MAX_SLOTS

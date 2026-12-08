@@ -6,7 +6,7 @@ use super::cold_store::{ColdStore, ColdStoreSession};
 use super::guid::Guid;
 use super::record::AlignedUninitBlock;
 use super::state::Phase;
-use super::store::{OpMode, Outcome, RefreshCallback};
+use super::store::RefreshCallback;
 use super::{
     DeleteContext, DeleteOptions, FasterKv, Key, KeyContext, ReadContext, RmwContext, Session,
     Status, UpsertContext, Value,
@@ -16,6 +16,8 @@ use crate::common::notify::{
     drive_pending_wait,
 };
 use crate::common::reclaim::ReclaimTracker;
+use crate::store::cpr_gate::OpMode;
+use crate::store::ops::Outcome;
 use crate::types::kv::delegate_key_context;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashSet};
@@ -156,12 +158,10 @@ impl<K: Key, V: Value> F2Kv<K, V> {
     /// coordinates hot-to-cold migration and joint checkpoints exclusively.
     pub fn new(hot: FasterKv<K, V>, cold: ColdStore<K, V>) -> Self {
         hot.stop_background_compaction();
-        let hot_budget = hot.inner.maintenance.budget;
+        let hot_budget = hot.maintenance_budget();
         let slot_capacity = hot
-            .inner
-            .epoch
             .user_slot_capacity()
-            .min(cold.data_store().inner.epoch.user_slot_capacity())
+            .min(cold.data_store().user_slot_capacity())
             .min(cold.cold_index().epoch_user_capacity());
         Self {
             inner: Arc::new(F2KvCore {
@@ -545,9 +545,11 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             let seq = self.checkpoint.admission_seq();
             let err = match self.start_session_result(guid, serial, true) {
                 Ok(session) => return Ok(session),
-                Err(super::session::AdmitErr::Permanent(status)) => return Err(status),
-                Err(super::session::AdmitErr::Busy) => Status::Aborted,
-                Err(super::session::AdmitErr::SlotsFull) => Status::OutOfMemory,
+                Err(crate::store::session::admit::AdmitErr::Permanent(status)) => {
+                    return Err(status);
+                }
+                Err(crate::store::session::admit::AdmitErr::Busy) => Status::Aborted,
+                Err(crate::store::session::admit::AdmitErr::SlotsFull) => Status::OutOfMemory,
             };
             let wait = match deadline {
                 Some(dl) => {
@@ -570,14 +572,16 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
         guid: Guid,
         serial: u64,
         user: bool,
-    ) -> Result<F2Session<'_, K, V>, super::session::AdmitErr> {
+    ) -> Result<F2Session<'_, K, V>, crate::store::session::admit::AdmitErr> {
         if user {
             let _gate = self.session_gate.read().unwrap_or_else(|e| e.into_inner());
             if !self.ready {
-                return Err(super::session::AdmitErr::Permanent(Status::Aborted));
+                return Err(crate::store::session::admit::AdmitErr::Permanent(
+                    Status::Aborted,
+                ));
             }
             if self.checkpoint.phase() != F2CheckpointPhase::Rest {
-                return Err(super::session::AdmitErr::Busy);
+                return Err(crate::store::session::admit::AdmitErr::Busy);
             }
             if self
                 .active_user_guids
@@ -585,12 +589,16 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
                 .unwrap_or_else(|e| e.into_inner())
                 .contains(&guid)
             {
-                return Err(super::session::AdmitErr::Permanent(Status::Aborted));
+                return Err(crate::store::session::admit::AdmitErr::Permanent(
+                    Status::Aborted,
+                ));
             }
             self.start_session_unlocked_result(guid, serial, true)
         } else {
             if !self.ready {
-                return Err(super::session::AdmitErr::Permanent(Status::Aborted));
+                return Err(crate::store::session::admit::AdmitErr::Permanent(
+                    Status::Aborted,
+                ));
             }
             self.start_session_unlocked_result(guid, serial, false)
         }
@@ -610,16 +618,19 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
         guid: Guid,
         serial: u64,
         user: bool,
-    ) -> Result<F2Session<'_, K, V>, super::session::AdmitErr> {
+    ) -> Result<F2Session<'_, K, V>, crate::store::session::admit::AdmitErr> {
         let pin_slot = if user {
             let Some(idx) = self.reclaim.reserve() else {
-                return Err(super::session::AdmitErr::SlotsFull);
+                return Err(crate::store::session::admit::AdmitErr::SlotsFull);
             };
             Some(idx)
         } else {
             None
         };
-        let mut hot = match Session::try_new_result(&self.hot.inner, guid, serial) {
+        let mut hot = match self
+            .hot
+            .try_start_session_with_guid_serial_result(guid, serial)
+        {
             Ok(session) => session,
             Err(err) => {
                 if let Some(idx) = pin_slot {
@@ -684,8 +695,8 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
         let min_pins = self.reclaim.min_pins();
         let floor = self.checkpoint_floor();
         let logs = [
-            &self.hot.inner.hlog,
-            &self.cold.data_store().inner.hlog,
+            self.hot.hlog(),
+            self.cold.data_store().hlog(),
             self.cold.cold_index().log(),
         ];
         let mut all_caught_up = true;
@@ -902,7 +913,10 @@ impl<K: Key, V: Value> Drop for OldLockGuard<'_, K, V> {
             // Re-enter epoch protection on the session's exclusively owned hot
             // slot if currently parked so `self.store.locks()` never dereferences
             // `*mut CheckpointLocks` outside epoch protection.
-            let _epoch = self.store.epoch.ensure_slot_protected(self.hot_slot_index);
+            let _epoch = self
+                .store
+                .epoch()
+                .ensure_slot_protected(self.hot_slot_index);
             if let Some(locks) = self.store.locks() {
                 locks.unlock_old(self.hash);
             }
@@ -944,14 +958,14 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
     where
         C: ReadContext<K, V> + Clone + 'static,
     {
-        let cache_cold = self.hot().store().read_cache.is_some();
+        let cache_cold = self.hot().store().has_read_cache();
         let ready = self.ready.clone();
         let (snapshot, status) = self.with_hot(|hot| {
             let snapshot = cache_cold.then(|| {
                 // `safe_read_only` must precede `raw_head`, and both must
                 // precede `read_configured`, so no unpublished writer can
                 // sneak past the ABA boundary before being observed.
-                let safe_read_only = hot.store().hlog.safe_read_only();
+                let safe_read_only = hot.store().hlog().safe_read_only();
                 let expected = hot.raw_head(ctx.key_hash());
                 HotReadSnapshot {
                     safe_read_only,
@@ -1079,7 +1093,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
         C: RmwContext<K, V> + Clone + 'static,
     {
         #[cfg(feature = "stats")]
-        let collect = self.hot().store().stats.enabled();
+        let collect = self.hot().store().stats_counters().enabled();
         #[cfg(feature = "stats")]
         let started = collect.then(std::time::Instant::now);
         #[cfg(feature = "stats")]
@@ -1125,7 +1139,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
                 ControlFlow::Break(status) => {
                     #[cfg(feature = "stats")]
                     if collect && status != Status::Pending {
-                        self.hot().store().stats.record_sync(
+                        self.hot().store().stats_counters().record_sync(
                             super::stats::StatsOpKind::Rmw,
                             0,
                             invalidations,
@@ -1133,7 +1147,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
                         if let Some(t) = started {
                             self.hot()
                                 .store()
-                                .stats
+                                .stats_counters()
                                 .latency
                                 .record_us(t.elapsed().as_micros().min(u64::MAX as u128) as u64);
                         }
@@ -1166,7 +1180,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
         match status {
             Status::Aborted => {
                 let mut old_lock =
-                    OldLockGuard::new(&self.store.hot.inner, self.hot().slot_index(), hash, false);
+                    OldLockGuard::new(self.store.hot.core(), self.hot().slot_index(), hash, false);
                 return self.try_publish_rmw_sync(
                     ctx,
                     serial,
@@ -1196,7 +1210,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
             false
         };
         let mut old_lock =
-            OldLockGuard::new(&self.store.hot.inner, self.hot().slot_index(), hash, locked);
+            OldLockGuard::new(self.store.hot.core(), self.hot().slot_index(), hash, locked);
 
         let ready = self.ready.clone();
         let entry_id_cell = Rc::new(Cell::new(None::<u64>));
@@ -1293,7 +1307,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
         let outcome = {
             let _cut = self.hot_cut.read().unwrap_or_else(|e| e.into_inner());
             self.with_hot(|hot| {
-                if hot.store().hlog.begin.load() != expected.begin {
+                if hot.store().hlog().begin.load() != expected.begin {
                     return Outcome::Done(Status::Aborted);
                 }
                 let source = words
@@ -1523,7 +1537,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
                             .read()
                             .unwrap_or_else(|e| e.into_inner());
                         let outcome = guard.session.with_hot(|hot| {
-                            if hot.store().hlog.begin.load() != expected.begin {
+                            if hot.store().hlog().begin.load() != expected.begin {
                                 return Outcome::Done(Status::Aborted);
                             }
                             let mode = hot.entry_mode_by_id(entry_id);

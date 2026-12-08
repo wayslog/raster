@@ -273,37 +273,36 @@ mod unit_tests {
             Arc::new(crate::device::NullDevice),
         );
         let occupied: Vec<_> = (0..MAX_SLOTS - 1)
-            .map(|_| store.inner.epoch.reserve().unwrap())
+            .map(|_| store.epoch().reserve().unwrap())
             .collect();
-        let slot = store.inner.epoch.reserve().unwrap();
-        store.inner.epoch.protect(&slot);
-        let page_size = store.inner.hlog.page_size();
+        let slot = store.epoch().reserve().unwrap();
+        store.epoch().protect(&slot);
+        let page_size = store.hlog().page_size();
         let closed = (3 << TAIL_OFFSET_BITS) | (2 * page_size);
-        store.inner.hlog.tail.0.store(closed, Ordering::Release);
+        store.hlog().tail.0.store(closed, Ordering::Release);
         // The old protection keeps this action queued until block_allocate
         // refreshes while waiting for the closed page's frame to become free.
         store
-            .inner
-            .epoch
+            .epoch()
             .bump_with_action(|| panic!("injected page wait failure"));
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            store.inner.block_allocate(&slot, page_size)
+            store.core().block_allocate(&slot, page_size)
         }));
-        store.inner.epoch.release(slot);
+        store.epoch().release(slot);
         assert!(result.is_err());
-        assert_eq!(store.inner.hlog.tail.0.load(Ordering::Acquire), closed);
+        assert_eq!(store.hlog().tail.0.load(Ordering::Acquire), closed);
 
         // Every other slot is still occupied, so this must reuse the slot
         // released after unwinding. No rejected size may survive its reuse.
-        let reused = store.inner.epoch.reserve().unwrap();
+        let reused = store.epoch().reserve().unwrap();
         // SAFETY: this exclusively owned slot makes only one reservation.
-        let allocation = unsafe { store.inner.hlog.reserve_for_session(page_size) };
-        store.inner.epoch.release(reused);
+        let allocation = unsafe { store.hlog().reserve_for_session(page_size) };
+        store.epoch().release(reused);
         for slot in occupied {
-            store.inner.epoch.release(slot);
+            store.epoch().release(slot);
         }
         assert!(matches!(allocation, Allocation::Retry(3)));
-        assert_eq!(store.inner.hlog.tail.0.load(Ordering::Acquire), closed);
+        assert_eq!(store.hlog().tail.0.load(Ordering::Acquire), closed);
     }
 
     #[test]
@@ -324,18 +323,18 @@ mod unit_tests {
             },
             Arc::new(crate::device::NullDevice),
         );
-        let pin = store.inner.epoch.reserve().unwrap();
-        store.inner.epoch.protect_and_drain(&pin);
-        let page_size = store.inner.hlog.page_size();
+        let pin = store.epoch().reserve().unwrap();
+        store.epoch().protect_and_drain(&pin);
+        let page_size = store.hlog().page_size();
         for page in 0..4 {
-            let tail = store.inner.hlog.tail();
+            let tail = store.hlog().tail();
             assert_eq!(tail.page(), page);
             assert!(matches!(
-                store.inner.hlog.allocate(page_size - tail.offset()),
+                store.hlog().allocate(page_size - tail.offset()),
                 Allocation::Ok(_)
             ));
             if page < 3 {
-                assert_eq!(store.inner.hlog.new_page(page), NewPageResult::Opened);
+                assert_eq!(store.hlog().new_page(page), NewPageResult::Opened);
             }
         }
         let ready = std::sync::Barrier::new(WRITERS + 1);
@@ -345,39 +344,37 @@ mod unit_tests {
             let mut workers = Vec::new();
             for _ in 0..WRITERS {
                 workers.push(scope.spawn(|| {
-                    let slot = store.inner.epoch.reserve().unwrap();
-                    store.inner.epoch.protect_and_drain(&slot);
+                    let slot = store.epoch().reserve().unwrap();
+                    store.epoch().protect_and_drain(&slot);
                     ready.wait();
-                    let address = store.inner.block_allocate(&slot, page_size).unwrap();
-                    store.inner.epoch.release(slot);
+                    let address = store.core().block_allocate(&slot, page_size).unwrap();
+                    store.epoch().release(slot);
                     assert_eq!(address.offset(), 0);
                     address.page()
                 }));
             }
             ready.wait();
             let deadline = Instant::now() + Duration::from_secs(5);
-            while store.inner.hlog.tail.0.load(Ordering::Acquire) < minimum
-                && Instant::now() < deadline
+            while store.hlog().tail.0.load(Ordering::Acquire) < minimum && Instant::now() < deadline
             {
                 std::thread::yield_now();
             }
             // Later arrivals can temporarily reserve before cancelling. The
             // invariant is the participant bound, not a constant closed offset.
             let mut observed = Vec::with_capacity(1002);
-            observed.push(store.inner.hlog.tail.0.load(Ordering::Acquire));
+            observed.push(store.hlog().tail.0.load(Ordering::Acquire));
             for _ in 0..1000 {
-                observed.push(store.inner.hlog.tail.0.load(Ordering::Acquire));
+                observed.push(store.hlog().tail.0.load(Ordering::Acquire));
                 std::thread::yield_now();
             }
             let mut public_retries = true;
             for _ in 0..100 {
-                public_retries &=
-                    matches!(store.inner.hlog.allocate(page_size), Allocation::Retry(3));
+                public_retries &= matches!(store.hlog().allocate(page_size), Allocation::Retry(3));
             }
-            observed.push(store.inner.hlog.tail.0.load(Ordering::Acquire));
+            observed.push(store.hlog().tail.0.load(Ordering::Acquire));
             // Always release the old reader before checking the verdict, so
             // even a red run can drain the allocation threads and retain output.
-            store.inner.epoch.release(pin);
+            store.epoch().release(pin);
             let pages: std::collections::BTreeSet<_> = workers
                 .into_iter()
                 .map(|worker| worker.join().unwrap())
@@ -918,7 +915,7 @@ mod flush_tests {
             },
             ..Default::default()
         });
-        store.inner.hlog.set_tail_page_for_test(Address::MAX_PAGE);
+        store.hlog().set_tail_page_for_test(Address::MAX_PAGE);
 
         let mut session = store.start_session();
         let mut saw_oom = false;
@@ -946,7 +943,7 @@ mod flush_tests {
         assert_eq!(tail.page(), Address::MAX_PAGE);
         assert!(!tail.in_read_cache());
         assert!(tail <= Address::MAX);
-        assert_eq!(tail.offset(), store.inner.hlog.page_size() - 8);
+        assert_eq!(tail.offset(), store.hlog().page_size() - 8);
 
         // Subsequent RMW and tombstone delete return OutOfMemory cleanly (no panic).
         let mut rmw_op = Op {
@@ -959,7 +956,7 @@ mod flush_tests {
         // Flushing up to `tail` on `Address::MAX_PAGE` must not panic or overflow.
         store.shift_read_only_to(tail);
         session.refresh();
-        assert!(store.inner.hlog.flushed_until() >= tail);
+        assert!(store.hlog().flushed_until() >= tail);
 
         // Deleting an existing read-only key requires a tombstone -> OutOfMemory cleanly.
         let del_op = Op {

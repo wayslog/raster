@@ -1,0 +1,1045 @@
+//! Core read, upsert, RMW, delete, allocation, and chain-traversal algorithms
+//! on [`FasterKvCore`].
+use super::FasterKvCore;
+use super::cpr_gate::{Gate, LockGuard, OpMode};
+use super::epoch::SlotId;
+use super::state::Phase;
+use crate::index::{Entry as IndexEntry, Slot};
+use crate::log::{Allocation, FIRST_VALID_OFFSET, NewPageResult};
+use crate::types::address::Address;
+use crate::types::kv::{
+    DeleteContext, Key, KeyContext, ReadContext, RmwContext, UpsertContext, Value,
+};
+use crate::types::record::{Layout, Record, RecordInfo, ReservationGuard};
+use crate::types::status::Status;
+
+/// Outcome of an internal attempt that may need to be re-run.
+enum Attempt {
+    Done(Status),
+    Retry,
+    /// Read from the device: address, observed entry, old lock marked.
+    Disk(Address, Address, bool),
+    /// Retry after refresh; the flag says whether the old lock is marked.
+    RetryLater(bool),
+    /// CPR shift detected: the session must move to v+1 and retry.
+    Shift,
+}
+
+/// Result of an operation that may need a record read from the device.
+pub(crate) enum Outcome {
+    Done(Status),
+    /// Read the record at `address`; `observed` is the index entry seen.
+    Disk {
+        address: Address,
+        observed: Address,
+        /// The request holds the old-side checkpoint lock for its key.
+        marked: bool,
+    },
+    /// Retry after the session refreshes (fuzzy region or CPR lock conflict).
+    RetryLater {
+        marked: bool,
+    },
+    /// CPR shift detected: refresh into version v+1 and retry.
+    Shift,
+}
+
+impl<K: Key, V: Value> FasterKvCore<K, V> {
+    #[inline(always)]
+    pub(crate) fn record(&self, address: Address) -> Record<K, V> {
+        // SAFETY: callers only pass addresses in [head, tail) under epoch
+        // protection; such addresses are aligned to `Layout::<K, V>::RECORD_ALIGN`.
+        unsafe { Record::from_ptr(self.hlog.get(address)) }
+    }
+
+    /// True when `previous` is either `Address::INVALID` (end of chain) or a
+    /// strictly older record-aligned address in the main hybrid log.
+    #[inline(always)]
+    pub(crate) fn valid_previous(&self, previous: Address, current: Address) -> bool {
+        previous == Address::INVALID
+            || (previous < current
+                && previous >= Address::new(0, FIRST_VALID_OFFSET)
+                && self.hlog.valid_record_boundary(previous))
+    }
+
+    /// Steps one `previous` link from `record` at `current_addr`, enforcing
+    /// strict monotonic descent and valid record alignment (`Address::INVALID`
+    /// ends the chain). Returns `None` if the link is corrupt.
+    #[inline(always)]
+    pub(super) fn prev_in_chain(
+        &self,
+        record: Record<K, V>,
+        current_addr: Address,
+    ) -> Option<Address> {
+        let prev = record.info().previous();
+        self.valid_previous(prev, current_addr).then_some(prev)
+    }
+
+    /// Follows `previous` links from `address` while it is in memory.
+    #[inline(always)]
+    fn trace_back<C: KeyContext<K>>(
+        &self,
+        ctx: &C,
+        mut address: Address,
+        head: Address,
+    ) -> Address {
+        while address >= head {
+            let record = self.record(address);
+            // SAFETY: published records have initialized keys.
+            if unsafe { ctx.key_equals_ptr(record.key_ptr()) } {
+                break;
+            }
+            let Some(prev) = self.prev_in_chain(record, address) else {
+                address = Address::INVALID;
+                break;
+            };
+            address = prev;
+        }
+        address
+    }
+
+    #[cfg(test)]
+    pub(crate) fn block_allocate(&self, slot: &SlotId, size: u64) -> Result<Address, Status> {
+        self.block_allocate_tracked(slot, size)
+            .map(|(addr, _)| addr)
+    }
+
+    /// Allocates `size` bytes from the hybrid log, returning `Ok((address, refreshed))`
+    /// where `refreshed` is true iff the session advanced its epoch while
+    /// waiting for a log frame (in which case any previously located index
+    /// `Slot` must not be dereferenced directly).
+    ///
+    /// Returns `Err(Status::IoError)` when an earlier log flush failed and no
+    /// frame can be freed to open the next page, or `Err(Status::OutOfMemory)`
+    /// when [`Address::MAX_PAGE`] has been exhausted.
+    pub(super) fn block_allocate_tracked(
+        &self,
+        slot: &SlotId,
+        size: u64,
+    ) -> Result<(Address, bool), Status> {
+        let mut refreshed = false;
+        loop {
+            // SAFETY: the session retains its reserved epoch slot throughout
+            // this synchronous call and cannot reserve concurrently with it.
+            // Waiting for the closed page also avoids repeated rejected work.
+            match unsafe {
+                self.hlog
+                    .reserve_for_session_aligned(size, Layout::<K, V>::RECORD_ALIGN as u64)
+            } {
+                Allocation::Ok(address) => return Ok((address, refreshed)),
+                Allocation::PageFull(page) | Allocation::Retry(page) => loop {
+                    match self.hlog.new_page(page) {
+                        NewPageResult::Opened => break,
+                        NewPageResult::Exhausted => return Err(Status::OutOfMemory),
+                        NewPageResult::Wait => {
+                            if self.hlog.flush_failed() {
+                                return Err(Status::IoError);
+                            }
+                            refreshed = true;
+                            self.hlog.try_complete_device();
+                            self.epoch.protect_and_drain(slot);
+                            std::thread::yield_now();
+                        }
+                    }
+                },
+            }
+        }
+    }
+
+    /// Publishes `new_address` into `slot` when `block_allocate_tracked` did
+    /// not advance the epoch; otherwise re-locates the entry by `hash()` to
+    /// avoid touching an overflow bucket that may have been reclaimed during
+    /// the epoch refresh.
+    #[inline(always)]
+    pub(super) fn try_update_after_alloc(
+        &self,
+        slot: Slot<'_>,
+        new_address: Address,
+        refreshed: bool,
+        hash: impl FnOnce() -> u64,
+    ) -> bool {
+        if !refreshed {
+            slot.try_update(new_address)
+        } else {
+            self.try_update_after_refresh(hash(), slot.entry, new_address)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn try_update_after_refresh(
+        &self,
+        hash: u64,
+        expected: IndexEntry,
+        new_address: Address,
+    ) -> bool {
+        self.index
+            .find(hash)
+            .is_some_and(|fresh| fresh.entry == expected && fresh.try_update(new_address))
+    }
+
+    #[inline(always)]
+    pub(super) fn internal_read<const ABORT: bool, C: ReadContext<K, V>>(
+        &self,
+        ctx: &mut C,
+        mode: OpMode,
+    ) -> Outcome {
+        if mode.plain {
+            self.read_attempt::<false, ABORT, C>(ctx, mode)
+        } else {
+            self.read_general::<ABORT, C>(ctx, mode)
+        }
+    }
+
+    /// Reads outside the plain fast path, kept out of line so the fast path
+    /// stays small enough to inline fully.
+    #[inline(never)]
+    fn read_general<const ABORT: bool, C: ReadContext<K, V>>(
+        &self,
+        ctx: &mut C,
+        mode: OpMode,
+    ) -> Outcome {
+        self.read_attempt::<true, ABORT, C>(ctx, mode)
+    }
+
+    /// `RC`: index entries may point into the read cache.
+    #[inline(always)]
+    fn read_attempt<const RC: bool, const ABORT: bool, C: ReadContext<K, V>>(
+        &self,
+        ctx: &mut C,
+        mode: OpMode,
+    ) -> Outcome {
+        let hash = ctx.key_hash();
+        let Some(slot) = self.index.find(hash) else {
+            return Outcome::Done(Status::NotFound);
+        };
+        let mut entry = slot.entry.address();
+        if RC && entry.in_read_cache() {
+            if mode.phase == Phase::Prepare {
+                // During PREPARE, read-cache records do not carry a CPR version;
+                // bypass the cache so `read_from_entry` evaluates the underlying
+                // log entry's version and shifts to `v + 1` if needed.
+                entry = self.skip_read_cache(entry);
+            } else {
+                match self.read_cached(ctx, slot, entry) {
+                    Ok(status) => return Outcome::Done(status),
+                    Err(address) => entry = address,
+                }
+            }
+        }
+        self.read_from_entry::<RC, ABORT, C>(ctx, mode, hash, entry, slot.entry.address(), None)
+    }
+
+    #[inline(always)]
+    pub(super) fn read_from_entry<
+        const CHECKPOINT: bool,
+        const ABORT: bool,
+        C: ReadContext<K, V>,
+    >(
+        &self,
+        ctx: &mut C,
+        mode: OpMode,
+        hash: u64,
+        entry: Address,
+        observed: Address,
+        cold_begin: Option<Address>,
+    ) -> Outcome {
+        let head = self.hlog.head.load();
+        if CHECKPOINT
+            && mode.phase == Phase::Prepare
+            && !mode.holds_old
+            && self.entry_requires_shift(self.latest_version(entry, head), mode.version)
+        {
+            return Outcome::Shift;
+        }
+        let address = self.trace_back(ctx, entry, head);
+        if address >= head {
+            let record = self.record(address);
+            if record.info().tombstone() {
+                return Outcome::Done(if ABORT {
+                    Status::Aborted
+                } else {
+                    Status::NotFound
+                });
+            }
+            // safe_read_only never exceeds read_only. Mutable-tail reads can
+            // use the inline boundary without following shared flush state;
+            // the fuzzy region still needs the epoch-safe boundary.
+            let atomic =
+                address >= self.hlog.read_only.load() || address >= self.hlog.safe_read_only();
+            // SAFETY: The complete published value stays live under the epoch.
+            unsafe { ctx.get_from_log(record.value_ptr(), atomic) };
+            Outcome::Done(Status::Ok)
+        } else if address < cold_begin.unwrap_or_else(|| self.hlog.begin.load()) {
+            Outcome::Done(Status::NotFound)
+        } else if !CHECKPOINT {
+            Outcome::Disk {
+                address,
+                observed,
+                marked: mode.holds_old,
+            }
+        } else {
+            match self.mark_pending(mode, hash, LockGuard::none()) {
+                Some(marked) => Outcome::Disk {
+                    address,
+                    observed,
+                    marked,
+                },
+                None => Outcome::Shift,
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn internal_upsert<C: UpsertContext<K, V>>(
+        &self,
+        slot_id: &SlotId,
+        ctx: &mut C,
+        mode: OpMode,
+        #[cfg(feature = "stats")] invalidations: &mut u32,
+    ) -> Outcome {
+        if mode.plain {
+            self.upsert_loop::<true, false, C>(
+                slot_id,
+                ctx,
+                mode,
+                #[cfg(feature = "stats")]
+                invalidations,
+            )
+        } else {
+            self.upsert_general(
+                slot_id,
+                ctx,
+                mode,
+                #[cfg(feature = "stats")]
+                invalidations,
+            )
+        }
+    }
+
+    /// Upserts outside the plain fast path, kept out of line.
+    #[inline(never)]
+    fn upsert_general<C: UpsertContext<K, V>>(
+        &self,
+        slot_id: &SlotId,
+        ctx: &mut C,
+        mode: OpMode,
+        #[cfg(feature = "stats")] invalidations: &mut u32,
+    ) -> Outcome {
+        if mode.phase == Phase::Rest {
+            self.upsert_loop::<true, true, C>(
+                slot_id,
+                ctx,
+                mode,
+                #[cfg(feature = "stats")]
+                invalidations,
+            )
+        } else {
+            self.upsert_loop::<false, true, C>(
+                slot_id,
+                ctx,
+                mode,
+                #[cfg(feature = "stats")]
+                invalidations,
+            )
+        }
+    }
+
+    #[inline(always)]
+    fn upsert_loop<const REST: bool, const RC: bool, C: UpsertContext<K, V>>(
+        &self,
+        slot_id: &SlotId,
+        ctx: &mut C,
+        mode: OpMode,
+        #[cfg(feature = "stats")] invalidations: &mut u32,
+    ) -> Outcome {
+        let hash = ctx.key_hash();
+        loop {
+            match self.upsert_attempt::<REST, RC, C>(
+                slot_id,
+                ctx,
+                mode,
+                hash,
+                #[cfg(feature = "stats")]
+                invalidations,
+            ) {
+                Attempt::Done(status) => return Outcome::Done(status),
+                Attempt::Retry => {}
+                Attempt::Shift => return Outcome::Shift,
+                Attempt::RetryLater(marked) => return Outcome::RetryLater { marked },
+                Attempt::Disk(..) => unreachable!("blind upserts never read the device"),
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn upsert_attempt<const REST: bool, const RC: bool, C: UpsertContext<K, V>>(
+        &self,
+        slot_id: &SlotId,
+        ctx: &mut C,
+        mode: OpMode,
+        hash: u64,
+        #[cfg(feature = "stats")] invalidations: &mut u32,
+    ) -> Attempt {
+        let slot = self.index.find_or_create(hash);
+        self.hlog.prefetch_for_write(slot.entry.address());
+        // Load both boundaries before touching the record, as FASTER does.
+        let head = self.hlog.head.load();
+        let read_only = self.hlog.read_only.load();
+        let entry = if RC {
+            self.skip_and_invalidate(slot.entry.address(), ctx)
+        } else {
+            slot.entry.address()
+        };
+        let (gate, _guard) = if REST {
+            (Gate::Normal, LockGuard::none())
+        } else {
+            self.cpr_gate(mode, hash, self.latest_version(entry, head))
+        };
+        match gate {
+            Gate::Normal => {}
+            Gate::ForceRcu => {}
+            Gate::Shift => return Attempt::Shift,
+            Gate::RetryLater => return Attempt::RetryLater(mode.holds_old),
+        }
+        let address = self.trace_back(ctx, entry, head);
+        if gate == Gate::Normal && address >= read_only {
+            let record = self.record(address);
+            let info = record.info();
+            if !info.tombstone()
+                && (REST || self.cpr_allows_in_place(mode, address, info))
+                // SAFETY: published record in the mutable region.
+                && unsafe { ctx.put_atomic_ptr(record.value_ptr()) }
+            {
+                return Attempt::Done(Status::Ok);
+            }
+        }
+        self.upsert_append(
+            slot_id,
+            ctx,
+            slot,
+            entry,
+            mode.version,
+            #[cfg(feature = "stats")]
+            invalidations,
+        )
+    }
+
+    /// Appends a new record for an upsert. Kept out of line so the in-place
+    /// update stays on the straight-line hot path.
+    #[cold]
+    #[inline(never)]
+    fn upsert_append<C: UpsertContext<K, V>>(
+        &self,
+        slot_id: &SlotId,
+        ctx: &mut C,
+        slot: Slot<'_>,
+        previous: Address,
+        version: u32,
+        #[cfg(feature = "stats")] invalidations: &mut u32,
+    ) -> Attempt {
+        let (new_address, refreshed) =
+            match self.append_upsert_record_tracked(slot_id, ctx, previous, version, false) {
+                Ok(alloc) => alloc,
+                Err(status) => return Attempt::Done(status),
+            };
+        if self.try_update_after_alloc(slot, new_address, refreshed, || ctx.key_hash()) {
+            Attempt::Done(Status::Ok)
+        } else {
+            self.record(new_address).set_invalid();
+            #[cfg(feature = "stats")]
+            {
+                *invalidations = invalidations.saturating_add(1);
+            }
+            Attempt::Retry
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn append_upsert_record<C: UpsertContext<K, V>>(
+        &self,
+        slot_id: &SlotId,
+        ctx: &mut C,
+        previous: Address,
+        version: u32,
+        tombstone: bool,
+    ) -> Result<Address, Status> {
+        self.append_upsert_record_tracked(slot_id, ctx, previous, version, tombstone)
+            .map(|(addr, _)| addr)
+    }
+
+    #[inline(always)]
+    fn append_upsert_record_tracked<C: UpsertContext<K, V>>(
+        &self,
+        slot_id: &SlotId,
+        ctx: &mut C,
+        previous: Address,
+        version: u32,
+        tombstone: bool,
+    ) -> Result<(Address, bool), Status> {
+        let value_size = ctx.value_size();
+        let size = Layout::<K, V>::size(ctx.key_size(), value_size);
+        let (new_address, refreshed) = self.block_allocate_tracked(slot_id, size as u64)?;
+        let record = self.record(new_address);
+        let info = RecordInfo::new(previous, version, tombstone);
+        // SAFETY: freshly allocated and not yet published.
+        let guard = unsafe { ReservationGuard::new(record, size) };
+        // SAFETY: freshly allocated and not yet published.
+        unsafe {
+            let value = record.initialize_key(ctx, value_size);
+            ctx.put(value);
+            record.publish(info);
+        };
+        guard.disarm();
+        Ok((new_address, refreshed))
+    }
+
+    #[inline(always)]
+    pub(super) fn internal_rmw<const CREATE: bool, const ABORT: bool, C: RmwContext<K, V>>(
+        &self,
+        slot_id: &SlotId,
+        ctx: &mut C,
+        mode: OpMode,
+        #[cfg(feature = "stats")] invalidations: &mut u32,
+    ) -> Outcome {
+        if mode.plain {
+            self.rmw_loop::<true, false, CREATE, ABORT, C>(
+                slot_id,
+                ctx,
+                mode,
+                #[cfg(feature = "stats")]
+                invalidations,
+            )
+        } else {
+            self.rmw_general::<CREATE, ABORT, C>(
+                slot_id,
+                ctx,
+                mode,
+                #[cfg(feature = "stats")]
+                invalidations,
+            )
+        }
+    }
+
+    /// RMWs outside the plain fast path, kept out of line.
+    #[inline(never)]
+    fn rmw_general<const CREATE: bool, const ABORT: bool, C: RmwContext<K, V>>(
+        &self,
+        slot_id: &SlotId,
+        ctx: &mut C,
+        mode: OpMode,
+        #[cfg(feature = "stats")] invalidations: &mut u32,
+    ) -> Outcome {
+        if mode.phase == Phase::Rest {
+            self.rmw_loop::<true, true, CREATE, ABORT, C>(
+                slot_id,
+                ctx,
+                mode,
+                #[cfg(feature = "stats")]
+                invalidations,
+            )
+        } else {
+            self.rmw_loop::<false, true, CREATE, ABORT, C>(
+                slot_id,
+                ctx,
+                mode,
+                #[cfg(feature = "stats")]
+                invalidations,
+            )
+        }
+    }
+
+    #[inline(always)]
+    fn rmw_loop<
+        const REST: bool,
+        const RC: bool,
+        const CREATE: bool,
+        const ABORT: bool,
+        C: RmwContext<K, V>,
+    >(
+        &self,
+        slot_id: &SlotId,
+        ctx: &mut C,
+        mode: OpMode,
+        #[cfg(feature = "stats")] invalidations: &mut u32,
+    ) -> Outcome {
+        let hash = ctx.key_hash();
+        loop {
+            match self.rmw_attempt::<REST, RC, CREATE, ABORT, C>(
+                slot_id,
+                ctx,
+                mode,
+                hash,
+                #[cfg(feature = "stats")]
+                invalidations,
+            ) {
+                Attempt::Done(status) => return Outcome::Done(status),
+                Attempt::Disk(address, observed, marked) => {
+                    return Outcome::Disk {
+                        address,
+                        observed,
+                        marked,
+                    };
+                }
+                Attempt::RetryLater(marked) => return Outcome::RetryLater { marked },
+                Attempt::Shift => return Outcome::Shift,
+                Attempt::Retry => {}
+            }
+        }
+    }
+
+    /// Continues an RMW whose source came from the device (`None` if the key
+    /// was not found there). Restarts if a newer record was published meanwhile.
+    ///
+    /// # Safety
+    /// Any supplied `*const V` must be properly aligned and point to a complete,
+    /// initialized `V` that stays live for the duration of this call.
+    pub(super) unsafe fn rmw_from_disk<
+        const CREATE: bool,
+        const ABORT: bool,
+        C: RmwContext<K, V>,
+    >(
+        &self,
+        slot_id: &SlotId,
+        ctx: &mut C,
+        mode: OpMode,
+        observed: Address,
+        source: Option<(*const V, bool)>,
+        #[cfg(feature = "stats")] invalidations: &mut u32,
+    ) -> Outcome {
+        let hash = ctx.key_hash();
+        let slot = self.index.find_or_create(hash);
+        if self.skip_and_invalidate(slot.entry.address(), ctx) != observed {
+            return self.internal_rmw::<CREATE, ABORT, C>(
+                slot_id,
+                ctx,
+                mode,
+                #[cfg(feature = "stats")]
+                invalidations,
+            );
+        }
+        // The request released any checkpoint lock when it went pending, so
+        // apply the CPR rules again before appending: a v+1 copy must not
+        // overtake a still-pending v request on the same key.
+        let (gate, _guard) = if mode.phase == Phase::Rest {
+            (Gate::Normal, LockGuard::none())
+        } else {
+            let head = self.hlog.head.load();
+            self.cpr_gate(mode, hash, self.latest_version(observed, head))
+        };
+        match gate {
+            Gate::Normal | Gate::ForceRcu => {}
+            Gate::Shift => return Outcome::Shift,
+            Gate::RetryLater => {
+                return Outcome::RetryLater {
+                    marked: mode.holds_old,
+                };
+            }
+        }
+        let value = source
+            .filter(|(_, tombstone)| !tombstone)
+            .map(|(value, _)| value);
+        if !CREATE && value.is_none() {
+            return Outcome::Done(if ABORT && source.is_some() {
+                Status::Aborted
+            } else {
+                Status::NotFound
+            });
+        }
+        // SAFETY: caller guarantees `value` stays live and valid during this call.
+        match unsafe {
+            self.publish_rmw(
+                slot_id,
+                ctx,
+                slot,
+                observed,
+                mode.version,
+                value,
+                #[cfg(feature = "stats")]
+                invalidations,
+            )
+        } {
+            Ok(true) => Outcome::Done(Status::Ok),
+            Ok(false) => self.internal_rmw::<CREATE, ABORT, C>(
+                slot_id,
+                ctx,
+                mode,
+                #[cfg(feature = "stats")]
+                invalidations,
+            ),
+            Err(status) => Outcome::Done(status),
+        }
+    }
+
+    /// Publishes a routed RMW only against the hot chain it checked before
+    /// falling back. Read-cache insertion and eviction preserve that chain.
+    ///
+    /// # Safety
+    /// Any supplied `*const V` must be properly aligned and point to a complete,
+    /// initialized `V` that stays live for the duration of this call.
+    pub(super) unsafe fn insert_rmw_if_head<C: RmwContext<K, V>>(
+        &self,
+        slot_id: &SlotId,
+        ctx: &mut C,
+        mode: OpMode,
+        expected: Address,
+        source: Option<*const V>,
+        #[cfg(feature = "stats")] invalidations: &mut u32,
+    ) -> Outcome {
+        let hash = ctx.key_hash();
+        let slot = self.index.find_or_create(hash);
+        if self.skip_read_cache(slot.entry.address()) != expected {
+            return Outcome::Done(Status::Aborted);
+        }
+        let (gate, _guard) = if mode.phase == Phase::Rest {
+            (Gate::Normal, LockGuard::none())
+        } else {
+            let head = self.hlog.head.load();
+            self.cpr_gate(mode, hash, self.latest_version(expected, head))
+        };
+        match gate {
+            Gate::Normal | Gate::ForceRcu => {}
+            Gate::Shift => return Outcome::Shift,
+            Gate::RetryLater => {
+                return Outcome::RetryLater {
+                    marked: mode.holds_old,
+                };
+            }
+        }
+        self.skip_and_invalidate(slot.entry.address(), ctx);
+        // SAFETY: caller guarantees `source` stays live and valid during this call.
+        match unsafe {
+            self.publish_rmw(
+                slot_id,
+                ctx,
+                slot,
+                expected,
+                mode.version,
+                source,
+                #[cfg(feature = "stats")]
+                invalidations,
+            )
+        } {
+            Ok(true) => Outcome::Done(Status::Ok),
+            Ok(false) => Outcome::Done(Status::Aborted),
+            Err(status) => Outcome::Done(status),
+        }
+    }
+
+    /// Appends an RMW record directly to the log without touching the in-memory
+    /// hash index; used by `ColdStore` where `ColdIndex` owns chain heads.
+    ///
+    /// # Safety
+    /// Any supplied `*const V` must be properly aligned and point to a complete,
+    /// initialized `V` that stays live for the duration of this call.
+    pub(super) unsafe fn append_rmw_record<C: RmwContext<K, V>>(
+        &self,
+        slot_id: &SlotId,
+        ctx: &mut C,
+        previous: Address,
+        version: u32,
+        source: Option<*const V>,
+    ) -> Result<Address, Status> {
+        let value_size = source.map_or_else(
+            || ctx.initial_value_size(),
+            // SAFETY: caller guarantees `old` points to a complete, live `V`.
+            |old| unsafe { ctx.copy_value_size_ptr(old) },
+        );
+        let size = Layout::<K, V>::size(ctx.key_size(), value_size);
+        let (new_address, _) = self.block_allocate_tracked(slot_id, size as u64)?;
+        let record = self.record(new_address);
+        let info = RecordInfo::new(previous, version, false);
+        // SAFETY: freshly allocated and not yet published.
+        let guard = unsafe { ReservationGuard::new(record, size) };
+        // SAFETY: freshly allocated and not yet published; `source` stays owned
+        // by the caller for the duration of this call.
+        unsafe {
+            let value = record.initialize_key(ctx, value_size);
+            match source {
+                Some(old) => ctx.rmw_copy_ptr(old, value),
+                None => ctx.rmw_initial(value),
+            }
+            record.publish(info);
+        }
+        guard.disarm();
+        Ok(new_address)
+    }
+
+    /// Appends from an owned source that cannot be evicted by allocation.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn publish_rmw<C: RmwContext<K, V>>(
+        &self,
+        slot_id: &SlotId,
+        ctx: &mut C,
+        slot: Slot<'_>,
+        previous: Address,
+        version: u32,
+        source: Option<*const V>,
+        #[cfg(feature = "stats")] invalidations: &mut u32,
+    ) -> Result<bool, Status> {
+        let value_size = source.map_or_else(
+            || ctx.initial_value_size(),
+            // SAFETY: caller guarantees `old` points to a complete, live `V`.
+            |old| unsafe { ctx.copy_value_size_ptr(old) },
+        );
+        let size = Layout::<K, V>::size(ctx.key_size(), value_size);
+        let (new_address, refreshed) = self.block_allocate_tracked(slot_id, size as u64)?;
+        let record = self.record(new_address);
+        let info = RecordInfo::new(previous, version, false);
+        // SAFETY: freshly allocated and not yet published.
+        let guard = unsafe { ReservationGuard::new(record, size) };
+        // SAFETY: freshly allocated; the source remains owned by the caller.
+        unsafe {
+            let value = record.initialize_key(ctx, value_size);
+            match source {
+                Some(old) => ctx.rmw_copy_ptr(old, value),
+                None => ctx.rmw_initial(value),
+            }
+            record.publish(info);
+        };
+        guard.disarm();
+        if self.try_update_after_alloc(slot, new_address, refreshed, || ctx.key_hash()) {
+            Ok(true)
+        } else {
+            record.set_invalid();
+            #[cfg(feature = "stats")]
+            {
+                *invalidations = invalidations.saturating_add(1);
+            }
+            Ok(false)
+        }
+    }
+
+    #[inline(always)]
+    fn rmw_attempt<
+        const REST: bool,
+        const RC: bool,
+        const CREATE: bool,
+        const ABORT: bool,
+        C: RmwContext<K, V>,
+    >(
+        &self,
+        slot_id: &SlotId,
+        ctx: &mut C,
+        mode: OpMode,
+        hash: u64,
+        #[cfg(feature = "stats")] invalidations: &mut u32,
+    ) -> Attempt {
+        let slot = self.index.find_or_create(hash);
+        self.hlog.prefetch_for_write(slot.entry.address());
+        let head = self.hlog.head.load();
+        let read_only = self.hlog.read_only.load();
+        let entry = if RC {
+            self.skip_and_invalidate(slot.entry.address(), ctx)
+        } else {
+            slot.entry.address()
+        };
+        let (gate, guard) = if REST {
+            (Gate::Normal, LockGuard::none())
+        } else {
+            self.cpr_gate(mode, hash, self.latest_version(entry, head))
+        };
+        match gate {
+            Gate::Normal | Gate::ForceRcu => {}
+            Gate::Shift => return Attempt::Shift,
+            Gate::RetryLater => return Attempt::RetryLater(mode.holds_old),
+        }
+        let mut address = entry;
+        while address >= head {
+            let record = self.record(address);
+            // SAFETY: published record protected by the session's epoch.
+            if unsafe { ctx.key_equals_ptr(record.key_ptr()) } {
+                // Reuse the matching record instead of resolving its frame again.
+                let info = record.info();
+                if address >= read_only
+                    && gate == Gate::Normal
+                    && !info.tombstone()
+                    && (REST || self.cpr_allows_in_place(mode, address, info))
+                    // SAFETY: published record in the mutable region.
+                    && unsafe { ctx.rmw_atomic_ptr(record.value_ptr()) }
+                {
+                    return Attempt::Done(Status::Ok);
+                }
+                break;
+            }
+            let Some(prev) = self.prev_in_chain(record, address) else {
+                address = Address::INVALID;
+                break;
+            };
+            address = prev;
+        }
+        if address < read_only {
+            if address >= self.hlog.safe_read_only() {
+                // Fuzzy region: another session may still update in place, so a
+                // copy could lose its update. Retry once safe_read_only advances.
+                return match self.mark_pending(mode, hash, guard) {
+                    Some(marked) => Attempt::RetryLater(marked),
+                    None => Attempt::Shift,
+                };
+            } else if address >= self.hlog.begin.load() && address < head {
+                return match self.mark_pending(mode, hash, guard) {
+                    Some(marked) => Attempt::Disk(address, entry, marked),
+                    None => Attempt::Shift,
+                };
+            }
+        }
+        self.rmw_append::<CREATE, ABORT, C>(
+            slot_id,
+            ctx,
+            slot,
+            RecordInfo::new(entry, mode.version, false),
+            address,
+            head,
+            #[cfg(feature = "stats")]
+            invalidations,
+        )
+    }
+
+    /// Keeps allocation and copying out of the in-place update's hot path.
+    /// The caller retains its CPR guard until this attempt returns.
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn rmw_append<const CREATE: bool, const ABORT: bool, C: RmwContext<K, V>>(
+        &self,
+        slot_id: &SlotId,
+        ctx: &mut C,
+        slot: Slot<'_>,
+        info: RecordInfo,
+        address: Address,
+        head: Address,
+        #[cfg(feature = "stats")] invalidations: &mut u32,
+    ) -> Attempt {
+        let record = (address >= head).then(|| self.record(address));
+        let source = record.as_ref().filter(|record| !record.info().tombstone());
+        if !CREATE && source.is_none() {
+            return Attempt::Done(if ABORT && record.is_some() {
+                Status::Aborted
+            } else {
+                Status::NotFound
+            });
+        }
+        let value_size = source.map_or_else(
+            || ctx.initial_value_size(),
+            |old| {
+                // SAFETY: published source still protected before allocation.
+                unsafe { ctx.copy_value_size_ptr(old.value_ptr()) }
+            },
+        );
+        let size = Layout::<K, V>::size(ctx.key_size(), value_size);
+        let (new_address, refreshed) = match self.block_allocate_tracked(slot_id, size as u64) {
+            Ok(alloc) => alloc,
+            Err(status) => return Attempt::Done(status),
+        };
+        let record = self.record(new_address);
+        // SAFETY: freshly allocated and not yet published.
+        let guard = unsafe { ReservationGuard::new(record, size) };
+        if source.is_some() && address < self.hlog.head.load() {
+            // Allocation refreshed the epoch and evicted the source. Dropping
+            // `guard` writes an atomic skip header without ever publishing an
+            // uninitialized or transient non-tombstone record.
+            drop(guard);
+            #[cfg(feature = "stats")]
+            {
+                *invalidations = invalidations.saturating_add(1);
+            }
+            return Attempt::Retry;
+        }
+        // SAFETY: fresh destination; any source is still resident and protected.
+        unsafe {
+            let value = record.initialize_key(ctx, value_size);
+            match source {
+                Some(old) => ctx.rmw_copy_ptr(old.value_ptr(), value),
+                None => ctx.rmw_initial(value),
+            }
+            record.publish(info);
+        };
+        guard.disarm();
+        if self.try_update_after_alloc(slot, new_address, refreshed, || ctx.key_hash()) {
+            Attempt::Done(Status::Ok)
+        } else {
+            record.set_invalid();
+            #[cfg(feature = "stats")]
+            {
+                *invalidations = invalidations.saturating_add(1);
+            }
+            Attempt::Retry
+        }
+    }
+
+    #[inline]
+    pub(super) fn internal_delete<const FORCE: bool, C: DeleteContext<K>>(
+        &self,
+        slot_id: &SlotId,
+        ctx: &C,
+        mode: OpMode,
+        #[cfg(feature = "stats")] invalidations: &mut u32,
+    ) -> Outcome {
+        let hash = ctx.key_hash();
+        loop {
+            let Some(slot) = (if FORCE {
+                Some(self.index.find_or_create(hash))
+            } else {
+                self.index.find(hash)
+            }) else {
+                return Outcome::Done(Status::NotFound);
+            };
+            let head = self.hlog.head.load();
+            let read_only = self.hlog.read_only.load();
+            let entry = self.skip_and_invalidate(slot.entry.address(), ctx);
+            let (gate, _guard) = if mode.phase == Phase::Rest {
+                (Gate::Normal, LockGuard::none())
+            } else {
+                self.cpr_gate(mode, hash, self.latest_version(entry, head))
+            };
+            match gate {
+                Gate::Normal | Gate::ForceRcu => {}
+                Gate::Shift => return Outcome::Shift,
+                Gate::RetryLater => {
+                    return Outcome::RetryLater {
+                        marked: mode.holds_old,
+                    };
+                }
+            }
+            let address = self.trace_back(ctx, entry, head);
+            if gate == Gate::Normal && address >= read_only {
+                let record = self.record(address);
+                let info = record.info();
+                if mode.phase == Phase::Rest || self.cpr_allows_in_place(mode, address, info) {
+                    let previous = info.previous();
+                    record.set_tombstone();
+                    if !FORCE
+                        && slot.entry.address() == address
+                        && previous < self.hlog.begin.load()
+                    {
+                        let _ = slot.try_clear();
+                    }
+                    return Outcome::Done(Status::Ok);
+                }
+            }
+            if !FORCE && address < self.hlog.begin.load() {
+                return Outcome::Done(Status::NotFound);
+            }
+            let value_size = ctx.value_size().unwrap_or(size_of::<V>() as u32);
+            let size = Layout::<K, V>::size(ctx.key_size(), value_size);
+            let (new_address, refreshed) = match self.block_allocate_tracked(slot_id, size as u64) {
+                Ok(alloc) => alloc,
+                Err(status) => return Outcome::Done(status),
+            };
+            let record = self.record(new_address);
+            let info = RecordInfo::new(entry, mode.version, true);
+            // SAFETY: freshly allocated and not yet published.
+            let guard = unsafe { ReservationGuard::new(record, size) };
+            // SAFETY: freshly allocated and not yet published.
+            unsafe { record.initialize_tombstone(info, ctx, value_size) };
+            guard.disarm();
+            if self.try_update_after_alloc(slot, new_address, refreshed, || hash) {
+                return Outcome::Done(Status::Ok);
+            }
+            record.set_invalid();
+            #[cfg(feature = "stats")]
+            {
+                *invalidations = invalidations.saturating_add(1);
+            }
+        }
+    }
+}

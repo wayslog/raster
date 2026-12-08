@@ -88,6 +88,7 @@ pub mod device;
 pub(crate) mod index;
 pub(crate) mod log;
 pub use log::scan;
+pub mod store;
 pub mod types;
 
 pub use common::notify::{CompletePendingFuture, PendingSession};
@@ -104,5 +105,11 @@ pub use log::{FIRST_VALID_OFFSET, LogConfig};
 pub use scan::{
     ConcurrentLogPage, ConcurrentLogPageIterator, ConcurrentLogWorker, LogBuffering,
     LogRecordIterator, LogScanner, ScanPage, ScannedRecord,
+};
+pub use store::{
+    Action, AutoCompaction, AutoCompactionConfig, CheckpointDirs, CompactionResult, ConfigError,
+    EpochDiagnostics, FasterKv, GcCompleteCallback, GrowCallback, IndexCallback, LaggingSession,
+    LogCallback, MAX_CONFIGURABLE_SLOTS, MAX_SLOTS as MAX_SESSIONS, PausedSession, Phase,
+    RecoveryInfo, RefreshCallback, Session, StoreConfig, SystemState, TruncateCallback,
 };
 pub use types::*;

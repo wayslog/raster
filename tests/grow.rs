@@ -59,7 +59,10 @@ fn store(dir: &std::path::Path, buckets: u64) -> FasterKv<u64, AtomicU64> {
         StoreConfig {
             index_buckets: buckets,
             filepath: None,
-            pre_allocate: true,
+            device: raster::DeviceOptions {
+                pre_allocate: true,
+                ..Default::default()
+            },
             read_cache: None,
             auto_compaction: None,
             log_size_budget: 0,

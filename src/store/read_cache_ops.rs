@@ -7,16 +7,19 @@
 //! invalidating it if it holds their key, and link new records to the log
 //! address behind it. Before the cache log's head passes a page, eviction
 //! points every entry still referring to a record there back at the log.
-use super::address::Address;
-use super::hlog::Allocation;
-use super::index::Slot;
-use super::kv::{Key, KeyContext, ReadContext, Value};
-use super::record::{Layout, Record, RecordInfo, ReservationGuard};
 #[cfg(test)]
-use super::store::FasterKv;
-use super::store::{FasterKvCore, Status};
+use super::FasterKv;
+use super::FasterKvCore;
+use crate::index::Slot;
+use crate::log::Allocation;
 pub(crate) use crate::log::read_cache::ReadCache;
-pub use crate::log::read_cache::ReadCacheConfig;
+#[cfg(test)]
+use crate::log::read_cache::ReadCacheConfig;
+use crate::types::address::Address;
+use crate::types::kv::{Key, KeyContext, ReadContext, Value};
+use crate::types::record::page_frame::{RawFrameStep, decode_raw_frame};
+use crate::types::record::{Layout, Record, RecordInfo, ReservationGuard};
+use crate::types::status::Status;
 
 impl<K: Key, V: Value> FasterKvCore<K, V> {
     #[inline(always)]
@@ -302,11 +305,9 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             while offset < page_end {
                 // SAFETY: the cache head has not passed `to` yet, `base_ptr` is
                 // page-aligned, and `offset` stays aligned to `RECORD_ALIGN`.
-                match unsafe {
-                    super::record::decode_raw_frame::<K, V>(base_ptr, page_end, &mut offset)
-                } {
-                    super::record::RawFrameStep::Skip { .. } => continue,
-                    super::record::RawFrameStep::Record {
+                match unsafe { decode_raw_frame::<K, V>(base_ptr, page_end, &mut offset) } {
+                    RawFrameStep::Skip { .. } => continue,
+                    RawFrameStep::Record {
                         offset: rec_offset,
                         info,
                         record,
@@ -333,8 +334,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                             }
                         }
                     }
-                    super::record::RawFrameStep::EndOfPage { .. }
-                    | super::record::RawFrameStep::Corruption => break,
+                    RawFrameStep::EndOfPage { .. } | RawFrameStep::Corruption => break,
                 }
             }
             address = Address::new(page + 1, 0);
@@ -346,8 +346,11 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::{KeyContext, StoreConfig, UpsertContext, ValueSlot};
+    use crate::device::{DeviceOptions, NullDevice};
     use crate::log::LogConfig;
+    use crate::store::StoreConfig;
+    use crate::types::guid::Guid;
+    use crate::types::kv::{KeyContext, UpsertContext, ValueSlot};
     use std::sync::{Arc, Mutex};
 
     struct LargeValue([u64; 1024]);
@@ -389,7 +392,7 @@ mod tests {
                 },
                 ..Default::default()
             },
-            Arc::new(super::super::device::NullDevice),
+            Arc::new(NullDevice),
             ReadCacheConfig {
                 log: LogConfig {
                     page_bits: 12,
@@ -399,7 +402,7 @@ mod tests {
                 pre_allocate: true,
             },
         );
-        let mut session = store.start_session_with_guid(super::super::guid::Guid(1));
+        let mut session = store.start_session_with_guid(Guid(1));
         assert_eq!(session.upsert(&mut Put(0), 0), Status::Ok);
         let address = store.inner.index.find(0u64.hash()).unwrap().entry.address();
         let record = store.inner.record(address);
@@ -441,7 +444,7 @@ mod tests {
                 },
                 ..Default::default()
             },
-            Arc::new(super::super::device::NullDevice),
+            Arc::new(NullDevice),
             ReadCacheConfig {
                 log: LogConfig {
                     page_bits: 12,
@@ -451,7 +454,7 @@ mod tests {
                 pre_allocate: true,
             },
         );
-        let mut session = store.start_session_with_guid(super::super::guid::Guid(1));
+        let mut session = store.start_session_with_guid(Guid(1));
         let safe_ro = store.inner.hlog.safe_read_only();
         // Reject when begin > orig_safe_read_only.
         let val = 99u64;
@@ -596,13 +599,13 @@ mod tests {
                 log,
                 ..Default::default()
             },
-            Arc::new(super::super::device::NullDevice),
+            Arc::new(NullDevice),
             ReadCacheConfig {
                 log,
                 pre_allocate: true,
             },
         );
-        let mut session = store.start_session_with_guid(super::super::guid::Guid(1));
+        let mut session = store.start_session_with_guid(Guid(1));
         // Upsert hot key 2.
         let mut hot_op = CollidingOp {
             key: CollidingKey(2),
@@ -726,13 +729,13 @@ mod tests {
                 log,
                 ..Default::default()
             },
-            Arc::new(super::super::device::NullDevice),
+            Arc::new(NullDevice),
             ReadCacheConfig {
                 log,
                 pre_allocate: true,
             },
         );
-        let mut session = store.start_session_with_guid(super::super::guid::Guid(1));
+        let mut session = store.start_session_with_guid(Guid(1));
         let expected = OddValue([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
         // Mirror ColdCacheRead::get_from_log: 2 u64 words with 3 uninitialized tail bytes.
         let mut words = [std::mem::MaybeUninit::<u64>::uninit(); 2];
@@ -773,11 +776,14 @@ mod tests {
         let lazy = FasterKv::<u64, u64>::with_read_cache(
             StoreConfig {
                 index_buckets: 16,
-                pre_allocate: false,
+                device: DeviceOptions {
+                    pre_allocate: false,
+                    ..Default::default()
+                },
                 log,
                 ..Default::default()
             },
-            Arc::new(super::super::device::NullDevice),
+            Arc::new(NullDevice),
             ReadCacheConfig {
                 log,
                 pre_allocate: false,
@@ -789,11 +795,14 @@ mod tests {
         let eager = FasterKv::<u64, u64>::with_read_cache(
             StoreConfig {
                 index_buckets: 16,
-                pre_allocate: true,
+                device: DeviceOptions {
+                    pre_allocate: true,
+                    ..Default::default()
+                },
                 log,
                 ..Default::default()
             },
-            Arc::new(super::super::device::NullDevice),
+            Arc::new(NullDevice),
             ReadCacheConfig {
                 log,
                 pre_allocate: true,
@@ -817,13 +826,13 @@ mod tests {
                 log,
                 ..Default::default()
             },
-            Arc::new(super::super::device::NullDevice),
+            Arc::new(NullDevice),
             ReadCacheConfig {
                 log,
                 pre_allocate: true,
             },
         );
-        let mut session = store.start_session_with_guid(super::super::guid::Guid(1));
+        let mut session = store.start_session_with_guid(Guid(1));
         let safe_ro = store.inner.hlog.safe_read_only();
         let val = 99u64;
 
@@ -915,7 +924,7 @@ mod tests {
         assert_eq!(session.read(&mut req, 3), Status::Ok);
         assert_eq!(
             store.inner.cache().stats(),
-            super::super::stats::ReadCacheStats::default()
+            crate::core::stats::ReadCacheStats::default()
         );
         store.inner.cache().enable_stats_collection();
     }
@@ -957,7 +966,7 @@ mod tests {
             }),
             ..StoreConfig::default()
         });
-        let mut session = store.start_session_with_guid(super::super::guid::Guid(1));
+        let mut session = store.start_session_with_guid(Guid(1));
         let safe_ro = store.safe_read_only_address();
 
         // 1. Insert a skip record at the very beginning of cache page 0 via unwind.
@@ -1037,7 +1046,7 @@ mod tests {
 
     #[test]
     fn read_cache_max_page_exhaustion_skips_insertion_without_panicking() {
-        use crate::core::device::{Device, ReadCallback, WriteCallback};
+        use crate::device::{Device, ReadCallback, WriteCallback};
         use std::cell::Cell;
         use std::rc::Rc;
 

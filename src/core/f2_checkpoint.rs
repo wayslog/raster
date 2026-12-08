@@ -1,6 +1,6 @@
 //! Quiescent and concurrent non-blocking checkpoints of the hot log, cold data log, and cold index.
 
-use super::{Address, F2Kv, F2KvCore, Guid, Key, Session, Status, Value};
+use super::{Address, F2Kv, F2KvCore, Guid, Key, Status, Value};
 #[cfg(test)]
 use crate::codec::{
     Encoder, F2_CATALOG_FORMAT as FORMAT, F2_CATALOG_MAGIC as MAGIC, write_durable,
@@ -369,6 +369,32 @@ impl F2Config {
         }
     }
 
+    /// C++ FASTER `DEFAULT_F2_COMPACTION_CONFIG.hot_store`:
+    /// check every 250ms, trigger at 80% of 1 GiB, compact min(20%, 256 MiB), 4 threads.
+    pub fn default_hot_compaction() -> AutoCompactionConfig {
+        AutoCompactionConfig {
+            log_size_budget: 1 << 30,
+            check_interval: Duration::from_millis(250),
+            trigger_fraction: 0.8,
+            compact_fraction: 0.2,
+            max_compacted_bytes: 256 << 20,
+            threads: 4,
+        }
+    }
+
+    /// C++ FASTER `DEFAULT_F2_COMPACTION_CONFIG.cold_store`:
+    /// check every 250ms, trigger at 90% of 8 GiB, compact min(10%, 1 GiB), 4 threads.
+    pub fn default_cold_compaction() -> AutoCompactionConfig {
+        AutoCompactionConfig {
+            log_size_budget: 8 << 30,
+            check_interval: Duration::from_millis(250),
+            trigger_fraction: 0.9,
+            compact_fraction: 0.1,
+            max_compacted_bytes: 1 << 30,
+            threads: 4,
+        }
+    }
+
     /// Matches C++ FASTER's `f2.h` and `DEFAULT_F2_COMPACTION_CONFIG` defaults:
     /// hot log mutable fraction `0.6`, cold log mutable fraction `0.0`,
     /// hot compaction enabled (1 GiB budget / 80% trigger / 20% compact / 256 MiB max / 250ms / 4 threads),
@@ -383,8 +409,8 @@ impl F2Config {
                 mutable_fraction: 0.0,
                 ..LogConfig::default()
             },
-            hot_compaction: Some(AutoCompactionConfig::default_f2_hot()),
-            cold_compaction: Some(AutoCompactionConfig::default_f2_cold()),
+            hot_compaction: Some(Self::default_hot_compaction()),
+            cold_compaction: Some(Self::default_cold_compaction()),
             ..Self::new(root)
         }
     }
@@ -719,13 +745,15 @@ impl<K: Key, V: Value> F2Kv<K, V> {
                     filepath: Some(hot_dir.join("log")),
                     checkpoint_dir: Some(hot_dir.join("checkpoints")),
                     index_buckets: config.hot_index_buckets,
-                    pre_allocate: config.hot_pre_allocate,
-                    direct: config.direct,
-                    segment_bits: config.segment_bits,
-                    io_threads: config.io_threads,
-                    io_backend: config.io_backend,
-                    max_pending_ios: config.max_pending_ios,
-                    max_open_segments: config.max_open_segments,
+                    device: DeviceOptions {
+                        pre_allocate: config.hot_pre_allocate,
+                        direct: config.direct,
+                        segment_bits: config.segment_bits,
+                        io_threads: config.io_threads,
+                        io_backend: config.io_backend,
+                        max_pending_ios: config.max_pending_ios,
+                        max_open_segments: config.max_open_segments,
+                    },
                     max_sessions: effective_max_sessions,
                     log: config.hot_log,
                     read_cache: config.hot_read_cache,
@@ -738,13 +766,15 @@ impl<K: Key, V: Value> F2Kv<K, V> {
                     filepath: None,
                     checkpoint_dir: None,
                     index_buckets: config.hot_index_buckets,
-                    pre_allocate: config.hot_pre_allocate,
-                    direct: config.direct,
-                    segment_bits: config.segment_bits,
-                    io_threads: config.io_threads,
-                    io_backend: config.io_backend,
-                    max_pending_ios: config.max_pending_ios,
-                    max_open_segments: config.max_open_segments,
+                    device: DeviceOptions {
+                        pre_allocate: config.hot_pre_allocate,
+                        direct: config.direct,
+                        segment_bits: config.segment_bits,
+                        io_threads: config.io_threads,
+                        io_backend: config.io_backend,
+                        max_pending_ios: config.max_pending_ios,
+                        max_open_segments: config.max_open_segments,
+                    },
                     max_sessions: effective_max_sessions,
                     log: config.hot_log,
                     read_cache: config.hot_read_cache,
@@ -1140,9 +1170,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
         let old = Catalog::read(&path)?;
         let hot_dirs = self
             .hot
-            .inner
-            .dirs
-            .as_ref()
+            .checkpoint_dirs()
             .expect("persistent hot directories");
         let hot_token = checkpoint_hot(&self.hot)?;
         let cold_token = match self.cold.checkpoint() {
@@ -1155,9 +1183,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
         let cold_dirs = self
             .cold
             .data_store()
-            .inner
-            .dirs
-            .as_ref()
+            .checkpoint_dirs()
             .expect("persistent cold directories");
         let cold_index_token = match self.cold.paired_index_token(cold_token) {
             Ok(tok) => tok,
@@ -1174,15 +1200,14 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             remove_checkpoint_token(cold_dirs, cold_token);
             remove_checkpoint_token(index_dirs, cold_index_token);
         };
-        let hot = match Component::read(hot_dirs, &self.hot.inner.hlog, hot_token) {
+        let hot = match Component::read(hot_dirs, self.hot.hlog(), hot_token) {
             Ok(c) => c,
             Err(status) => {
                 cleanup_all();
                 return Err(status);
             }
         };
-        let cold = match Component::read(cold_dirs, &self.cold.data_store().inner.hlog, cold_token)
-        {
+        let cold = match Component::read(cold_dirs, self.cold.data_store().hlog(), cold_token) {
             Ok(c) => c,
             Err(status) => {
                 cleanup_all();
@@ -1197,8 +1222,8 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             }
         };
         for (component, dirs, log) in [
-            (hot, hot_dirs, &self.hot.inner.hlog),
-            (cold, cold_dirs, &self.cold.data_store().inner.hlog),
+            (hot, hot_dirs, self.hot.hlog()),
+            (cold, cold_dirs, self.cold.data_store().hlog()),
             (index, index_dirs, cold_index.log()),
         ] {
             if component.begin != log.begin.load() || component.end != log.tail() {
@@ -1370,16 +1395,12 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             .expect("concurrent checkpoint requires persistent F2");
         let hot_dirs = self
             .hot
-            .inner
-            .dirs
-            .as_ref()
+            .checkpoint_dirs()
             .expect("persistent hot directories");
         let cold_dirs = self
             .cold
             .data_store()
-            .inner
-            .dirs
-            .as_ref()
+            .checkpoint_dirs()
             .expect("persistent cold directories");
         let index_dirs = self.cold.cold_index().checkpoint_dirs();
 
@@ -1395,92 +1416,58 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             begin
         };
 
-        let hot_driver = self.hot.try_start_session();
-        let driver_guid = hot_driver.as_ref().map(Session::guid);
-        self.checkpoint
-            .runtime
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .hot_driver_guid = driver_guid;
-        let hot_done = Arc::new((Mutex::new(None::<Status>), Condvar::new()));
-        let hot_done_cb = hot_done.clone();
         let core_cb = self.clone();
-        let session_log: crate::core::cpr::SessionLogCallback =
-            Arc::new(move |guid, _status, serial| {
-                if driver_guid == Some(guid) {
-                    return;
-                }
-                let mut rt = core_cb
-                    .checkpoint
+        let mut hot_started = false;
+        let hot_token = match self.hot.run_cpr_checkpoint_blocking(
+            |driver_guid| {
+                let session_log: crate::core::cpr::SessionLogCallback =
+                    Arc::new(move |guid, _status, serial| {
+                        if driver_guid == Some(guid) {
+                            return;
+                        }
+                        let mut rt = core_cb
+                            .checkpoint
+                            .runtime
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if rt.joint_token == joint_token
+                            && rt.cold_status == StoreCheckpointStatus::Idle
+                            && !rt.abandoned_guids.contains(&guid)
+                        {
+                            rt.pending_callbacks.insert(guid, serial);
+                        }
+                    });
+                Some(session_log)
+            },
+            |driver_guid, start| {
+                self.checkpoint
                     .runtime
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if rt.joint_token == joint_token
-                    && rt.cold_status == StoreCheckpointStatus::Idle
-                    && !rt.abandoned_guids.contains(&guid)
-                {
-                    rt.pending_callbacks.insert(guid, serial);
-                }
-            });
-        let Some(hot_token) = self.hot.inner.checkpoint_with_hooks(
-            None,
-            None,
-            Some(session_log),
-            Some(Box::new(move |status| {
-                let mut guard = hot_done_cb.0.lock().unwrap_or_else(|e| e.into_inner());
-                *guard = Some(status);
-                hot_done_cb.1.notify_all();
-            })),
-        ) else {
-            drop(hot_driver);
-            self.clear_in_flight_floors(p);
-            let guids: Vec<Guid> = self
-                .active_user_guids
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .iter()
-                .copied()
-                .collect();
-            self.finish_run(Status::IoError, Some(guids));
-            return;
-        };
-
-        let hot_status = if let Some(mut driver) = hot_driver {
-            let status = loop {
-                driver.complete_pending(false);
-                if let Some(status) = *hot_done.0.lock().unwrap_or_else(|e| e.into_inner()) {
-                    break status;
-                }
-                std::thread::yield_now();
-            };
-            drop(driver);
-            status
-        } else {
-            loop {
-                let guard = hot_done.0.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(status) = *guard {
-                    break status;
-                }
-                let (guard, _) = hot_done
-                    .1
-                    .wait_timeout(guard, Duration::from_millis(1))
-                    .unwrap_or_else(|e| e.into_inner());
-                if let Some(status) = *guard {
-                    break status;
-                }
-                drop(guard);
-                self.hot.inner.advance_abandoned_if_empty();
+                    .unwrap_or_else(|e| e.into_inner())
+                    .hot_driver_guid = driver_guid;
+                let token = start()?;
+                hot_started = true;
+                Some(token)
+            },
+        ) {
+            Ok(token) => token,
+            Err(status) => {
+                self.clear_in_flight_floors(p);
+                let fallback_guids = (!hot_started).then(|| {
+                    self.active_user_guids
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .iter()
+                        .copied()
+                        .collect()
+                });
+                self.finish_run(status, fallback_guids);
+                return;
             }
         };
-        if hot_status != Status::Ok {
-            remove_checkpoint_token(hot_dirs, hot_token);
-            self.clear_in_flight_floors(p);
-            self.finish_run(hot_status, None);
-            return;
-        }
 
         let (hot_component, hot_start) =
-            match Component::read_with_start(hot_dirs, &self.hot.inner.hlog, hot_token) {
+            match Component::read_with_start(hot_dirs, self.hot.hlog(), hot_token) {
                 Ok((comp, start))
                     if comp.begin == in_flight_hot_begin
                         && comp.begin <= comp.end
@@ -1615,7 +1602,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
                 remove_checkpoint_token(index_dirs, index_token);
             };
             let cold_component =
-                match Component::read(cold_dirs, &self.cold.data_store().inner.hlog, cold_token) {
+                match Component::read(cold_dirs, self.cold.data_store().hlog(), cold_token) {
                     Ok(c)
                         if c.begin == in_flight_cold_begin
                             && c.begin <= c.end
@@ -1662,8 +1649,8 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
                 }
             }
             for (dirs, log) in [
-                (hot_dirs, &self.hot.inner.hlog),
-                (cold_dirs, &self.cold.data_store().inner.hlog),
+                (hot_dirs, self.hot.hlog()),
+                (cold_dirs, self.cold.data_store().hlog()),
                 (index_dirs, self.cold.cold_index().log()),
             ] {
                 if log.sync_device().is_err() || sync_checkpoint_dirs(dirs, &p.root).is_err() {
@@ -1737,22 +1724,18 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
 
         let hot_dirs = self
             .hot
-            .inner
-            .dirs
-            .as_ref()
+            .checkpoint_dirs()
             .expect("persistent hot directories");
         let cold_dirs = self
             .cold
             .data_store()
-            .inner
-            .dirs
-            .as_ref()
+            .checkpoint_dirs()
             .expect("persistent cold directories");
         let index_dirs = self.cold.cold_index().checkpoint_dirs();
-        generation.hot.verify(hot_dirs, &self.hot.inner.hlog)?;
+        generation.hot.verify(hot_dirs, self.hot.hlog())?;
         generation
             .cold
-            .verify(cold_dirs, &self.cold.data_store().inner.hlog)?;
+            .verify(cold_dirs, self.cold.data_store().hlog())?;
         generation
             .index
             .verify(index_dirs, self.cold.cold_index().log())?;
@@ -1871,16 +1854,12 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
     fn reclaim_retired_checkpoints(&self, catalog: &Catalog) {
         let hot_dirs = self
             .hot
-            .inner
-            .dirs
-            .as_ref()
+            .checkpoint_dirs()
             .expect("persistent hot directories");
         let cold_dirs = self
             .cold
             .data_store()
-            .inner
-            .dirs
-            .as_ref()
+            .checkpoint_dirs()
             .expect("persistent cold directories");
         let index_dirs = self.cold.cold_index().checkpoint_dirs();
         let current = &catalog.current;
@@ -2272,7 +2251,7 @@ mod tests {
         let catalog = Catalog::read(&store.inner.persistent.as_ref().unwrap().catalog())
             .unwrap()
             .unwrap();
-        let cold_dir = store.inner.cold.data_store().inner.dirs.as_ref().unwrap();
+        let cold_dir = store.inner.cold.data_store().checkpoint_dirs().unwrap();
         crate::core::checkpoint::write_cold_index_token(
             &cold_dir
                 .index(catalog.current.cold.token)
@@ -2416,7 +2395,7 @@ mod tests {
                 }
             }
             let cut = store.hot_compaction_limit();
-            if cut > store.inner.hot.inner.hlog.begin.load() {
+            if cut > store.inner.hot.begin_address() {
                 let _ = store.compact_hot(cut, 2).unwrap();
             }
         }
@@ -2496,7 +2475,7 @@ mod tests {
                 }
             }
             let cut = store.hot_compaction_limit();
-            if cut > store.inner.hot.inner.hlog.begin.load() {
+            if cut > store.inner.hot.begin_address() {
                 let _ = store.compact_hot(cut, 2).unwrap();
             }
         }
@@ -2895,17 +2874,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(lazy.inner.hot.log_allocated_frames(), 2);
-        assert_eq!(
-            lazy.inner
-                .hot
-                .inner
-                .read_cache
-                .as_ref()
-                .unwrap()
-                .log
-                .allocated_frames(),
-            2
-        );
+        assert_eq!(lazy.inner.hot.read_cache_allocated_frames(), Some(2));
         assert_eq!(lazy.inner.cold.data_store().log_allocated_frames(), 2);
         assert_eq!(lazy.inner.cold.cold_index().log().allocated_frames(), 2);
         drop(lazy);
@@ -2929,18 +2898,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(eager.inner.hot.log_allocated_frames(), 8);
-        assert_eq!(
-            eager
-                .inner
-                .hot
-                .inner
-                .read_cache
-                .as_ref()
-                .unwrap()
-                .log
-                .allocated_frames(),
-            8
-        );
+        assert_eq!(eager.inner.hot.read_cache_allocated_frames(), Some(8));
         assert_eq!(eager.inner.cold.data_store().log_allocated_frames(), 8);
         assert_eq!(eager.inner.cold.cold_index().log().allocated_frames(), 8);
         drop(eager);
@@ -3046,9 +3004,7 @@ mod tests {
             store
                 .inner
                 .hot
-                .inner
-                .state
-                .store(SystemState::rest(base_version));
+                .set_state_for_test(SystemState::rest(base_version));
             let mut token = Guid(0);
             for step in 0..2u32 {
                 let mut s = store.start_session();

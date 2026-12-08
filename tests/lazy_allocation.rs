@@ -90,7 +90,10 @@ fn lazy_and_eager_initial_frame_counts() {
 
     let lazy_store = FasterKv::<u64, AtomicU64>::new(StoreConfig {
         index_buckets: 64,
-        pre_allocate: false,
+        device: raster::DeviceOptions {
+            pre_allocate: false,
+            ..Default::default()
+        },
         log: config,
         ..Default::default()
     });
@@ -98,7 +101,10 @@ fn lazy_and_eager_initial_frame_counts() {
 
     let eager_store = FasterKv::<u64, AtomicU64>::new(StoreConfig {
         index_buckets: 64,
-        pre_allocate: true,
+        device: raster::DeviceOptions {
+            pre_allocate: true,
+            ..Default::default()
+        },
         log: config,
         ..Default::default()
     });
@@ -164,7 +170,10 @@ fn concurrent_rollover_stress_lazy_allocation() {
     let store = Arc::new(FasterKv::<u64, AtomicU64>::with_read_cache(
         StoreConfig {
             index_buckets: 1024,
-            pre_allocate: false,
+            device: raster::DeviceOptions {
+                pre_allocate: false,
+                ..Default::default()
+            },
             log: LogConfig {
                 page_bits: 12,
                 memory_pages: 16,
@@ -283,7 +292,10 @@ fn checkpoint_and_recovery_lazy_allocation_partial_and_exact_boundary() {
         let store = FasterKv::<u64, AtomicU64>::with_device(
             StoreConfig {
                 index_buckets: 256,
-                pre_allocate: false,
+                device: raster::DeviceOptions {
+                    pre_allocate: false,
+                    ..Default::default()
+                },
                 log: log_cfg,
                 checkpoint_dir: Some(cp_dir.clone()),
                 ..Default::default()
@@ -312,7 +324,10 @@ fn checkpoint_and_recovery_lazy_allocation_partial_and_exact_boundary() {
         let mut recovered = FasterKv::<u64, AtomicU64>::with_device(
             StoreConfig {
                 index_buckets: 256,
-                pre_allocate: false,
+                device: raster::DeviceOptions {
+                    pre_allocate: false,
+                    ..Default::default()
+                },
                 log: log_cfg,
                 checkpoint_dir: Some(cp_dir.clone()),
                 ..Default::default()
@@ -390,7 +405,10 @@ fn rss_drops_proportionally_when_pre_allocate_is_false() {
     let rss_before_lazy = current_rss_bytes().expect("query process RSS");
     let lazy_store = FasterKv::<u64, AtomicU64>::new(StoreConfig {
         index_buckets: 1024,
-        pre_allocate: false,
+        device: raster::DeviceOptions {
+            pre_allocate: false,
+            ..Default::default()
+        },
         log: log_cfg,
         ..Default::default()
     });
@@ -415,7 +433,10 @@ fn rss_drops_proportionally_when_pre_allocate_is_false() {
     // cannot recycle `lazy_store`'s frames when measuring eager RSS delta.
     let eager_store = FasterKv::<u64, AtomicU64>::new(StoreConfig {
         index_buckets: 1024,
-        pre_allocate: true,
+        device: raster::DeviceOptions {
+            pre_allocate: true,
+            ..Default::default()
+        },
         log: log_cfg,
         ..Default::default()
     });

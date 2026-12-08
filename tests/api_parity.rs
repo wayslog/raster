@@ -423,8 +423,11 @@ fn store_config_and_f2_config_device_options_and_validation() {
     // Unconditional validation even when filepath is None.
     for (segment_bits, io_threads) in [(8, 2), (63, 2), (12, 0), (12, 257)] {
         let res = FasterKv::<u64, AtomicU64>::open(StoreConfig {
-            segment_bits,
-            io_threads,
+            device: raster::DeviceOptions {
+                segment_bits,
+                io_threads,
+                ..Default::default()
+            },
             log,
             ..StoreConfig::default()
         });
@@ -474,9 +477,12 @@ fn store_config_and_f2_config_device_options_and_validation() {
         index_buckets: 256,
         filepath: Some(dir.0.join("log")),
         checkpoint_dir: Some(dir.0.join("checkpoints")),
-        direct: use_direct,
-        segment_bits: 12,
-        io_threads: 2,
+        device: raster::DeviceOptions {
+            direct: use_direct,
+            segment_bits: 12,
+            io_threads: 2,
+            ..Default::default()
+        },
         log,
         ..StoreConfig::default()
     };

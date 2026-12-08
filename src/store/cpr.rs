@@ -3,15 +3,21 @@
 //! Sessions drive the state machine from `refresh`; the session that finishes
 //! a phase last moves the global state, and only the thread whose CAS
 //! succeeds performs that transition's global work.
-use super::checkpoint::{IndexMetadata, LogMetadata, SessionRecord};
 use super::checkpoint_locks::CheckpointLocks;
-use super::guid::Guid;
-use super::kv::{Key, Value};
 use super::state::{Action, Phase, SystemState};
-use super::store::{FasterKv, FasterKvCore, Status};
+use super::{FasterKv, FasterKvCore};
+use crate::codec::{IndexMetadata, LogMetadata, SessionRecord};
+use crate::common::observe::{trace_debug, trace_info, trace_warn};
+#[cfg(all(target_os = "linux", feature = "io_uring", not(miri)))]
+use crate::index::AsyncDirectIndexCheckpoint;
+use crate::index::IndexCheckpointSummary;
+use crate::types::guid::Guid;
+use crate::types::kv::{Key, Value};
+use crate::types::status::Status;
 use std::io;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 pub type IndexCallback = Box<dyn FnOnce(Status) + Send>;
 /// Called once per participating session with its persisted serial number.
@@ -23,7 +29,7 @@ pub(crate) type OnRestCallback = Box<dyn FnOnce(Status) + Send>;
 
 /// State of the checkpoint in progress. Touched only at phase changes.
 #[derive(Default)]
-pub(crate) struct CprRun {
+pub(super) struct CprRun {
     pub token: Guid,
     pub index_meta: IndexMetadata,
     pub log_meta: LogMetadata,
@@ -32,10 +38,10 @@ pub(crate) struct CprRun {
     pub session_log_callback: Option<SessionLogCallback>,
     pub on_rest: Option<OnRestCallback>,
     /// Outcome of the fuzzy index write (overflow bucket count and CRCs).
-    pub index_result: Option<io::Result<super::index::IndexCheckpointSummary>>,
+    pub index_result: Option<io::Result<IndexCheckpointSummary>>,
     /// In-flight cooperative async `O_DIRECT` + `io_uring` index checkpoint.
     #[cfg(all(target_os = "linux", feature = "io_uring", not(miri)))]
-    pub async_index: Option<super::index::AsyncDirectIndexCheckpoint>,
+    pub async_index: Option<AsyncDirectIndexCheckpoint>,
     /// Set if writing any artifact failed; callbacks then report `IoError`.
     pub failed: bool,
     pub started: Option<std::time::Instant>,
@@ -102,6 +108,73 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         on_rest: Option<OnRestCallback>,
     ) -> Option<Guid> {
         self.start_checkpoint(Action::CheckpointFull, index, log, session_log, on_rest)
+    }
+
+    /// Drives a full CPR checkpoint on this store to completion, returning its
+    /// token on success or removing any partial checkpoint directory on failure.
+    ///
+    /// Uses a temporary helper session to drive phases when an epoch slot is
+    /// available, falling back to a 1 ms condvar wait + `advance_abandoned_if_empty`
+    /// loop when all user session slots are occupied.
+    pub(crate) fn run_cpr_checkpoint_blocking(
+        &self,
+        make_session_log: impl FnOnce(Option<Guid>) -> Option<SessionLogCallback>,
+        start_hook: impl FnOnce(Option<Guid>, &mut dyn FnMut() -> Option<Guid>) -> Option<Guid>,
+    ) -> Result<Guid, Status> {
+        let done = Arc::new((Mutex::new(None::<Status>), Condvar::new()));
+        let done_cb = done.clone();
+        let driver = self.try_start_session();
+        let driver_guid = driver.as_ref().map(|s| s.guid());
+        let mut session_log = make_session_log(driver_guid);
+        let mut on_rest: Option<OnRestCallback> = Some(Box::new(move |status| {
+            let mut guard = done_cb.0.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(status);
+            done_cb.1.notify_all();
+        }));
+        let mut start =
+            || self.checkpoint_with_hooks(None, None, session_log.take(), on_rest.take());
+        let Some(token) = start_hook(driver_guid, &mut start) else {
+            drop(driver);
+            return Err(Status::IoError);
+        };
+        let status = if let Some(mut driver) = driver {
+            let status = loop {
+                driver.complete_pending(false);
+                if let Some(status) = *done.0.lock().unwrap_or_else(|e| e.into_inner()) {
+                    break status;
+                }
+                std::thread::yield_now();
+            };
+            drop(driver);
+            status
+        } else {
+            loop {
+                let guard = done.0.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(status) = *guard {
+                    break status;
+                }
+                let (guard, _) = done
+                    .1
+                    .wait_timeout(guard, Duration::from_millis(1))
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(status) = *guard {
+                    break status;
+                }
+                drop(guard);
+                self.advance_abandoned_if_empty();
+            }
+        };
+        if status != Status::Ok {
+            if let Some(dirs) = self.dirs.as_ref() {
+                let _dir_gate = self
+                    .checkpoint_dir_gate
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                dirs.remove(token);
+            }
+            return Err(status);
+        }
+        Ok(token)
     }
 
     pub(crate) fn checkpoint_index(&self, index: Option<IndexCallback>) -> Option<Guid> {
@@ -194,7 +267,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         if self.stats.enabled() {
             self.stats.maintenance.record_checkpoint_start();
         }
-        super::observe::trace_info!(
+        trace_info!(
             action = ?action,
             token = %token,
             version = rest.version,
@@ -206,7 +279,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
 
     /// Moves the global state from `current`; returns false if another
     /// thread already did. The winner performs the transition's global work.
-    pub(crate) fn global_move_to_next_state(&self, current: SystemState) -> bool {
+    pub(super) fn global_move_to_next_state(&self, current: SystemState) -> bool {
         let next = current.next();
         if next.phase == Phase::Rest {
             // Keep `action != Action::None` during teardown so no new checkpoint,
@@ -220,7 +293,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             if !self.state.compare_exchange(current, rest_teardown) {
                 return false;
             }
-            super::observe::trace_debug!(
+            trace_debug!(
                 from = ?current.phase,
                 to = ?next.phase,
                 action = ?current.action,
@@ -247,7 +320,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 }
                 Action::GrowIndex => {
                     let (buckets, callback) = self.grow_retire_and_take_callback();
-                    super::observe::trace_info!(buckets = buckets, "hash index growth completed");
+                    trace_info!(buckets = buckets, "hash index growth completed");
                     self.state.store(next);
                     self.notify_admission_waiters();
                     if let Some(callback) = callback {
@@ -276,13 +349,13 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                             .record_checkpoint_finish(status == Status::Ok, elapsed_us);
                     }
                     if status == Status::Ok {
-                        super::observe::trace_info!(
+                        trace_info!(
                             token = %token,
                             elapsed_us = elapsed_us,
                             "index checkpoint completed"
                         );
                     } else {
-                        super::observe::trace_warn!(
+                        trace_warn!(
                             token = %token,
                             status = ?status,
                             elapsed_us = elapsed_us,
@@ -341,14 +414,14 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                             .record_checkpoint_finish(status == Status::Ok, elapsed_us);
                     }
                     if status == Status::Ok {
-                        super::observe::trace_info!(
+                        trace_info!(
                             action = ?current.action,
                             token = %token,
                             elapsed_us = elapsed_us,
                             "checkpoint completed"
                         );
                     } else {
-                        super::observe::trace_warn!(
+                        trace_warn!(
                             action = ?current.action,
                             token = %token,
                             status = ?status,
@@ -384,7 +457,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                     if self.state.load() != current {
                         return false;
                     }
-                    super::observe::trace_debug!(
+                    trace_debug!(
                         from = ?current.phase,
                         to = ?next.phase,
                         action = ?current.action,
@@ -409,7 +482,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 if self.state.load() != current {
                     return false;
                 }
-                super::observe::trace_debug!(
+                trace_debug!(
                     from = ?current.phase,
                     to = ?next.phase,
                     action = ?current.action,
@@ -425,7 +498,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 if self.state.load() != current {
                     return false;
                 }
-                super::observe::trace_debug!(
+                trace_debug!(
                     from = ?current.phase,
                     to = ?next.phase,
                     action = ?current.action,
@@ -443,7 +516,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 if self.state.load() != current {
                     return false;
                 }
-                super::observe::trace_debug!(
+                trace_debug!(
                     from = ?current.phase,
                     to = ?next.phase,
                     action = ?current.action,
@@ -468,7 +541,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             return false;
         }
         let run = self.cpr.lock().unwrap_or_else(|e| e.into_inner());
-        super::observe::trace_debug!(
+        trace_debug!(
             from = ?current.phase,
             to = ?next.phase,
             action = ?current.action,
@@ -534,7 +607,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                         return true;
                     }
                     Ok(None) => {
-                        super::observe::trace_warn!(
+                        trace_warn!(
                             "io_uring async index checkpoint unavailable; falling back to synchronous write"
                         );
                     }
@@ -651,11 +724,11 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         }
     }
 
-    pub(crate) fn log_checkpoint_committed(&self) -> bool {
+    pub(super) fn log_checkpoint_committed(&self) -> bool {
         self.cpr_log_committed.load(Ordering::Acquire)
     }
 
-    pub(crate) fn index_checkpoint_complete(&self) -> bool {
+    pub(super) fn index_checkpoint_complete(&self) -> bool {
         #[allow(unused_mut)]
         let mut run = match self.cpr.try_lock() {
             Ok(guard) => guard,
@@ -688,7 +761,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         false
     }
 
-    pub(crate) fn register_session(&self, guid: Guid) {
+    pub(super) fn register_session(&self, guid: Guid) {
         self.cpr
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -699,7 +772,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
 
     /// Whether WAIT_FLUSH may finish: the log is durable up to the final
     /// address, or a flush failed and the checkpoint reports an I/O error.
-    pub(crate) fn log_flushed(&self) -> bool {
+    pub(super) fn log_flushed(&self) -> bool {
         let mut run = self.cpr.lock().unwrap_or_else(|e| e.into_inner());
         if self.hlog.flushed_until() >= run.log_meta.final_address {
             return true;
@@ -711,7 +784,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         false
     }
 
-    pub(crate) fn persist_session(&self, record: SessionRecord) {
+    pub(super) fn persist_session(&self, record: SessionRecord) {
         let dir = {
             let run = self.cpr.lock().unwrap_or_else(|e| e.into_inner());
             if run.failed {
@@ -724,7 +797,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         }
     }
 
-    pub(crate) fn persistence_callback(&self, guid: Guid, serial: u64) {
+    pub(super) fn persistence_callback(&self, guid: Guid, serial: u64) {
         let (callback, session_callback, status) = {
             let run = self.cpr.lock().unwrap_or_else(|e| e.into_inner());
             let status = if run.failed {
@@ -755,7 +828,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     /// while unwinding) so callers such as F2's checkpoint worker never hang.
     #[cold]
     #[inline(never)]
-    pub(crate) fn advance_abandoned_barriers(&self, helper_slot: &super::epoch::SlotId) {
+    pub(super) fn advance_abandoned_barriers(&self, helper_slot: &super::epoch::SlotId) {
         let mut spins = 0u32;
         loop {
             let current = self.state.load();

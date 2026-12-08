@@ -4,8 +4,8 @@ use super::{
     AlignedPageBuf, DecodeStep, ScannedRecord, copy_disk_slice, decode_next_record, page_slice,
     try_copy_resident_slice,
 };
-use crate::core::epoch::SlotId;
-use crate::core::store::FasterKvCore;
+use crate::store::FasterKvCore;
+use crate::store::epoch::SlotId;
 use crate::types::address::Address;
 use crate::types::kv::{Key, Value};
 use crate::types::record::{RawFrameStep, decode_raw_frame};
@@ -42,8 +42,8 @@ impl<K: Key, V: Value> LogScanner<'_, K, V> {
         LogScanner {
             store,
             slot: None,
-            next: begin.max(store.hlog.begin.load()),
-            until: until.min(store.hlog.safe_read_only()),
+            next: begin.max(store.hlog().begin.load()),
+            until: until.min(store.hlog().safe_read_only()),
         }
     }
 
@@ -64,7 +64,7 @@ impl<K: Key, V: Value> LogScanner<'_, K, V> {
             return Ok(None);
         }
         if self.slot.is_none() {
-            self.slot = self.store.epoch.reserve_helper();
+            self.slot = self.store.epoch().reserve_helper();
         }
         self.read_next(None)
     }
@@ -79,7 +79,7 @@ impl<K: Key, V: Value> LogScanner<'_, K, V> {
             "scanner belongs to another store"
         );
         assert!(
-            store.epoch.is_protected(slot),
+            store.epoch().is_protected(slot),
             "scanning requires an active session"
         );
         self.read_next(Some(slot))
@@ -90,28 +90,29 @@ impl<K: Key, V: Value> LogScanner<'_, K, V> {
             return Ok(None);
         }
         let start = self.next;
-        if !self.store.hlog.valid_record_boundary(start)
-            || !self.store.hlog.valid_address(self.until)
+        if !self.store.hlog().valid_record_boundary(start)
+            || !self.store.hlog().valid_address(self.until)
         {
             return Err(Status::InvalidArgument);
         }
         let slot = borrowed.or(self.slot.as_ref()).ok_or(Status::OutOfMemory)?;
-        let (end, len) = page_slice(start, self.until, self.store.hlog.page_size());
+        let (end, len) = page_slice(start, self.until, self.store.hlog().page_size());
         self.next = end;
         let valid_bytes = len.next_multiple_of(8);
         let mut buf = AlignedPageBuf::new();
         buf.ensure_capacity(valid_bytes, valid_bytes);
         if borrowed.is_none() {
-            self.store.epoch.protect_and_drain(slot);
+            self.store.epoch().protect_and_drain(slot);
         }
-        let resident = try_copy_resident_slice(&self.store.hlog, start, len, valid_bytes, &mut buf);
+        let resident =
+            try_copy_resident_slice(self.store.hlog(), start, len, valid_bytes, &mut buf);
         if borrowed.is_none() {
-            self.store.epoch.unprotect(slot);
+            self.store.epoch().unprotect(slot);
         }
         if !resident {
             let (tx, rx) = mpsc::channel();
             self.store
-                .hlog
+                .hlog()
                 .read_async(start, len, Box::new(move |r| drop(tx.send(r))));
             let bytes = rx
                 .recv()
@@ -140,7 +141,7 @@ where
 {
     fn drop(&mut self) {
         if let Some(slot) = self.slot.take() {
-            self.store.epoch.release(slot);
+            self.store.epoch().release(slot);
         }
     }
 }

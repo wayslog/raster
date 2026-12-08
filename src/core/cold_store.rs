@@ -30,7 +30,7 @@ use std::io;
 use std::ops::ControlFlow;
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 use std::task::Waker;
 use std::time::Duration;
 
@@ -150,13 +150,7 @@ impl<K: Key, V: Value> ColdStore<K, V> {
                 index_buckets: 1,
                 filepath: Some(root.join("data").join("log")),
                 checkpoint_dir: Some(root.join("data").join("checkpoints")),
-                pre_allocate: data_options.pre_allocate,
-                direct: data_options.direct,
-                segment_bits: data_options.segment_bits,
-                io_threads: data_options.io_threads,
-                io_backend: data_options.io_backend,
-                max_pending_ios: data_options.max_pending_ios,
-                max_open_segments: data_options.max_open_segments,
+                device: data_options,
                 max_sessions,
                 log: data_log,
                 ..StoreConfig::default()
@@ -212,9 +206,7 @@ impl<K: Key, V: Value> ColdStore<K, V> {
     pub(crate) fn paired_index_token(&self, data_token: Guid) -> Result<Guid, Status> {
         let dirs = self
             .data
-            .inner
-            .dirs
-            .as_ref()
+            .checkpoint_dirs()
             .expect("cold data checkpoint directories");
         read_cold_index_token(&dirs.index(data_token).join("cold-index-token")).map_err(|err| {
             if err.kind() == io::ErrorKind::InvalidData {
@@ -320,13 +312,17 @@ impl<K: Key, V: Value> ColdStore<K, V> {
     pub(crate) fn try_start_session_with_guid_result(
         &self,
         guid: Guid,
-    ) -> Result<ColdStoreSession<'_, K, V>, super::session::AdmitErr> {
+    ) -> Result<ColdStoreSession<'_, K, V>, crate::store::session::admit::AdmitErr> {
         if !self.ready {
-            return Err(super::session::AdmitErr::Permanent(Status::Aborted));
+            return Err(crate::store::session::admit::AdmitErr::Permanent(
+                Status::Aborted,
+            ));
         }
         let index = self.index.try_start_session_with_guid_result(guid)?;
         index.park_epoch();
-        let data = Session::try_new_result(&self.data.inner, guid, 0)?;
+        let data = self
+            .data
+            .try_start_session_with_guid_serial_result(guid, 0)?;
         data.park_epoch();
         let notifier = Arc::new(PendingNotifier::default());
         let mut index = index;
@@ -398,13 +394,13 @@ impl<K: Key, V: Value> ColdStore<K, V> {
         session.complete_pending(true);
         let status = *data_status.lock().unwrap_or_else(|e| e.into_inner());
         if status != Status::Ok {
-            if let Some(dirs) = self.data.inner.dirs.as_ref() {
+            if let Some(dirs) = self.data.checkpoint_dirs() {
                 dirs.remove(data_token);
             }
             self.index.checkpoint_dirs().remove(index_token);
             return Err(status);
         }
-        let Some(dirs) = self.data.inner.dirs.as_ref() else {
+        let Some(dirs) = self.data.checkpoint_dirs() else {
             self.index.checkpoint_dirs().remove(index_token);
             return Err(Status::IoError);
         };
@@ -430,7 +426,7 @@ impl<K: Key, V: Value> ColdStore<K, V> {
     /// Returns `Err(InvalidData)` without pruning anything if an existing kept
     /// data checkpoint directory is missing or has a corrupt `cold-index-token`.
     pub fn prune_checkpoints_except(&self, keep_data_tokens: &[Guid]) -> io::Result<usize> {
-        let Some(data_dirs) = self.data.inner.dirs.as_ref() else {
+        let Some(data_dirs) = self.data.checkpoint_dirs() else {
             return Ok(0);
         };
         let in_flight = self
@@ -490,143 +486,55 @@ impl<K: Key, V: Value> ColdStore<K, V> {
         };
 
         // Phase 1: ColdIndex concurrent CPR checkpoint.
-        let index_done = Arc::new((Mutex::new(None::<Status>), Condvar::new()));
-        let index_cb = index_done.clone();
-        let index_driver = self.index.try_start_session();
-        let index_driver_guid = index_driver.as_ref().map(|s| s.guid());
-        let index_token = {
-            let mut in_flight = self
-                .in_flight_ckpt
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let Some(token) = self.index.checkpoint_with_hooks(
-                None,
-                None,
-                Some(Box::new(move |status| {
-                    let mut guard = index_cb.0.lock().unwrap_or_else(|e| e.into_inner());
-                    *guard = Some(status);
-                    index_cb.1.notify_all();
-                })),
-            ) else {
-                drop(in_flight);
-                drop(index_driver);
-                return Err(Status::IoError);
-            };
-            in_flight.index_token = Some(token);
-            in_flight.index_driver_guid = index_driver_guid;
-            token
-        };
-        let index_status = if let Some(mut driver) = index_driver {
-            let status = loop {
-                driver.complete_pending(false);
-                if let Some(status) = *index_done.0.lock().unwrap_or_else(|e| e.into_inner()) {
-                    break status;
-                }
-                std::thread::yield_now();
-            };
-            drop(driver);
-            status
-        } else {
-            loop {
-                let guard = index_done.0.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(status) = *guard {
-                    break status;
-                }
-                let (guard, _) = index_done
-                    .1
-                    .wait_timeout(guard, std::time::Duration::from_millis(1))
+        let index_token = self
+            .index
+            .run_cpr_checkpoint_blocking(|driver_guid, start| {
+                let mut in_flight = self
+                    .in_flight_ckpt
+                    .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                if let Some(status) = *guard {
-                    break status;
-                }
-                drop(guard);
-                self.index.advance_abandoned_if_empty();
-            }
-        };
-        if index_status != Status::Ok {
-            let mut in_flight = self
-                .in_flight_ckpt
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            cleanup(self.index.checkpoint_dirs(), index_token);
-            in_flight.index_token = None;
-            return Err(index_status);
-        }
+                let token = start()?;
+                in_flight.index_token = Some(token);
+                in_flight.index_driver_guid = driver_guid;
+                Some(token)
+            })?;
 
         // Phase 2: Cold data hybrid log concurrent CPR checkpoint.
-        let data_done = Arc::new((Mutex::new(None::<Status>), Condvar::new()));
-        let data_cb = data_done.clone();
-        let data_driver = self.data.try_start_session();
-        let data_driver_guid = data_driver.as_ref().map(Session::guid);
-        let data_token = {
-            let mut in_flight = self
-                .in_flight_ckpt
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let Some(token) = self.data.inner.checkpoint_with_hooks(
-                None,
-                None,
-                None,
-                Some(Box::new(move |status| {
-                    let mut guard = data_cb.0.lock().unwrap_or_else(|e| e.into_inner());
-                    *guard = Some(status);
-                    data_cb.1.notify_all();
-                })),
-            ) else {
+        let data_token = match self.data.run_cpr_checkpoint_blocking(
+            |_| None,
+            |driver_guid, start| {
+                let mut in_flight = self
+                    .in_flight_ckpt
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let token = start()?;
+                in_flight.data_token = Some(token);
+                in_flight.data_driver_guid = driver_guid;
+                Some(token)
+            },
+        ) {
+            Ok(token) => token,
+            Err(status) => {
+                let mut in_flight = self
+                    .in_flight_ckpt
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 cleanup(self.index.checkpoint_dirs(), index_token);
                 in_flight.index_token = None;
-                drop(in_flight);
-                drop(data_driver);
-                return Err(Status::IoError);
-            };
-            in_flight.data_token = Some(token);
-            in_flight.data_driver_guid = data_driver_guid;
-            token
-        };
-        let data_status = if let Some(mut driver) = data_driver {
-            let status = loop {
-                driver.complete_pending(false);
-                if let Some(status) = *data_done.0.lock().unwrap_or_else(|e| e.into_inner()) {
-                    break status;
-                }
-                std::thread::yield_now();
-            };
-            drop(driver);
-            status
-        } else {
-            loop {
-                let guard = data_done.0.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(status) = *guard {
-                    break status;
-                }
-                let (guard, _) = data_done
-                    .1
-                    .wait_timeout(guard, std::time::Duration::from_millis(1))
-                    .unwrap_or_else(|e| e.into_inner());
-                if let Some(status) = *guard {
-                    break status;
-                }
-                drop(guard);
-                self.data.inner.advance_abandoned_if_empty();
+                in_flight.data_token = None;
+                return Err(status);
             }
         };
         let mut in_flight = self
             .in_flight_ckpt
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let Some(dirs) = self.data.inner.dirs.as_ref() else {
+        let Some(dirs) = self.data.checkpoint_dirs() else {
             cleanup(self.index.checkpoint_dirs(), index_token);
             in_flight.index_token = None;
             in_flight.data_token = None;
             return Err(Status::IoError);
         };
-        if data_status != Status::Ok {
-            cleanup(dirs, data_token);
-            cleanup(self.index.checkpoint_dirs(), index_token);
-            in_flight.index_token = None;
-            in_flight.data_token = None;
-            return Err(data_status);
-        }
 
         if write_cold_index_token(
             &dirs.index(data_token).join("cold-index-token"),
@@ -867,7 +775,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
         C: ReadContext<K, V> + Clone + 'static,
     {
         #[cfg(feature = "stats")]
-        let tracker = self.data.store().stats.enabled().then(|| {
+        let tracker = self.data.store().stats_counters().enabled().then(|| {
             Rc::new(super::stats::ColdOpTracker::new(
                 super::stats::StatsOpKind::Read,
             ))
@@ -882,7 +790,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
         if status != Status::Pending
             && let Some(ref tracker) = tracker
         {
-            tracker.finish(&self.data.store().stats, false);
+            tracker.finish(self.data.store().stats_counters(), false);
         }
         status
     }
@@ -900,7 +808,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
             // Snapshot `begin` before `index.lookup` so that even if compaction
             // advances `begin` before `read_cold`, `read_from_entry` enters the
             // slow path instead of returning a premature `NotFound`.
-            let begin_before = self.data.store().hlog.begin.load();
+            let begin_before = self.data.store().hlog().begin.load();
             let needs_retry = Rc::new(Cell::new(false));
             let retry_flag = needs_retry.clone();
             let ready = self.ready.clone();
@@ -940,7 +848,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
                         if status != Status::Pending {
                             #[cfg(feature = "stats")]
                             if let Some(ref tracker) = cb_tracker {
-                                tracker.finish(&session.data.store().stats, false);
+                                tracker.finish(session.data.store().stats_counters(), false);
                             }
                             pending.on_complete(status);
                         }
@@ -950,12 +858,13 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
             if result == Err(Status::Pending) {
                 #[cfg(feature = "stats")]
                 if let Some(ref tracker) = tracker {
-                    tracker.mark_pending(&self.data.store().stats);
+                    tracker.mark_pending(self.data.store().stats_counters());
                 }
                 if let Some(pin) = self.cold_data_pin {
-                    let (b_data, freshly_pinned) = pin_log(pin, &self.data.store().hlog.begin);
+                    let (b_data, freshly_pinned) = pin_log(pin, &self.data.store().hlog().begin);
                     if freshly_pinned
-                        && (self.data.store().hlog.begin.load() != b_data || b_data != begin_before)
+                        && (self.data.store().hlog().begin.load() != b_data
+                            || b_data != begin_before)
                     {
                         needs_retry.set(true);
                     }
@@ -1002,7 +911,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
                             complete: move |mut pending: C, status| {
                                 let cb_tracker = cb_tracker.clone();
                                 ready.push(Box::new(move |session| {
-                                    cb_tracker.finish(&session.data.store().stats, false);
+                                    cb_tracker.finish(session.data.store().stats_counters(), false);
                                     pending.on_complete(status);
                                 }));
                             },
@@ -1035,7 +944,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
         C: UpsertContext<K, V> + Clone + 'static,
     {
         #[cfg(feature = "stats")]
-        let tracker = self.data.store().stats.enabled().then(|| {
+        let tracker = self.data.store().stats_counters().enabled().then(|| {
             Rc::new(super::stats::ColdOpTracker::new(
                 super::stats::StatsOpKind::Upsert,
             ))
@@ -1051,7 +960,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
         if status != Status::Pending
             && let Some(ref tracker) = tracker
         {
-            tracker.finish(&self.data.store().stats, false);
+            tracker.finish(self.data.store().stats_counters(), false);
         }
         status
     }
@@ -1071,7 +980,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
         C: RmwContext<K, V> + Clone + 'static,
     {
         #[cfg(feature = "stats")]
-        let tracker = self.data.store().stats.enabled().then(|| {
+        let tracker = self.data.store().stats_counters().enabled().then(|| {
             Rc::new(super::stats::ColdOpTracker::new(
                 super::stats::StatsOpKind::Rmw,
             ))
@@ -1087,7 +996,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
         if status != Status::Pending
             && let Some(ref tracker) = tracker
         {
-            tracker.finish(&self.data.store().stats, false);
+            tracker.finish(self.data.store().stats_counters(), false);
         }
         status
     }
@@ -1102,7 +1011,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
     where
         C: RmwContext<K, V> + Clone + 'static,
     {
-        let begin_before = self.data.store().hlog.begin.load();
+        let begin_before = self.data.store().hlog().begin.load();
         let ready = self.ready.clone();
         let mut pending = ctx.clone();
         #[cfg(feature = "stats")]
@@ -1122,7 +1031,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
                     if status != Status::Pending {
                         #[cfg(feature = "stats")]
                         if let Some(ref tracker) = cb_tracker {
-                            tracker.finish(&session.data.store().stats, false);
+                            tracker.finish(session.data.store().stats_counters(), false);
                         }
                         pending.on_complete(status);
                     }
@@ -1158,7 +1067,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
                 Err(Status::Pending) => {
                     #[cfg(feature = "stats")]
                     if let Some(ref tracker) = tracker {
-                        tracker.mark_pending(&self.data.store().stats);
+                        tracker.mark_pending(self.data.store().stats_counters());
                     }
                     return Status::Pending;
                 }
@@ -1182,7 +1091,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
                         )
                     } {
                         ControlFlow::Continue(observed) => {
-                            begin_before = self.data.store().hlog.begin.load();
+                            begin_before = self.data.store().hlog().begin.load();
                             result = Ok(ColdIndexOutcome::Conflict(observed));
                         }
                         ControlFlow::Break(status) => return status,
@@ -1213,7 +1122,8 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
                                 if status != Status::Pending {
                                     #[cfg(feature = "stats")]
                                     if let Some(ref tracker) = cb_tracker {
-                                        tracker.finish(&session.data.store().stats, false);
+                                        tracker
+                                            .finish(session.data.store().stats_counters(), false);
                                     }
                                     pending.on_complete(status);
                                 }
@@ -1252,7 +1162,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
                                 tracker.clone(),
                             ) {
                                 ControlFlow::Continue(observed) => {
-                                    begin_before = self.data.store().hlog.begin.load();
+                                    begin_before = self.data.store().hlog().begin.load();
                                     result = Ok(ColdIndexOutcome::Conflict(observed));
                                 }
                                 ControlFlow::Break(final_status) => return final_status,
@@ -1290,7 +1200,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
         ) {
             ControlFlow::Break(status) => status,
             ControlFlow::Continue(observed) => {
-                let begin = self.data.store().hlog.begin.load();
+                let begin = self.data.store().hlog().begin.load();
                 self.rmw_after_index(
                     ctx,
                     serial,
@@ -1400,7 +1310,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
                             cb_tracker.as_deref(),
                         ) {
                             ControlFlow::Continue(observed) => {
-                                let begin = session.data.store().hlog.begin.load();
+                                let begin = session.data.store().hlog().begin.load();
                                 session.rmw_after_index(
                                     &mut pending,
                                     serial,
@@ -1416,7 +1326,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
                         if status != Status::Pending {
                             #[cfg(feature = "stats")]
                             if let Some(ref tracker) = cb_tracker {
-                                tracker.finish(&session.data.store().stats, false);
+                                tracker.finish(session.data.store().stats_counters(), false);
                             }
                             pending.on_complete(status);
                         }
@@ -1427,7 +1337,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
         if result == Err(Status::Pending) {
             #[cfg(feature = "stats")]
             if let Some(ref tracker) = tracker {
-                tracker.mark_pending(&self.data.store().stats);
+                tracker.mark_pending(self.data.store().stats_counters());
             }
             return ControlFlow::Break(Status::Pending);
         }
@@ -1444,7 +1354,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
         C: DeleteContext<K> + Clone + 'static,
     {
         #[cfg(feature = "stats")]
-        let tracker = self.data.store().stats.enabled().then(|| {
+        let tracker = self.data.store().stats_counters().enabled().then(|| {
             Rc::new(super::stats::ColdOpTracker::new(
                 super::stats::StatsOpKind::Delete,
             ))
@@ -1462,7 +1372,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
         if status != Status::Pending
             && let Some(ref tracker) = tracker
         {
-            tracker.finish(&self.data.store().stats, false);
+            tracker.finish(self.data.store().stats_counters(), false);
         }
         status
     }
@@ -1501,7 +1411,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
         C: UpsertContext<K, V> + Clone + 'static,
     {
         #[cfg(feature = "stats")]
-        let tracker = self.data.store().stats.enabled().then(|| {
+        let tracker = self.data.store().stats_counters().enabled().then(|| {
             Rc::new(super::stats::ColdOpTracker::new(
                 super::stats::StatsOpKind::ConditionalInsert,
             ))
@@ -1521,7 +1431,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
         if status != Status::Pending
             && let Some(ref tracker) = tracker
         {
-            tracker.finish(&self.data.store().stats, status == Status::Ok);
+            tracker.finish(self.data.store().stats_counters(), status == Status::Ok);
         }
         status
     }
@@ -1562,7 +1472,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
         if result == Err(Status::Pending) {
             #[cfg(feature = "stats")]
             if let Some(ref tracker) = tracker {
-                tracker.mark_pending(&self.data.store().stats);
+                tracker.mark_pending(self.data.store().stats_counters());
             }
             let mut pending = ctx.clone();
             self.pending_index_ops.borrow_mut().insert(
@@ -1579,7 +1489,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
                     if status != Status::Pending {
                         #[cfg(feature = "stats")]
                         if let Some(ref tracker) = tracker {
-                            tracker.finish(&session.data.store().stats, false);
+                            tracker.finish(session.data.store().stats_counters(), false);
                         }
                         pending.on_complete(status);
                     }
@@ -1692,7 +1602,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
                     if status != Status::Pending {
                         #[cfg(feature = "stats")]
                         if let Some(ref tracker) = cb_tracker {
-                            tracker.finish(&session.data.store().stats, false);
+                            tracker.finish(session.data.store().stats_counters(), false);
                         }
                         pending.on_complete(status);
                     }
@@ -1700,7 +1610,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
             },
         };
         self.with_data(|data| {
-            let begin = data.store().hlog.begin.load();
+            let begin = data.store().hlog().begin.load();
             match data.read_cold(
                 &mut probe,
                 address,
@@ -1756,7 +1666,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
         if result == Err(Status::Pending) {
             #[cfg(feature = "stats")]
             if let Some(ref tracker) = tracker {
-                tracker.mark_pending(&self.data.store().stats);
+                tracker.mark_pending(self.data.store().stats_counters());
             }
             let mut pending = ctx.clone();
             self.pending_index_ops.borrow_mut().insert(
@@ -1783,7 +1693,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
                         if let Some(ref tracker) = tracker {
                             let copied = matches!(mutation, Mutation::Conditional { .. })
                                 && status == Status::Ok;
-                            tracker.finish(&session.data.store().stats, copied);
+                            tracker.finish(session.data.store().stats_counters(), copied);
                         }
                         pending.on_complete(status);
                     }
@@ -2059,19 +1969,12 @@ mod tests {
         let address = {
             let mut data = store.data.start_session();
             assert_eq!(data.upsert(&mut request, 1), Status::Ok);
-            let address = store
-                .data
-                .inner
-                .index
-                .find(0u64.hash())
-                .unwrap()
-                .entry
-                .address();
+            let address = store.data.find_index_address(0u64.hash()).unwrap();
             for key in 1..=1024 {
                 request.key = key;
                 assert_eq!(data.upsert(&mut request, key + 1), Status::Ok);
             }
-            assert!(address < store.data.inner.hlog.head.load());
+            assert!(address < store.data.head_address());
             address
         };
 
@@ -2136,7 +2039,7 @@ mod tests {
             let status = session.upsert(&mut other, serial);
             assert_eq!(finish(&mut session, &other, status), Status::Ok);
         }
-        assert!(store.data.inner.hlog.head.load() > Address::new(0, 64));
+        assert!(store.data.head_address() > Address::new(0, 64));
         let status = session.delete(&target, 1025, DeleteOptions::default());
         assert_eq!(status, Status::Pending);
         assert_eq!(finish(&mut session, &target, status), Status::Ok);
@@ -2235,7 +2138,7 @@ mod tests {
             }
             drop(session);
             let baseline = store.checkpoint().unwrap();
-            let dirs = store.data.inner.dirs.as_ref().unwrap();
+            let dirs = store.data.checkpoint_dirs().unwrap();
             let index_token = store.paired_index_token(baseline).unwrap();
             let cutoff = LogMetadata::read(&dirs.log(baseline))
                 .unwrap()
@@ -2249,7 +2152,7 @@ mod tests {
             let token = store.checkpoint().unwrap();
 
             // Pair an earlier index cut with a later data-log checkpoint.
-            let index_dir = store.data.inner.dirs.as_ref().unwrap().index(token);
+            let index_dir = store.data.checkpoint_dirs().unwrap().index(token);
             let mut metadata = IndexMetadata::read(&index_dir).unwrap();
             metadata.checkpoint_start_address = cutoff;
             metadata.write(&index_dir).unwrap();

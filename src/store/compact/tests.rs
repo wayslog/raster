@@ -1,9 +1,11 @@
 use super::*;
-use crate::core::hlog::LogConfig;
-use crate::core::kv::{ReadContext, UpsertContext, ValueSlot};
-use crate::core::maintenance::CompactionWork;
-use crate::core::state::Phase;
-use crate::core::store::StoreConfig;
+use crate::device::{Device, NullDevice, ReadCallback, WriteCallback};
+use crate::log::LogConfig;
+use crate::store::StoreConfig;
+use crate::store::epoch::MAX_SLOTS;
+use crate::store::maintenance::CompactionWork;
+use crate::store::state::Phase;
+use crate::types::kv::{ReadContext, UpsertContext, ValueSlot};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -30,13 +32,10 @@ unsafe impl UpsertContext<u64, AtomicU64> for Put {
 }
 
 fn store(name: &str) -> FasterKv<u64, AtomicU64> {
-    store_with_device(name, Arc::new(crate::core::device::NullDevice))
+    store_with_device(name, Arc::new(NullDevice))
 }
 
-fn store_with_device(
-    name: &str,
-    device: Arc<dyn crate::core::device::Device>,
-) -> FasterKv<u64, AtomicU64> {
+fn store_with_device(name: &str, device: Arc<dyn Device>) -> FasterKv<u64, AtomicU64> {
     FasterKv::with_device(
         StoreConfig {
             index_buckets: 16,
@@ -57,14 +56,8 @@ fn store_with_device(
 
 #[derive(Default)]
 struct BytesDevice(std::sync::Mutex<Vec<u8>>);
-impl crate::core::device::Device for BytesDevice {
-    unsafe fn write_async(
-        &self,
-        offset: u64,
-        ptr: *const u8,
-        len: usize,
-        done: crate::core::device::WriteCallback,
-    ) {
+impl Device for BytesDevice {
+    unsafe fn write_async(&self, offset: u64, ptr: *const u8, len: usize, done: WriteCallback) {
         let start = offset as usize;
         {
             let mut data = self.0.lock().unwrap();
@@ -77,7 +70,7 @@ impl crate::core::device::Device for BytesDevice {
         }
         done(Ok(()));
     }
-    fn read_async(&self, offset: u64, len: usize, done: crate::core::device::ReadCallback) {
+    fn read_async(&self, offset: u64, len: usize, done: ReadCallback) {
         let start = offset as usize;
         let result = self
             .0
@@ -402,9 +395,7 @@ fn assistance_uses_existing_epoch_protection_when_slots_are_full() {
     while store.inner.hlog.safe_read_only() < until {
         writer.refresh();
     }
-    let _others: Vec<_> = (1..crate::core::epoch::MAX_SLOTS)
-        .map(|_| store.start_session())
-        .collect();
+    let _others: Vec<_> = (1..MAX_SLOTS).map(|_| store.start_session()).collect();
     *store.inner.maintenance.work.lock().unwrap() = Some(Arc::new(CompactionWork::new(
         store.inner.hlog.begin.load(),
         until,
@@ -418,9 +409,7 @@ fn assistance_uses_existing_epoch_protection_when_slots_are_full() {
 #[test]
 fn session_capacity_is_reported_without_panicking() {
     let store = store("session-capacity");
-    let _sessions: Vec<_> = (0..crate::core::epoch::MAX_SLOTS)
-        .map(|_| store.start_session())
-        .collect();
+    let _sessions: Vec<_> = (0..MAX_SLOTS).map(|_| store.start_session()).collect();
     assert!(store.try_start_session().is_none());
     // Dedicated helper slots keep diagnostics working even when all user slots are full.
     assert!(store.index_distribution().is_ok());
@@ -447,9 +436,7 @@ fn compaction_falls_back_to_coordinator_when_sessions_are_full() {
     while store.inner.hlog.safe_read_only() < until {
         coordinator.refresh();
     }
-    let _others: Vec<_> = (1..crate::core::epoch::MAX_SLOTS)
-        .map(|_| store.start_session())
-        .collect();
+    let _others: Vec<_> = (1..MAX_SLOTS).map(|_| store.start_session()).collect();
     // Exhaust dedicated helper slots so external scanners hit OutOfMemory while
     // compaction still falls back cleanly to the coordinator session.
     let mut helpers = Vec::new();
@@ -474,17 +461,11 @@ fn compaction_falls_back_to_coordinator_when_sessions_are_full() {
 
 #[derive(Default)]
 struct ShortReads(std::sync::atomic::AtomicUsize);
-impl crate::core::device::Device for ShortReads {
-    unsafe fn write_async(
-        &self,
-        _: u64,
-        _: *const u8,
-        _: usize,
-        done: crate::core::device::WriteCallback,
-    ) {
+impl Device for ShortReads {
+    unsafe fn write_async(&self, _: u64, _: *const u8, _: usize, done: WriteCallback) {
         done(Ok(()));
     }
-    fn read_async(&self, _: u64, len: usize, done: crate::core::device::ReadCallback) {
+    fn read_async(&self, _: u64, len: usize, done: ReadCallback) {
         if self.0.fetch_add(1, Ordering::Relaxed) < 5 {
             let mut bytes = vec![0; len - 1];
             bytes[0] = 1;

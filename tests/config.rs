@@ -31,7 +31,7 @@ fn faster_from_toml_string() {
     assert_eq!(config.index_buckets, 128);
     assert_eq!(config.log.memory_pages, 32);
     assert_eq!(config.log.mutable_fraction, 0.85);
-    assert!(!config.pre_allocate);
+    assert!(!config.device.pre_allocate);
     assert_eq!(config.filepath.unwrap().to_str(), Some("store-data"));
     assert_eq!(config.log_size_budget, 2048 << 20);
     let cache = config.read_cache.unwrap();
@@ -153,7 +153,10 @@ fn configuration_rejects_impossible_window_and_compaction_budget() {
 #[test]
 fn toml_and_direct_configuration_share_preallocation_defaults() {
     let parsed = StoreConfig::from_toml_str("filepath = ''\n[hlog]\nin_mem_size_mb = 256\n[index]\ntable_size = 64\n[read_cache]\nenabled = true").unwrap();
-    assert_eq!(parsed.pre_allocate, StoreConfig::default().pre_allocate);
+    assert_eq!(
+        parsed.device.pre_allocate,
+        StoreConfig::default().device.pre_allocate
+    );
     assert_eq!(
         parsed.read_cache.unwrap().pre_allocate,
         raster::core::ReadCacheConfig::default().pre_allocate
@@ -239,18 +242,18 @@ fn parses_device_options_and_validates_bounds() {
     use raster::core::F2Config;
 
     let default_store = StoreConfig::from_toml_str(CONFIG).unwrap();
-    assert!(!default_store.direct);
-    assert_eq!(default_store.segment_bits, 30);
-    assert_eq!(default_store.io_threads, 8);
+    assert!(!default_store.device.direct);
+    assert_eq!(default_store.device.segment_bits, 30);
+    assert_eq!(default_store.device.io_threads, 8);
 
     let custom_store = StoreConfig::from_toml_str(&CONFIG.replace(
         "filepath = \"store-data\"\n",
         "filepath = \"store-data\"\ndirect = true\nsegment_bits = 20\nio_threads = 4\n",
     ))
     .unwrap();
-    assert!(custom_store.direct);
-    assert_eq!(custom_store.segment_bits, 20);
-    assert_eq!(custom_store.io_threads, 4);
+    assert!(custom_store.device.direct);
+    assert_eq!(custom_store.device.segment_bits, 20);
+    assert_eq!(custom_store.device.io_threads, 4);
 
     for bad in [
         "segment_bits = 8",

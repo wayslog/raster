@@ -1,6 +1,6 @@
 //! Shared page claims for compaction and write-side budget assistance.
-use super::address::Address;
-use super::store::Status;
+use crate::types::address::Address;
+use crate::types::status::Status;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -9,6 +9,7 @@ pub(crate) struct Maintenance {
     running: AtomicBool,
     pub work: Mutex<Option<Arc<CompactionWork>>>,
 }
+
 impl Maintenance {
     pub fn new(budget: u64) -> Self {
         Self {
@@ -17,6 +18,7 @@ impl Maintenance {
             work: Mutex::new(None),
         }
     }
+
     pub fn start(&self) -> Option<CompactionGuard<'_>> {
         self.running
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -24,6 +26,7 @@ impl Maintenance {
             .map(|_| CompactionGuard(&self.running))
     }
 }
+
 /// Keeps the coordinator exclusive through assistant draining, GC, and checkpointing.
 pub(crate) struct CompactionGuard<'a>(&'a AtomicBool);
 impl Drop for CompactionGuard<'_> {
@@ -31,6 +34,7 @@ impl Drop for CompactionGuard<'_> {
         self.0.store(false, Ordering::Release);
     }
 }
+
 pub(crate) struct CompactionWork {
     pub begin: Address,
     pub until: Address,
@@ -49,6 +53,7 @@ impl CompactionWork {
             failure: Mutex::new(None),
         }
     }
+
     pub fn claim(&self) -> Option<Address> {
         let page = self.next_page.fetch_add(1, Ordering::Relaxed);
         if page > Address::MAX_PAGE || page > self.until.page() {
@@ -61,6 +66,7 @@ impl CompactionWork {
         };
         (start < self.until).then_some(start)
     }
+
     pub fn fail(&self, status: Status) {
         self.failure
             .lock()

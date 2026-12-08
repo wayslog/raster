@@ -1,41 +1,40 @@
+pub use crate::store::auto_compact;
 pub use crate::types::address;
-pub mod auto_compact;
 pub use crate::types::bytes;
 pub mod checkpoint;
-pub(crate) mod checkpoint_locks;
 pub(crate) use crate::common::checksum;
 pub mod cold_index;
 pub mod cold_store;
-mod compact;
+pub(crate) use crate::store::compact;
 pub mod config;
-pub(crate) mod cpr;
 pub use crate::device;
-pub(crate) mod epoch;
+pub(crate) use crate::store::cpr;
+pub(crate) use crate::store::epoch;
 pub mod f2;
 pub(crate) use crate::device::segment_cache as file_io;
 #[doc(hidden)]
 pub mod fuzz_support;
-pub(crate) mod gc;
-pub(crate) mod grow;
+pub(crate) use crate::common::observe;
 #[cfg(all(target_os = "linux", feature = "io_uring", not(miri)))]
 pub use crate::device::io_uring;
 pub(crate) use crate::index;
 pub(crate) use crate::log as hlog;
+pub use crate::log::read_cache;
+pub use crate::log::scan;
+pub(crate) use crate::store::gc;
+pub(crate) use crate::store::grow_driver as grow;
+pub(crate) use crate::store::maintenance;
+pub use crate::store::recovery;
+pub use crate::store::session;
+pub(crate) use crate::store::session::pending;
+pub(crate) use crate::store::state;
 pub use crate::types::guid;
 pub use crate::types::kv;
-mod maintenance;
-pub(crate) use crate::common::observe;
 pub use crate::types::options;
-mod pending;
-pub mod read_cache;
 pub(crate) use crate::types::record;
-pub mod recovery;
-pub use crate::log::scan;
-pub mod session;
-pub(crate) mod state;
 #[cfg(feature = "stats")]
 pub mod stats;
-pub(crate) mod store;
+pub(crate) use crate::store;
 
 pub use crate::common::notify::{CompletePendingFuture, PendingSession};
 pub use address::Address;

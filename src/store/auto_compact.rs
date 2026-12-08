@@ -5,9 +5,9 @@
 //! of the log (at most `max_compacted_bytes`, and never past the in-memory
 //! head) and truncates it. Unlike FASTER the budget must be given and the
 //! compaction point is rounded down to a page boundary.
-use super::address::Address;
-use super::kv::{Key, Value};
-use super::store::{FasterKv, FasterKvCore};
+use super::{FasterKv, FasterKvCore};
+use crate::types::address::Address;
+use crate::types::kv::{Key, Value};
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -38,32 +38,6 @@ impl AutoCompactionConfig {
         }
     }
 
-    /// C++ FASTER `DEFAULT_F2_COMPACTION_CONFIG.hot_store`:
-    /// check every 250ms, trigger at 80% of 1 GiB, compact min(20%, 256 MiB), 4 threads.
-    pub fn default_f2_hot() -> Self {
-        Self {
-            log_size_budget: 1 << 30,
-            check_interval: Duration::from_millis(250),
-            trigger_fraction: 0.8,
-            compact_fraction: 0.2,
-            max_compacted_bytes: 256 << 20,
-            threads: 4,
-        }
-    }
-
-    /// C++ FASTER `DEFAULT_F2_COMPACTION_CONFIG.cold_store`:
-    /// check every 250ms, trigger at 90% of 8 GiB, compact min(10%, 1 GiB), 4 threads.
-    pub fn default_f2_cold() -> Self {
-        Self {
-            log_size_budget: 8 << 30,
-            check_interval: Duration::from_millis(250),
-            trigger_fraction: 0.9,
-            compact_fraction: 0.1,
-            max_compacted_bytes: 1 << 30,
-            threads: 4,
-        }
-    }
-
     pub(crate) fn validate(&self) -> io::Result<()> {
         if self.log_size_budget == 0
             || self.max_compacted_bytes == 0
@@ -84,24 +58,33 @@ impl AutoCompactionConfig {
         Ok(())
     }
 
-    pub(crate) fn cutoff<K: Key, V: Value>(&self, store: &FasterKvCore<K, V>) -> Option<Address> {
-        self.cutoff_with_limit(store, store.hlog.safe_head())
-    }
-
-    pub(crate) fn cutoff_with_limit<K: Key, V: Value>(
+    /// Pure cutoff calculation: given `log_size` in bytes, current `begin`,
+    /// upper `limit`, and log `page_bits`, returns the page-aligned compaction
+    /// target clamped to `limit`, or `None` if below trigger threshold or no
+    /// progress past `begin` is possible.
+    pub(crate) fn compute_cutoff(
         &self,
-        store: &FasterKvCore<K, V>,
+        log_size: u64,
+        begin: Address,
         limit: Address,
+        page_bits: u32,
     ) -> Option<Address> {
-        let size = store.log_size();
-        if (size as f64) < self.log_size_budget as f64 * self.trigger_fraction {
+        if (log_size as f64) < self.log_size_budget as f64 * self.trigger_fraction {
             return None;
         }
-        let amount = ((size as f64 * self.compact_fraction) as u64).min(self.max_compacted_bytes);
-        let begin = store.hlog.begin.load();
-        let target = store.hlog.device_offset(begin).saturating_add(amount);
-        let page_bits = store.hlog.page_size().trailing_zeros();
-        let target_page = (target >> page_bits).min(Address::MAX_PAGE);
+        let amount =
+            ((log_size as f64 * self.compact_fraction) as u64).min(self.max_compacted_bytes);
+        let page_size = 1u64.checked_shl(page_bits).unwrap_or(u64::MAX);
+        let begin_offset = begin
+            .page()
+            .saturating_mul(page_size)
+            .saturating_add(begin.offset());
+        let target = begin_offset.saturating_add(amount);
+        let target_page = if page_bits < 64 {
+            (target >> page_bits).min(Address::MAX_PAGE)
+        } else {
+            0
+        };
         let page_aligned = Address::new(target_page, 0);
         let until = if page_aligned > begin {
             page_aligned.min(limit)
@@ -111,6 +94,23 @@ impl AutoCompactionConfig {
             limit
         };
         (until > begin).then_some(until)
+    }
+
+    pub(crate) fn cutoff<K: Key, V: Value>(&self, store: &FasterKvCore<K, V>) -> Option<Address> {
+        self.cutoff_with_limit(store, store.hlog.safe_head())
+    }
+
+    pub(crate) fn cutoff_with_limit<K: Key, V: Value>(
+        &self,
+        store: &FasterKvCore<K, V>,
+        limit: Address,
+    ) -> Option<Address> {
+        self.compute_cutoff(
+            store.log_size(),
+            store.hlog.begin.load(),
+            limit,
+            store.hlog.page_size().trailing_zeros(),
+        )
     }
 }
 

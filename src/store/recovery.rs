@@ -1,15 +1,19 @@
 //! Recovery from a CPR checkpoint (FASTER `Recover`, `RecoverFromPage`,
 //! `RestoreHybridLog`, `ContinueSession`).
-use super::address::Address;
-use super::checkpoint::{IndexMetadata, LogMetadata, SessionRecord};
-use super::guid::Guid;
-use super::kv::{Key, Value};
-use super::record::Layout;
-use super::record::page_frame::{RawFrameStep, decode_raw_frame};
 use super::session::Session;
 use super::state::{Action, Phase, SystemState, is_next_record_version};
-use super::store::{FasterKv, FasterKvCore, Status};
+use super::{FasterKv, FasterKvCore};
+use crate::codec::{IndexMetadata, LogMetadata, SessionRecord};
+use crate::device::SECTOR;
 use crate::device::aligned_buf::AlignedBuf;
+use crate::index::CheckpointVerify;
+use crate::log::FIRST_VALID_OFFSET;
+use crate::types::address::Address;
+use crate::types::guid::Guid;
+use crate::types::kv::{Key, Value};
+use crate::types::record::Layout;
+use crate::types::record::page_frame::{RawFrameStep, decode_raw_frame};
+use crate::types::status::Status;
 use std::sync::mpsc;
 
 /// What a successful recovery restored.
@@ -71,7 +75,7 @@ impl<K: Key, V: Value> FasterKv<K, V> {
     ///
     /// Matches C++ FASTER single-store semantics: recovered tokens remain
     /// available until resumed on this instance, and subsequent single-store
-    /// checkpoints persist only active participating sessions (use [`super::F2Kv`]
+    /// checkpoints persist only active participating sessions (use `F2Kv`
     /// if un-resumed sessions must carry forward across joint checkpoints).
     pub fn continue_session(&self, guid: Guid) -> Option<(Session<'_, K, V>, u64)> {
         self.inner.continue_session(guid)
@@ -140,7 +144,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         if ![begin, start, end]
             .into_iter()
             .all(|address| self.hlog.valid_record_boundary(address))
-            || begin < Address::new(0, super::hlog::FIRST_VALID_OFFSET)
+            || begin < Address::new(0, FIRST_VALID_OFFSET)
             || begin > start
             || start > end
         {
@@ -166,7 +170,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         *index_load_started = true;
         if replay.is_none() {
             let valid_boundary = |address| self.hlog.valid_record_boundary(address);
-            let verify = super::index::CheckpointVerify {
+            let verify = CheckpointVerify {
                 expected_table_size: index_meta.table_size,
                 expected_ofb_count: index_meta.ofb_count,
                 expected_ht_crc: index_meta.ht_crc,
@@ -251,7 +255,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             input.as_mut_slice()
         } else {
             let buffer = aligned.insert(AlignedBuf::new_direct(
-                input.len().next_multiple_of(super::device::SECTOR as usize),
+                input.len().next_multiple_of(SECTOR as usize),
             ));
             buffer.as_mut_slice()[..input.len()].copy_from_slice(&input);
             &mut buffer.as_mut_slice()[..input.len()]
@@ -327,8 +331,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     }
 
     fn write_page_prefix(&self, page: u64, bytes: &[u8]) -> Result<(), Status> {
-        let mut aligned =
-            AlignedBuf::new_direct(bytes.len().next_multiple_of(super::device::SECTOR as usize));
+        let mut aligned = AlignedBuf::new_direct(bytes.len().next_multiple_of(SECTOR as usize));
         aligned.as_mut_slice()[..bytes.len()].copy_from_slice(bytes);
         let (tx, rx) = mpsc::channel();
         let data = aligned.as_ptr();
@@ -383,11 +386,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             .max(begin.page());
         for page in start_page..end_page {
             let mut bytes = self.read_page_prefix(page, tail)?;
-            let page_floor = if page == 0 {
-                super::hlog::FIRST_VALID_OFFSET
-            } else {
-                0
-            };
+            let page_floor = if page == 0 { FIRST_VALID_OFFSET } else { 0 };
             let start_offset = if page == begin.page() {
                 begin.offset().max(page_floor) as usize
             } else {
@@ -397,7 +396,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             self.hlog.load_page(page, &bytes);
         }
         let head = if start_page == 0 {
-            Address::new(0, super::hlog::FIRST_VALID_OFFSET)
+            Address::new(0, FIRST_VALID_OFFSET)
         } else {
             Address::new(start_page, 0)
         };
@@ -446,7 +445,7 @@ pub(crate) fn validate_page_bytes_raw<K: Key, V: Value>(
         input
     } else {
         let buffer = aligned.insert(AlignedBuf::new_direct(
-            input.len().next_multiple_of(super::device::SECTOR as usize),
+            input.len().next_multiple_of(SECTOR as usize),
         ));
         buffer.as_mut_slice()[..input.len()].copy_from_slice(input);
         &mut buffer.as_mut_slice()[..input.len()]
@@ -492,12 +491,17 @@ pub(crate) fn validate_page_bytes_raw<K: Key, V: Value>(
 
 #[cfg(test)]
 mod tests {
-    use crate::core::address::Address;
-    use crate::core::device::{Device, ReadCallback, WriteCallback};
-    use crate::core::guid::Guid;
-    use crate::core::hlog::LogConfig;
-    use crate::core::state::{Action, SystemState};
-    use crate::core::{FasterKv, Status, StoreConfig};
+    use crate::codec::{IndexMetadata, LogMetadata};
+    use crate::device::{Device, DeviceOptions, FileDevice, ReadCallback, WriteCallback};
+    use crate::index::HashIndex;
+    use crate::log::{Allocation, FIRST_VALID_OFFSET, LogConfig, NewPageResult};
+    use crate::store::checkpoint_dirs::CheckpointDirs;
+    use crate::store::state::{Action, Phase, SystemState};
+    use crate::store::{FasterKv, StoreConfig};
+    use crate::types::address::Address;
+    use crate::types::guid::Guid;
+    use crate::types::kv::{KeyContext, ReadContext, RmwContext, UpsertContext, ValueSlot};
+    use crate::types::status::Status;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -623,9 +627,6 @@ mod tests {
 
     #[test]
     fn recovery_rejects_unaligned_metadata_before_reading_pages() {
-        use crate::core::checkpoint::{CheckpointDirs, IndexMetadata, LogMetadata};
-        use crate::core::index::HashIndex;
-
         let root = std::env::temp_dir().join(format!("raster-recover-alignment-{}", Guid::new()));
         let dirs = CheckpointDirs { root: root.clone() };
         let token = Guid::new();
@@ -681,9 +682,6 @@ mod tests {
 
     #[test]
     fn recovery_page_read_failure_poisoned_after_index_load() {
-        use crate::core::checkpoint::{CheckpointDirs, IndexMetadata, LogMetadata};
-        use crate::core::index::HashIndex;
-
         let root = std::env::temp_dir().join(format!("raster-recover-poison-{}", Guid::new()));
         let dirs = CheckpointDirs { root: root.clone() };
         let token = Guid::new();
@@ -746,7 +744,6 @@ mod tests {
 
     #[test]
     fn checkpoint_and_recovery_work_across_4096_8191_and_u32_max_versions() {
-        use crate::core::kv::{KeyContext, ReadContext, UpsertContext, ValueSlot};
         use std::cell::Cell;
         use std::rc::Rc;
 
@@ -826,7 +823,7 @@ mod tests {
 
                 let token = store.checkpoint(None, None).unwrap();
                 // Drive the checkpoint from IndexCheckpoint through Prepare into InProgress.
-                while store.system_state().phase != crate::core::state::Phase::InProgress {
+                while store.system_state().phase != Phase::InProgress {
                     s1.refresh();
                     s2.refresh();
                 }
@@ -847,7 +844,7 @@ mod tests {
                 };
                 assert_eq!(s1.upsert(&mut op_ancient_next, 3), Status::Ok);
 
-                while store.system_state().phase != crate::core::state::Phase::Rest {
+                while store.system_state().phase != Phase::Rest {
                     s1.complete_pending(false);
                     s2.complete_pending(false);
                 }
@@ -890,7 +887,6 @@ mod tests {
 
     #[test]
     fn disk_pending_rmw_and_multi_checkpoint_across_4095_4098_and_8191_8194() {
-        use crate::core::kv::{KeyContext, ReadContext, RmwContext, UpsertContext, ValueSlot};
         use std::cell::Cell;
         use std::rc::Rc;
 
@@ -978,8 +974,7 @@ mod tests {
                 s.complete_pending(true);
             }
             assert!(
-                store.inner.hlog.head.load()
-                    > Address::new(0, crate::core::hlog::FIRST_VALID_OFFSET),
+                store.inner.hlog.head.load() > Address::new(0, FIRST_VALID_OFFSET),
                 "early keys must be paged to disk"
             );
 
@@ -994,7 +989,7 @@ mod tests {
                 let mut s_old = store.start_session();
                 let mut s_new = store.start_session();
                 let token = store.checkpoint(None, None).unwrap();
-                while store.system_state().phase != crate::core::state::Phase::Prepare {
+                while store.system_state().phase != Phase::Prepare {
                     s_old.refresh();
                     s_new.refresh();
                 }
@@ -1010,7 +1005,7 @@ mod tests {
                     "unexpected status {st_old:?}"
                 );
                 // Advance s_old and s_new to InProgress (v+1); s_new races RMW on the SAME key.
-                while store.system_state().phase != crate::core::state::Phase::InProgress {
+                while store.system_state().phase != Phase::InProgress {
                     s_old.refresh();
                     s_new.refresh();
                 }
@@ -1025,7 +1020,7 @@ mod tests {
                     matches!(st_new, Status::Ok | Status::Pending),
                     "unexpected v+1 status {st_new:?}"
                 );
-                while store.system_state().phase != crate::core::state::Phase::Rest {
+                while store.system_state().phase != Phase::Rest {
                     s_old.complete_pending(false);
                     s_new.complete_pending(false);
                 }
@@ -1076,10 +1071,6 @@ mod tests {
 
     #[test]
     fn lazy_recovery_at_exact_page_boundary_tail_offset_zero() {
-        use crate::core::device::FileDevice;
-        use crate::core::hlog::Allocation;
-        use crate::core::kv::{KeyContext, ReadContext, UpsertContext, ValueSlot};
-
         #[derive(Clone)]
         struct KvOp {
             key: u64,
@@ -1120,7 +1111,10 @@ mod tests {
             let store = FasterKv::<u64, AtomicU64>::with_device(
                 StoreConfig {
                     index_buckets: 256,
-                    pre_allocate: false,
+                    device: DeviceOptions {
+                        pre_allocate: false,
+                        ..Default::default()
+                    },
                     log: log_cfg,
                     checkpoint_dir: Some(cp_dir.clone()),
                     ..Default::default()
@@ -1145,7 +1139,7 @@ mod tests {
             ));
             assert_eq!(
                 store.inner.hlog.new_page(current_page),
-                crate::core::hlog::NewPageResult::Opened
+                NewPageResult::Opened
             );
             assert_eq!(store.tail_address(), Address::new(current_page + 1, 0));
 
@@ -1158,7 +1152,10 @@ mod tests {
         let mut recovered = FasterKv::<u64, AtomicU64>::with_device(
             StoreConfig {
                 index_buckets: 256,
-                pre_allocate: false,
+                device: DeviceOptions {
+                    pre_allocate: false,
+                    ..Default::default()
+                },
                 log: log_cfg,
                 checkpoint_dir: Some(cp_dir),
                 ..Default::default()

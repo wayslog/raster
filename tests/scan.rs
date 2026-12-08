@@ -112,7 +112,10 @@ fn scan_returns_every_immutable_record_in_address_order() {
         StoreConfig {
             index_buckets: 1 << 14,
             filepath: None,
-            pre_allocate: true,
+            device: raster::DeviceOptions {
+                pre_allocate: true,
+                ..Default::default()
+            },
             read_cache: None,
             auto_compaction: None,
             log_size_budget: 0,

@@ -190,7 +190,10 @@ fn shift_begin_address_truncates_segments_and_index() {
         StoreConfig {
             index_buckets: 1 << 12,
             filepath: None,
-            pre_allocate: true,
+            device: raster::DeviceOptions {
+                pre_allocate: true,
+                ..Default::default()
+            },
             read_cache: None,
             auto_compaction: None,
             log_size_budget: 0,
@@ -267,7 +270,10 @@ fn gc_completes_while_sessions_keep_writing() {
         StoreConfig {
             index_buckets: 1 << 12,
             filepath: None,
-            pre_allocate: true,
+            device: raster::DeviceOptions {
+                pre_allocate: true,
+                ..Default::default()
+            },
             read_cache: None,
             auto_compaction: None,
             log_size_budget: 0,

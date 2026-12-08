@@ -5,14 +5,24 @@
 //! log at `until`. Liveness is decided against the index: a copy is published
 //! with a CAS on the entry observed while checking, so a concurrent update
 //! wins and the copy is discarded.
-use super::address::Address;
-use super::epoch::SlotId;
-use super::kv::{Key, KeyContext, Value};
-use super::pending::{DiskError, DiskRecord, PendingOp, Step};
-use super::record::{AlignedWords, Layout, RecordInfo, ReservationGuard};
 #[cfg(test)]
-use super::store::FasterKv;
-use super::store::{FasterKvCore, OpMode, Outcome, Status};
+use super::FasterKv;
+use super::FasterKvCore;
+use super::cpr_gate::{Gate, LockGuard, OpMode};
+use super::epoch::SlotId;
+use super::maintenance::CompactionWork;
+use super::ops::Outcome;
+use super::session::Session;
+use super::session::pending::{DiskError, DiskRecord, PendingOp, Step};
+use super::state::Phase;
+use crate::common::observe::{trace_info, trace_warn};
+use crate::common::reclaim::DiskPin;
+use crate::log::scan::LogScanner;
+use crate::types::address::Address;
+use crate::types::guid::Guid;
+use crate::types::kv::{Key, KeyContext, Value};
+use crate::types::record::{AlignedWords, Layout, RecordInfo, ReservationGuard};
+use crate::types::status::Status;
 
 #[cfg(test)]
 mod tests;
@@ -25,11 +35,11 @@ pub struct CompactionResult {
     /// Begin address after this call's optional truncation.
     pub begin_address: Address,
     /// None when not requested; a failure does not undo compaction or truncation.
-    pub checkpoint: Option<Result<super::guid::Guid, Status>>,
+    pub checkpoint: Option<Result<Guid, Status>>,
 }
 
 /// A record being copied: its bytes and the chain range left to check.
-pub(crate) struct CopyRequest<'a, K, V> {
+pub(super) struct CopyRequest<'a, K, V> {
     pub words: &'a [u64],
     pub types: std::marker::PhantomData<(K, V)>,
     /// Records above this address may still hide a newer version of the key;
@@ -94,7 +104,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     /// copied, `Done(Aborted)` means a newer version exists or the source is
     /// no longer reachable.
     #[cfg_attr(feature = "stats", allow(dead_code))]
-    pub(crate) fn conditional_insert(
+    pub(super) fn conditional_insert(
         &self,
         slot_id: &SlotId,
         request: &CopyRequest<'_, K, V>,
@@ -112,7 +122,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     }
 
     #[cfg(feature = "stats")]
-    pub(crate) fn conditional_insert_tracked(
+    pub(super) fn conditional_insert_tracked(
         &self,
         slot_id: &SlotId,
         request: &CopyRequest<'_, K, V>,
@@ -134,14 +144,14 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             let slot = self.index.find_or_create(hash);
             let entry = self.skip_and_invalidate(slot.entry.address(), request);
             let head = self.hlog.head.load();
-            let (gate, guard) = if mode.phase == super::state::Phase::Rest {
-                (super::store::Gate::Normal, super::store::LockGuard::none())
+            let (gate, guard) = if mode.phase == Phase::Rest {
+                (Gate::Normal, LockGuard::none())
             } else {
                 self.cpr_gate(mode, hash, self.latest_version(entry, head))
             };
             match gate {
-                super::store::Gate::Shift => return Outcome::Shift,
-                super::store::Gate::RetryLater => {
+                Gate::Shift => return Outcome::Shift,
+                Gate::RetryLater => {
                     return match self.mark_pending(mode, hash, guard) {
                         Some(marked) => Outcome::RetryLater { marked },
                         None => Outcome::Shift,
@@ -156,10 +166,9 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 if unsafe { request.key_equals_ptr(record.key_ptr()) } {
                     return Outcome::Done(Status::Aborted);
                 }
-                let prev = record.info().previous();
-                if !self.valid_previous(prev, address) {
+                let Some(prev) = self.prev_in_chain(record, address) else {
                     return Outcome::Done(Status::Corruption);
-                }
+                };
                 address = prev;
             }
             if address < request.search_min {
@@ -202,12 +211,12 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
 
 /// Continues a copy whose liveness check reached the device.
 #[derive(Default)]
-pub(crate) struct CopyBatch {
+pub(super) struct CopyBatch {
     pub pending: std::cell::Cell<usize>,
     pub failure: std::cell::Cell<Option<Status>>,
 }
 
-pub(crate) struct PendingCopy<K, V> {
+pub(super) struct PendingCopy<K, V> {
     pub words: AlignedWords,
     pub search_min: Address,
     pub types: std::marker::PhantomData<(K, V)>,
@@ -245,7 +254,7 @@ impl<K: Key, V: Value> PendingOp<K, V> for PendingCopy<K, V> {
         slot: &SlotId,
         mode: OpMode,
         disk: Option<DiskRecord>,
-        disk_pin: Option<crate::common::reclaim::DiskPin<'_>>,
+        disk_pin: Option<DiskPin<'_>>,
         #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Step {
         let Some(mut disk) = disk else {
@@ -303,7 +312,7 @@ impl<K: Key, V: Value> PendingOp<K, V> for PendingCopy<K, V> {
         store: &FasterKvCore<K, V>,
         slot: &SlotId,
         mode: OpMode,
-        _: Option<crate::common::reclaim::DiskPin<'_>>,
+        _: Option<DiskPin<'_>>,
         #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Step {
         #[cfg(feature = "stats")]
@@ -339,7 +348,7 @@ impl<K: Key, V: Value> PendingOp<K, V> for PendingCopy<K, V> {
     }
 }
 
-impl<'a, K: Key, V: Value> super::session::Session<'a, K, V> {
+impl<'a, K: Key, V: Value> Session<'a, K, V> {
     /// Copies live records below until, optionally truncating and checkpointing.
     /// Workers and budget-limited writers claim disjoint pages. Only one
     /// compaction may run at a time; the caller must start in REST.
@@ -355,24 +364,21 @@ impl<'a, K: Key, V: Value> super::session::Session<'a, K, V> {
     ) -> Result<CompactionResult, Status> {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         let store = self.store();
-        if store.system_state().phase != super::state::Phase::Rest {
+        if store.system_state().phase != Phase::Rest {
             return Err(Status::Aborted);
         }
         let _coordinator = store.maintenance.start().ok_or(Status::Aborted)?;
         let begin_before = store.hlog.begin.load();
         let until = until.min(store.hlog.safe_read_only()).max(begin_before);
         self.validate_compaction_boundary(until)?;
-        super::observe::trace_info!(
+        trace_info!(
             begin = ?begin_before,
             until = ?until,
             shift_begin = shift_begin,
             threads = threads,
             "compaction started"
         );
-        let work = std::sync::Arc::new(super::maintenance::CompactionWork::new(
-            store.hlog.begin.load(),
-            until,
-        ));
+        let work = std::sync::Arc::new(CompactionWork::new(store.hlog.begin.load(), until));
         {
             let mut active = store
                 .maintenance
@@ -408,7 +414,7 @@ impl<'a, K: Key, V: Value> super::session::Session<'a, K, V> {
                 }
             }
             struct ScopeWaitGuard<'s, 'a, K: Key, V: Value> {
-                session: &'s mut super::session::Session<'a, K, V>,
+                session: &'s mut Session<'a, K, V>,
                 finished: &'s AtomicUsize,
                 helpers: usize,
             }
@@ -465,7 +471,7 @@ impl<'a, K: Key, V: Value> super::session::Session<'a, K, V> {
             if store.stats.enabled() {
                 store.stats.maintenance.record_compaction_finish(false, 0);
             }
-            super::observe::trace_warn!(status = ?status, "compaction failed");
+            trace_warn!(status = ?status, "compaction failed");
             return Err(status);
         }
         if shift_begin {
@@ -517,7 +523,7 @@ impl<'a, K: Key, V: Value> super::session::Session<'a, K, V> {
                 .maintenance
                 .record_compaction_finish(true, reclaimed_bytes);
         }
-        super::observe::trace_info!(
+        trace_info!(
             begin_before = ?begin_before,
             begin_after = ?begin_after,
             reclaimed_bytes = reclaimed_bytes,
@@ -541,8 +547,7 @@ impl<'a, K: Key, V: Value> super::session::Session<'a, K, V> {
         } else {
             store.hlog.tail()
         };
-        let mut scanner =
-            super::scan::LogScanner::for_session(store, Address::new(until.page(), 0), scan_end);
+        let mut scanner = LogScanner::for_session(store, Address::new(until.page(), 0), scan_end);
         let Some(mut page) = self.copy_scan_page(&mut scanner)? else {
             return Err(Status::InvalidArgument);
         };
@@ -555,7 +560,7 @@ impl<'a, K: Key, V: Value> super::session::Session<'a, K, V> {
 
     /// Called only from configured maintenance paths, never the plain path.
     #[cold]
-    pub(crate) fn assist_compaction(&mut self) {
+    pub(super) fn assist_compaction(&mut self) {
         use std::sync::atomic::Ordering;
         let store = self.store();
         if store.maintenance.budget == 0 || store.log_size() < store.maintenance.budget {
@@ -579,7 +584,7 @@ impl<'a, K: Key, V: Value> super::session::Session<'a, K, V> {
             work.clone()
         };
         struct Assistant<'a> {
-            work: &'a super::maintenance::CompactionWork,
+            work: &'a CompactionWork,
             completed: bool,
         }
         impl Drop for Assistant<'_> {
@@ -604,14 +609,14 @@ impl<'a, K: Key, V: Value> super::session::Session<'a, K, V> {
 /// Copies a bounded batch of pages; completing pending copies before returning
 /// is essential because truncation waits for page owners, not queued requests.
 fn copy_pages<K: Key, V: Value>(
-    session: &mut super::session::Session<'_, K, V>,
-    work: &super::maintenance::CompactionWork,
+    session: &mut Session<'_, K, V>,
+    work: &CompactionWork,
     limit: usize,
 ) -> Result<(), Status> {
     let Some(mut start) = work.claim() else {
         return Ok(());
     };
-    let mut scanner = super::scan::LogScanner::for_session(session.store(), work.begin, work.until);
+    let mut scanner = LogScanner::for_session(session.store(), work.begin, work.until);
     let batch = std::rc::Rc::new(CopyBatch::default());
     let mut copies = 0u64;
     let result = (|| {

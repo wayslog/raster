@@ -172,7 +172,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
         } else {
             source.safe_head_address()
         };
-        if let Some(until) = config.cutoff_with_limit(&source.inner, limit) {
+        if let Some(until) = config.cutoff_with_limit(source.core(), limit) {
             let _scheduled = ScheduledGuard::enter(&self.compaction_scheduled);
             let _ = self.compact_prefix(
                 until,
@@ -290,31 +290,13 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
                 session.cold_mut().compact_index_prefix(threads)?;
 
                 if options.shift_begin {
-                    let mut retired = crate::core::index::RetiredBuckets::default();
-                    {
+                    let retired = {
                         let _cut = self.hot_cut.write().unwrap_or_else(|e| e.into_inner());
-                        if until > source.inner.hlog.begin.load() {
-                            // Bump truncations strictly before advancing `begin` so concurrent
-                            // lookups that observed an old entry retry instead of returning NotFound.
-                            source.inner.truncations.fetch_add(1, Ordering::AcqRel);
-                            if source.inner.hlog.begin.monotonic_update(until) {
-                                session.with_hot(|_| {
-                                    for chunk in 0..source.inner.index.chunks() {
-                                        source.inner.index.garbage_collect_chunk(
-                                            chunk,
-                                            until,
-                                            &|entry| source.inner.skip_read_cache(entry),
-                                            &mut retired,
-                                        );
-                                    }
-                                });
-                            }
-                        }
-                    }
-                    source
-                        .inner
-                        .index
-                        .retire_buckets(&source.inner.epoch, retired);
+                        source.advance_begin_and_collect_index(until, |collect| {
+                            session.with_hot(|_| collect());
+                        })
+                    };
+                    source.retire_index_buckets(retired);
                     self.try_truncate_logs();
                 }
             } else {
@@ -360,7 +342,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
                 session.compact_index_prefix(threads)?;
 
                 if options.shift_begin {
-                    source.inner.hlog.begin.monotonic_update(until);
+                    source.advance_begin_monotonic(until);
                     self.try_truncate_logs();
                 }
             }
@@ -392,10 +374,8 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
         self.checkpoint.notify_compaction_done();
         let begin_after = source.begin_address();
         let reclaimed_bytes = source
-            .inner
-            .hlog
-            .device_offset(begin_after)
-            .saturating_sub(source.inner.hlog.device_offset(begin));
+            .log_device_offset(begin_after)
+            .saturating_sub(source.log_device_offset(begin));
         #[cfg(feature = "stats")]
         if self.hot.stats_collection_enabled() {
             self.maintenance_stats
@@ -647,7 +627,7 @@ unsafe fn is_live<K: Key, V: Value>(
     while cursor > origin {
         {
             let _epoch = session.epoch_scope();
-            let head = store.hlog.head.load();
+            let head = store.hlog().head.load();
             while cursor > origin && cursor >= head {
                 let record = store.record(cursor);
                 // SAFETY: The epoch protects the published record; caller keeps `key` live.
@@ -666,7 +646,7 @@ unsafe fn is_live<K: Key, V: Value>(
             loop {
                 let (tx, rx) = mpsc::channel();
                 store
-                    .hlog
+                    .hlog()
                     .read_async(cursor, len, Box::new(move |result| drop(tx.send(result))));
                 let bytes = rx
                     .recv()
@@ -676,7 +656,7 @@ unsafe fn is_live<K: Key, V: Value>(
                     return Err(Status::IoError);
                 }
                 let mut disk = DiskRecord::new_aligned(bytes, cursor, Layout::<K, V>::RECORD_ALIGN);
-                match disk.record::<K, V>(store.hlog.page_size()) {
+                match disk.record::<K, V>(store.hlog().page_size()) {
                     Ok(record) => {
                         // SAFETY: The owned disk record has a validated key.
                         if unsafe { K::eq_ptr(record.key_ptr(), key) } {

@@ -135,13 +135,7 @@ impl ColdIndex {
                 index_buckets: buckets,
                 filepath: Some(root.join("log")),
                 checkpoint_dir: Some(root.join("checkpoints")),
-                pre_allocate: options.pre_allocate,
-                direct: options.direct,
-                segment_bits: options.segment_bits,
-                io_threads: options.io_threads,
-                io_backend: options.io_backend,
-                max_pending_ios: options.max_pending_ios,
-                max_open_segments: options.max_open_segments,
+                device: options,
                 max_sessions,
                 log,
                 ..StoreConfig::default()
@@ -183,9 +177,7 @@ impl ColdIndex {
 
     pub(crate) fn checkpoint_dirs(&self) -> &super::checkpoint::CheckpointDirs {
         self.store
-            .inner
-            .dirs
-            .as_ref()
+            .checkpoint_dirs()
             .expect("cold index checkpoint directories")
     }
 
@@ -197,11 +189,11 @@ impl ColdIndex {
     }
 
     pub(crate) fn log(&self) -> &super::hlog::HybridLog {
-        &self.store.inner.hlog
+        self.store.hlog()
     }
 
     pub(crate) fn epoch_user_capacity(&self) -> usize {
-        self.store.inner.epoch.user_slot_capacity()
+        self.store.user_slot_capacity()
     }
 
     pub(crate) fn epoch_diagnostics(&self, min_lag: u64) -> super::epoch::EpochDiagnostics {
@@ -215,11 +207,13 @@ impl ColdIndex {
     pub(crate) fn try_start_session_with_guid_result(
         &self,
         guid: Guid,
-    ) -> Result<ColdIndexSession<'_>, super::session::AdmitErr> {
-        let session = super::session::Session::try_new_result(&self.store.inner, guid, 0)?;
+    ) -> Result<ColdIndexSession<'_>, crate::store::session::admit::AdmitErr> {
+        let session = self
+            .store
+            .try_start_session_with_guid_serial_result(guid, 0)?;
         Ok(ColdIndexSession {
             session,
-            mask: self.store.inner.index.buckets() - 1,
+            mask: self.store.index_buckets() - 1,
             #[cfg(feature = "stats")]
             stats: self.stats.clone(),
         })
@@ -233,15 +227,13 @@ impl ColdIndex {
     /// Advances only past blocks no longer referenced by the in-memory index.
     #[cfg(test)]
     pub(crate) fn reclaim_prefix(&self) {
-        let head = self.store.inner.hlog.safe_head();
-        let begin = self.store.inner.index.table().oldest_entry(head);
-        self.store.inner.hlog.begin.monotonic_update(begin);
+        self.store.reconcile_begin_from_index();
     }
 
     pub fn try_start_session(&self) -> Option<ColdIndexSession<'_>> {
         Some(ColdIndexSession {
             session: self.store.try_start_session()?,
-            mask: self.store.inner.index.buckets() - 1,
+            mask: self.store.index_buckets() - 1,
             #[cfg(feature = "stats")]
             stats: self.cold_stats().clone(),
         })
@@ -252,7 +244,7 @@ impl ColdIndex {
         Some((
             ColdIndexSession {
                 session,
-                mask: self.store.inner.index.buckets() - 1,
+                mask: self.store.index_buckets() - 1,
                 #[cfg(feature = "stats")]
                 stats: self.cold_stats().clone(),
             },
@@ -311,19 +303,11 @@ impl ColdIndex {
         self.store.checkpoint(index, log)
     }
 
-    pub(crate) fn checkpoint_with_hooks(
+    pub(crate) fn run_cpr_checkpoint_blocking(
         &self,
-        index: Option<IndexCallback>,
-        log: Option<LogCallback>,
-        on_rest: Option<super::cpr::OnRestCallback>,
-    ) -> Option<Guid> {
-        self.store
-            .inner
-            .checkpoint_with_hooks(index, log, None, on_rest)
-    }
-
-    pub(crate) fn advance_abandoned_if_empty(&self) {
-        self.store.inner.advance_abandoned_if_empty();
+        start_hook: impl FnOnce(Option<Guid>, &mut dyn FnMut() -> Option<Guid>) -> Option<Guid>,
+    ) -> Result<Guid, Status> {
+        self.store.run_cpr_checkpoint_blocking(|_| None, start_hook)
     }
 
     pub fn recover(&mut self, token: Guid) -> Result<RecoveryInfo, Status> {
@@ -429,33 +413,7 @@ impl<'a> ColdIndexSession<'a> {
     ///
     /// Callers must hold an active (unparked) epoch scope on this session.
     pub(crate) fn compact_prefix(&mut self, threads: usize) -> Result<Address, Status> {
-        debug_assert!(
-            self.session.is_epoch_protected(),
-            "ColdIndexSession::compact_prefix requires an active epoch scope"
-        );
-        let store = self.session.store();
-        let begin = store.hlog.begin.load();
-        let until = store.hlog.safe_head().max(begin);
-        if until == begin {
-            return Ok(begin);
-        }
-        let result = self.session.compact(until, false, threads, false)?;
-        // Bump truncations strictly before advancing `begin` so concurrent
-        // lookups that read an old entry retry instead of returning NotFound.
-        store.truncations.fetch_add(1, Ordering::AcqRel);
-        if store.hlog.begin.monotonic_update(result.until) {
-            let mut retired = super::index::RetiredBuckets::default();
-            for chunk in 0..store.index.chunks() {
-                store.index.garbage_collect_chunk(
-                    chunk,
-                    result.until,
-                    &|entry| store.skip_read_cache(entry),
-                    &mut retired,
-                );
-            }
-            store.index.retire_buckets(&store.epoch, retired);
-        }
-        Ok(store.hlog.begin.load())
+        self.session.compact_prefix_and_gc_index(threads)
     }
 
     pub fn complete_pending(&mut self, wait: bool) -> bool {

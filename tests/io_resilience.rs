@@ -421,11 +421,14 @@ in_mem_size_mb = 128
 table_size = 1024
 "#;
     let default_store = StoreConfig::from_toml_str(base_store_toml).unwrap();
-    assert_eq!(default_store.max_open_segments, DEFAULT_MAX_OPEN_SEGMENTS);
+    assert_eq!(
+        default_store.device.max_open_segments,
+        DEFAULT_MAX_OPEN_SEGMENTS
+    );
 
     let custom_store =
         StoreConfig::from_toml_str(&format!("max_open_segments = 16\n{base_store_toml}")).unwrap();
-    assert_eq!(custom_store.max_open_segments, 16);
+    assert_eq!(custom_store.device.max_open_segments, 16);
 
     let base_f2_toml = r#"
 [f2]
@@ -457,9 +460,12 @@ in_mem_size_mb = 128
     let store = FasterKv::<u64, AtomicU64>::open(StoreConfig {
         index_buckets: 1024,
         filepath: Some(dir.join("log")),
-        segment_bits: 12,
-        io_threads: 2,
-        max_open_segments: 4,
+        device: raster::DeviceOptions {
+            segment_bits: 12,
+            io_threads: 2,
+            max_open_segments: 4,
+            ..Default::default()
+        },
         log: LogConfig {
             page_bits: 12,
             memory_pages: 4,

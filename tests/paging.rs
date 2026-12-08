@@ -92,7 +92,10 @@ fn store(name: &str) -> (Store, std::path::PathBuf) {
     let config = StoreConfig {
         index_buckets: 1 << 14,
         filepath: None,
-        pre_allocate: true,
+        device: raster::DeviceOptions {
+            pre_allocate: true,
+            ..Default::default()
+        },
         read_cache: None,
         auto_compaction: None,
         log_size_budget: 0,

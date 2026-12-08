@@ -7,7 +7,7 @@
 //! use a closed frame.
 
 mod flusher;
-pub(crate) mod read_cache;
+pub mod read_cache;
 pub mod scan;
 mod storage;
 #[cfg(test)]

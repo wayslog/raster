@@ -65,7 +65,10 @@ fn small_store(index_buckets: u64) -> Store {
         index_buckets,
         log_size_budget: 0,
         filepath: None,
-        pre_allocate: true,
+        device: raster::DeviceOptions {
+            pre_allocate: true,
+            ..Default::default()
+        },
         read_cache: None,
         auto_compaction: None,
         checkpoint_dir: None,
@@ -269,7 +272,10 @@ fn rmw_in_fuzzy_region_retries_after_every_session_refreshes() {
     let store = Store::new(StoreConfig {
         index_buckets: 1 << 10,
         filepath: None,
-        pre_allocate: true,
+        device: raster::DeviceOptions {
+            pre_allocate: true,
+            ..Default::default()
+        },
         read_cache: None,
         auto_compaction: None,
         log_size_budget: 0,
@@ -305,7 +311,10 @@ fn variable_store<const C: bool>() -> FasterKv<VarKey<C>, VarValue> {
     FasterKv::new(StoreConfig {
         index_buckets: 256,
         filepath: None,
-        pre_allocate: true,
+        device: raster::DeviceOptions {
+            pre_allocate: true,
+            ..Default::default()
+        },
         read_cache: None,
         auto_compaction: None,
         log_size_budget: 0,

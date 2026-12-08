@@ -39,7 +39,10 @@ fn store(dir: &std::path::Path) -> Store {
         StoreConfig {
             index_buckets: 1 << 12,
             filepath: None,
-            pre_allocate: true,
+            device: raster::DeviceOptions {
+                pre_allocate: true,
+                ..Default::default()
+            },
             read_cache: None,
             auto_compaction: None,
             log_size_budget: 0,
@@ -616,7 +619,10 @@ fn direct_rc_store(dir: &std::path::Path) -> Store {
         StoreConfig {
             index_buckets: 64,
             filepath: None,
-            pre_allocate: true,
+            device: raster::DeviceOptions {
+                pre_allocate: true,
+                ..Default::default()
+            },
             read_cache: Some(ReadCacheConfig {
                 pre_allocate: true,
                 log: LogConfig {

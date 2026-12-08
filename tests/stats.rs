@@ -614,7 +614,10 @@ fn timers_refresh_special_phases_and_throttling() {
     let slow_store = FasterKv::<u64, u64>::with_device(
         StoreConfig {
             index_buckets: 64,
-            max_pending_ios: 1,
+            device: raster::DeviceOptions {
+                max_pending_ios: 1,
+                ..Default::default()
+            },
             log: SMALL_LOG,
             ..StoreConfig::default()
         },

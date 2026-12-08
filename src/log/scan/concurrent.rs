@@ -5,8 +5,8 @@ use super::{
     AlignedPageBuf, ScannedRecord, copy_disk_slice, index_page_records, page_slice,
     try_copy_resident_slice,
 };
-use crate::core::epoch::{LightEpoch, SlotId};
-use crate::core::store::FasterKv;
+use crate::store::FasterKv;
+use crate::store::epoch::{LightEpoch, SlotId};
 use crate::types::address::Address;
 use crate::types::kv::{Key, Value};
 use crate::types::record::Record;
@@ -198,8 +198,7 @@ impl<'a, K: Key, V: Value> ConcurrentLogPageIterator<'a, K, V> {
         let until = until.min(store.safe_read_only_address());
         let num_pages = num_pages.clamp(1, Self::MAX_RING_PAGES);
         let initial_error = if begin < until
-            && (!store.inner.hlog.valid_record_boundary(begin)
-                || !store.inner.hlog.valid_address(until))
+            && (!store.hlog().valid_record_boundary(begin) || !store.hlog().valid_address(until))
         {
             Some(Status::InvalidArgument)
         } else {
@@ -210,7 +209,7 @@ impl<'a, K: Key, V: Value> ConcurrentLogPageIterator<'a, K, V> {
             head_address: AtomicU64::new(begin.control()),
             tail_address: AtomicU64::new(begin.control()),
             until,
-            page_size: store.inner.hlog.page_size(),
+            page_size: store.hlog().page_size(),
             num_pages,
             initial_error,
             slots,
@@ -550,7 +549,7 @@ fn prefetch_next_pages<K: Key, V: Value>(
         }
     }
     let mut helper = HelperSlotGuard {
-        epoch: &store.inner.epoch,
+        epoch: store.epoch(),
         slot: None,
     };
     let mut disk_reads: Vec<(Address, usize)> = Vec::new();
@@ -573,7 +572,7 @@ fn prefetch_next_pages<K: Key, V: Value>(
                 break;
             }
             if helper.slot.is_none() {
-                match store.inner.epoch.reserve_helper() {
+                match store.epoch().reserve_helper() {
                     Some(slot_id) => helper.slot = Some(slot_id),
                     None => {
                         result = Err(Status::OutOfMemory);
@@ -589,13 +588,13 @@ fn prefetch_next_pages<K: Key, V: Value>(
                 .store(next_tail.control(), Ordering::Release);
 
             let hslot = helper.slot.as_ref().unwrap();
-            let _prot = store.inner.epoch.scoped_protection(hslot);
+            let _prot = store.epoch().scoped_protection(hslot);
             // SAFETY: `slot` is exclusively owned in `PENDING(page)` and `_prot`
             // holds epoch protection across the resident check and copy.
             let resident = unsafe {
                 let data = &mut *slot.data.get();
                 try_copy_resident_slice(
-                    &store.inner.hlog,
+                    store.hlog(),
                     tail,
                     len,
                     state.page_size as usize,
@@ -618,7 +617,7 @@ fn prefetch_next_pages<K: Key, V: Value>(
     }
     for (start, len) in disk_reads {
         let state_cb = Arc::clone(state);
-        store.inner.hlog.read_async(
+        store.hlog().read_async(
             start,
             len,
             Box::new(move |r| state_cb.on_page_read(start, len, r)),
@@ -631,14 +630,15 @@ fn prefetch_next_pages<K: Key, V: Value>(
 mod tests {
     use super::super::LogBuffering;
     use super::*;
-    use crate::core::StoreConfig;
-    use crate::core::device::{Device, ReadCallback, WriteCallback};
+    use crate::device::{Device, ReadCallback, WriteCallback};
+    use crate::log::{LogConfig, NewPageResult};
+    use crate::store::StoreConfig;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     fn single_atomic_record_store() -> (FasterKv<u64, AtomicU64>, Address, Address) {
         let mut store = FasterKv::<u64, AtomicU64>::new(StoreConfig {
             index_buckets: 16,
-            log: crate::core::hlog::LogConfig {
+            log: LogConfig {
                 page_bits: 12,
                 memory_pages: 4,
                 mutable_fraction: 0.5,
@@ -649,10 +649,13 @@ mod tests {
         bytes[64..72].copy_from_slice(&(1u64 << 48).to_ne_bytes());
         bytes[72..80].copy_from_slice(&7u64.to_ne_bytes());
         bytes[80..88].copy_from_slice(&42u64.to_ne_bytes());
-        store.core_mut().hlog.load_page(0, &bytes);
+        store.core_mut().hlog_mut().load_page(0, &bytes);
         let begin = Address::new(0, 64);
         let end = Address::new(0, 88);
-        store.core_mut().hlog.recovery_reset(begin, begin, end);
+        store
+            .core_mut()
+            .hlog_mut()
+            .recovery_reset(begin, begin, end);
         (store, begin, end)
     }
 
@@ -754,7 +757,7 @@ mod tests {
         let mut store = FasterKv::<u64, u64>::with_device(
             StoreConfig {
                 index_buckets: 16,
-                log: crate::core::hlog::LogConfig {
+                log: LogConfig {
                     page_bits: 12,
                     memory_pages: 4,
                     mutable_fraction: 0.5,
@@ -767,7 +770,7 @@ mod tests {
         let begin = Address::new(0, 64);
         let head = Address::new(4, 0);
         let end = Address::new(4, 0);
-        store.core_mut().hlog.recovery_reset(begin, head, end);
+        store.core_mut().hlog_mut().recovery_reset(begin, head, end);
 
         // 1. LogRecordIterator(DoublePage) dropped with pending reads in flight.
         {
@@ -821,7 +824,7 @@ mod tests {
     fn trailing_sub_word_nonzero_bytes_report_corruption() {
         let mut store = FasterKv::<u64, u64>::new(StoreConfig {
             index_buckets: 16,
-            log: crate::core::hlog::LogConfig {
+            log: LogConfig {
                 page_bits: 12,
                 memory_pages: 4,
                 mutable_fraction: 0.5,
@@ -834,10 +837,13 @@ mod tests {
         bytes[72..80].copy_from_slice(&11u64.to_ne_bytes());
         bytes[80..88].copy_from_slice(&22u64.to_ne_bytes());
         bytes[90] = 0xAA;
-        store.core_mut().hlog.load_page(0, &bytes);
+        store.core_mut().hlog_mut().load_page(0, &bytes);
         let begin = Address::new(0, 64);
         let end = Address::new(0, 92);
-        store.core_mut().hlog.recovery_reset(begin, begin, end);
+        store
+            .core_mut()
+            .hlog_mut()
+            .recovery_reset(begin, begin, end);
 
         let mut iter = store.scan_records(begin, end, LogBuffering::SinglePage);
         let rec = iter.next_record().unwrap().unwrap();
@@ -908,7 +914,7 @@ mod tests {
         let mut store = FasterKv::<u64, AtomicU64>::with_device(
             StoreConfig {
                 index_buckets: 16,
-                log: crate::core::hlog::LogConfig {
+                log: LogConfig {
                     page_bits: 12,
                     memory_pages: 4,
                     mutable_fraction: 0.5,
@@ -920,7 +926,7 @@ mod tests {
         let begin = Address::new(0, 64);
         let end = Address::new(4, 0);
         // Mark pages 0..4 as evicted to disk (head == end).
-        store.core_mut().hlog.recovery_reset(begin, end, end);
+        store.core_mut().hlog_mut().recovery_reset(begin, end, end);
 
         // Exercise DoublePage prefetch & frame reuse across 4 pages.
         let mut rec_iter = store.scan_records(begin, end, LogBuffering::DoublePage);
@@ -972,19 +978,13 @@ mod tests {
             ..Default::default()
         });
         assert!(matches!(
-            store.inner.hlog.allocate(4096 - 64),
+            store.hlog().allocate(4096 - 64),
             Allocation::Ok(_)
         ));
-        assert_eq!(
-            store.inner.hlog.new_page(0),
-            crate::core::hlog::NewPageResult::Opened
-        );
-        assert!(matches!(store.inner.hlog.allocate(4096), Allocation::Ok(_)));
-        assert_eq!(
-            store.inner.hlog.new_page(1),
-            crate::core::hlog::NewPageResult::Opened
-        );
-        assert!(matches!(store.inner.hlog.allocate(24), Allocation::Ok(_)));
+        assert_eq!(store.hlog().new_page(0), NewPageResult::Opened);
+        assert!(matches!(store.hlog().allocate(4096), Allocation::Ok(_)));
+        assert_eq!(store.hlog().new_page(1), NewPageResult::Opened);
+        assert!(matches!(store.hlog().allocate(24), Allocation::Ok(_)));
         let end = store.tail_address();
         store.shift_read_only_to(end);
 

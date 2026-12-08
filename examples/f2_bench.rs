@@ -158,9 +158,12 @@ fn run<const N: usize>(root: &Path, records: u64, requests: u64, rmw: bool, thre
     let hot = FasterKv::open(StoreConfig {
         filepath: Some(root.join("hot")),
         index_buckets: BUCKETS,
-        direct,
-        io_threads,
-        io_backend,
+        device: raster::DeviceOptions {
+            direct,
+            io_threads,
+            io_backend,
+            ..Default::default()
+        },
         log: LOG,
         ..StoreConfig::default()
     })
