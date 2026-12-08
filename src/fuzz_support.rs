@@ -7,9 +7,9 @@ use crate::codec::{
 };
 use crate::common::checksum::{checksum_word, crc32c};
 use crate::index::checkpoint::stream::verify_ht_in_memory;
-use crate::log::scan::fuzz_decode_page_bytes_with;
 use crate::store::StoreConfig;
 use crate::store::recovery::validate_page_bytes_raw;
+use crate::store::scan::fuzz_decode_page_bytes_with;
 use crate::tier::f2::F2Config;
 use crate::types::address::Address;
 use crate::types::bytes::{AtomicSpanByte, SpanByte, SpanByteKey};

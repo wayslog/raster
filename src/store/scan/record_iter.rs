@@ -4,8 +4,8 @@ use super::{
     AlignedPageBuf, DecodeStep, LogBuffering, ScannedRecord, copy_disk_slice, decode_next_record,
     page_slice, try_copy_resident_slice,
 };
+use crate::common::epoch::SlotId;
 use crate::store::FasterKv;
-use crate::store::epoch::SlotId;
 use crate::types::address::Address;
 use crate::types::kv::{Key, Value};
 use crate::types::status::Status;

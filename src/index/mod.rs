@@ -21,7 +21,7 @@ pub(crate) use checkpoint::{CheckpointVerify, HtHeader, IndexCheckpointSummary};
 pub(crate) use grow::{Growth, Route};
 pub(crate) use table::Table;
 
-use crate::store::epoch::LightEpoch;
+use crate::common::epoch::LightEpoch;
 use crate::types::address::Address;
 use std::fs::File;
 use std::io;

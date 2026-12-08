@@ -1,8 +1,8 @@
 //! In-memory read-cache log container and configuration (FASTER `read_cache.h`).
 
 use super::{HybridLog, LogConfig};
+use crate::common::epoch::LightEpoch;
 use crate::device::NullDevice;
-use crate::store::epoch::LightEpoch;
 use crate::types::address::Address;
 use std::sync::{Arc, Mutex};
 

@@ -67,10 +67,15 @@ where
 
     match inspect_path(&path) {
         Ok(report) => {
-            if json {
-                let _ = writeln!(stdout, "{}", format_report_json(&report));
+            let write_res = if json {
+                writeln!(stdout, "{}", format_report_json(&report))
             } else {
-                let _ = write_human(&report, stdout);
+                write_human(&report, stdout)
+            }
+            .and_then(|()| stdout.flush());
+            if let Err(err) = write_res {
+                let _ = writeln!(stderr, "error writing report: {err}");
+                return 1;
             }
             if report.valid { 0 } else { 1 }
         }
@@ -159,5 +164,37 @@ mod tests {
         assert_eq!(code, 1);
         assert!(out.contains("\"valid\":false"));
         std::fs::remove_dir_all(&empty).unwrap();
+
+        // Broken stdout pipe on a valid checkpoint must return non-zero (1) in both modes.
+        struct BrokenPipeWriter;
+        impl Write for BrokenPipeWriter {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "broken pipe",
+                ))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "broken pipe",
+                ))
+            }
+        }
+        let valid_dir = std::env::temp_dir().join(format!("raster-cli-valid-{}", Guid::new()));
+        std::fs::create_dir_all(valid_dir.join("index-checkpoints")).unwrap();
+        std::fs::create_dir_all(valid_dir.join("cpr-checkpoints")).unwrap();
+        let vs = valid_dir.to_string_lossy().to_string();
+        for args in [vec![vs.as_str()], vec!["--json", vs.as_str()]] {
+            let mut err = Vec::new();
+            let code = run_with_args(args, &mut BrokenPipeWriter, &mut err);
+            assert_eq!(code, 1);
+            assert!(
+                String::from_utf8(err)
+                    .unwrap()
+                    .contains("error writing report")
+            );
+        }
+        std::fs::remove_dir_all(&valid_dir).unwrap();
     }
 }

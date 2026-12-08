@@ -13,9 +13,9 @@ pub use config::ColdStoreConfig;
 pub use session::ColdStoreSession;
 
 use super::cold_index::{ColdIndex, ColdIndexConfig};
+use crate::common::epoch::MAX_CONFIGURABLE_SLOTS;
 use crate::common::notify::PendingNotifier;
 use crate::device::{Device, validate_device_params};
-use crate::store::epoch::MAX_CONFIGURABLE_SLOTS;
 use crate::store::session::admit::AdmitErr;
 use crate::store::{FasterKv, Status, StoreConfig};
 use crate::types::guid::Guid;

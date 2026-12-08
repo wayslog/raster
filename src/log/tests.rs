@@ -195,7 +195,7 @@ mod unit_tests {
 
     #[test]
     fn all_session_slots_and_public_cas_keep_the_tail_offset_bounded() {
-        use crate::store::epoch::MAX_SLOTS;
+        use crate::common::epoch::MAX_SLOTS;
         let (epoch, log) = small_log();
         log.tail
             .0
@@ -257,7 +257,7 @@ mod unit_tests {
 
     #[test]
     fn panicking_page_wait_cancels_reservation_before_slot_reuse() {
-        use crate::store::epoch::MAX_SLOTS;
+        use crate::common::epoch::MAX_SLOTS;
         use crate::store::{FasterKv, StoreConfig};
 
         let store = FasterKv::<u64, u64>::with_device(

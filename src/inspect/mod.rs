@@ -2,7 +2,7 @@
 //! `checkpoint_state.h`, `file_system_disk.h`):
 //!
 //! ```text
-//! <root>/index-checkpoints/<token>/{info.dat, ht.dat, ofb.dat}
+//! <root>/index-checkpoints/<token>/{info.dat, ht.dat, ofb.<part>.dat ...}
 //! <root>/cpr-checkpoints/<token>/{info.dat, <session-guid>.dat ...}
 //! ```
 //!
@@ -26,7 +26,8 @@ use crate::index::checkpoint::{
 };
 pub use crate::store::checkpoint_dirs::CheckpointDirs;
 use crate::types::guid::Guid;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -567,6 +568,117 @@ fn inspect_store_root(root: &Path, artifacts: &mut Vec<ArtifactReport>) -> io::R
     Ok(())
 }
 
+fn append_artifact_error(report: &mut ArtifactReport, msg: String) {
+    report.valid = false;
+    match report.error.as_mut() {
+        Some(existing) => {
+            existing.push_str("; ");
+            existing.push_str(&msg);
+        }
+        None => report.error = Some(msg),
+    }
+}
+
+fn inspect_cold_store_root(root: &Path, artifacts: &mut Vec<ArtifactReport>) -> io::Result<()> {
+    let data_root = root.join("data/checkpoints");
+    let index_root = root.join("index/checkpoints");
+    if !data_root.is_dir() {
+        artifacts.push(ArtifactReport {
+            path: data_root.clone(),
+            kind: ArtifactKind::StoreRoot,
+            valid: false,
+            summary: "missing cold store data checkpoint root".into(),
+            error: Some("expected data/checkpoints directory".into()),
+            details: Vec::new(),
+        });
+    }
+    if !index_root.is_dir() {
+        artifacts.push(ArtifactReport {
+            path: index_root.clone(),
+            kind: ArtifactKind::StoreRoot,
+            valid: false,
+            summary: "missing cold store index checkpoint root".into(),
+            error: Some("expected index/checkpoints directory".into()),
+            details: Vec::new(),
+        });
+    }
+
+    let data_idx_dirs = sorted_child_dirs(&data_root.join("index-checkpoints"))?;
+    let data_cpr_dirs = sorted_child_dirs(&data_root.join("cpr-checkpoints"))?;
+    let mut data_tokens: BTreeSet<OsString> = BTreeSet::new();
+    for dir in data_idx_dirs.iter().chain(data_cpr_dirs.iter()) {
+        if let Some(name) = dir.file_name() {
+            data_tokens.insert(name.to_os_string());
+        }
+    }
+
+    let mut verified_index_tokens: HashSet<OsString> = HashSet::new();
+    for token_name in &data_tokens {
+        let data_idx_dir = data_root.join("index-checkpoints").join(token_name);
+        let data_cpr_dir = data_root.join("cpr-checkpoints").join(token_name);
+
+        let mut idx_report = inspect_index_checkpoint_dir(&data_idx_dir);
+        let pair_path = data_idx_dir.join("cold-index-token");
+        let paired_token = match read_cold_index_token(&pair_path) {
+            Ok(tok) => Some(tok),
+            Err(err) => {
+                append_artifact_error(&mut idx_report, format!("cold-index-token error: {err}"));
+                None
+            }
+        };
+        artifacts.push(idx_report);
+        artifacts.push(inspect_cpr_checkpoint_dir(&data_cpr_dir));
+
+        if let Some(idx_tok) = paired_token {
+            let idx_name = OsString::from(idx_tok.to_string());
+            if verified_index_tokens.insert(idx_name.clone()) {
+                artifacts.push(inspect_index_checkpoint_dir(
+                    &index_root.join("index-checkpoints").join(&idx_name),
+                ));
+                artifacts.push(inspect_cpr_checkpoint_dir(
+                    &index_root.join("cpr-checkpoints").join(&idx_name),
+                ));
+            }
+        }
+    }
+
+    let extra_idx_dirs = sorted_child_dirs(&index_root.join("index-checkpoints"))?;
+    let extra_cpr_dirs = sorted_child_dirs(&index_root.join("cpr-checkpoints"))?;
+    for dir in &extra_idx_dirs {
+        if dir
+            .file_name()
+            .is_some_and(|n| !verified_index_tokens.contains(n))
+        {
+            artifacts.push(inspect_index_checkpoint_dir(dir));
+        }
+    }
+    for dir in &extra_cpr_dirs {
+        if dir
+            .file_name()
+            .is_some_and(|n| !verified_index_tokens.contains(n))
+        {
+            artifacts.push(inspect_cpr_checkpoint_dir(dir));
+        }
+    }
+
+    if data_root.is_dir()
+        && index_root.is_dir()
+        && data_tokens.is_empty()
+        && extra_idx_dirs.is_empty()
+        && extra_cpr_dirs.is_empty()
+    {
+        artifacts.push(ArtifactReport {
+            path: root.to_path_buf(),
+            kind: ArtifactKind::StoreRoot,
+            valid: true,
+            summary: "cold store checkpoint root (no checkpoints present)".into(),
+            error: None,
+            details: Vec::new(),
+        });
+    }
+    Ok(())
+}
+
 fn verify_f2_component_dirs(
     label: &str,
     dirs: &CheckpointDirs,
@@ -784,12 +896,7 @@ pub fn inspect_path(path: &Path) -> io::Result<InspectReport> {
                 && (path.join("index/checkpoints/index-checkpoints").is_dir()
                     || path.join("index/checkpoints/cpr-checkpoints").is_dir()))
         {
-            if path.join("data/checkpoints").is_dir() {
-                inspect_store_root(&path.join("data/checkpoints"), &mut artifacts)?;
-            }
-            if path.join("index/checkpoints").is_dir() {
-                inspect_store_root(&path.join("index/checkpoints"), &mut artifacts)?;
-            }
+            inspect_cold_store_root(path, &mut artifacts)?;
         } else if path.join("ht.dat").is_file() {
             artifacts.push(inspect_index_checkpoint_dir(path));
         } else if path.join("info.dat").is_file() {
@@ -917,9 +1024,9 @@ mod tests {
             mutable_fraction: 0.5,
         };
 
-        // 1. Standalone ColdStore root inspection.
+        // 1. Standalone two-generation ColdStore root inspection + missing pairing/index checks.
         let cs_root = std::env::temp_dir().join(format!("raster-inspect-cs-{}", Guid::new()));
-        {
+        let (tok1, _tok2) = {
             let mut cs = ColdStore::<u64, u64>::open(
                 &cs_root,
                 ColdStoreConfig {
@@ -930,14 +1037,56 @@ mod tests {
                 },
             )
             .unwrap();
-            let _tok = cs.checkpoint().unwrap();
-        }
+            let t1 = cs.checkpoint().unwrap();
+            let t2 = cs.checkpoint().unwrap();
+            (t1, t2)
+        };
         let cs_report = inspect_path(&cs_root).unwrap();
         assert!(
             cs_report.valid,
             "standalone ColdStore root should be valid: {cs_report:?}"
         );
-        assert!(cs_report.artifacts.len() >= 4);
+        assert!(cs_report.artifacts.len() >= 8);
+
+        // Removing one data generation's `cold-index-token` must fail inspection.
+        let pair_file = cs_root
+            .join("data/checkpoints/index-checkpoints")
+            .join(tok1.to_string())
+            .join("cold-index-token");
+        let saved_pair = fs::read(&pair_file).unwrap();
+        fs::remove_file(&pair_file).unwrap();
+        let missing_pair = inspect_path(&cs_root).unwrap();
+        assert!(
+            !missing_pair.valid,
+            "missing cold-index-token must fail inspection: {missing_pair:?}"
+        );
+        assert!(missing_pair.artifacts.iter().any(|a| {
+            a.error
+                .as_deref()
+                .is_some_and(|e| e.contains("cold-index-token"))
+        }));
+        fs::write(&pair_file, &saved_pair).unwrap();
+
+        // Removing one data generation's CPR directory must fail inspection.
+        let cpr_dir = cs_root
+            .join("data/checkpoints/cpr-checkpoints")
+            .join(tok1.to_string());
+        let cpr_backup = cs_root.join("cpr_backup");
+        fs::rename(&cpr_dir, &cpr_backup).unwrap();
+        let missing_cpr = inspect_path(&cs_root).unwrap();
+        assert!(
+            !missing_cpr.valid,
+            "missing data CPR checkpoint dir must fail inspection: {missing_cpr:?}"
+        );
+        fs::rename(&cpr_backup, &cpr_dir).unwrap();
+
+        // Removing the entire cold index directory must fail inspection.
+        fs::remove_dir_all(cs_root.join("index")).unwrap();
+        let missing_index = inspect_path(&cs_root).unwrap();
+        assert!(
+            !missing_index.valid,
+            "deleted cold index dir must fail inspection: {missing_index:?}"
+        );
         fs::remove_dir_all(&cs_root).unwrap();
 
         // 2. Custom hot_dir / cold_dir two-generation F2 root & version mismatch detection.

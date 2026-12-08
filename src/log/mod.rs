@@ -8,16 +8,15 @@
 
 mod flusher;
 pub mod read_cache;
-pub mod scan;
 mod storage;
 #[cfg(test)]
 mod tests;
 
 pub(crate) use storage::HybridLogStorage;
 
+use crate::common::epoch::LightEpoch;
 use crate::device::Device;
 use crate::device::buffer_pool::AlignedBufferPool;
-use crate::store::epoch::LightEpoch;
 use crate::types::address::{Address, AtomicAddress};
 use std::alloc::Layout;
 use std::ptr::NonNull;
@@ -377,8 +376,8 @@ impl HybridLog {
             // owns at most one outstanding reservation. Include the initial page and one
             // boundary-crossing public CAS: (4096 + 64 + 2) * 32 MiB << 2 TiB (41-bit offset).
             assert!(
-                ((crate::store::epoch::MAX_CONFIGURABLE_SLOTS as u64
-                    + crate::store::epoch::HELPER_SLOTS as u64
+                ((crate::common::epoch::MAX_CONFIGURABLE_SLOTS as u64
+                    + crate::common::epoch::HELPER_SLOTS as u64
                     + 2)
                     << Address::OFFSET_BITS)
                     < (1 << TAIL_OFFSET_BITS)

@@ -13,13 +13,13 @@ use crate::codec::{
     F2Catalog as Catalog, F2Component as Component, F2Generation as Generation, IndexMetadata,
     LogMetadata,
 };
+use crate::common::epoch::MAX_SLOTS;
 use crate::device::{Device, segment_cache};
 use crate::log::HybridLog;
 use crate::store::auto_compact::AutoCompaction;
 use crate::store::checkpoint_dirs::CheckpointDirs;
 use crate::store::compact::CompactionResult;
 use crate::store::cpr::{LogCallback, SessionLogCallback};
-use crate::store::epoch::MAX_SLOTS;
 use crate::store::{FasterKv, Status, StoreConfig};
 use crate::tier::cold_store::{ColdStore, ColdStoreConfig};
 use crate::types::address::Address;

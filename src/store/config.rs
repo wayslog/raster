@@ -1,6 +1,6 @@
 //! Configuration for a single-tier [`crate::store::FasterKv`] store.
 use super::auto_compact::AutoCompactionConfig;
-use super::epoch::MAX_SLOTS;
+use crate::common::epoch::MAX_SLOTS;
 use crate::device::DeviceOptions;
 use crate::log::LogConfig;
 use crate::log::read_cache::ReadCacheConfig;
@@ -17,7 +17,7 @@ pub struct StoreConfig {
     /// `io_threads`, `io_backend`, `max_pending_ios`, `max_open_segments`).
     pub device: DeviceOptions,
     /// Maximum concurrent user session slots (`0` uses [`MAX_SLOTS`], max
-    /// [`super::epoch::MAX_CONFIGURABLE_SLOTS`]).
+    /// [`crate::store::MAX_CONFIGURABLE_SLOTS`]).
     pub max_sessions: usize,
     /// Every complete record must fit in one log page; larger records panic.
     pub log: LogConfig,

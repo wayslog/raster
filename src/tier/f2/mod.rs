@@ -15,11 +15,11 @@ pub use compact::F2CompactionOptions;
 pub use config::F2Config;
 pub use session::{F2Session, PausedF2Session};
 
+use crate::common::epoch::EpochDiagnostics;
 use crate::common::notify::{ContinuationQueue, PendingNotifier};
 use crate::common::reclaim::ReclaimTracker;
 use crate::index::IndexStats;
 use crate::store::auto_compact::{AutoCompaction, AutoCompactionConfig};
-use crate::store::epoch::EpochDiagnostics;
 use crate::store::session::admit::AdmitErr;
 use crate::store::{FasterKv, RefreshCallback, Status};
 use crate::tier::cold_store::ColdStore;

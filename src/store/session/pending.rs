@@ -5,13 +5,13 @@
 #[cfg(feature = "stats")]
 use super::EntryStats;
 use super::{Entry, MarkedLockGuard, PendingIoGuard, Response, Session};
+use crate::common::epoch::SlotId;
 use crate::common::notify::{CompletePendingFuture, drive_pending_wait};
 use crate::common::reclaim::{DiskPin, pin_for_disk};
 use crate::device::SECTOR;
 use crate::device::aligned_buf::AlignedBuf;
 use crate::store::FasterKvCore;
 use crate::store::cpr_gate::OpMode;
-use crate::store::epoch::SlotId;
 use crate::store::ops::Outcome;
 use crate::store::state::{Action, Phase};
 use crate::types::address::Address;

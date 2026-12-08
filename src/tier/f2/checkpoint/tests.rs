@@ -1044,18 +1044,59 @@ fn pure_in_memory_f2_open_with_devices_compacts_hot_and_cold_without_tempdir() {
     )
     .unwrap();
 
-    let count: u64 = if cfg!(miri) { 160 } else { 1024 };
+    // Write until hot actually has at least one compactable read-only page (works identically under Miri).
+    let mut count = 0u64;
     {
         let mut s = store.start_session();
-        for k in 0..count {
-            assert_eq!(s.upsert(&mut Put(k), k + 1), Status::Ok);
+        while store.hot_compaction_limit().page() == 0 {
+            for _ in 0..64 {
+                assert_eq!(s.upsert(&mut Put(count), count + 1), Status::Ok);
+                count += 1;
+            }
+            s.refresh();
+            assert!(count < 4096, "hot log must advance past page 0");
         }
     }
     let hot_cut = store.hot_compaction_limit();
-    assert!(hot_cut.page() > 0);
+    assert!(
+        hot_cut.page() > 0,
+        "expected hot read-only compaction limit past page 0, got {hot_cut:?}"
+    );
     assert_eq!(
         store.compact_hot(hot_cut, 1).unwrap().begin_address,
         hot_cut
+    );
+
+    // Overwrite and compact hot again until cold accumulates at least one compactable page,
+    // then exercise `compact_cold`.
+    let mut round = 1u64;
+    while store.cold_compaction_limit().page() == 0 {
+        {
+            let mut s = store.start_session();
+            for k in 0..count {
+                assert_eq!(s.upsert(&mut Put(k), round * count + k + 1), Status::Ok);
+            }
+            s.refresh();
+        }
+        let next_hot = store.hot_compaction_limit();
+        if next_hot > store.inner.hot.begin_address() {
+            assert_eq!(
+                store.compact_hot(next_hot, 1).unwrap().begin_address,
+                next_hot
+            );
+        }
+        round += 1;
+        assert!(round <= 8, "cold log must advance past page 0");
+    }
+
+    let cold_cut = store.cold_compaction_limit();
+    assert!(
+        cold_cut.page() > 0,
+        "expected cold compaction limit past page 0, got {cold_cut:?}"
+    );
+    assert_eq!(
+        store.compact_cold(cold_cut, 1).unwrap().begin_address,
+        cold_cut
     );
 
     let mut s = store.start_session();

@@ -1,12 +1,12 @@
 //! Narrow `pub(crate)` seam exposing invariant-preserving operations on
-//! [`FasterKv`] and [`FasterKvCore`] to `log::scan` and `tier::*` without
+//! [`FasterKv`] and [`FasterKvCore`] to `tier::*` without
 //! leaking internal fields.
 use super::checkpoint_dirs::CheckpointDirs;
 use super::cpr::SessionLogCallback;
-use super::epoch::LightEpoch;
 use super::session::Session;
 use super::session::admit::AdmitErr;
 use super::{FasterKv, FasterKvCore};
+use crate::common::epoch::LightEpoch;
 use crate::index::RetiredBuckets;
 use crate::log::HybridLog;
 use crate::types::address::Address;

@@ -16,8 +16,8 @@ pub use concurrent::{ConcurrentLogPage, ConcurrentLogPageIterator, ConcurrentLog
 pub use record_iter::LogRecordIterator;
 pub use scanner::{LogScanner, ScanPage};
 
-use super::HybridLog;
 use crate::device::aligned_buf::UninitAlignedBuf;
+use crate::log::HybridLog;
 use crate::store::{FasterKv, FasterKvCore};
 use crate::types::address::Address;
 use crate::types::bytes::{AtomicSpanByte, SpanByte, SpanByteKey};
@@ -209,11 +209,18 @@ pub(super) unsafe fn decode_next_record<'p, K: Key, V: Value>(
     offset: &mut usize,
 ) -> DecodeStep<'p, K, V> {
     loop {
+        let mut next = *offset;
         // SAFETY: caller guarantees `ptr` is aligned to `RECORD_ALIGN` with
-        // `valid_bytes` initialized immutable bytes and aligned `*offset`.
-        match unsafe { decode_raw_frame::<K, V>(ptr, valid_bytes, offset) } {
-            RawFrameStep::Skip { .. } => continue,
-            RawFrameStep::EndOfPage { .. } => return DecodeStep::EndOfPage,
+        // `valid_bytes` initialized immutable bytes and aligned `next`.
+        match unsafe { decode_raw_frame::<K, V>(ptr, valid_bytes, &mut next) } {
+            RawFrameStep::Skip { .. } => {
+                *offset = next;
+                continue;
+            }
+            RawFrameStep::EndOfPage { .. } => {
+                *offset = next;
+                return DecodeStep::EndOfPage;
+            }
             RawFrameStep::Corruption => return DecodeStep::Corruption,
             RawFrameStep::Record {
                 offset: cur,
@@ -225,6 +232,7 @@ pub(super) unsafe fn decode_next_record<'p, K: Key, V: Value>(
                 if !info.tombstone() && !unsafe { V::validate_persisted_ptr(record.value_ptr()) } {
                     return DecodeStep::Corruption;
                 }
+                *offset = next;
                 let address = base.add(cur as u64);
                 // SAFETY: a non-null, non-skip header means the record was fully written
                 // before becoming read-only, and `ptr` remains live for `'p`.

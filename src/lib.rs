@@ -89,7 +89,7 @@ pub mod fuzz_support;
 pub(crate) mod index;
 pub mod inspect;
 pub(crate) mod log;
-pub use log::scan;
+pub use store::scan;
 #[cfg(feature = "stats")]
 pub mod stats;
 pub mod store;
@@ -134,4 +134,9 @@ pub use tier::{
     F2CompactionOptions, F2Config, F2EpochDiagnostics, F2IndexDistribution, F2Kv, F2Session,
     PausedF2Session,
 };
-pub use types::*;
+pub use types::{
+    Address, AtomicSpanByte, BytesDelete, BytesRead, BytesRmw, BytesUpsert, DeleteContext,
+    DeleteOptions, Guid, Key, KeyContext, ReadContext, ReadOptions, RecordInfo, RmwContext,
+    RmwOptions, SpanByte, SpanByteKey, UpsertContext, Value, ValueSlot, faster_hash,
+    faster_hash_u64,
+};

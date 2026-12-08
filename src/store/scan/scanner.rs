@@ -4,8 +4,8 @@ use super::{
     AlignedPageBuf, DecodeStep, ScannedRecord, copy_disk_slice, decode_next_record, page_slice,
     try_copy_resident_slice,
 };
+use crate::common::epoch::SlotId;
 use crate::store::FasterKvCore;
-use crate::store::epoch::SlotId;
 use crate::types::address::Address;
 use crate::types::kv::{Key, Value};
 use crate::types::record::{RawFrameStep, decode_raw_frame};
@@ -165,6 +165,9 @@ impl<K: Key, V: Value> ScanPage<K, V> {
         let mut offset = 0usize;
         let error = &mut self.error;
         std::iter::from_fn(move || {
+            if error.is_some() {
+                return None;
+            }
             // SAFETY: `ptr` is 64-byte aligned with SRW provenance over `bytes`
             // initialized bytes owned by `self` for the iterator's lifetime.
             match unsafe { decode_next_record::<K, V>(ptr, base, bytes, &mut offset) } {

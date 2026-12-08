@@ -9,15 +9,15 @@
 use super::FasterKv;
 use super::FasterKvCore;
 use super::cpr_gate::{Gate, LockGuard, OpMode};
-use super::epoch::SlotId;
 use super::maintenance::CompactionWork;
 use super::ops::Outcome;
 use super::session::Session;
 use super::session::pending::{DiskError, DiskRecord, PendingOp, Step};
 use super::state::Phase;
+use crate::common::epoch::SlotId;
 use crate::common::observe::{trace_info, trace_warn};
 use crate::common::reclaim::DiskPin;
-use crate::log::scan::LogScanner;
+use crate::store::scan::LogScanner;
 use crate::types::address::Address;
 use crate::types::guid::Guid;
 use crate::types::kv::{Key, KeyContext, Value};

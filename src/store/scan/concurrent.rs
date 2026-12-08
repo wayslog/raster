@@ -5,8 +5,8 @@ use super::{
     AlignedPageBuf, ScannedRecord, copy_disk_slice, index_page_records, page_slice,
     try_copy_resident_slice,
 };
+use crate::common::epoch::{LightEpoch, SlotId};
 use crate::store::FasterKv;
-use crate::store::epoch::{LightEpoch, SlotId};
 use crate::types::address::Address;
 use crate::types::kv::{Key, Value};
 use crate::types::record::Record;
@@ -1006,5 +1006,57 @@ mod tests {
         for begin in [end, Address::new(3, 0)] {
             assert!(store.scan(begin, end).next_page().unwrap().is_none());
         }
+    }
+
+    #[test]
+    fn scan_page_iterator_stops_permanently_on_invalid_persisted_value() {
+        use crate::log::LogConfig;
+        use crate::types::bytes::{AtomicSpanByte, BytesUpsert, SpanByteKey};
+        use crate::types::record::Record;
+        use std::sync::atomic::AtomicU64;
+
+        let store = FasterKv::<SpanByteKey, AtomicSpanByte>::new(StoreConfig {
+            index_buckets: 16,
+            log: LogConfig {
+                page_bits: 12,
+                memory_pages: 4,
+                mutable_fraction: 0.5,
+            },
+            ..Default::default()
+        });
+        {
+            let mut s = store.start_session();
+            let mut op0 = BytesUpsert::<AtomicSpanByte>::new(b"k0", b"first");
+            assert_eq!(s.upsert(&mut op0, 1), Status::Ok);
+            let mut op1 = BytesUpsert::<AtomicSpanByte>::new(b"k1", b"second");
+            assert_eq!(s.upsert(&mut op1, 2), Status::Ok);
+        }
+        let end = store.tail_address();
+        store.shift_read_only_to(end);
+
+        // Set the `LOCKED` bit (bit 62) on record 0's `AtomicSpanByte::generation` word
+        // while leaving `capacity` intact so `decode_raw_frame` finds a valid frame boundary
+        // for record 1, yet `AtomicSpanByte::validate_persisted_ptr` rejects record 0.
+        let rec0_addr = Address::new(0, 64);
+        let rec0_ptr = store.hlog().get(rec0_addr);
+        // SAFETY: `rec0_addr` is a published record on page 0; `Record::from_ptr` locates
+        // its aligned `AtomicSpanByte` header whose first field is `generation: AtomicU64`.
+        unsafe {
+            let rec = Record::<SpanByteKey, AtomicSpanByte>::from_ptr(rec0_ptr);
+            let gen_ptr = rec.value_ptr().cast::<AtomicU64>();
+            (*gen_ptr).store(1u64 << 62, Ordering::Relaxed);
+        }
+
+        let mut scanner = store.scan(Address::new(0, 0), end);
+        let mut page = scanner.next_page().unwrap().unwrap();
+        {
+            let mut iter = page.records();
+            assert!(iter.next().is_none(), "corrupt record must terminate scan");
+            assert!(
+                iter.next().is_none(),
+                "subsequent next() must not skip past corrupt record"
+            );
+        }
+        assert_eq!(page.error(), Some(Status::Corruption));
     }
 }

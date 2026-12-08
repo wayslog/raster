@@ -1,8 +1,8 @@
 //! Configuration for [`ColdIndex`](super::ColdIndex).
 
+use crate::common::epoch::MAX_SLOTS;
 use crate::device::DeviceOptions;
 use crate::log::LogConfig;
-use crate::store::epoch::MAX_SLOTS;
 
 /// Configuration for opening a disk-backed [`ColdIndex`](super::ColdIndex).
 #[derive(Clone, Debug)]

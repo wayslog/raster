@@ -1,7 +1,7 @@
 //! Single-tier hybrid-log key-value store (`FasterKv`) and internal engine modules.
 //!
 //! `FasterKvCore` fields are sealed to `pub(in crate::store)` so cross-layer
-//! consumers (`log::scan`, `tier::*`) interact exclusively through narrow
+//! consumers (`tier::*`) interact exclusively through narrow
 //! invariant-preserving internal contracts.
 
 pub mod auto_compact;
@@ -11,24 +11,26 @@ pub mod compact;
 pub mod config;
 pub mod cpr;
 pub(crate) mod cpr_gate;
-pub mod epoch;
 pub mod gc;
 pub mod grow_driver;
 pub(crate) mod maintenance;
 pub(crate) mod ops;
 pub(crate) mod read_cache_ops;
 pub mod recovery;
+pub mod scan;
 pub mod session;
 pub mod state;
 pub(crate) mod tier_seam;
 pub mod toml_config;
 
+pub use crate::common::epoch::{
+    EpochDiagnostics, LaggingSession, MAX_CONFIGURABLE_SLOTS, MAX_SLOTS,
+};
 pub use auto_compact::{AutoCompaction, AutoCompactionConfig};
 pub use checkpoint_dirs::CheckpointDirs;
 pub use compact::CompactionResult;
 pub use config::StoreConfig;
 pub use cpr::{IndexCallback, LogCallback};
-pub use epoch::{EpochDiagnostics, LaggingSession, MAX_CONFIGURABLE_SLOTS, MAX_SLOTS};
 pub use gc::{GcCompleteCallback, TruncateCallback};
 pub use grow_driver::GrowCallback;
 pub use recovery::RecoveryInfo;
@@ -38,11 +40,11 @@ pub use toml_config::ConfigError;
 
 use self::checkpoint_locks::CheckpointLocks;
 use self::cpr::CprRun;
-use self::epoch::LightEpoch;
 use self::gc::GcRun;
 use self::grow_driver::GrowRun;
 use self::maintenance::Maintenance;
 use self::state::AtomicSystemState;
+use crate::common::epoch::LightEpoch;
 use crate::device::{Device, NullDevice, open_device};
 use crate::index::{HashIndex, IndexStats};
 use crate::log::read_cache::{ReadCache, ReadCacheConfig};

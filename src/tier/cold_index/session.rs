@@ -67,7 +67,7 @@ impl<'a> ColdIndexSession<'a> {
         self.session.park_epoch();
     }
 
-    pub(crate) fn epoch_scope(&self) -> crate::store::epoch::EpochGuard<'a> {
+    pub(crate) fn epoch_scope(&self) -> crate::common::epoch::EpochGuard<'a> {
         self.session.epoch_scope()
     }
 

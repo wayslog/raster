@@ -1,12 +1,12 @@
 //! Configuration and TOML parsing for [`F2Kv`](super::F2Kv).
 
 use super::checkpoint::session_history::DEFAULT_MAX_COMPLETED_SESSIONS;
+use crate::common::epoch::{MAX_CONFIGURABLE_SLOTS, MAX_SLOTS};
 use crate::device::{DeviceOptions, validate_device_params};
 use crate::log::LogConfig;
 use crate::log::read_cache::ReadCacheConfig;
 use crate::store::StoreConfig;
 use crate::store::auto_compact::AutoCompactionConfig;
-use crate::store::epoch::{MAX_CONFIGURABLE_SLOTS, MAX_SLOTS};
 use crate::store::toml_config::{
     CacheTable, ConfigError, HlogTable, IndexTable, StoreTomlFile, TomlIoBackend,
     compaction_config, default_io_backend, default_io_threads, default_max_open_segments,

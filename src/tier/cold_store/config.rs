@@ -1,8 +1,8 @@
 //! Configuration for [`ColdStore`](super::ColdStore).
 
+use crate::common::epoch::MAX_SLOTS;
 use crate::device::DeviceOptions;
 use crate::log::LogConfig;
-use crate::store::epoch::MAX_SLOTS;
 
 /// Configuration for opening a disk-indexed [`ColdStore`](super::ColdStore).
 #[derive(Clone, Debug)]

@@ -641,18 +641,24 @@ fn standalone_checkpoint_failure_cleans_up_orphan_index_checkpoint_dir() {
 
 struct InMemFaultDevice {
     data: Mutex<Vec<u8>>,
-    fail_reads: std::sync::atomic::AtomicBool,
+    fail_reads: Arc<std::sync::atomic::AtomicBool>,
     fail_writes: std::sync::atomic::AtomicBool,
     fail_sync: std::sync::atomic::AtomicBool,
+    read_count: std::sync::atomic::AtomicUsize,
+    failed_reads: std::sync::atomic::AtomicUsize,
+    on_read_arm: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
 }
 
 impl InMemFaultDevice {
     fn new() -> Self {
         Self {
             data: Mutex::new(Vec::new()),
-            fail_reads: std::sync::atomic::AtomicBool::new(false),
+            fail_reads: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fail_writes: std::sync::atomic::AtomicBool::new(false),
             fail_sync: std::sync::atomic::AtomicBool::new(false),
+            read_count: std::sync::atomic::AtomicUsize::new(0),
+            failed_reads: std::sync::atomic::AtomicUsize::new(0),
+            on_read_arm: Mutex::new(None),
         }
     }
 }
@@ -676,7 +682,14 @@ impl Device for InMemFaultDevice {
     }
 
     fn read_async(&self, offset: u64, len: usize, done: ReadCallback) {
+        self.read_count
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        if let Some(target) = self.on_read_arm.lock().unwrap().as_ref() {
+            target.store(true, std::sync::atomic::Ordering::Release);
+        }
         if self.fail_reads.load(std::sync::atomic::Ordering::Acquire) {
+            self.failed_reads
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             done(Err(io::Error::other("injected in-mem read failure")));
             return;
         }
@@ -703,18 +716,32 @@ impl Device for InMemFaultDevice {
 
 #[test]
 fn pure_in_memory_cold_store_evicted_ops_without_tempdir() {
+    use std::sync::atomic::Ordering;
+
     let idx_dev = Arc::new(InMemFaultDevice::new());
     let data_dev = Arc::new(InMemFaultDevice::new());
-    let store =
-        ColdStore::<u64, u64>::with_devices(test_config(64), None, idx_dev, data_dev).unwrap();
+    let store = ColdStore::<u64, u64>::with_devices(
+        test_config(64),
+        None,
+        idx_dev.clone(),
+        data_dev.clone(),
+    )
+    .unwrap();
     let mut session = store.start_session();
-    let count = if cfg!(miri) { 64 } else { 512 };
-    for k in 0..count {
-        let mut op = request(k, k * 3 + 1);
-        let st = session.upsert(&mut op, k + 1);
+    // Insert until the cold data log head has genuinely evicted page 0 (where key 0 lives).
+    let mut next_key = 0u64;
+    while store.data.head_address().page() == 0 {
+        let mut op = request(next_key, next_key * 3 + 1);
+        let st = session.upsert(&mut op, next_key + 1);
         assert_eq!(finish(&mut session, &op, st), Status::Ok);
+        next_key += 1;
+        assert!(next_key < 10_000, "cold data log must evict page 0");
     }
-    // Read evicted key 0 and RMW it.
+    let count = next_key;
+    assert!(store.data.head_address().page() > 0);
+    let data_reads_before = data_dev.read_count.load(Ordering::Acquire);
+
+    // Read evicted key 0 and verify the cold data device actually served a disk read.
     let mut r = request(0, 0);
     let st = session.read(&mut r, count + 1);
     let (status, val) = if st == Status::Pending {
@@ -725,6 +752,14 @@ fn pure_in_memory_cold_store_evicted_ops_without_tempdir() {
     };
     assert_eq!(status, Status::Ok);
     assert_eq!(val, 1);
+    assert!(
+        data_dev.read_count.load(Ordering::Acquire) > data_reads_before,
+        "reading evicted key 0 must issue a cold data device read"
+    );
+    assert!(
+        idx_dev.read_count.load(Ordering::Acquire) > 0,
+        "evicted cold lookup should also exercise cold index device reads"
+    );
 
     let mut rmw = request(0, 9);
     let st = session.rmw(&mut rmw, count + 2);
@@ -845,8 +880,13 @@ fn recover_cold_index_read_failure_during_replay_leaves_store_unready() {
         (tok, base_idx)
     };
 
-    // Inject read failure on ColdIndex device during replay!
-    idx_dev.fail_reads.store(true, Ordering::Release);
+    // Arm `idx_dev.fail_reads` ONLY once `data_dev` begins reading data log pages for
+    // replay (so `ColdIndex::recover` finishes cleanly and the fault hits inside replay).
+    data_dev.read_count.store(0, Ordering::Release);
+    idx_dev.failed_reads.store(0, Ordering::Release);
+    idx_dev.fail_reads.store(false, Ordering::Release);
+    *data_dev.on_read_arm.lock().unwrap() = Some(idx_dev.fail_reads.clone());
+
     let mut recovering = ColdStore::<u64, u64>::with_devices(
         test_config(256),
         Some(root.clone()),
@@ -856,12 +896,21 @@ fn recover_cold_index_read_failure_during_replay_leaves_store_unready() {
     .unwrap();
     assert!(matches!(recovering.recover(token), Err(Status::IoError)));
     assert!(
+        data_dev.read_count.load(Ordering::Acquire) > 0,
+        "fault must trigger after ColdIndex::recover once data-log replay begins"
+    );
+    assert!(
+        idx_dev.failed_reads.load(Ordering::Acquire) > 0,
+        "replay must hit the injected ColdIndex read failure"
+    );
+    assert!(
         recovering.try_start_session().is_none(),
         "failed replay must leave ColdStore unready"
     );
     drop(recovering);
 
     // Clearing the fault allows a fresh ColdStore instance to recover completely.
+    *data_dev.on_read_arm.lock().unwrap() = None;
     idx_dev.fail_reads.store(false, Ordering::Release);
     let mut fresh = ColdStore::<u64, u64>::with_devices(
         test_config(256),

@@ -1,7 +1,7 @@
 //! TOML configuration parsing for [`StoreConfig`] and shared schema helpers.
 use super::auto_compact::AutoCompactionConfig;
 use super::config::StoreConfig;
-use super::epoch::{MAX_CONFIGURABLE_SLOTS, MAX_SLOTS};
+use crate::common::epoch::{MAX_CONFIGURABLE_SLOTS, MAX_SLOTS};
 use crate::device::{
     DEFAULT_MAX_OPEN_SEGMENTS, DEFAULT_MAX_PENDING_IOS, DeviceOptions, IoBackend, MAX_IO_THREADS,
     MAX_SEGMENT_BITS, MIN_SEGMENT_BITS,
@@ -332,7 +332,7 @@ mod tests {
 [faster]
 filepath = "data"
 [faster.hlog]
-in_mem_size_mb = 64
+in_mem_size_mb = 128
 mutable_fraction = 0.5
 [faster.index]
 table_size = 1024
@@ -340,18 +340,26 @@ table_size = 1024
 
     #[test]
     fn rejects_sibling_table_and_all_invalid_compaction_thresholds() {
-        // Sibling root table alongside `[faster]` must fail.
+        // Baseline without and with valid compaction must parse cleanly first.
+        assert!(StoreConfig::from_toml_str(BASE).is_ok());
+
+        // Sibling root table alongside `[faster]` must fail with the root-table message.
         let sibling = format!("{BASE}\n[extra]\nfoo = 1\n");
-        assert!(matches!(
-            StoreConfig::from_toml_str(&sibling),
-            Err(ConfigError::Invalid(_))
-        ));
+        match StoreConfig::from_toml_str(&sibling) {
+            Err(ConfigError::Invalid(msg)) => assert!(
+                msg.contains("only the faster table"),
+                "unexpected sibling error: {msg}"
+            ),
+            other => panic!("expected Invalid for sibling table, got {other:?}"),
+        }
 
         let with_comp = |extra: &str| {
             format!(
-                "{BASE}\n[faster.hlog.compaction]\nenabled = true\nhlog_size_budget_mb = 128\n{extra}\n"
+                "{BASE}\n[faster.hlog.compaction]\nenabled = true\nhlog_size_budget_mb = 256\n{extra}\n"
             )
         };
+        assert!(StoreConfig::from_toml_str(&with_comp("")).is_ok());
+
         for bad in [
             "trigger_pct = 0.0",
             "trigger_pct = 1.5",
@@ -361,21 +369,24 @@ table_size = 1024
             "check_interval_ms = 0",
             "max_compacted_size_mb = 0",
         ] {
-            assert!(
-                matches!(
-                    StoreConfig::from_toml_str(&with_comp(bad)),
-                    Err(ConfigError::Invalid(_))
+            match StoreConfig::from_toml_str(&with_comp(bad)) {
+                Err(ConfigError::Invalid(msg)) => assert!(
+                    msg.contains("enabled compaction"),
+                    "expected compaction validation error for `{bad}`, got: {msg}"
                 ),
-                "expected Invalid for `{bad}`"
-            );
+                other => panic!("expected Invalid for `{bad}`, got {other:?}"),
+            }
         }
-        // Budget below 2 * page_size (64 MiB) is rejected.
+        // Budget below the 128 MiB memory window is rejected by compaction validation.
         let tiny_budget =
-            format!("{BASE}\n[faster.hlog.compaction]\nenabled = true\nhlog_size_budget_mb = 32\n");
-        assert!(matches!(
-            StoreConfig::from_toml_str(&tiny_budget),
-            Err(ConfigError::Invalid(_))
-        ));
+            format!("{BASE}\n[faster.hlog.compaction]\nenabled = true\nhlog_size_budget_mb = 64\n");
+        match StoreConfig::from_toml_str(&tiny_budget) {
+            Err(ConfigError::Invalid(msg)) => assert!(
+                msg.contains("enabled compaction"),
+                "expected compaction budget error, got: {msg}"
+            ),
+            other => panic!("expected Invalid for tiny budget, got {other:?}"),
+        }
 
         // Non-existent file returns ConfigError::Io.
         assert!(matches!(

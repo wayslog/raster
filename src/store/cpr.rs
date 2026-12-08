@@ -828,7 +828,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     /// while unwinding) so callers such as F2's checkpoint worker never hang.
     #[cold]
     #[inline(never)]
-    pub(super) fn advance_abandoned_barriers(&self, helper_slot: &super::epoch::SlotId) {
+    pub(super) fn advance_abandoned_barriers(&self, helper_slot: &crate::common::epoch::SlotId) {
         let mut spins = 0u32;
         loop {
             let current = self.state.load();

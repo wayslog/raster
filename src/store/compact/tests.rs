@@ -1,8 +1,8 @@
 use super::*;
+use crate::common::epoch::MAX_SLOTS;
 use crate::device::{Device, NullDevice, ReadCallback, WriteCallback};
 use crate::log::LogConfig;
 use crate::store::StoreConfig;
-use crate::store::epoch::MAX_SLOTS;
 use crate::store::maintenance::CompactionWork;
 use crate::store::state::Phase;
 use crate::types::kv::{ReadContext, UpsertContext, ValueSlot};

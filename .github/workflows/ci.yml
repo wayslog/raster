@@ -74,14 +74,14 @@ jobs:
             types::record \
             types::bytes \
             common::checksum \
+            common::epoch \
             common::reclaim \
             device::aligned_buf \
             device::buffer_pool \
             device::piece_io \
             store::state \
-            store::epoch \
             store::session::pending \
             store::checkpoint_locks \
             store::auto_compact \
-            log::scan::concurrent::tests::multi_page_ring_reuse_and_double_buffering_under_miri \
+            store::scan::concurrent::tests::multi_page_ring_reuse_and_double_buffering_under_miri \
             tier::f2::migrate::tests::migration_words_owned_over_64_bytes_preserves_full_provenance

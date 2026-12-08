@@ -1,7 +1,7 @@
 //! Checkpoint directory layout and durable directory management.
 //!
 //! ```text
-//! <root>/index-checkpoints/<token>/{info.dat, ht.dat, ofb.dat}
+//! <root>/index-checkpoints/<token>/{info.dat, ht.dat, ofb.<part>.dat ...}
 //! <root>/cpr-checkpoints/<token>/{info.dat, <session-guid>.dat ...}
 //! ```
 use crate::device::segment_cache::{parent_dir, sync_dir};

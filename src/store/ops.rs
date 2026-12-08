@@ -2,8 +2,8 @@
 //! on [`FasterKvCore`].
 use super::FasterKvCore;
 use super::cpr_gate::{Gate, LockGuard, OpMode};
-use super::epoch::SlotId;
 use super::state::Phase;
+use crate::common::epoch::SlotId;
 use crate::index::{Entry as IndexEntry, Slot};
 use crate::log::{Allocation, FIRST_VALID_OFFSET, NewPageResult};
 use crate::types::address::Address;

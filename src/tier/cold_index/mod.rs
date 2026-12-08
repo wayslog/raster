@@ -8,10 +8,10 @@ pub use chunk::{ColdIndexEntry, ColdIndexOutcome, ColdIndexResult, ColdIndexUpda
 pub use config::ColdIndexConfig;
 pub use session::ColdIndexSession;
 
+use crate::common::epoch::EpochDiagnostics;
 use crate::device::Device;
 use crate::store::checkpoint_dirs::CheckpointDirs;
 use crate::store::cpr::{IndexCallback, LogCallback};
-use crate::store::epoch::EpochDiagnostics;
 use crate::store::recovery::RecoveryInfo;
 use crate::store::{FasterKv, Status, StoreConfig};
 use crate::types::guid::Guid;

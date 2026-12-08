@@ -1,8 +1,8 @@
 //! Hot-to-cold and cold-to-cold live record liveness checks and migration.
 
 use super::F2Session;
-use crate::log::scan::{LogBuffering, ScannedRecord};
 use crate::store::maintenance::CompactionWork;
+use crate::store::scan::{LogBuffering, ScannedRecord};
 use crate::store::session::pending::{DiskError, DiskRecord};
 use crate::store::{FasterKv, Session, Status};
 use crate::tier::cold_index::{ColdIndexEntry, ColdIndexOutcome, ColdIndexResult};

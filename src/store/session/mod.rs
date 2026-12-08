@@ -19,13 +19,13 @@ use self::pending::{
 use super::FasterKvCore;
 use super::compact::{CopyBatch, CopyRequest, PendingCopy};
 use super::cpr_gate::OpMode;
-use super::epoch::SlotId;
 use super::ops::Outcome;
 use super::state::Phase;
 use crate::codec::SessionRecord;
+use crate::common::epoch::SlotId;
 use crate::common::notify::{__sealed::PendingDriver, PendingNotifier};
 use crate::common::reclaim::DiskPin;
-use crate::log::scan::{LogScanner, ScanPage};
+use crate::store::scan::{LogScanner, ScanPage};
 use crate::types::address::Address;
 use crate::types::guid::Guid;
 use crate::types::kv::{
@@ -672,7 +672,10 @@ impl<K: Key, V: Value> Drop for Session<'_, K, V> {
             fn drop(&mut self) {
                 let store = self.0.store;
                 if let Some(slot) = self.0.slot.take() {
-                    struct SlotReleaseGuard<'a>(&'a super::epoch::LightEpoch, Option<SlotId>);
+                    struct SlotReleaseGuard<'a>(
+                        &'a crate::common::epoch::LightEpoch,
+                        Option<SlotId>,
+                    );
                     impl Drop for SlotReleaseGuard<'_> {
                         fn drop(&mut self) {
                             if let Some(slot) = self.1.take() {

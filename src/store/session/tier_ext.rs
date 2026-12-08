@@ -6,10 +6,10 @@ use super::pending::{
     PendingExternal, PendingRead, PendingRoutedHotRmw, Step, unlock_discarded_old_lock,
 };
 use super::{Entry, MarkedLockGuard, Session};
+use crate::common::epoch::{EpochGuard, SlotId};
 use crate::common::notify::PendingNotifier;
 use crate::common::reclaim::{DiskPin, pin_for_disk, pin_log};
 use crate::store::cpr_gate::OpMode;
-use crate::store::epoch::{EpochGuard, SlotId};
 use crate::store::ops::Outcome;
 use crate::store::state::{Action, Phase};
 use crate::types::address::Address;
