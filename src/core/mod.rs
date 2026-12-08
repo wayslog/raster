@@ -1,6 +1,5 @@
 pub use crate::types::address;
 pub mod auto_compact;
-pub(crate) use crate::device::buffer_pool;
 pub use crate::types::bytes;
 pub mod checkpoint;
 pub(crate) mod checkpoint_locks;
@@ -18,11 +17,11 @@ pub(crate) use crate::device::segment_cache as file_io;
 pub mod fuzz_support;
 pub(crate) mod gc;
 pub(crate) mod grow;
-pub use crate::types::guid;
-pub(crate) mod hlog;
-pub(crate) mod index;
 #[cfg(all(target_os = "linux", feature = "io_uring", not(miri)))]
 pub use crate::device::io_uring;
+pub(crate) use crate::index;
+pub(crate) use crate::log as hlog;
+pub use crate::types::guid;
 pub use crate::types::kv;
 mod maintenance;
 pub(crate) use crate::common::observe;
@@ -31,7 +30,7 @@ mod pending;
 pub mod read_cache;
 pub(crate) use crate::types::record;
 pub mod recovery;
-pub mod scan;
+pub use crate::log::scan;
 pub mod session;
 pub(crate) mod state;
 #[cfg(feature = "stats")]

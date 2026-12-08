@@ -8,86 +8,15 @@
 //! address behind it. Before the cache log's head passes a page, eviction
 //! points every entry still referring to a record there back at the log.
 use super::address::Address;
-use super::epoch::LightEpoch;
-use super::hlog::{Allocation, HybridLog, LogConfig};
+use super::hlog::Allocation;
 use super::index::Slot;
 use super::kv::{Key, KeyContext, ReadContext, Value};
 use super::record::{Layout, Record, RecordInfo, ReservationGuard};
 #[cfg(test)]
 use super::store::FasterKv;
 use super::store::{FasterKvCore, Status};
-use std::sync::{Arc, Mutex};
-
-#[derive(Clone, Copy, Debug)]
-pub struct ReadCacheConfig {
-    /// When true, allocate and zero all cache frames upfront; when false,
-    /// allocate pages 0 and 1 initially and remaining frames lazily on demand.
-    pub pre_allocate: bool,
-    /// Geometry of the cache log. Records in its read-only part are copied
-    /// to its tail when read again, so hot records survive eviction.
-    pub log: LogConfig,
-}
-
-impl Default for ReadCacheConfig {
-    /// FASTER's defaults: 256 MiB, 90% mutable.
-    fn default() -> Self {
-        Self {
-            pre_allocate: false,
-            log: LogConfig {
-                page_bits: 25,
-                memory_pages: 8,
-                mutable_fraction: 0.9,
-            },
-        }
-    }
-}
-
-pub(crate) struct ReadCache {
-    pub(crate) log: HybridLog,
-    /// Cache-log address below which eviction has unlinked every record.
-    evicted_to: Mutex<Address>,
-    #[cfg(feature = "stats")]
-    stats: super::stats::ReadCacheStatsCounters,
-}
-
-impl ReadCache {
-    pub(crate) fn new(config: ReadCacheConfig, record_align: u64, epoch: Arc<LightEpoch>) -> Self {
-        let log = HybridLog::with_alignment(
-            config.log,
-            config.pre_allocate,
-            record_align,
-            epoch,
-            Arc::new(super::device::NullDevice),
-        );
-        let start = log.begin.load();
-        Self {
-            log,
-            evicted_to: Mutex::new(start),
-            #[cfg(feature = "stats")]
-            stats: super::stats::ReadCacheStatsCounters::default(),
-        }
-    }
-
-    #[cfg(feature = "stats")]
-    pub(crate) fn enable_stats_collection(&self) {
-        self.stats.set_enabled(true);
-    }
-
-    #[cfg(feature = "stats")]
-    pub(crate) fn disable_stats_collection(&self) {
-        self.stats.set_enabled(false);
-    }
-
-    #[cfg(feature = "stats")]
-    pub(crate) fn stats(&self) -> super::stats::ReadCacheStats {
-        self.stats.snapshot()
-    }
-
-    #[cfg(feature = "stats")]
-    pub(crate) fn reset_stats(&self) {
-        self.stats.reset();
-    }
-}
+pub(crate) use crate::log::read_cache::ReadCache;
+pub use crate::log::read_cache::ReadCacheConfig;
 
 impl<K: Key, V: Value> FasterKvCore<K, V> {
     #[inline(always)]
@@ -418,6 +347,8 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
 mod tests {
     use super::*;
     use crate::core::{KeyContext, StoreConfig, UpsertContext, ValueSlot};
+    use crate::log::LogConfig;
+    use std::sync::{Arc, Mutex};
 
     struct LargeValue([u64; 1024]);
     // SAFETY: the integer array accepts every bit pattern and has a fixed,

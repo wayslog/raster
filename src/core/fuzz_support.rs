@@ -3,7 +3,6 @@
 
 use super::address::Address;
 use super::bytes::{AtomicSpanByte, SpanByte, SpanByteKey};
-use super::checkpoint::verify_ht_in_memory;
 use super::checksum::{checksum_word, crc32c};
 use super::f2::F2Config;
 use super::recovery::validate_page_bytes_raw;
@@ -13,6 +12,7 @@ use crate::codec::{
     COLD_TOKEN_MAGIC, F2_CATALOG_MAGIC, F2Catalog, INDEX_MAGIC, IndexMetadata, LOG_MAGIC,
     LogMetadata, SESSION_MAGIC, SessionRecord, decode_cold_index_token,
 };
+use crate::index::checkpoint::stream::verify_ht_in_memory;
 
 const METADATA_MAGICS: [u64; 5] = [
     INDEX_MAGIC,

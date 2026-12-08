@@ -85,6 +85,9 @@ pub(crate) mod codec;
 pub(crate) mod common;
 pub mod core;
 pub mod device;
+pub(crate) mod index;
+pub(crate) mod log;
+pub use log::scan;
 pub mod types;
 
 pub use common::notify::{CompletePendingFuture, PendingSession};
@@ -94,5 +97,12 @@ pub use device::{
     DEFAULT_MAX_OPEN_SEGMENTS, DEFAULT_MAX_PENDING_IOS, Device, DeviceOptions, FileDevice,
     IoBackend, MAX_IO_THREADS, MAX_SEGMENT_BITS, MIN_SEGMENT_BITS, NullDevice, ReadCallback,
     SECTOR, WriteCallback,
+};
+pub use index::IndexStats;
+pub use log::read_cache::ReadCacheConfig;
+pub use log::{FIRST_VALID_OFFSET, LogConfig};
+pub use scan::{
+    ConcurrentLogPage, ConcurrentLogPageIterator, ConcurrentLogWorker, LogBuffering,
+    LogRecordIterator, LogScanner, ScanPage, ScannedRecord,
 };
 pub use types::*;
