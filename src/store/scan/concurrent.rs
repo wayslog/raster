@@ -1024,25 +1024,28 @@ mod tests {
             },
             ..Default::default()
         });
+        let rec1_addr;
         {
             let mut s = store.start_session();
             let mut op0 = BytesUpsert::<AtomicSpanByte>::new(b"k0", b"first");
             assert_eq!(s.upsert(&mut op0, 1), Status::Ok);
+            rec1_addr = store.tail_address();
             let mut op1 = BytesUpsert::<AtomicSpanByte>::new(b"k1", b"second");
             assert_eq!(s.upsert(&mut op1, 2), Status::Ok);
+            let mut op2 = BytesUpsert::<AtomicSpanByte>::new(b"k2", b"third");
+            assert_eq!(s.upsert(&mut op2, 3), Status::Ok);
         }
         let end = store.tail_address();
         store.shift_read_only_to(end);
 
-        // Set the `LOCKED` bit (bit 62) on record 0's `AtomicSpanByte::generation` word
+        // Set the `LOCKED` bit (bit 62) on record 1's `AtomicSpanByte::generation` word
         // while leaving `capacity` intact so `decode_raw_frame` finds a valid frame boundary
-        // for record 1, yet `AtomicSpanByte::validate_persisted_ptr` rejects record 0.
-        let rec0_addr = Address::new(0, 64);
-        let rec0_ptr = store.hlog().get(rec0_addr);
-        // SAFETY: `rec0_addr` is a published record on page 0; `Record::from_ptr` locates
+        // for record 2, yet `AtomicSpanByte::validate_persisted_ptr` rejects record 1.
+        let rec1_ptr = store.hlog().get(rec1_addr);
+        // SAFETY: `rec1_addr` is a published record on page 0; `Record::from_ptr` locates
         // its aligned `AtomicSpanByte` header whose first field is `generation: AtomicU64`.
         unsafe {
-            let rec = Record::<SpanByteKey, AtomicSpanByte>::from_ptr(rec0_ptr);
+            let rec = Record::<SpanByteKey, AtomicSpanByte>::from_ptr(rec1_ptr);
             let gen_ptr = rec.value_ptr().cast::<AtomicU64>();
             (*gen_ptr).store(1u64 << 62, Ordering::Relaxed);
         }
@@ -1051,11 +1054,29 @@ mod tests {
         let mut page = scanner.next_page().unwrap().unwrap();
         {
             let mut iter = page.records();
-            assert!(iter.next().is_none(), "corrupt record must terminate scan");
+            let first = iter.next().expect("valid prefix record 0 must be yielded");
+            assert_eq!(first.key_bytes(), b"k0");
             assert!(
                 iter.next().is_none(),
-                "subsequent next() must not skip past corrupt record"
+                "corrupt record 1 must terminate scan"
             );
+            assert!(
+                iter.next().is_none(),
+                "subsequent next() must not skip past corrupt record 1 to record 2"
+            );
+        }
+        assert_eq!(page.error(), Some(Status::Corruption));
+
+        // Re-scanning the same page starts a fresh iterator that still yields the valid prefix
+        // before stopping permanently at corrupt record 1.
+        {
+            let mut rescan = page.records();
+            let first = rescan
+                .next()
+                .expect("rescanning same page must still yield valid prefix record 0");
+            assert_eq!(first.key_bytes(), b"k0");
+            assert!(rescan.next().is_none());
+            assert!(rescan.next().is_none());
         }
         assert_eq!(page.error(), Some(Status::Corruption));
     }

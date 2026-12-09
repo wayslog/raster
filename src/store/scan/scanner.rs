@@ -163,17 +163,22 @@ impl<K: Key, V: Value> ScanPage<K, V> {
         let base = self.base;
         let ptr = self.buf.as_ptr();
         let mut offset = 0usize;
+        let mut stopped = false;
         let error = &mut self.error;
         std::iter::from_fn(move || {
-            if error.is_some() {
+            if stopped {
                 return None;
             }
             // SAFETY: `ptr` is 64-byte aligned with SRW provenance over `bytes`
             // initialized bytes owned by `self` for the iterator's lifetime.
             match unsafe { decode_next_record::<K, V>(ptr, base, bytes, &mut offset) } {
                 DecodeStep::Record(record) => Some(record),
-                DecodeStep::EndOfPage => None,
+                DecodeStep::EndOfPage => {
+                    stopped = true;
+                    None
+                }
                 DecodeStep::Corruption => {
+                    stopped = true;
                     *error = Some(Status::Corruption);
                     None
                 }

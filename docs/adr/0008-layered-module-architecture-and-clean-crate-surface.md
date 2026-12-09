@@ -13,19 +13,20 @@
 
 ## 2. 采纳的决策
 
-### 2.1 自底向上无环分层（9 个核心层次）与彻底移除 `src/core/`
+### 2.1 自底向上无环分层与彻底移除 `src/core/`
 
-将源码重构为严格单向依赖的分层目录结构，不保留 `raster::core` 兼容层：
+将源码重构为严格单向依赖（可拓扑排序）的分层目录结构，不保留 `raster::core` 兼容层：
 
 1. `types/`：纯值类型与 trait（`address`, `guid`, `status`, `options`, `kv`, `record/{mod,page_frame}` — 含纯帧解码器 `decode_raw_frame`, `bytes/{span,atomic_span,contexts}`）。
 2. `common/`：零 I/O 基础设施（`checksum`, `epoch`, `observe`, `reclaim`, `notify` — 统一泛型 `CompletePendingFuture<'a, S: PendingSession>` 与 `ContinuationQueue`）。
-3. `device/`：存储设备与跨平台 I/O 原语（`Device`, `DeviceOptions`, `FileDevice`, `NullDevice`, `IoUringDevice`, `windows_io`, `aligned_buf`, `buffer_pool`, `piece_io`, `segment_cache`）。
-4. `codec/`：统一 `RASTER*` v2 元数据编解码层（`wire` 的 `Encoder`/`Decoder`, `store_meta`, `f2_catalog`, `cold_token`）。
-5. `log/`：混合日志与读缓存存储（`HybridLog`, `flusher`, `storage`, `read_cache`）。
-6. `index/`：无锁并发哈希索引（`bucket`, `table`, `gc`, `grow`, `checkpoint/{mod,stream,async_uring}`），唯一 `HtHeader::decode` 与流式 `verify_ht_stream`。
-7. `store/`：单层 `FasterKv` 深模块（`FasterKvCore` 字段全部收紧为 `pub(in crate::store)`；包含 `scan/{mod,scanner,record_iter,concurrent}` 扫描协调；组合化 `StoreConfig { device: DeviceOptions, .. }`；统一 `prev_in_chain`、`advance_begin_and_collect_index`、`run_cpr_checkpoint_blocking`、`AutoCompactionConfig::compute_cutoff`；通过 `store/tier_seam.rs` 与 `store/session/tier_ext.rs` 向 `tier/` 暴露窄 `pub(crate)` 契约）。
-8. `tier/`：分层引擎（`cold_index/`, `cold_store/`, `f2/{mod,config,session,routed_rmw,compact,migrate,checkpoint/{mod,state,floors,session_history}}`），彻底消除 `#[path = ...]` hack；`reclaim_retired_checkpoints` 统一经由 `FasterKv::prune_checkpoints_except` 遵守 `checkpoint_dir_gate -> cpr` 锁序。
-9. `inspect/` 与 `stats/`：离线巡检引擎、格式化器与可测试 CLI 驱动（`inspect::cli::run_with_args`，支持独立 `ColdStore` 根目录）；`stats/` 拆分直方图、快照、`Display` 与统一 `IndexOpCounters`。
+3. `stats/`（可选共享基础层，`#[cfg(feature = "stats")]`，零内部模块依赖）：直方图、快照、`Display` 与统一 `IndexOpCounters`，供 `device/`、`log/`、`index/`、`store/` 与 `tier/` 单向依赖。
+4. `device/`：存储设备与跨平台 I/O 原语（`Device`, `DeviceOptions`, `FileDevice`, `NullDevice`, `IoUringDevice`, `windows_io`, `aligned_buf`, `buffer_pool`, `piece_io`, `segment_cache`）。
+5. `codec/`：统一 `RASTER*` v2 元数据编解码层（`wire` 的 `Encoder`/`Decoder`, `store_meta`, `f2_catalog`, `cold_token`）。
+6. `log/`：混合日志与读缓存存储（`HybridLog`, `flusher`, `storage`, `read_cache`）。
+7. `index/`：无锁并发哈希索引（`bucket`, `table`, `gc`, `grow`, `checkpoint/{mod,stream,async_uring}`），唯一 `HtHeader::decode` 与流式 `verify_ht_stream`。
+8. `store/`：单层 `FasterKv` 深模块（`FasterKvCore` 字段全部收紧为 `pub(in crate::store)`；包含 `scan/{mod,scanner,record_iter,concurrent}` 扫描协调；组合化 `StoreConfig { device: DeviceOptions, .. }`；统一 `prev_in_chain`、`advance_begin_and_collect_index`、`run_cpr_checkpoint_blocking`、`AutoCompactionConfig::compute_cutoff`；通过 `store/tier_seam.rs` 与 `store/session/tier_ext.rs` 向 `tier/` 暴露窄 `pub(crate)` 契约）。
+9. `tier/`：分层引擎（`cold_index/`, `cold_store/`, `f2/{mod,config,session,routed_rmw,compact,migrate,checkpoint/{mod,state,floors,session_history}}`），彻底消除 `#[path = ...]` hack；`reclaim_retired_checkpoints` 统一经由 `FasterKv::prune_checkpoints_except` 遵守 `checkpoint_dir_gate -> cpr` 锁序。
+10. `inspect/`：离线巡检引擎、格式化器与可测试 CLI 驱动（`inspect::cli::run_with_args`，支持单机 `FasterKv`、独立 `ColdStore` 根目录与分层 `F2Kv` 校验）。
 
 ### 2.2 收敛后的公共 Crate 表面
 
