@@ -1426,7 +1426,9 @@ fn concurrent_f2_simultaneous_checkpoint_starts_and_drop_op_panic() {
     }
     let cut = store.hot_compaction_limit();
     assert!(cut.page() > 0);
-    assert_eq!(store.compact_hot(cut, 2).unwrap().begin_address, cut);
+    // Use 1 compaction worker so key 0 is migrated first deterministically and
+    // evicted below `cold.head_address()` (2 threads can race and place key 0 in RAM).
+    assert_eq!(store.compact_hot(cut, 1).unwrap().begin_address, cut);
 
     let ok_callbacks = Arc::new(AtomicUsize::new(0));
     let ok_cb_count = ok_callbacks.clone();
@@ -1442,17 +1444,27 @@ fn concurrent_f2_simultaneous_checkpoint_starts_and_drop_op_panic() {
         let ready1 = &ready;
         let active1 = &ckpt_active;
         let panicker = scope.spawn(move || {
-            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut session = store1.try_start_session().unwrap();
-                let mut req = PanickingRead(VarRequest::<false>::new(0, 73, 0));
-                assert_eq!(session.read(&mut req, 1), Status::Pending);
-                ready1.wait();
-                active1.wait();
-                // Dropping `session` drives the pending cold read, whose
-                // `on_complete` panics mid-checkpoint!
+            let mut session = store1.try_start_session().unwrap();
+            let mut req = PanickingRead(VarRequest::<false>::new(0, 73, 0));
+            assert_eq!(session.read(&mut req, 1), Status::Pending);
+            ready1.wait();
+            active1.wait();
+            // Dropping `session` drives the pending cold read, whose
+            // `on_complete` panics mid-checkpoint! Only wrap `drop(session)`
+            // so a setup assertion failure can never silently skip the barriers.
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                 drop(session);
             }));
-            assert!(res.is_err(), "panicking read callback must unwind drop");
+            let payload = res.expect_err("panicking read callback must unwind drop");
+            let msg = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("");
+            assert!(
+                msg.contains("simulated user read callback panic"),
+                "unexpected panic payload: {msg}"
+            );
         });
 
         let store2 = &store;
