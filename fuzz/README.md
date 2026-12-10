@@ -3,11 +3,11 @@
 This standalone crate provides `cargo-fuzz` (`libFuzzer`) targets for RasterKV's
 untrusted on-disk and configuration decoding boundaries:
 
-- `checkpoint-decode`: Fuzzes `RASTERI2`, `RASTERL2`, `RASTERS2`, `RASTERC2`,
-  and `RASTERF2` metadata/catalog decoders (both raw bytes and CRC32C-wrapped
-  payloads).
-- `index-ht-decode`: Fuzzes `ht.dat` (`RASTERHT` / `RASTERH2`) and `ofb.0.dat`
-  streaming verification without unbounded allocations.
+- `checkpoint-decode`: Fuzzes C++ FASTER-compatible `IndexMetadata`,
+  `LogMetadata`, and `SessionRecord` decoders alongside `RASTERC2` and
+  `RASTERF2` catalog decoders.
+- `index-ht-decode`: Fuzzes C++ FASTER-compatible headerless `ht.dat` and
+  `ofb.dat` streaming verification without unbounded allocations.
 - `record-scan`: Fuzzes variable-length `SpanByteKey` / `SpanByte` / `AtomicSpanByte`
   page validation and log-record scanning over arbitrary page images.
 - `toml-config`: Fuzzes `StoreConfig::from_toml_str` and

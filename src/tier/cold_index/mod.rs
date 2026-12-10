@@ -37,15 +37,16 @@ fn validate_buckets(buckets: u64) -> io::Result<()> {
 }
 
 impl ColdIndex {
-    /// Opens the index's own log and checkpoint directories beneath `root`.
+    /// Opens the index's own log (`log.log0..N`) and checkpoint directories
+    /// directly beneath `root` (matching C++ `ColdIndex` `<cold_root>/cold-index/`).
     pub fn open(root: impl AsRef<Path>, config: ColdIndexConfig) -> io::Result<Self> {
         validate_buckets(config.index_buckets)?;
-        let root = root.as_ref();
+        let root = root.as_ref().to_path_buf();
         Ok(Self {
-            store: FasterKv::open(StoreConfig {
+            store: FasterKv::open_cold_index_store(StoreConfig {
                 index_buckets: config.index_buckets,
-                filepath: Some(root.join("log")),
-                checkpoint_dir: Some(root.join("checkpoints")),
+                filepath: Some(root.clone()),
+                checkpoint_dir: Some(root),
                 device: config.device,
                 max_sessions: config.max_sessions,
                 log: config.log,
@@ -66,7 +67,7 @@ impl ColdIndex {
     ) -> io::Result<Self> {
         validate_buckets(config.index_buckets)?;
         Ok(Self {
-            store: FasterKv::with_device(
+            store: FasterKv::with_device_cold_index_store(
                 StoreConfig {
                     index_buckets: config.index_buckets,
                     filepath: None,
@@ -211,11 +212,34 @@ impl ColdIndex {
         self.store.checkpoint(index, log)
     }
 
-    pub(crate) fn run_cpr_checkpoint_blocking(
+    pub(crate) fn start_checkpoint_with_token(
         &self,
+        explicit_token: Option<Guid>,
+        excluded_driver_guid: Option<Guid>,
+        extra_sessions: Vec<(Guid, u64)>,
+        index: Option<IndexCallback>,
+        log: Option<LogCallback>,
+    ) -> Option<Guid> {
+        self.store.start_checkpoint_with_token(
+            explicit_token,
+            excluded_driver_guid,
+            extra_sessions,
+            index,
+            log,
+        )
+    }
+
+    pub(crate) fn run_cpr_checkpoint_blocking_with_token(
+        &self,
+        explicit_token: Option<Guid>,
         start_hook: impl FnOnce(Option<Guid>, &mut dyn FnMut() -> Option<Guid>) -> Option<Guid>,
     ) -> Result<Guid, Status> {
-        self.store.run_cpr_checkpoint_blocking(|_| None, start_hook)
+        self.store.run_cpr_checkpoint_blocking_with_token(
+            explicit_token,
+            Vec::new(),
+            |_| None,
+            start_hook,
+        )
     }
 
     pub fn recover(&mut self, token: Guid) -> Result<RecoveryInfo, Status> {

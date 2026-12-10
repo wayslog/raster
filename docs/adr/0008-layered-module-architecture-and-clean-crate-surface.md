@@ -47,5 +47,5 @@
 ## 3. 保持不变的契约
 
 - 延续 ADR-0001：单层 `FasterKv` 在 `Phase::Rest`、无读缓存、无预算时保持编译期特化零开销快路径。
-- 延续 ADR-0004 / ADR-0006：所有 `RASTER*` v2 落盘格式、CRC32C 校验与 TOML 配置文件语法 100% 保持兼容。
+- 延续 ADR-0004 / ADR-0006：本重构阶段保持既有落盘格式与 TOML 配置文件语法兼容（注：单层/冷层检查点及索引落盘格式随后由 [ADR-0009](0009-cpp-faster-binary-compatibility.md) 统一升级为与上游 C++ FASTER 100% 双向二进制兼容，本 ADR 确立的分层模块边界、公共 Crate 表面与设备注入测试接缝保持完全不变）。
 - 延续 ADR-0005 / ADR-0007：自定义 `Device` 公共入口仍仅限 `FasterKv::with_device`。

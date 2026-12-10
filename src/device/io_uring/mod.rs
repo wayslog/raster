@@ -999,8 +999,8 @@ mod tests {
         }
 
         // Reopen and verify all segments above were unlinked and new high ones truncate.
-        std::fs::write(dir.join("log.1000000"), vec![0u8; 512]).unwrap();
-        std::fs::write(dir.join("log.1000001"), vec![0u8; 512]).unwrap();
+        std::fs::write(dir.join("log.log1000000"), vec![0u8; 512]).unwrap();
+        std::fs::write(dir.join("log.log1000001"), vec![0u8; 512]).unwrap();
         let dev = IoUringDevice::open_with_options(&dir, seg_bits, false, max_open).unwrap();
         let (tx, rx) = mpsc::channel();
         dev.truncate(
@@ -1010,8 +1010,8 @@ mod tests {
             }),
         );
         assert_eq!(rx.recv().unwrap(), 1_000_001 * seg_size);
-        assert!(!dir.join("log.1000000").exists());
-        assert!(dir.join("log.1000001").exists());
+        assert!(!dir.join("log.log1000000").exists());
+        assert!(dir.join("log.log1000001").exists());
 
         drop(dev);
         let _ = std::fs::remove_dir_all(&dir);

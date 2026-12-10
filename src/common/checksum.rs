@@ -92,6 +92,7 @@ pub(crate) const fn checksum_word(crc: u32) -> u64 {
 }
 
 /// Combines per-partition CRC32C values in canonical partition order `0..parts`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn combine_part_crcs(parts: &[u32]) -> u32 {
     let mut h = Crc32c::new();
     for &crc in parts {

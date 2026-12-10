@@ -53,8 +53,16 @@ pub(crate) struct SegmentCache {
     evict_sync_cv: Condvar,
 }
 
+/// Segment filename prefix matching C++ FASTER `FileSystemDisk`
+/// (`root_path + "log.log" + std::to_string(idx)` -> `log.log0`, `log.log1`, ...).
+pub(crate) const SEGMENT_FILE_PREFIX: &str = "log.log";
+
+fn segment_file_name(index: u64) -> String {
+    format!("{SEGMENT_FILE_PREFIX}{index}")
+}
+
 fn parse_segment_name(name: &std::ffi::OsStr) -> Option<u64> {
-    let rest = name.to_str()?.strip_prefix("log.")?;
+    let rest = name.to_str()?.strip_prefix(SEGMENT_FILE_PREFIX)?;
     if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -225,7 +233,7 @@ impl SegmentCache {
             self.finish_evicted(victim, needs_sync);
         }
 
-        let path = self.directory.join(format!("log.{index}"));
+        let path = self.directory.join(segment_file_name(index));
         let file = open_fn(&path)?;
         let mut low = self.lowest_segment.load(Ordering::Acquire);
         while index < low {
@@ -309,7 +317,7 @@ impl SegmentCache {
                     .remove(&idx);
                 continue;
             }
-            let path = self.directory.join(format!("log.{idx}"));
+            let path = self.directory.join(segment_file_name(idx));
             match open_for_retry(&path) {
                 Ok(file) => {
                     file.sync_all()?;
@@ -377,7 +385,7 @@ impl SegmentCache {
         const DIRECT_UNLINK_SPAN: u64 = 4096;
         if first_kept - prev <= DIRECT_UNLINK_SPAN {
             for index in prev..first_kept {
-                match std::fs::remove_file(self.directory.join(format!("log.{index}"))) {
+                match std::fs::remove_file(self.directory.join(segment_file_name(index))) {
                     Ok(()) => {}
                     Err(err) if err.kind() == io::ErrorKind::NotFound => {}
                     Err(_) => {
@@ -584,7 +592,7 @@ mod tests {
 
         for seg_idx in 0..16u64 {
             let mut buf = [0u8; 8];
-            let f = std::fs::File::open(dir.join(format!("log.{seg_idx}"))).unwrap();
+            let f = std::fs::File::open(dir.join(format!("log.log{seg_idx}"))).unwrap();
             read_exact_at(&f, &mut buf, 0).unwrap();
             assert_eq!(u64::from_le_bytes(buf), seg_idx);
         }
@@ -604,26 +612,27 @@ mod tests {
         );
 
         // Create two high-numbered segments on disk, reopen a fresh cache, and truncate past them.
-        std::fs::write(dir.join("log.1000000"), b"a").unwrap();
-        std::fs::write(dir.join("log.1005000"), b"b").unwrap();
-        std::fs::write(dir.join("log.1005001"), b"c").unwrap();
+        std::fs::write(dir.join("log.log1000000"), b"a").unwrap();
+        std::fs::write(dir.join("log.log1005000"), b"b").unwrap();
+        std::fs::write(dir.join("log.log1005001"), b"c").unwrap();
         let reopened = SegmentCache::new(dir.clone(), 8);
         reopened.truncate(1_005_001);
-        assert!(!dir.join("log.1000000").exists());
-        assert!(!dir.join("log.1005000").exists());
-        assert!(dir.join("log.1005001").exists());
+        assert!(!dir.join("log.log1000000").exists());
+        assert!(!dir.join("log.log1005000").exists());
+        assert!(dir.join("log.log1005001").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn parse_segment_name_accepts_only_unsigned_decimal_indices() {
         use std::ffi::OsStr;
-        assert_eq!(parse_segment_name(OsStr::new("log.0")), Some(0));
-        assert_eq!(parse_segment_name(OsStr::new("log.42")), Some(42));
-        assert_eq!(parse_segment_name(OsStr::new("log.+1")), None);
-        assert_eq!(parse_segment_name(OsStr::new("log.-1")), None);
-        assert_eq!(parse_segment_name(OsStr::new("log.")), None);
-        assert_eq!(parse_segment_name(OsStr::new("log.1a")), None);
+        assert_eq!(parse_segment_name(OsStr::new("log.log0")), Some(0));
+        assert_eq!(parse_segment_name(OsStr::new("log.log42")), Some(42));
+        assert_eq!(parse_segment_name(OsStr::new("log.log+1")), None);
+        assert_eq!(parse_segment_name(OsStr::new("log.log-1")), None);
+        assert_eq!(parse_segment_name(OsStr::new("log.log")), None);
+        assert_eq!(parse_segment_name(OsStr::new("log.log1a")), None);
+        assert_eq!(parse_segment_name(OsStr::new("log.0")), None);
         assert_eq!(parse_segment_name(OsStr::new("other.1")), None);
     }
 }

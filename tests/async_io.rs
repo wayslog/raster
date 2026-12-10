@@ -1014,7 +1014,7 @@ mod disk_tests {
                 if direct {
                     let short_dir = TempDir::new("uring-short-eof");
                     // Create a 600-byte segment file (not a multiple of 512).
-                    std::fs::write(short_dir.0.join("log.0"), vec![0x77u8; 600]).unwrap();
+                    std::fs::write(short_dir.0.join("log.log0"), vec![0x77u8; 600]).unwrap();
                     let short_dev = IoUringDevice::open_with(&short_dir.0, 13, true).unwrap();
                     let (tx, rx) = mpsc::channel();
                     short_dev.read_async(0, 1024, Box::new(move |r| tx.send(r).unwrap()));

@@ -5,14 +5,16 @@ use super::checkpoint_dirs::CheckpointDirs;
 use super::cpr::SessionLogCallback;
 use super::session::Session;
 use super::session::admit::AdmitErr;
-use super::{FasterKv, FasterKvCore};
+use super::{FasterKv, FasterKvCore, MAX_CONFIGURABLE_SLOTS, StoreConfig};
 use crate::common::epoch::LightEpoch;
-use crate::index::RetiredBuckets;
+use crate::device::{Device, NullDevice, open_device};
+use crate::index::{IndexBucketFormat, RetiredBuckets};
 use crate::log::HybridLog;
 use crate::types::address::Address;
 use crate::types::guid::Guid;
 use crate::types::kv::{Key, Value};
 use crate::types::status::Status;
+use std::sync::Arc;
 
 impl<K: Key, V: Value> FasterKv<K, V> {
     #[inline(always)]
@@ -84,15 +86,145 @@ impl<K: Key, V: Value> FasterKv<K, V> {
         self.inner.retire_index_buckets(retired);
     }
 
+    /// Opens a `FasterKv` configured as `ColdIndex::store_` (`ColdLogIndexHashBucket`:
+    /// 8 entries per 64B bucket, 3-bit tags, no overflow pointer on disk).
+    pub(crate) fn open_cold_index_store(mut config: StoreConfig) -> std::io::Result<Self> {
+        if !config.index_buckets.is_power_of_two() || config.index_buckets > i32::MAX as u64 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "index_buckets must be a power of two in 1..=i32::MAX",
+            ));
+        }
+        if config.max_sessions > MAX_CONFIGURABLE_SLOTS {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "max_sessions exceeds MAX_CONFIGURABLE_SLOTS",
+            ));
+        }
+        config.log.validate()?;
+        config.device.validate()?;
+        if config.checkpoint_dir.is_none() {
+            config.checkpoint_dir = config.filepath.clone();
+        }
+        let device: Arc<dyn Device> = match config.filepath.as_ref() {
+            Some(path) => open_device(path, config.device)?,
+            None => Arc::new(NullDevice),
+        };
+        let read_cache = config.read_cache;
+        Ok(Self::with_options(
+            config,
+            device,
+            read_cache,
+            IndexBucketFormat::Cold8NoOverflow,
+            None,
+        ))
+    }
+
+    pub(crate) fn with_device_cold_index_store(
+        config: StoreConfig,
+        device: Arc<dyn Device>,
+    ) -> Self {
+        let read_cache = config.read_cache;
+        Self::with_options(
+            config,
+            device,
+            read_cache,
+            IndexBucketFormat::Cold8NoOverflow,
+            None,
+        )
+    }
+
+    /// Opens a `FasterKv` configured as `ColdStore::data` (whose hash index is
+    /// externally owned by `ColdIndex` of size `cold_index_buckets`, writing only
+    /// outer `IndexMetadata` without `ht.dat` / `ofb.dat`).
+    pub(crate) fn open_cold_data_store(
+        mut config: StoreConfig,
+        cold_index_buckets: u64,
+    ) -> std::io::Result<Self> {
+        config.log.validate()?;
+        config.device.validate()?;
+        if config.checkpoint_dir.is_none() {
+            config.checkpoint_dir = config.filepath.clone();
+        }
+        let device: Arc<dyn Device> = match config.filepath.as_ref() {
+            Some(path) => open_device(path, config.device)?,
+            None => Arc::new(NullDevice),
+        };
+        let read_cache = config.read_cache;
+        Ok(Self::with_options(
+            config,
+            device,
+            read_cache,
+            IndexBucketFormat::Hot7PlusOverflow,
+            Some(cold_index_buckets),
+        ))
+    }
+
+    pub(crate) fn with_device_cold_data_store(
+        config: StoreConfig,
+        device: Arc<dyn Device>,
+        cold_index_buckets: u64,
+    ) -> Self {
+        let read_cache = config.read_cache;
+        Self::with_options(
+            config,
+            device,
+            read_cache,
+            IndexBucketFormat::Hot7PlusOverflow,
+            Some(cold_index_buckets),
+        )
+    }
+
+    /// Starts a full CPR checkpoint with an explicit `token`, optional excluded
+    /// driver session GUID, and optional extra persisted user sessions.
+    pub(crate) fn start_checkpoint_with_token(
+        &self,
+        explicit_token: Option<Guid>,
+        excluded_driver_guid: Option<Guid>,
+        extra_sessions: Vec<(Guid, u64)>,
+        index: Option<super::cpr::IndexCallback>,
+        log: Option<super::cpr::LogCallback>,
+    ) -> Option<Guid> {
+        self.inner.start_checkpoint_full_options(
+            explicit_token,
+            excluded_driver_guid,
+            extra_sessions,
+            index,
+            log,
+            None,
+            None,
+        )
+    }
+
     /// Drives a full CPR checkpoint on this store to completion, returning its
     /// token or cleaning up partial directories on failure.
+    #[allow(dead_code)]
     pub(crate) fn run_cpr_checkpoint_blocking(
         &self,
         make_session_log: impl FnOnce(Option<Guid>) -> Option<SessionLogCallback>,
         start_hook: impl FnOnce(Option<Guid>, &mut dyn FnMut() -> Option<Guid>) -> Option<Guid>,
     ) -> Result<Guid, Status> {
-        self.inner
-            .run_cpr_checkpoint_blocking(make_session_log, start_hook)
+        self.inner.run_cpr_checkpoint_blocking_with_token(
+            None,
+            Vec::new(),
+            make_session_log,
+            start_hook,
+        )
+    }
+
+    pub(crate) fn run_cpr_checkpoint_blocking_with_token(
+        &self,
+        explicit_token: Option<Guid>,
+        extra_sessions: Vec<(Guid, u64)>,
+        make_session_log: impl FnOnce(Option<Guid>) -> Option<SessionLogCallback>,
+        start_hook: impl FnOnce(Option<Guid>, &mut dyn FnMut() -> Option<Guid>) -> Option<Guid>,
+    ) -> Result<Guid, Status> {
+        self.inner.run_cpr_checkpoint_blocking_with_token(
+            explicit_token,
+            extra_sessions,
+            make_session_log,
+            start_hook,
+        )
     }
 
     pub(crate) fn try_start_session_with_guid_serial_result(

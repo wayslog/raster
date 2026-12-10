@@ -7,6 +7,7 @@ use std::path::Path;
 
 pub(crate) const COLD_TOKEN_MAGIC: u64 = 0x5241_5354_4552_4332; // "RASTERC2"
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn encode_cold_index_token(token: Guid) -> Vec<u8> {
     Encoder::new(COLD_TOKEN_MAGIC)
         .u128(token.0)
@@ -22,6 +23,7 @@ pub(crate) fn decode_cold_index_token(bytes: &[u8]) -> io::Result<Guid> {
 }
 
 /// Writes a checksummed `cold-index-token` pairing file atomically and durably.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn write_cold_index_token(path: &Path, token: Guid) -> io::Result<()> {
     write_durable(path, &encode_cold_index_token(token))
 }

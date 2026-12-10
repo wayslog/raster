@@ -172,7 +172,7 @@ fn full_checkpoint_completes_under_concurrent_rmw() {
     assert_eq!(serials.len(), THREADS);
     assert!(serials.iter().all(|&s| s > 0));
     let root = dir.join("checkpoints");
-    for file in ["ht.dat", "ofb.0.dat", "info.dat"] {
+    for file in ["ht.dat", "ofb.dat", "info.dat"] {
         assert!(
             root.join("index-checkpoints")
                 .join(token.to_string())
@@ -389,7 +389,7 @@ fn dump_key(
             .collect();
         eprintln!("  thread {t} ops on key {key}: {ops:?}");
     }
-    let bytes = std::fs::read(dir.join("log").join("log.0")).unwrap();
+    let bytes = std::fs::read(dir.join("log").join("log.log0")).unwrap();
     let page_size = 1usize << 16;
     for page in 0..bytes.len() / page_size + 1 {
         let mut offset = if page == 0 { 64 } else { 0 };

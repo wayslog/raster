@@ -95,6 +95,40 @@ jobs:
         run: |
           cargo test --locked --release
 
+  cpp-interop:
+    name: C++ FASTER Binary Interop (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v6
+      - name: Install C++ FASTER system dependencies
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends g++ libaio-dev uuid-dev libtbb-dev
+      - name: Check out pinned upstream microsoft/FASTER
+        shell: bash
+        run: |
+          git init /tmp/upstream-faster
+          git -C /tmp/upstream-faster remote add origin https://github.com/microsoft/FASTER.git
+          git -C /tmp/upstream-faster fetch --depth 1 origin 321d872eabda6a0345c8bd76419f89723ed864ae
+          git -C /tmp/upstream-faster checkout FETCH_HEAD
+      - name: Install pinned toolchain
+        uses: dtolnay/rust-toolchain@1.98.1
+      - name: Cache build artifacts
+        uses: actions/cache@v6
+        with:
+          path: target
+          key: cpp-interop-${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-${{ hashFiles('Cargo.lock') }}
+      - name: Run bidirectional C++ <-> Rust single-tier and F2 interop tests
+        shell: bash
+        env:
+          FASTER_CPP_REQUIRED: "1"
+          FASTER_CPP_ROOT: /tmp/upstream-faster
+        run: |
+          cargo test --locked --test cpp_interop -- --nocapture
+
   miri:
     name: Miri (ubuntu-24.04)
     runs-on: ubuntu-24.04

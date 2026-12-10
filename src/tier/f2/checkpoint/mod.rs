@@ -11,7 +11,7 @@ use super::config::F2Config;
 use super::{F2Kv, F2KvCore};
 use crate::codec::{
     F2Catalog as Catalog, F2Component as Component, F2Generation as Generation, IndexMetadata,
-    LogMetadata,
+    LogMetadata, SessionRecord, read_cold_index_token,
 };
 use crate::common::epoch::MAX_SLOTS;
 use crate::device::{Device, segment_cache};
@@ -37,15 +37,59 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 pub(super) struct Persistence {
-    root: PathBuf,
+    catalog_root: Option<PathBuf>,
+    in_mem_catalog: Mutex<Option<Catalog>>,
     pub(super) sessions: Mutex<SessionHistory>,
     floors: RwLock<FloorState>,
     recovering: bool,
 }
 
 impl Persistence {
+    fn new(catalog_root: Option<PathBuf>, max_completed: usize) -> Self {
+        Self {
+            catalog_root,
+            in_mem_catalog: Mutex::new(None),
+            sessions: Mutex::new(SessionHistory::with_max_completed(max_completed)),
+            floors: RwLock::default(),
+            recovering: false,
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn catalog(&self) -> PathBuf {
-        self.root.join("f2-checkpoints")
+        self.catalog_root
+            .as_deref()
+            .expect("catalog root")
+            .join("f2-checkpoints")
+    }
+
+    pub(super) fn catalog_opt(&self) -> Option<PathBuf> {
+        self.catalog_root
+            .as_ref()
+            .map(|root| root.join("f2-checkpoints"))
+    }
+
+    fn read_catalog(&self) -> Result<Option<Catalog>, Status> {
+        match self.catalog_opt() {
+            Some(path) => Catalog::read(&path),
+            None => Ok(self
+                .in_mem_catalog
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()),
+        }
+    }
+
+    fn write_catalog(&self, catalog: &Catalog) -> Result<(), Status> {
+        if let Some(path) = self.catalog_opt() {
+            catalog.write_status(&path)?;
+        } else {
+            *self
+                .in_mem_catalog
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(catalog.clone());
+        }
+        Ok(())
     }
 }
 
@@ -71,22 +115,19 @@ impl<K: Key, V: Value> F2Kv<K, V> {
         } else {
             config.max_completed_sessions
         };
-        let (root, hot_path, cold) = open_directories(&config)?;
+        let (catalog_root, hot_path, cold) = open_directories(&config)?;
         let hot_memory_only = hot_path.is_none();
         let (persistence, ready, hot) = match hot_path {
             Some(hot_dir) => {
-                let persistence = Persistence {
-                    root,
-                    sessions: Mutex::new(SessionHistory::with_max_completed(
-                        effective_max_completed,
-                    )),
-                    floors: RwLock::default(),
-                    recovering: false,
-                };
-                let ready = !persistence.catalog().try_exists()?;
+                let persistence = Persistence::new(catalog_root, effective_max_completed);
+                let ready = !has_existing_f2_checkpoint(
+                    persistence.catalog_opt().as_deref(),
+                    &hot_dir,
+                    &cold,
+                )?;
                 let hot = FasterKv::open(StoreConfig {
-                    filepath: Some(hot_dir.join("log")),
-                    checkpoint_dir: Some(hot_dir.join("checkpoints")),
+                    filepath: Some(hot_dir.clone()),
+                    checkpoint_dir: Some(hot_dir),
                     index_buckets: config.hot_index_buckets,
                     device: config.layer_device_options(config.hot_pre_allocate),
                     max_sessions: effective_max_sessions,
@@ -163,25 +204,16 @@ impl<K: Key, V: Value> F2Kv<K, V> {
             if config.root.as_os_str().is_empty() {
                 (None, true, true, None, None)
             } else {
-                let (root, hot_path, cold) = open_directories(&config)?;
+                let (catalog_root, hot_path, cold) = open_directories(&config)?;
                 match hot_path {
                     Some(hot_dir) => {
-                        let persistence = Persistence {
-                            root,
-                            sessions: Mutex::new(SessionHistory::with_max_completed(
-                                effective_max_completed,
-                            )),
-                            floors: RwLock::default(),
-                            recovering: false,
-                        };
-                        let ready = !persistence.catalog().try_exists()?;
-                        (
-                            Some(persistence),
-                            ready,
-                            false,
-                            Some(hot_dir.join("checkpoints")),
-                            Some(cold),
-                        )
+                        let persistence = Persistence::new(catalog_root, effective_max_completed);
+                        let ready = !has_existing_f2_checkpoint(
+                            persistence.catalog_opt().as_deref(),
+                            &hot_dir,
+                            &cold,
+                        )?;
+                        (Some(persistence), ready, false, Some(hot_dir), Some(cold))
                     }
                     None => (None, true, true, None, Some(cold)),
                 }
@@ -518,16 +550,92 @@ impl<K: Key, V: Value> F2Kv<K, V> {
         result
     }
 
-    /// Returns the currently published checkpoint token.
+    /// Returns the currently published checkpoint token (discovering shared
+    /// C++ FASTER checkpoint tokens across `hot`, `cold`, and `cold/cold-index`
+    /// even when no `f2-checkpoints` catalog exists or when C++ wrote a newer
+    /// checkpoint directly).
     pub fn latest_checkpoint(&self) -> Result<Guid, Status> {
         let p = self
             .inner
             .persistent
             .as_ref()
             .ok_or(Status::InvalidArgument)?;
-        Catalog::read(&p.catalog())?
-            .map(|catalog| catalog.current.token)
-            .ok_or(Status::NotFound)
+        let catalog = p.read_catalog()?;
+        let hot_dirs = self
+            .inner
+            .hot
+            .checkpoint_dirs()
+            .ok_or(Status::InvalidArgument)?;
+        let cold_dirs = self
+            .inner
+            .cold
+            .data_store()
+            .checkpoint_dirs()
+            .ok_or(Status::InvalidArgument)?;
+        let index_dirs = self.inner.cold.cold_index().checkpoint_dirs();
+        let disk_tokens =
+            shared_disk_tokens(hot_dirs, cold_dirs, index_dirs).map_err(|_| Status::IoError)?;
+
+        // Rank checkpoints by monotonic fold-over HLog progress BEFORE `version`
+        // because upstream C++ `FasterKv::Recover` (`cc/src/core/faster.h:3483-3485`)
+        // calls `checkpoint_.RecoverDone()` (`log_metadata.version = UINT32_MAX`)
+        // prior to `version + 1`, resetting C++ post-recovery checkpoint versions to 0.
+        type Rank = (Address, Address, Address, Address, u64);
+        let read_rank = |tok: Guid| -> Result<Option<Rank>, Status> {
+            let h_idx = IndexMetadata::read(&hot_dirs.index(tok)).map_err(read_error)?;
+            let h_log = LogMetadata::read(&hot_dirs.log(tok)).map_err(read_error)?;
+            let c_idx = IndexMetadata::read(&cold_dirs.index(tok)).map_err(read_error)?;
+            let c_log = LogMetadata::read(&cold_dirs.log(tok)).map_err(read_error)?;
+            if h_idx.version != h_log.version || c_idx.version != c_log.version {
+                return Ok(None);
+            }
+            Ok(Some((
+                h_log.final_address,
+                h_idx.log_begin_address,
+                c_log.final_address,
+                c_idx.log_begin_address,
+                u64::from(h_log.version),
+            )))
+        };
+
+        if let Some(catalog) = catalog {
+            let mut best_tok = catalog.current.token;
+            let mut best_rank: Rank = (
+                catalog.current.hot.end,
+                catalog.current.hot.begin,
+                catalog.current.cold.end,
+                catalog.current.cold.begin,
+                catalog.current.hot.version,
+            );
+            for tok in disk_tokens {
+                if tok == catalog.current.token
+                    || catalog
+                        .previous
+                        .as_ref()
+                        .is_some_and(|prev| prev.token == tok)
+                {
+                    continue;
+                }
+                if let Ok(Some(rank)) = read_rank(tok)
+                    && rank > best_rank
+                {
+                    best_tok = tok;
+                    best_rank = rank;
+                }
+            }
+            return Ok(best_tok);
+        }
+
+        let mut best: Option<(Guid, Rank)> = None;
+        for tok in disk_tokens {
+            let Some(rank) = read_rank(tok)? else {
+                continue;
+            };
+            if best.is_none_or(|(_, r)| rank > r) {
+                best = Some((tok, rank));
+            }
+        }
+        best.map(|(tok, _)| tok).ok_or(Status::NotFound)
     }
 
     /// Restores the selected retained generation into a fresh instance.
@@ -584,14 +692,23 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
 
     fn checkpoint_inner_body(&mut self) -> Result<Guid, Status> {
         let p = self.persistent.as_mut().ok_or(Status::InvalidArgument)?;
-        let path = p.catalog();
-        let old = Catalog::read(&path)?;
+        let old = p.read_catalog()?;
+        let snapshot = p
+            .sessions
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot_for_checkpoint();
+        let merged = snapshot.merge(std::iter::empty());
+        let extra_sessions: Vec<(Guid, u64)> =
+            merged.sessions.iter().map(|(&g, &s)| (g, s)).collect();
+        let token = Guid::new();
+
         let hot_dirs = self
             .hot
             .checkpoint_dirs()
             .expect("persistent hot directories");
-        let hot_token = checkpoint_hot(&self.hot)?;
-        let cold_token = match self.cold.checkpoint() {
+        let hot_token = checkpoint_hot(&self.hot, token, extra_sessions.clone())?;
+        let cold_token = match self.cold.checkpoint_with_token(Some(token), extra_sessions) {
             Ok(tok) => tok,
             Err(status) => {
                 remove_checkpoint_token(hot_dirs, hot_token);
@@ -648,18 +765,13 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
                 cleanup_all();
                 return Err(Status::Corruption);
             }
-            if log.sync_device().is_err() || sync_checkpoint_dirs(dirs, &p.root).is_err() {
+            if log.sync_device().is_err()
+                || sync_checkpoint_dirs(dirs, p.catalog_root.as_deref()).is_err()
+            {
                 cleanup_all();
                 return Err(Status::IoError);
             }
         }
-        let snapshot = p
-            .sessions
-            .get_mut()
-            .unwrap_or_else(|e| e.into_inner())
-            .snapshot_for_checkpoint();
-        let merged = snapshot.merge(std::iter::empty());
-        let token = Guid::new();
         let catalog = Catalog {
             current: Generation {
                 token,
@@ -670,7 +782,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             },
             previous: old.map(|catalog| catalog.current),
         };
-        if let Err(status) = catalog.write_status(&path) {
+        if let Err(status) = p.write_catalog(&catalog) {
             cleanup_all();
             return Err(status);
         }
@@ -834,9 +946,16 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             begin
         };
 
+        let carried_extra: Vec<(Guid, u64)> = session_snapshot
+            .merge(std::iter::empty())
+            .sessions
+            .into_iter()
+            .collect();
         let core_cb = self.clone();
         let mut hot_started = false;
-        let hot_token = match self.hot.run_cpr_checkpoint_blocking(
+        let hot_token = match self.hot.run_cpr_checkpoint_blocking_with_token(
+            Some(joint_token),
+            carried_extra,
             |driver_guid| {
                 let session_log: SessionLogCallback = Arc::new(move |guid, _status, serial| {
                     if driver_guid == Some(guid) {
@@ -1006,7 +1125,13 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
                 floors.in_flight[1] = in_flight_cold_begin;
                 floors.in_flight[2] = in_flight_index_begin;
             }
-            let (cold_token, index_token) = match self.cold.checkpoint_concurrent() {
+            let merged = session_snapshot.merge(participating_sessions);
+            let merged_extra: Vec<(Guid, u64)> =
+                merged.sessions.iter().map(|(&g, &s)| (g, s)).collect();
+            let (cold_token, index_token) = match self
+                .cold
+                .checkpoint_concurrent_with_token(Some(joint_token), merged_extra)
+            {
                 Ok(tokens) => tokens,
                 Err(status) => {
                     remove_checkpoint_token(hot_dirs, hot_token);
@@ -1070,20 +1195,20 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
                 (cold_dirs, self.cold.data_store().hlog()),
                 (index_dirs, self.cold.cold_index().log()),
             ] {
-                if log.sync_device().is_err() || sync_checkpoint_dirs(dirs, &p.root).is_err() {
+                if log.sync_device().is_err()
+                    || sync_checkpoint_dirs(dirs, p.catalog_root.as_deref()).is_err()
+                {
                     cleanup_all();
                     return Err(Status::IoError);
                 }
             }
-            let path = p.catalog();
-            let old = match Catalog::read(&path) {
+            let old = match p.read_catalog() {
                 Ok(old) => old,
                 Err(status) => {
                     cleanup_all();
                     return Err(status);
                 }
             };
-            let merged = session_snapshot.merge(participating_sessions);
             let catalog = Catalog {
                 current: Generation {
                     token: joint_token,
@@ -1094,7 +1219,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
                 },
                 previous: old.map(|catalog| catalog.current),
             };
-            if let Err(status) = catalog.write_status(&path) {
+            if let Err(status) = p.write_catalog(&catalog) {
                 cleanup_all();
                 return Err(status);
             }
@@ -1126,18 +1251,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
         if p.recovering || self.ready || !self.hot.recovery_ready() {
             return Err(Status::Aborted);
         }
-        let path = p.catalog();
-        let catalog = Catalog::read(&path)?.ok_or(Status::NotFound)?;
-        let older = catalog.current.token != token;
-        let generation = if older {
-            catalog
-                .previous
-                .clone()
-                .filter(|previous| previous.token == token)
-                .ok_or(Status::NotFound)?
-        } else {
-            catalog.current.clone()
-        };
+        let catalog_opt = p.read_catalog()?;
 
         let hot_dirs = self
             .hot
@@ -1149,16 +1263,90 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             .checkpoint_dirs()
             .expect("persistent cold directories");
         let index_dirs = self.cold.cold_index().checkpoint_dirs();
-        generation.hot.verify(hot_dirs, self.hot.hlog())?;
-        generation
-            .cold
-            .verify(cold_dirs, self.cold.data_store().hlog())?;
-        generation
-            .index
-            .verify(index_dirs, self.cold.cold_index().log())?;
-        if self.cold.paired_index_token(generation.cold.token)? != generation.index.token {
-            return Err(Status::Corruption);
-        }
+
+        let (generation, active_catalog, persist_before_recover) = match catalog_opt {
+            Some(catalog) if catalog.current.token == token => {
+                let generation = catalog.current.clone();
+                generation.hot.verify(hot_dirs, self.hot.hlog())?;
+                generation
+                    .cold
+                    .verify(cold_dirs, self.cold.data_store().hlog())?;
+                generation
+                    .index
+                    .verify(index_dirs, self.cold.cold_index().log())?;
+                if self.cold.paired_index_token(generation.cold.token)? != generation.index.token {
+                    return Err(Status::Corruption);
+                }
+                (generation, catalog, false)
+            }
+            Some(catalog)
+                if catalog
+                    .previous
+                    .as_ref()
+                    .is_some_and(|previous| previous.token == token) =>
+            {
+                let generation = catalog.previous.expect("checked Some");
+                generation.hot.verify(hot_dirs, self.hot.hlog())?;
+                generation
+                    .cold
+                    .verify(cold_dirs, self.cold.data_store().hlog())?;
+                generation
+                    .index
+                    .verify(index_dirs, self.cold.cold_index().log())?;
+                if self.cold.paired_index_token(generation.cold.token)? != generation.index.token {
+                    return Err(Status::Corruption);
+                }
+                let updated = Catalog {
+                    current: generation.clone(),
+                    previous: None,
+                };
+                (generation, updated, true)
+            }
+            other_catalog => {
+                // Direct recovery from shared C++ FASTER checkpoint directories
+                // (`hot`, `cold`, and `cold/cold-index` sharing `token`).
+                let any_exists = hot_dirs.index(token).exists()
+                    || hot_dirs.log(token).exists()
+                    || cold_dirs.index(token).exists()
+                    || cold_dirs.log(token).exists()
+                    || index_dirs.index(token).exists()
+                    || index_dirs.log(token).exists();
+                if !any_exists {
+                    return Err(Status::NotFound);
+                }
+                let paired_idx = self.cold.paired_index_token(token)?;
+                let hot_comp = Component::read(hot_dirs, self.hot.hlog(), token)?;
+                let cold_comp = Component::read(cold_dirs, self.cold.data_store().hlog(), token)?;
+                let index_comp =
+                    Component::read(index_dirs, self.cold.cold_index().log(), paired_idx)?;
+                hot_comp.verify(hot_dirs, self.hot.hlog())?;
+                cold_comp.verify(cold_dirs, self.cold.data_store().hlog())?;
+                index_comp.verify(index_dirs, self.cold.cold_index().log())?;
+
+                let hot_log_meta = LogMetadata::read(&hot_dirs.log(token)).map_err(read_error)?;
+                let mut sessions = BTreeMap::new();
+                for guid in hot_log_meta.sessions {
+                    let rec =
+                        SessionRecord::read(&hot_dirs.log(token), guid).map_err(read_error)?;
+                    if rec.version != hot_log_meta.version {
+                        return Err(Status::Corruption);
+                    }
+                    sessions.insert(guid, rec.serial);
+                }
+                let generation = Generation {
+                    token,
+                    hot: hot_comp,
+                    cold: cold_comp,
+                    index: index_comp,
+                    sessions,
+                };
+                let updated = Catalog {
+                    current: generation.clone(),
+                    previous: other_catalog.map(|c| c.current),
+                };
+                (generation, updated, true)
+            }
+        };
 
         struct RecoverPhaseGuard<'a>(&'a F2CheckpointState);
         impl Drop for RecoverPhaseGuard<'_> {
@@ -1175,21 +1363,12 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
         let _recover_guard = RecoverPhaseGuard(&self.checkpoint);
 
         p.recovering = true;
-        // When rolling back to `catalog.previous`, atomically persist the
-        // target catalog BEFORE `hot.recover`/`cold.recover` mutate on-disk log
-        // segments (which set `INVALID_BIT` on `catalog.current`'s `v + 1`
-        // records). Otherwise a crash or error mid-recovery would leave
-        // `f2-checkpoints` pointing to a silently corrupted `catalog.current`.
-        let active_catalog = if older {
-            let updated = Catalog {
-                current: generation.clone(),
-                previous: None,
-            };
-            updated.write_status(&path)?;
-            updated
-        } else {
-            catalog
-        };
+        // When rolling back to `catalog.previous` (or adopting a C++ checkpoint),
+        // atomically persist the target catalog BEFORE `hot.recover`/`cold.recover`
+        // mutate on-disk log segments.
+        if persist_before_recover {
+            p.write_catalog(&active_catalog)?;
+        }
         self.hot
             .recover(generation.hot.token, generation.hot.token)?;
         self.cold.recover(generation.cold.token)?;
@@ -1198,6 +1377,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             floors.retained = Some(RetainedFloor::from_catalog(&active_catalog));
             floors.in_flight = [Address::MAX; 3];
         }
+        let has_catalog_root = p.catalog_root.is_some();
         let sessions = generation.sessions.keys().copied().collect();
         let history = p.sessions.get_mut().unwrap_or_else(|e| e.into_inner());
         history.resumable = generation.sessions;
@@ -1209,7 +1389,9 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             .last_result = Status::Ok;
         self.ready = true;
         drop(_recover_guard);
-        self.reclaim_retired_checkpoints(&active_catalog);
+        if has_catalog_root {
+            self.reclaim_retired_checkpoints(&active_catalog);
+        }
         self.try_truncate_logs();
         Ok(sessions)
     }
@@ -1299,7 +1481,7 @@ fn remove_checkpoint_token(dirs: &CheckpointDirs, token: Guid) {
     dirs.remove(token);
 }
 
-fn open_directories(config: &F2Config) -> io::Result<(PathBuf, Option<PathBuf>, PathBuf)> {
+fn open_directories(config: &F2Config) -> io::Result<(Option<PathBuf>, Option<PathBuf>, PathBuf)> {
     fn directory(path: &Path) -> io::Result<PathBuf> {
         fs::create_dir_all(path)?;
         path.canonicalize()
@@ -1320,11 +1502,36 @@ fn open_directories(config: &F2Config) -> io::Result<(PathBuf, Option<PathBuf>, 
         Ok(())
     }
 
+    if config.root.as_os_str().is_empty() {
+        // Standalone C++ FASTER `[f2.hot]` / `[f2.cold]` directory mode without a parent `f2.filepath`.
+        if config.cold_dir.as_os_str().is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "F2 cold_dir must not be empty",
+            ));
+        }
+        let cold = directory(&config.cold_dir)?;
+        let _index = directory(&cold.join("cold-index"))?;
+        let hot = if config.hot_dir.as_os_str().is_empty() {
+            None
+        } else {
+            Some(directory(&config.hot_dir)?)
+        };
+        if let Some(hot_dir) = hot.as_ref()
+            && (hot_dir.starts_with(&cold) || cold.starts_with(hot_dir))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "F2 hot and cold storage directories must not overlap",
+            ));
+        }
+        return Ok((None, hot, cold));
+    }
+
     let root = directory(&config.root)?;
     validate_relative(&config.cold_dir)?;
     let cold = directory(&root.join(&config.cold_dir))?;
-    let data = directory(&cold.join("data"))?;
-    let index = directory(&cold.join("index"))?;
+    let _index = directory(&cold.join("cold-index"))?;
 
     let hot = if config.hot_dir.as_os_str().is_empty() {
         None
@@ -1333,16 +1540,10 @@ fn open_directories(config: &F2Config) -> io::Result<(PathBuf, Option<PathBuf>, 
         Some(directory(&root.join(&config.hot_dir))?)
     };
 
-    let mut pairs = vec![(&data, &index)];
-    if let Some(hot_dir) = hot.as_ref() {
-        pairs.push((hot_dir, &cold));
-        pairs.push((hot_dir, &data));
-        pairs.push((hot_dir, &index));
-    }
-    let independent = pairs
-        .iter()
-        .all(|(a, b)| !a.starts_with(b) && !b.starts_with(a));
-    let mut children = vec![&cold, &data, &index];
+    let independent = hot
+        .as_ref()
+        .is_none_or(|hot_dir| !hot_dir.starts_with(&cold) && !cold.starts_with(hot_dir));
+    let mut children = vec![&cold];
     if let Some(hot_dir) = hot.as_ref() {
         children.push(hot_dir);
     }
@@ -1356,15 +1557,94 @@ fn open_directories(config: &F2Config) -> io::Result<(PathBuf, Option<PathBuf>, 
             "F2 storage directories must be separate children of the root",
         ));
     }
-    Ok((root, hot, cold))
+    Ok((Some(root), hot, cold))
 }
 
-fn checkpoint_hot<K: Key, V: Value>(store: &FasterKv<K, V>) -> Result<Guid, Status> {
+fn shared_disk_tokens(
+    hot_dirs: &CheckpointDirs,
+    cold_dirs: &CheckpointDirs,
+    index_dirs: &CheckpointDirs,
+) -> io::Result<Vec<Guid>> {
+    let cpr_parent = hot_dirs.root.join("cpr-checkpoints");
+    let entries = match fs::read_dir(&cpr_parent) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err),
+    };
+    let mut tokens = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(token) = Guid::parse(name_str) else {
+            continue;
+        };
+        if !hot_dirs.index(token).join("info.dat").is_file()
+            || !hot_dirs.log(token).join("info.dat").is_file()
+            || !cold_dirs.index(token).join("info.dat").is_file()
+            || !cold_dirs.log(token).join("info.dat").is_file()
+        {
+            continue;
+        }
+        let override_path = cold_dirs.index(token).join("cold-index-token");
+        let paired_idx = if override_path.is_file() {
+            match read_cold_index_token(&override_path) {
+                Ok(tok) => tok,
+                Err(_) => continue,
+            }
+        } else {
+            token
+        };
+        if index_dirs.index(paired_idx).join("info.dat").is_file()
+            && index_dirs.log(paired_idx).join("info.dat").is_file()
+        {
+            tokens.push(token);
+        }
+    }
+    Ok(tokens)
+}
+
+fn has_existing_f2_checkpoint(
+    catalog_path: Option<&Path>,
+    hot_dir: &Path,
+    cold_dir: &Path,
+) -> io::Result<bool> {
+    if let Some(cat) = catalog_path
+        && cat.try_exists()?
+    {
+        return Ok(true);
+    }
+    let hot_dirs = CheckpointDirs {
+        root: hot_dir.to_path_buf(),
+    };
+    let cold_dirs = CheckpointDirs {
+        root: cold_dir.to_path_buf(),
+    };
+    let index_dirs = CheckpointDirs {
+        root: cold_dir.join("cold-index"),
+    };
+    Ok(!shared_disk_tokens(&hot_dirs, &cold_dirs, &index_dirs)?.is_empty())
+}
+
+fn checkpoint_hot<K: Key, V: Value>(
+    store: &FasterKv<K, V>,
+    token: Guid,
+    extra_sessions: Vec<(Guid, u64)>,
+) -> Result<Guid, Status> {
     let mut session = store.try_start_session().ok_or(Status::Aborted)?;
+    let driver_guid = session.guid();
     let result = Arc::new(Mutex::new(Status::Pending));
     let completed = result.clone();
     let token = store
-        .checkpoint(
+        .start_checkpoint_with_token(
+            Some(token),
+            Some(driver_guid),
+            extra_sessions,
             None,
             Some(Arc::new(move |status, _| {
                 *completed.lock().unwrap_or_else(|e| e.into_inner()) = status;
@@ -1380,19 +1660,23 @@ fn checkpoint_hot<K: Key, V: Value>(store: &FasterKv<K, V>) -> Result<Guid, Stat
     }
 }
 
-fn sync_checkpoint_dirs(dirs: &CheckpointDirs, root: &Path) -> io::Result<()> {
+fn sync_checkpoint_dirs(dirs: &CheckpointDirs, root: Option<&Path>) -> io::Result<()> {
     for child in ["index-checkpoints", "cpr-checkpoints"] {
         segment_cache::sync_dir(&dirs.root.join(child))?;
     }
-    for dir in dirs
-        .root
-        .ancestors()
-        .take_while(|dir| dir.starts_with(root))
-    {
-        segment_cache::sync_dir(dir)?;
-    }
-    if root.parent().is_some() {
-        segment_cache::sync_dir(segment_cache::parent_dir(root))?;
+    if let Some(root) = root {
+        for dir in dirs
+            .root
+            .ancestors()
+            .take_while(|dir| dir.starts_with(root))
+        {
+            segment_cache::sync_dir(dir)?;
+        }
+        if root.parent().is_some() {
+            segment_cache::sync_dir(segment_cache::parent_dir(root))?;
+        }
+    } else {
+        segment_cache::sync_dir(&dirs.root)?;
     }
     Ok(())
 }
@@ -1424,7 +1708,6 @@ impl ComponentExt for Component {
             || index.log_begin_address > index.checkpoint_start_address
             || index.checkpoint_start_address > log.final_address
             || !hlog.valid_record_boundary(index.checkpoint_start_address)
-            || log.flushed_address < log.final_address
         {
             return Err(Status::Corruption);
         }

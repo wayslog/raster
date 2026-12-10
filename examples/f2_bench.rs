@@ -300,7 +300,7 @@ fn migrate(root: &Path, threads: usize) {
     let token = store.checkpoint().unwrap();
     let checkpoint_ns = checkpoint_started.elapsed().as_nanos();
     drop(store);
-    let tails = ["cold/data/checkpoints", "cold/index/checkpoints"].map(|p| {
+    let tails = ["cold", "cold/cold-index"].map(|p| {
         let dirs = CheckpointDirs { root: root.join(p) };
         let mut entries = std::fs::read_dir(dirs.root.join("cpr-checkpoints")).unwrap();
         let path = entries.next().unwrap().unwrap().path();

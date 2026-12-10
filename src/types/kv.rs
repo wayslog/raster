@@ -465,44 +465,35 @@ unsafe impl<const N: usize> Value for [u8; N] {
     }
 }
 
-#[inline(always)]
-fn fnv1a_bytes(bytes: &[u8]) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for &byte in bytes {
-        hash = (hash ^ byte as u64).wrapping_mul(0x0100_0000_01b3);
-    }
-    hash
-}
-
-/// FNV-1a over little-endian bytes, matching the C++ benchmark key.
-// SAFETY: u64 accepts every bit pattern and has a fixed, relocatable layout.
-unsafe impl Key for u64 {
-    #[inline(always)]
-    fn hash(&self) -> u64 {
-        fnv1a_bytes(&self.to_le_bytes())
-    }
-}
-// SAFETY: u32 accepts every bit pattern and has a fixed, relocatable layout.
-unsafe impl Key for u32 {
-    #[inline(always)]
-    fn hash(&self) -> u64 {
-        (*self as u64).hash()
-    }
-}
-
-macro_rules! fnv_keys {
+macro_rules! faster_u64_keys {
     ($($ty:ty),*) => { $(
         // SAFETY: primitive integers accept every bit pattern and have a fixed,
-        // relocatable layout with no resources.
+        // relocatable layout with no resources. Hashing converts to `u64` via
+        // C++ standard integral conversion rules (`FasterHashHelper<T>::compute`
+        // -> `Utility::FasterHash::compute(uint64_t)`).
         unsafe impl Key for $ty {
             #[inline(always)]
             fn hash(&self) -> u64 {
-                fnv1a_bytes(&self.to_le_bytes())
+                faster_hash_u64(*self as u64)
             }
         }
     )* };
 }
-fnv_keys!(u8, u16, usize, i8, i16, i32, i64, isize, u128, i128);
+faster_u64_keys!(u8, u16, u32, u64, usize, i8, i16, i32, i64, isize);
+
+macro_rules! faster_128_keys {
+    ($($ty:ty),*) => { $(
+        // SAFETY: 128-bit integers accept every bit pattern and have a fixed,
+        // relocatable layout with no resources.
+        unsafe impl Key for $ty {
+            #[inline(always)]
+            fn hash(&self) -> u64 {
+                faster_hash(&self.to_le_bytes())
+            }
+        }
+    )* };
+}
+faster_128_keys!(u128, i128);
 
 // SAFETY: fixed-size byte arrays accept every bit pattern, own no resources,
 // and have a constant, relocatable layout.

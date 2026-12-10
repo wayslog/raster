@@ -448,11 +448,8 @@ mod unit_tests {
 
 #[cfg(test)]
 mod checkpoint_tests {
-    use crate::device::aligned_buf::AlignedBuf;
     use crate::index::bucket::{RESERVED_BIT, RETIRED_SLOT, TAG_SHIFT};
-    use crate::index::checkpoint::{
-        CHECKPOINT_MAGIC, CHECKPOINT_MAGIC_V2, HEADER_SIZE_V2, fill_v2_header, sync_parent_dirs,
-    };
+    use crate::index::checkpoint::OFB_SLAB_BYTES;
     use crate::index::*;
 
     #[test]
@@ -483,24 +480,6 @@ mod checkpoint_tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    fn write_table_v2_buffered(
-        table: &Table,
-        ht: &Path,
-        ofb: &Path,
-        resolve: Resolve<'_>,
-    ) -> io::Result<IndexCheckpointSummary> {
-        assert!(table.buckets.len() >= 64);
-        let parts = table.checkpoint_parts();
-        let ht_file = File::create(ht)?;
-        let mut header = AlignedBuf::new_direct(HEADER_SIZE_V2);
-        let bytes = header.as_mut_prefix(HEADER_SIZE_V2);
-        fill_v2_header(bytes, table.buckets(), parts);
-        crate::device::segment_cache::write_all_at(&ht_file, bytes, 0)?;
-        let summary = table.write_checkpoint_v2_parts(&ht_file, ofb, parts, Some(resolve))?;
-        sync_parent_dirs(ht, ofb)?;
-        Ok(summary)
-    }
-
     #[test]
     fn direct_checkpoint_round_trip_small_and_fallback() {
         let dir = std::env::temp_dir().join(format!(
@@ -509,24 +488,20 @@ mod checkpoint_tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
 
-        // buckets < 64 falls back to v1 even when `direct == true`.
+        // buckets < 64 uses buffered C++ headerless `ht.dat` + 64 MiB sparse `ofb.dat`.
         let small = HashIndex::new(16);
         let small_hash = 5u64 << TAG_SHIFT | 3;
         let small_addr = Address::new(2, 64);
         assert!(small.find_or_create(small_hash).try_update(small_addr));
         let (ht_small, ofb_small) = (dir.join("small_ht.dat"), dir.join("small_ofb.dat"));
-        assert_eq!(
-            small
-                .write_checkpoint_with_direct(&ht_small, &ofb_small, None, true)
-                .unwrap()
-                .ofb_count,
-            0
-        );
-        let header_bytes = std::fs::read(&ht_small).unwrap();
-        assert_eq!(
-            u64::from_le_bytes(header_bytes[..8].try_into().unwrap()),
-            CHECKPOINT_MAGIC
-        );
+        let small_summary = small
+            .write_checkpoint_with_direct(&ht_small, &ofb_small, None, true)
+            .unwrap();
+        assert_eq!(small_summary.num_ht_bytes, 16 * 64);
+        assert_eq!(small_summary.num_ofb_bytes, 64);
+        assert_eq!(small_summary.ofb_count, 1);
+        assert_eq!(std::fs::metadata(&ht_small).unwrap().len(), 16 * 64);
+        assert_eq!(std::fs::metadata(&ofb_small).unwrap().len(), OFB_SLAB_BYTES);
         let restored_small = HashIndex::new(16);
         restored_small
             .read_checkpoint(&ht_small, &ofb_small)
@@ -536,8 +511,7 @@ mod checkpoint_tests {
             small_addr
         );
 
-        // buckets == 64: exercises both `write_checkpoint_with_direct(..., true)`
-        // and the v2 4096-byte-header + aligned-chunk path with overflow & read-cache.
+        // buckets == 64: exercises `write_checkpoint_with_direct(..., true)` with overflow & read-cache.
         let index = HashIndex::new(64);
         let cold_rc = Address::new(1, 64).to_read_cache();
         let live_rc = Address::new(1, 128).to_read_cache();
@@ -566,7 +540,14 @@ mod checkpoint_tests {
         let summary = index
             .write_checkpoint_with_direct(&ht_direct, &ofb_direct, Some(&resolve), true)
             .unwrap();
-        assert!(summary.ofb_count > 0);
+        assert!(summary.ofb_count > 1);
+        assert_eq!(summary.num_ht_bytes, 64 * 64);
+        assert_eq!(summary.num_ofb_bytes, summary.ofb_count * 64);
+        assert_eq!(std::fs::metadata(&ht_direct).unwrap().len(), 64 * 64);
+        assert_eq!(
+            std::fs::metadata(&ofb_direct).unwrap().len(),
+            OFB_SLAB_BYTES
+        );
         let restored = HashIndex::new(8);
         restored.read_checkpoint(&ht_direct, &ofb_direct).unwrap();
         assert_eq!(restored.buckets(), 64);
@@ -583,136 +564,85 @@ mod checkpoint_tests {
         assert_eq!(restored.find(rc_hash).unwrap().entry.address(), live_log);
         assert!(restored.find(cold_hash).is_none());
 
-        // Also test the v2 format writer/reader explicitly on all platforms.
-        let (ht_v2, ofb_v2) = (dir.join("v2_ht.dat"), dir.join("v2_ofb.dat"));
-        assert_eq!(
-            write_table_v2_buffered(index.table(), &ht_v2, &ofb_v2, &resolve).unwrap(),
-            summary
-        );
-        let v2_bytes = std::fs::read(&ht_v2).unwrap();
-        assert_eq!(v2_bytes.len(), HEADER_SIZE_V2 + 64 * 64);
-        assert_eq!(
-            u64::from_le_bytes(v2_bytes[..8].try_into().unwrap()),
-            CHECKPOINT_MAGIC_V2
-        );
-        let restored_v2 = HashIndex::new(4);
-        restored_v2.read_checkpoint(&ht_v2, &ofb_v2).unwrap();
-        assert_eq!(restored_v2.buckets(), 64);
-        assert_eq!(restored_v2.find(rc_hash).unwrap().entry.address(), live_log);
-        assert!(restored_v2.find(cold_hash).is_none());
-        for tag in 0..20u64 {
-            assert_eq!(
-                restored_v2
-                    .find((tag << TAG_SHIFT) | 7)
-                    .unwrap()
-                    .entry
-                    .address(),
-                Address::new(3, 64 + tag * 24)
-            );
-        }
-
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn direct_v2_multi_part_round_trip() {
+    fn cold8_no_overflow_checkpoint_round_trip() {
         let dir = std::env::temp_dir().join(format!(
-            "raster-index-v2-parts-{}",
+            "raster-index-cold8-{}",
             crate::types::guid::Guid::new()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let index = HashIndex::new(1 << 17);
-        assert_eq!(index.table().checkpoint_parts(), 2);
-        let buckets = [5u64, (1 << 16) + 9];
-        for &bucket in &buckets {
-            for tag in 0..20u64 {
-                assert!(
-                    index
-                        .find_or_create((tag << TAG_SHIFT) | bucket)
-                        .try_update(Address::new(2, 64 + tag * 24 + bucket))
-                );
-            }
+        let index = HashIndex::with_format(16, IndexBucketFormat::Cold8NoOverflow);
+        // Populate all 8 3-bit tags (0..8) in bucket 5 (8th spills to overflow in RAM,
+        // packs into 8-slot `ColdLogIndexHashBucket` on disk!).
+        for tag in 0..8u64 {
+            let hash = (tag << TAG_SHIFT) | 5;
+            assert!(
+                index
+                    .find_or_create(hash)
+                    .try_update(Address::new(2, 64 + tag * 320))
+            );
         }
         let (ht, ofb) = (dir.join("ht.dat"), dir.join("ofb.dat"));
-        assert_eq!(
-            write_table_v2_buffered(index.table(), &ht, &ofb, &|a| a)
-                .unwrap()
-                .ofb_count,
-            4
-        );
-        assert_eq!(
-            std::fs::metadata(&ht).unwrap().len(),
-            HEADER_SIZE_V2 as u64 + (1u64 << 17) * 64
-        );
-        let restored = HashIndex::new(1 << 17);
+        let summary = index
+            .write_checkpoint_with_direct(&ht, &ofb, None, false)
+            .unwrap();
+        assert_eq!(summary.num_ht_bytes, 16 * 64);
+        assert_eq!(summary.num_ofb_bytes, 64);
+        assert_eq!(summary.ofb_count, 1);
+
+        let restored = HashIndex::with_format(16, IndexBucketFormat::Cold8NoOverflow);
         restored.read_checkpoint(&ht, &ofb).unwrap();
-        for &bucket in &buckets {
-            for tag in 0..20u64 {
-                assert_eq!(
-                    restored
-                        .find((tag << TAG_SHIFT) | bucket)
-                        .unwrap()
-                        .entry
-                        .address(),
-                    Address::new(2, 64 + tag * 24 + bucket)
-                );
-            }
+        for tag in 0..8u64 {
+            assert_eq!(
+                restored
+                    .find((tag << TAG_SHIFT) | 5)
+                    .unwrap()
+                    .entry
+                    .address(),
+                Address::new(2, 64 + tag * 320)
+            );
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn read_checkpoint_rejects_truncated_v2_and_bad_magic() {
+    fn read_checkpoint_rejects_unaligned_cycle_and_out_of_bounds_ofb() {
         let dir = std::env::temp_dir().join(format!(
             "raster-index-invalid-{}",
             crate::types::guid::Guid::new()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let ofb = dir.join("ofb.dat");
+        std::fs::write(&ofb, vec![0u8; 128]).unwrap();
 
-        // Truncated v2 header (100 bytes < 4096).
-        let ht_trunc = dir.join("trunc_ht.dat");
-        let mut trunc = vec![0u8; 100];
-        trunc[0..8].copy_from_slice(&CHECKPOINT_MAGIC_V2.to_le_bytes());
-        trunc[8..16].copy_from_slice(&64u64.to_le_bytes());
-        trunc[16..24].copy_from_slice(&1u64.to_le_bytes());
-        std::fs::write(&ht_trunc, &trunc).unwrap();
-        let table = HashIndex::new(64);
-        let err = table.read_checkpoint(&ht_trunc, &ofb).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
-
-        // Invalid magic with huge power-of-two bucket count must fail before resizing.
+        // Non-64B-aligned `ht.dat` must fail before resizing.
         let ht_bad = dir.join("bad_ht.dat");
-        let mut bad = Vec::with_capacity(24);
-        bad.extend_from_slice(&0xBAD0_0000_0000_0001u64.to_le_bytes());
-        bad.extend_from_slice(&(1u64 << 50).to_le_bytes());
-        bad.extend_from_slice(&1u64.to_le_bytes());
-        std::fs::write(&ht_bad, &bad).unwrap();
+        std::fs::write(&ht_bad, vec![0u8; 100]).unwrap();
         let small = HashIndex::new(8);
         let err = small.read_checkpoint(&ht_bad, &ofb).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert_eq!(small.buckets(), 8);
 
-        // Valid magic with huge power-of-two bucket count on a small file must fail
-        // before resizing (no OOM).
-        let ht_huge = dir.join("huge_ht.dat");
-        let mut huge = Vec::with_capacity(24);
-        huge.extend_from_slice(&CHECKPOINT_MAGIC.to_le_bytes());
-        huge.extend_from_slice(&(1u64 << 50).to_le_bytes());
-        huge.extend_from_slice(&1u64.to_le_bytes());
-        std::fs::write(&ht_huge, &huge).unwrap();
-        let err = small.read_checkpoint(&ht_huge, &ofb).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        // Non-power-of-two bucket count (3 * 64 = 192 bytes) must fail before resizing.
+        let ht_np2 = dir.join("np2_ht.dat");
+        std::fs::write(&ht_np2, vec![0u8; 192]).unwrap();
+        let err = small.read_checkpoint(&ht_np2, &ofb).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert_eq!(small.buckets(), 8);
 
-        // Non-zero byte in v2 header padding must be rejected.
-        let ht_pad = dir.join("bad_pad_ht.dat");
-        let mut bad_pad = vec![0u8; HEADER_SIZE_V2 + 64 * 64];
-        fill_v2_header(&mut bad_pad, 64, 1);
-        bad_pad[100] = 1;
-        std::fs::write(&ht_pad, &bad_pad).unwrap();
-        let err = HashIndex::new(64)
-            .read_checkpoint(&ht_pad, &ofb)
+        // Self-loop cycle in `ofb.dat` (`slot 1 -> slot 1`) must be rejected.
+        let ht_cycle = dir.join("cycle_ht.dat");
+        let mut ht_bytes = vec![0u8; 64];
+        ht_bytes[56..64].copy_from_slice(&1u64.to_le_bytes());
+        std::fs::write(&ht_cycle, &ht_bytes).unwrap();
+        let mut ofb_cycle = vec![0u8; 128];
+        ofb_cycle[64 + 56..128].copy_from_slice(&1u64.to_le_bytes());
+        std::fs::write(&ofb, &ofb_cycle).unwrap();
+        let err = HashIndex::new(1)
+            .read_checkpoint(&ht_cycle, &ofb)
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 
@@ -749,9 +679,9 @@ mod checkpoint_tests {
             .unwrap();
         let verify = CheckpointVerify {
             expected_table_size: 4,
+            expected_num_ht_bytes: summary.num_ht_bytes,
+            expected_num_ofb_bytes: summary.num_ofb_bytes,
             expected_ofb_count: summary.ofb_count,
-            expected_ht_crc: summary.ht_crc,
-            expected_ofb_crc: summary.ofb_crc,
             final_address,
             valid_record_boundary: &valid_boundary,
         };
@@ -772,12 +702,41 @@ mod checkpoint_tests {
             0
         );
 
-        // Each corrupt non-tentative entry (even with a matching CRC) must be rejected.
+        // Upstream C++ `HotLogIndexBucketEntryDef` compiled by GCC leaves bit 62
+        // (`RESERVED_BIT`) uninitialized on disk; loading must accept and strip it.
+        {
+            let gcc_cpp_index = HashIndex::new(4);
+            let gcc_word = Entry::new(Address::new(1, 64), 3, false).0 | RESERVED_BIT;
+            gcc_cpp_index.table().buckets[0].entries[0].store(gcc_word, Ordering::Release);
+            let (ght, gofb) = (dir.join("gcc_ht.dat"), dir.join("gcc_ofb.dat"));
+            let gsummary = gcc_cpp_index
+                .write_checkpoint_with_direct(&ght, &gofb, None, false)
+                .unwrap();
+            let gverify = CheckpointVerify {
+                expected_table_size: 4,
+                expected_num_ht_bytes: gsummary.num_ht_bytes,
+                expected_num_ofb_bytes: gsummary.num_ofb_bytes,
+                expected_ofb_count: gsummary.ofb_count,
+                final_address,
+                valid_record_boundary: &valid_boundary,
+            };
+            let grestored = HashIndex::new(4);
+            grestored
+                .read_checkpoint_verified(&ght, &gofb, &gverify)
+                .unwrap();
+            assert_eq!(
+                grestored.table().buckets[0].entries[0].load(Ordering::Relaxed),
+                Entry::new(Address::new(1, 64), 3, false).0
+            );
+        }
+
+        // Each corrupt non-tentative entry must be rejected.
         let bad_entries = [
             Entry::new(final_address, 3, false).0,       // == final_address
             Entry::new(Address::new(1, 65), 3, false).0, // unaligned offset
             Entry::new(Address::new(1, 64).to_read_cache(), 3, false).0, // read-cache bit
-            Entry::new(Address::new(1, 64), 3, false).0 | RESERVED_BIT, // reserved bit 62
+            Entry::new(Address::new(0, 32), 3, false).0, // < FIRST_VALID_OFFSET
+            RESERVED_BIT,                                // zero address with stray bit 62
         ];
         for (i, bad_word) in bad_entries.into_iter().enumerate() {
             let bad_index = HashIndex::new(4);
@@ -791,9 +750,9 @@ mod checkpoint_tests {
                 .unwrap();
             let bad_verify = CheckpointVerify {
                 expected_table_size: 4,
+                expected_num_ht_bytes: bad_summary.num_ht_bytes,
+                expected_num_ofb_bytes: bad_summary.num_ofb_bytes,
                 expected_ofb_count: bad_summary.ofb_count,
-                expected_ht_crc: bad_summary.ht_crc,
-                expected_ofb_crc: bad_summary.ofb_crc,
                 final_address,
                 valid_record_boundary: &valid_boundary,
             };
@@ -807,9 +766,11 @@ mod checkpoint_tests {
     }
 
     #[test]
-    fn index_checkpoint_v1_v2_compat_and_header_validation() {
+    fn index_checkpoint_cpp_headerless_and_sparse_ofb_round_trip() {
+        use crate::index::checkpoint::OFB_SLAB_BYTES;
+
         let dir = std::env::temp_dir().join(format!(
-            "raster-ckpt-v1-v2-compat-{}",
+            "raster-ckpt-cpp-compat-{}",
             crate::types::guid::Guid::new()
         ));
         std::fs::create_dir_all(&dir).unwrap();
@@ -831,9 +792,9 @@ mod checkpoint_tests {
         assert!(index.find_or_create(live_rc_hash).try_update(live_rc));
         assert!(index.find_or_create(cold_rc_hash).try_update(cold_rc));
 
-        let (ht_v1, ofb) = (dir.join("v1_ht.dat"), dir.join("ofb.dat"));
+        let (ht_path, ofb) = (dir.join("ht.dat"), dir.join("ofb.dat"));
         let ofb_count = index
-            .write_checkpoint(&ht_v1, &ofb, &|addr| {
+            .write_checkpoint(&ht_path, &ofb, &|addr| {
                 if addr == live_rc {
                     live_log
                 } else if addr == cold_rc {
@@ -844,58 +805,29 @@ mod checkpoint_tests {
             })
             .unwrap();
         assert!(ofb_count > 0);
+        assert_eq!(std::fs::metadata(&ht_path).unwrap().len(), 64 * 64);
+        assert_eq!(std::fs::metadata(&ofb).unwrap().len(), OFB_SLAB_BYTES);
 
-        let v1_bytes = std::fs::read(&ht_v1).unwrap();
-        assert_eq!(
-            u64::from_le_bytes(v1_bytes[..8].try_into().unwrap()),
-            CHECKPOINT_MAGIC
-        );
-        let restored_v1 = HashIndex::new(8);
-        restored_v1.read_checkpoint(&ht_v1, &ofb).unwrap();
-        assert_eq!(restored_v1.buckets(), 64);
-        assert_eq!(
-            restored_v1.find(live_rc_hash).unwrap().entry.address(),
-            live_log
-        );
-        assert!(restored_v1.find(cold_rc_hash).is_none());
-
-        let ht_v2 = dir.join("v2_ht.dat");
-        let mut v2_bytes = vec![0u8; HEADER_SIZE_V2 + v1_bytes.len() - 24];
-        v2_bytes[0..8].copy_from_slice(&CHECKPOINT_MAGIC_V2.to_le_bytes());
-        v2_bytes[8..24].copy_from_slice(&v1_bytes[8..24]);
-        v2_bytes[HEADER_SIZE_V2..].copy_from_slice(&v1_bytes[24..]);
-        std::fs::write(&ht_v2, &v2_bytes).unwrap();
-
-        let restored_v2 = HashIndex::new(4);
-        restored_v2.read_checkpoint(&ht_v2, &ofb).unwrap();
-        assert_eq!(restored_v2.buckets(), 64);
+        let restored = HashIndex::new(8);
+        restored.read_checkpoint(&ht_path, &ofb).unwrap();
+        assert_eq!(restored.buckets(), 64);
         for tag in 0..20u64 {
             assert_eq!(
-                restored_v2.find((tag << 48) | 5).unwrap().entry.address(),
+                restored.find((tag << 48) | 5).unwrap().entry.address(),
                 Address::new(2, 64 + tag * 24)
             );
         }
         assert_eq!(
-            restored_v2.find(live_rc_hash).unwrap().entry.address(),
+            restored.find(live_rc_hash).unwrap().entry.address(),
             live_log
         );
-        assert!(restored_v2.find(cold_rc_hash).is_none());
+        assert!(restored.find(cold_rc_hash).is_none());
 
-        let ht_trunc = dir.join("trunc_v2_ht.dat");
-        std::fs::write(&ht_trunc, &v2_bytes[..512]).unwrap();
-        let trunc_err = HashIndex::new(64)
-            .read_checkpoint(&ht_trunc, &ofb)
-            .unwrap_err();
-        assert_eq!(trunc_err.kind(), io::ErrorKind::UnexpectedEof);
-
-        let ht_bad = dir.join("bad_magic_ht.dat");
-        let mut bad = [0u8; 24];
-        bad[0..8].copy_from_slice(&0xDEAD_BEEF_DEAD_BEEFu64.to_le_bytes());
-        bad[8..16].copy_from_slice(&(1u64 << 50).to_le_bytes());
-        bad[16..24].copy_from_slice(&1u64.to_le_bytes());
-        std::fs::write(&ht_bad, bad).unwrap();
+        // Truncated `ht.dat` (power-of-two 8 buckets < expected 64 buckets when verified).
+        let ht_trunc = dir.join("trunc_ht.dat");
+        std::fs::write(&ht_trunc, vec![0u8; 300]).unwrap();
         let untouched = HashIndex::new(8);
-        let bad_err = untouched.read_checkpoint(&ht_bad, &ofb).unwrap_err();
+        let bad_err = untouched.read_checkpoint(&ht_trunc, &ofb).unwrap_err();
         assert_eq!(bad_err.kind(), io::ErrorKind::InvalidData);
         assert_eq!(untouched.buckets(), 8);
 

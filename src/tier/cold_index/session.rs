@@ -4,6 +4,7 @@
 use super::chunk::ColdIndexOutcome;
 use super::chunk::{
     Change, Chunk, ChunkKey, ColdIndexEntry, ColdIndexResult, ColdIndexUpdate, Request,
+    slot_for_hash,
 };
 use crate::common::notify::{__sealed::PendingDriver, CompletePendingFuture, PendingNotifier};
 use crate::common::reclaim::DiskPin;
@@ -176,15 +177,18 @@ impl<'a> ColdIndexSession<'a> {
     {
         #[cfg(feature = "stats")]
         let tracker = self.stats.enabled().then(|| self.stats.clone());
+        let slot = slot_for_hash(hash);
         let change = match update {
             ColdIndexUpdate::Reserve => Change::Reserve,
             ColdIndexUpdate::CompareExchange { expected, address } => Change::CompareExchange {
-                expected: expected.word()?,
-                desired: ColdIndexEntry::Published(address).word()?,
+                expected: expected.word_for_slot(slot)?,
+                desired: ColdIndexEntry::Published(address).word_for_slot(slot)?,
             },
-            ColdIndexUpdate::Set(Address::INVALID) => Change::Set(Address::INVALID.control()),
+            ColdIndexUpdate::Set(Address::INVALID) => {
+                Change::Set(ColdIndexEntry::Reserved.word_for_slot(slot)?)
+            }
             ColdIndexUpdate::Set(address) => {
-                Change::Set(ColdIndexEntry::Published(address).word()?)
+                Change::Set(ColdIndexEntry::Published(address).word_for_slot(slot)?)
             }
         };
         #[cfg(feature = "stats")]

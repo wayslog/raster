@@ -165,12 +165,12 @@ fn multi_generation_checkpoints_remove_retired_dirs_and_bound_catalog_size() {
         "catalog must not accumulate sessions across generations"
     );
     for relative in [
-        "hot/checkpoints/index-checkpoints",
-        "hot/checkpoints/cpr-checkpoints",
-        "cold/data/checkpoints/index-checkpoints",
-        "cold/data/checkpoints/cpr-checkpoints",
-        "cold/index/checkpoints/index-checkpoints",
-        "cold/index/checkpoints/cpr-checkpoints",
+        "hot/index-checkpoints",
+        "hot/cpr-checkpoints",
+        "cold/index-checkpoints",
+        "cold/cpr-checkpoints",
+        "cold/cold-index/index-checkpoints",
+        "cold/cold-index/cpr-checkpoints",
     ] {
         assert_eq!(
             count_dirs(relative),
@@ -961,7 +961,7 @@ fn concurrent_f2_rejection_and_failure_isolation() {
     assert_eq!(store.latest_checkpoint(), Ok(after_quiescent));
 
     // 2b. Hot failure (dirs.create fails -> start_checkpoint returns None) with active session (Guardrail 2!).
-    let hot_idx_dir = dir.0.join("hot/checkpoints/index-checkpoints");
+    let hot_idx_dir = dir.0.join("hot/index-checkpoints");
     let hot_idx_saved = hot_idx_dir.with_extension("saved");
     std::fs::rename(&hot_idx_dir, &hot_idx_saved).unwrap();
     std::fs::write(&hot_idx_dir, []).unwrap();
@@ -988,7 +988,7 @@ fn concurrent_f2_rejection_and_failure_isolation() {
     std::fs::rename(&hot_idx_saved, &hot_idx_dir).unwrap();
 
     // 2c. Cold failure with active session: session receives IoError callback, orphan hot dir is cleaned up.
-    let cold_idx_dir = dir.0.join("cold/data/checkpoints/index-checkpoints");
+    let cold_idx_dir = dir.0.join("cold/index-checkpoints");
     let cold_idx_saved = cold_idx_dir.with_extension("saved");
     std::fs::rename(&cold_idx_dir, &cold_idx_saved).unwrap();
     std::fs::write(&cold_idx_dir, []).unwrap();

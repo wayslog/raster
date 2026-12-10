@@ -249,38 +249,36 @@ fn cold_store_prune_checkpoints_keeps_paired_tokens_and_rejects_corrupt_token() 
     assert_eq!(pruned, 4);
     assert!(
         !dir.0
-            .join("data/checkpoints/index-checkpoints")
+            .join("index-checkpoints")
             .join(t1.to_string())
             .exists()
     );
     assert!(
         !dir.0
-            .join("data/checkpoints/index-checkpoints")
+            .join("index-checkpoints")
             .join(t2.to_string())
             .exists()
     );
     assert!(
         dir.0
-            .join("data/checkpoints/index-checkpoints")
+            .join("index-checkpoints")
             .join(t3.to_string())
             .is_dir()
     );
 
-    // Corrupting t3's `cold-index-token` causes prune to fail with InvalidData without deleting anything.
+    // Corrupting t3's `cold-index-token` override causes prune to fail with InvalidData without deleting anything.
     let tok_file = dir
         .0
-        .join("data/checkpoints/index-checkpoints")
+        .join("index-checkpoints")
         .join(t3.to_string())
         .join("cold-index-token");
-    let mut raw = std::fs::read(&tok_file).unwrap();
-    raw[10] ^= 0xFF;
-    std::fs::write(&tok_file, raw).unwrap();
+    std::fs::write(&tok_file, b"corrupt").unwrap();
 
     let err = store.prune_checkpoints_except(&[t3]).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     assert!(
         dir.0
-            .join("data/checkpoints/index-checkpoints")
+            .join("index-checkpoints")
             .join(t3.to_string())
             .is_dir()
     );

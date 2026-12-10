@@ -171,9 +171,12 @@ impl F2Config {
         Ok(())
     }
 
-    /// Parses the FASTER `[f2.hot]` and `[f2.cold]` tables. Layer paths are
-    /// relative to `f2.filepath`, and log memory sizes are in MiB. An empty
-    /// `f2.hot.filepath = ""` configures a memory-only (`NullDevice`) hot tier.
+    /// Parses the FASTER `[f2.hot]` and `[f2.cold]` tables. When `f2.filepath`
+    /// is provided, layer paths are relative to `f2.filepath` (an explicit
+    /// empty `f2.filepath = ""` is rejected); when `f2.filepath` is omitted
+    /// (matching upstream C++ `F2Kv::FromConfigString`), `f2.hot.filepath` and
+    /// `f2.cold.filepath` are used directly as standalone layer directories.
+    /// An empty `f2.hot.filepath = ""` configures a memory-only (`NullDevice`) hot tier.
     pub fn from_toml_str(text: &str) -> Result<Self, ConfigError> {
         let file: F2File = toml::from_str(text).map_err(ConfigError::Toml)?;
         let F2Tables {
@@ -189,9 +192,13 @@ impl F2Config {
             hot,
             cold,
         } = file.f2;
-        if filepath.as_os_str().is_empty() {
-            return Err(invalid("f2.filepath must identify the storage root"));
-        }
+        let root = match filepath {
+            Some(fp) if fp.as_os_str().is_empty() => {
+                return Err(invalid("f2.filepath must identify the storage root"));
+            }
+            Some(fp) => fp,
+            None => PathBuf::new(),
+        };
         validate_device(segment_bits, io_threads)?;
         if max_sessions > MAX_CONFIGURABLE_SLOTS {
             return Err(invalid("max_sessions exceeds MAX_CONFIGURABLE_SLOTS"));
@@ -200,6 +207,14 @@ impl F2Config {
             return Err(invalid(
                 "F2 places hot checkpoints beneath the hot directory",
             ));
+        }
+        if cold.checkpoint_dir.is_some() {
+            return Err(invalid(
+                "F2 places cold checkpoints beneath the cold directory",
+            ));
+        }
+        if cold.read_cache.as_ref().is_some_and(|rc| rc.enabled) {
+            return Err(invalid("F2 cold store does not support read_cache"));
         }
         let hot = StoreConfig::from_parsed(StoreTomlFile {
             filepath: hot.filepath,
@@ -221,7 +236,7 @@ impl F2Config {
         }
         let cold_log = log_config(cold.hlog.in_mem_size_mb, cold.hlog.mutable_fraction)?;
         Ok(Self {
-            root: filepath,
+            root,
             hot_dir,
             cold_dir: cold.filepath,
             hot_index_buckets: hot.index_buckets,
@@ -263,7 +278,7 @@ struct F2File {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct F2Tables {
-    filepath: PathBuf,
+    filepath: Option<PathBuf>,
     #[serde(default)]
     direct: bool,
     #[serde(default = "default_segment_bits")]
@@ -298,8 +313,10 @@ struct HotTable {
 #[serde(deny_unknown_fields)]
 struct ColdTable {
     filepath: PathBuf,
+    checkpoint_dir: Option<PathBuf>,
     hlog: HlogTable,
     index: ColdIndexTable,
+    read_cache: Option<CacheTable>,
 }
 
 #[derive(Deserialize)]

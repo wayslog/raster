@@ -17,7 +17,7 @@ pub use bucket::IndexStats;
 pub(crate) use bucket::{Entry, Resolve, RetiredBuckets, Slot};
 #[cfg(all(target_os = "linux", feature = "io_uring", not(miri)))]
 pub(crate) use checkpoint::async_uring::AsyncDirectIndexCheckpoint;
-pub(crate) use checkpoint::{CheckpointVerify, HtHeader, IndexCheckpointSummary};
+pub(crate) use checkpoint::{CheckpointVerify, IndexBucketFormat, IndexCheckpointSummary};
 pub(crate) use grow::{Growth, Route};
 pub(crate) use table::Table;
 
@@ -78,6 +78,7 @@ impl HashIndex {
 pub struct HashIndex {
     table: std::sync::atomic::AtomicPtr<Table>,
     buckets: AtomicU64,
+    bucket_format: IndexBucketFormat,
     pending_reclaim_overflow_buckets: Arc<AtomicU64>,
     reclaimed_overflow_buckets: Arc<AtomicU64>,
     #[cfg(feature = "stats")]
@@ -85,12 +86,18 @@ pub struct HashIndex {
 }
 
 impl HashIndex {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(buckets: u64) -> Self {
+        Self::with_format(buckets, IndexBucketFormat::Hot7PlusOverflow)
+    }
+
+    pub(crate) fn with_format(buckets: u64, bucket_format: IndexBucketFormat) -> Self {
         let table = Table::new(buckets);
         let actual_buckets = table.buckets();
         Self {
             table: std::sync::atomic::AtomicPtr::new(Box::into_raw(Box::new(table))),
             buckets: AtomicU64::new(actual_buckets),
+            bucket_format,
             pending_reclaim_overflow_buckets: Arc::new(AtomicU64::new(0)),
             reclaimed_overflow_buckets: Arc::new(AtomicU64::new(0)),
             #[cfg(feature = "stats")]
@@ -212,7 +219,8 @@ impl HashIndex {
     ) -> io::Result<u64> {
         Ok(self
             .write_checkpoint_with_direct(ht, ofb, Some(resolve), false)?
-            .ofb_count)
+            .ofb_count
+            .saturating_sub(1))
     }
 
     pub(crate) fn write_checkpoint_with_direct(
@@ -223,7 +231,7 @@ impl HashIndex {
         direct: bool,
     ) -> io::Result<IndexCheckpointSummary> {
         self.table()
-            .write_checkpoint_with_direct(ht, ofb, resolve, direct)
+            .write_checkpoint_with_format(ht, ofb, resolve, direct, self.bucket_format)
     }
 
     #[cfg(all(target_os = "linux", feature = "io_uring", not(miri)))]
@@ -233,6 +241,9 @@ impl HashIndex {
         ofb: &Path,
         resolve: Option<Resolve<'_>>,
     ) -> io::Result<Option<AsyncDirectIndexCheckpoint>> {
+        if self.bucket_format != IndexBucketFormat::Hot7PlusOverflow {
+            return Ok(None);
+        }
         AsyncDirectIndexCheckpoint::start(self.table(), ht, ofb, resolve)
     }
 
@@ -259,16 +270,23 @@ impl HashIndex {
         verify: Option<&CheckpointVerify<'_>>,
     ) -> io::Result<()> {
         let invalid = |what: &str| io::Error::new(io::ErrorKind::InvalidData, what.to_string());
-        let mut file = File::open(ht)?;
+        let file = File::open(ht)?;
         let actual_len = file.metadata()?.len();
-        let hdr = HtHeader::decode(&mut file, actual_len)?;
+        drop(file);
+        if actual_len == 0 || !actual_len.is_multiple_of(64) {
+            return Err(invalid(
+                "index checkpoint ht.dat length is empty or unaligned",
+            ));
+        }
+        let buckets = actual_len / 64;
+        if !buckets.is_power_of_two() || buckets > i32::MAX as u64 {
+            return Err(invalid("invalid index checkpoint bucket count"));
+        }
         if let Some(v) = verify
-            && hdr.buckets != v.expected_table_size
+            && buckets != v.expected_table_size
         {
             return Err(invalid("index checkpoint table size mismatch"));
         }
-        let buckets = hdr.buckets;
-        drop(file);
         if buckets != self.buckets() {
             let table = Table::try_new(buckets).ok_or_else(|| {
                 io::Error::new(
@@ -284,7 +302,8 @@ impl HashIndex {
             // references the old table.
             drop(unsafe { Box::from_raw(old) });
         }
-        self.table().read_checkpoint_with_verify(ht, ofb, verify)
+        self.table()
+            .read_checkpoint_with_verify(ht, ofb, verify, self.bucket_format)
     }
 }
 

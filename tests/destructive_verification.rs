@@ -387,7 +387,7 @@ fn corrupted_atomic_span_byte_locked_bit_returns_corruption_without_hanging() {
     // Record layout: 8B RecordInfo + 4B SpanByteKey.len + 10B key ("target-key") = 22B
     // -> aligned to 8B (`align_of::<AtomicSpanByte>() = 8`) = offset 24 inside record
     // -> file offset 64 + 24 = 88!
-    let log0 = dir.path().join("log.0");
+    let log0 = dir.path().join("log.log0");
     let mut bytes = fs::read(&log0).expect("read log.0");
     // Locate "target-key" inside page 0 to be exact.
     let key_pos = bytes
@@ -441,7 +441,7 @@ fn corrupted_atomic_span_byte_locked_bit_returns_corruption_without_hanging() {
     assert!(store2.head_address() > Address::new(0, 64));
 
     // Corrupt bit 62 of `victim`'s AtomicSpanByte on disk.
-    let log2 = dir2.path().join("log.0");
+    let log2 = dir2.path().join("log.log0");
     let mut raw = fs::read(&log2).expect("read log2");
     let kp = raw
         .windows(b"victim".len())
@@ -1662,7 +1662,7 @@ fn scan_with_mid_page_flush_and_truncated_read_never_fail_or_create_zombie_segme
             .expect_err("reading missing segment must fail");
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
         assert!(
-            !dir.path().join("log.0").exists(),
+            !dir.path().join("log.log0").exists(),
             "read must not create a zombie 0-byte log.0 file"
         );
     }
