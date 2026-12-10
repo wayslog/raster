@@ -1,6 +1,6 @@
 # ADR 0006：持久化格式校验和与损坏防御边界
 
-日期：2026-12-04。状态：已接受。关联 Issue #38。
+日期：2026-12-04。状态：部分已被 [ADR 0009](0009-cpp-faster-binary-compatibility.md) 取代（第 2–3 节中的私有 `RASTERI2`/`RASTERL2`/`RASTERS2`/`RASTERH2` 文件头与尾部 CRC 封装已替换为 100% C++ FASTER 原生二进制布局 + 严格结构不变量校验；第 1 节 CRC32C 组件、`RASTERF2` 可选目录以及第 4 节日志链单调性与页恢复加固继续有效）。关联 Issue #38。
 
 ## 背景
 

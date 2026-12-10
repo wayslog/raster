@@ -11,6 +11,7 @@ use crate::common::observe::{trace_debug, trace_info, trace_warn};
 #[cfg(all(target_os = "linux", feature = "io_uring", not(miri)))]
 use crate::index::AsyncDirectIndexCheckpoint;
 use crate::index::IndexCheckpointSummary;
+use crate::types::address::Address;
 use crate::types::guid::Guid;
 use crate::types::kv::{Key, Value};
 use crate::types::status::Status;
@@ -37,7 +38,11 @@ pub(super) struct CprRun {
     pub log_callback: Option<LogCallback>,
     pub session_log_callback: Option<SessionLogCallback>,
     pub on_rest: Option<OnRestCallback>,
-    /// Outcome of the fuzzy index write (overflow bucket count and CRCs).
+    /// Internal helper driver session excluded from persisted `LogMetadata` and `<guid>.dat`.
+    pub excluded_driver_guid: Option<Guid>,
+    /// Additional completed/paused user sessions persisted into `LogMetadata` and `<guid>.dat`.
+    pub extra_sessions: Vec<(Guid, u64)>,
+    /// Outcome of the fuzzy index write (byte sizes and overflow bucket count).
     pub index_result: Option<io::Result<IndexCheckpointSummary>>,
     /// In-flight cooperative async `O_DIRECT` + `io_uring` index checkpoint.
     #[cfg(all(target_os = "linux", feature = "io_uring", not(miri)))]
@@ -97,17 +102,39 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         index: Option<IndexCallback>,
         log: Option<LogCallback>,
     ) -> Option<Guid> {
-        self.start_checkpoint(Action::CheckpointFull, index, log, None, None)
+        self.start_checkpoint(
+            Action::CheckpointFull,
+            None,
+            None,
+            Vec::new(),
+            index,
+            log,
+            None,
+            None,
+        )
     }
 
-    pub(crate) fn checkpoint_with_hooks(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_checkpoint_full_options(
         &self,
+        explicit_token: Option<Guid>,
+        excluded_driver_guid: Option<Guid>,
+        extra_sessions: Vec<(Guid, u64)>,
         index: Option<IndexCallback>,
         log: Option<LogCallback>,
         session_log: Option<SessionLogCallback>,
         on_rest: Option<OnRestCallback>,
     ) -> Option<Guid> {
-        self.start_checkpoint(Action::CheckpointFull, index, log, session_log, on_rest)
+        self.start_checkpoint(
+            Action::CheckpointFull,
+            explicit_token,
+            excluded_driver_guid,
+            extra_sessions,
+            index,
+            log,
+            session_log,
+            on_rest,
+        )
     }
 
     /// Drives a full CPR checkpoint on this store to completion, returning its
@@ -116,8 +143,10 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     /// Uses a temporary helper session to drive phases when an epoch slot is
     /// available, falling back to a 1 ms condvar wait + `advance_abandoned_if_empty`
     /// loop when all user session slots are occupied.
-    pub(crate) fn run_cpr_checkpoint_blocking(
+    pub(crate) fn run_cpr_checkpoint_blocking_with_token(
         &self,
+        explicit_token: Option<Guid>,
+        extra_sessions: Vec<(Guid, u64)>,
         make_session_log: impl FnOnce(Option<Guid>) -> Option<SessionLogCallback>,
         start_hook: impl FnOnce(Option<Guid>, &mut dyn FnMut() -> Option<Guid>) -> Option<Guid>,
     ) -> Result<Guid, Status> {
@@ -126,13 +155,24 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         let driver = self.try_start_session();
         let driver_guid = driver.as_ref().map(|s| s.guid());
         let mut session_log = make_session_log(driver_guid);
+        let mut extra = Some(extra_sessions);
         let mut on_rest: Option<OnRestCallback> = Some(Box::new(move |status| {
             let mut guard = done_cb.0.lock().unwrap_or_else(|e| e.into_inner());
             *guard = Some(status);
             done_cb.1.notify_all();
         }));
-        let mut start =
-            || self.checkpoint_with_hooks(None, None, session_log.take(), on_rest.take());
+        let mut start = || {
+            self.start_checkpoint(
+                Action::CheckpointFull,
+                explicit_token,
+                driver_guid,
+                extra.take().unwrap_or_default(),
+                None,
+                None,
+                session_log.take(),
+                on_rest.take(),
+            )
+        };
         let Some(token) = start_hook(driver_guid, &mut start) else {
             drop(driver);
             return Err(Status::IoError);
@@ -178,20 +218,42 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     }
 
     pub(crate) fn checkpoint_index(&self, index: Option<IndexCallback>) -> Option<Guid> {
-        self.start_checkpoint(Action::CheckpointIndex, index, None, None, None)
+        self.start_checkpoint(
+            Action::CheckpointIndex,
+            None,
+            None,
+            Vec::new(),
+            index,
+            None,
+            None,
+            None,
+        )
     }
 
     pub(crate) fn checkpoint_hybrid_log(&self, log: Option<LogCallback>) -> Option<Guid> {
-        self.start_checkpoint(Action::CheckpointHybridLog, None, log, None, None)
+        self.start_checkpoint(
+            Action::CheckpointHybridLog,
+            None,
+            None,
+            Vec::new(),
+            None,
+            log,
+            None,
+            None,
+        )
     }
 
     pub(crate) fn system_state(&self) -> SystemState {
         self.state.load()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start_checkpoint(
         &self,
         action: Action,
+        explicit_token: Option<Guid>,
+        excluded_driver_guid: Option<Guid>,
+        extra_sessions: Vec<(Guid, u64)>,
         index_callback: Option<IndexCallback>,
         log_callback: Option<LogCallback>,
         session_log_callback: Option<SessionLogCallback>,
@@ -218,7 +280,10 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         if !self.state.compare_exchange(rest, started) {
             return None;
         }
-        let token = Guid::new();
+        let token = match explicit_token.filter(|t| !t.is_null()) {
+            Some(tok) => tok,
+            None => Guid::new(),
+        };
         if dirs.create_for(token, need_index, need_log).is_err() {
             dirs.remove_for(token, need_index, need_log);
             self.state.store(rest);
@@ -234,17 +299,20 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         self.cpr_log_committed.store(false, Ordering::Release);
         self.epoch.reset_phase_finished();
         {
+            let table_size = self
+                .external_index_buckets
+                .unwrap_or_else(|| self.index.buckets());
             let mut run = self.cpr.lock().unwrap_or_else(|e| e.into_inner());
             *run = CprRun {
                 token,
                 index_meta: IndexMetadata {
                     version: rest.version,
-                    table_size: self.index.buckets(),
+                    table_size,
+                    num_ht_bytes: 0,
+                    num_ofb_bytes: 0,
                     ofb_count: 0,
                     log_begin_address: self.hlog.begin.load(),
                     checkpoint_start_address: start_tail,
-                    ht_crc: 0,
-                    ofb_crc: 0,
                 },
                 log_meta: LogMetadata {
                     version: rest.version,
@@ -254,6 +322,8 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 log_callback,
                 session_log_callback,
                 on_rest,
+                excluded_driver_guid,
+                extra_sessions,
                 started: Some(std::time::Instant::now()),
                 ..Default::default()
             };
@@ -529,7 +599,8 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 let final_address = self.hlog.tail();
                 self.hlog.shift_read_only_to(final_address);
                 run.log_meta.final_address = final_address;
-                run.log_meta.flushed_address = final_address;
+                // Match C++ FASTER `fold_over_snapshot == true` (`faster.h:3373, 3427`).
+                run.log_meta.flushed_address = Address::INVALID;
                 let swapped = self.state.compare_exchange(current, next);
                 debug_assert!(swapped);
                 return true;
@@ -552,6 +623,18 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             eprintln!("cpr {:?} -> {:?} at {elapsed:?}", current.phase, next.phase);
         }
         if next.phase == Phase::IndexCheckpoint {
+            if self.external_index_buckets.is_some() {
+                drop(run);
+                self.cpr
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .index_result = Some(Ok(IndexCheckpointSummary {
+                    num_ht_bytes: 0,
+                    num_ofb_bytes: 0,
+                    ofb_count: 0,
+                }));
+                return true;
+            }
             let dir = self.dirs.as_ref().expect("checkpoint dir").index(run.token);
             drop(run);
             // Ensure a panic during index checkpoint initiation/write still
@@ -633,6 +716,11 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             let token = run.token;
             let failed = run.failed || self.hlog.flush_failed();
             let log_meta = (!failed).then(|| run.log_meta.clone());
+            let extra_sessions = if !failed {
+                run.extra_sessions.clone()
+            } else {
+                Vec::new()
+            };
             drop(run);
             // Ensure a panic during `sync_device()` / metadata write still
             // marks the checkpoint failed and unblocks waiting sessions.
@@ -656,10 +744,27 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 core: self,
                 armed: true,
             };
-            let commit_ok = if let Some(meta) = log_meta {
-                self.hlog.sync_device().is_ok()
+            let commit_ok = if let Some(mut meta) = log_meta {
+                let log_dir = dirs.log(token);
+                let mut extra_ok = true;
+                for (guid, serial) in extra_sessions {
+                    if !meta.sessions.contains(&guid) {
+                        let rec = SessionRecord {
+                            guid,
+                            serial,
+                            version: meta.version,
+                        };
+                        if rec.write(&log_dir).is_err() {
+                            extra_ok = false;
+                            break;
+                        }
+                        meta.sessions.push(guid);
+                    }
+                }
+                extra_ok
+                    && self.hlog.sync_device().is_ok()
                     && dirs.sync_parents().is_ok()
-                    && meta.write(&dirs.log(token)).is_ok()
+                    && meta.write(&log_dir).is_ok()
             } else {
                 false
             };
@@ -676,9 +781,9 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     fn finish_index_checkpoint_locked(&self, run: &mut CprRun) -> (Status, Option<IndexCallback>) {
         match run.index_result.take() {
             Some(Ok(summary)) => {
+                run.index_meta.num_ht_bytes = summary.num_ht_bytes;
+                run.index_meta.num_ofb_bytes = summary.num_ofb_bytes;
                 run.index_meta.ofb_count = summary.ofb_count;
-                run.index_meta.ht_crc = summary.ht_crc;
-                run.index_meta.ofb_crc = summary.ofb_crc;
             }
             _ => run.failed = true,
         }
@@ -762,12 +867,11 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     }
 
     pub(super) fn register_session(&self, guid: Guid) {
-        self.cpr
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .log_meta
-            .sessions
-            .push(guid);
+        let mut run = self.cpr.lock().unwrap_or_else(|e| e.into_inner());
+        if run.excluded_driver_guid == Some(guid) {
+            return;
+        }
+        run.log_meta.sessions.push(guid);
     }
 
     /// Whether WAIT_FLUSH may finish: the log is durable up to the final
@@ -787,7 +891,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     pub(super) fn persist_session(&self, record: SessionRecord) {
         let dir = {
             let run = self.cpr.lock().unwrap_or_else(|e| e.into_inner());
-            if run.failed {
+            if run.failed || run.excluded_driver_guid == Some(record.guid) {
                 return;
             }
             self.dirs.as_ref().expect("checkpoint dir").log(run.token)

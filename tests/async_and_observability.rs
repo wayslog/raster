@@ -813,13 +813,15 @@ fn raster_inspect_verifies_valid_and_detects_corrupt_checkpoints() {
         ArtifactKind::LogMetadata
     );
 
-    // 2. Corrupt ofb.0.dat -> must fail CRC check.
-    let ofb0 = idx_dir.join("ofb.0.dat");
-    let orig_ofb = fs::read(&ofb0).unwrap();
-    assert!(!orig_ofb.is_empty(), "expected non-empty overflow buckets");
-    let mut bad_ofb = orig_ofb.clone();
-    bad_ofb[0] ^= 0xFF;
-    fs::write(&ofb0, &bad_ofb).unwrap();
+    // 2. Corrupt ofb.dat null slot 0 -> must fail structural check.
+    let ofb0 = idx_dir.join("ofb.dat");
+    assert!(fs::metadata(&ofb0).unwrap().len() >= 64);
+    {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut f = fs::OpenOptions::new().write(true).open(&ofb0).unwrap();
+        f.seek(SeekFrom::Start(0)).unwrap();
+        f.write_all(&[0xFF]).unwrap();
+    }
     let bad_out = Command::new(bin)
         .args(["--json", idx_dir.to_str().unwrap()])
         .output()
@@ -827,15 +829,20 @@ fn raster_inspect_verifies_valid_and_detects_corrupt_checkpoints() {
     assert!(!bad_out.status.success());
     let bad_json = String::from_utf8(bad_out.stdout).unwrap();
     assert!(bad_json.contains("\"valid\":false"));
-    assert!(bad_json.contains("ofb crc"));
-    fs::write(&ofb0, &orig_ofb).unwrap();
+    assert!(bad_json.contains("ofb.dat"));
+    {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut f = fs::OpenOptions::new().write(true).open(&ofb0).unwrap();
+        f.seek(SeekFrom::Start(0)).unwrap();
+        f.write_all(&[0x00]).unwrap();
+    }
 
-    // 3. Corrupt ht.dat -> must fail CRC check.
+    // 3. Corrupt ht.dat with read-cache bit (bit 47 -> byte 5 bit 0x80) -> must fail structural check.
     let ht = idx_dir.join("ht.dat");
     let orig_ht = fs::read(&ht).unwrap();
     let mut bad_ht = orig_ht.clone();
-    let last = bad_ht.len() - 1;
-    bad_ht[last] ^= 0x01;
+    bad_ht[0] = 64;
+    bad_ht[5] |= 0x80;
     fs::write(&ht, &bad_ht).unwrap();
     assert!(!inspect_path(&idx_dir).unwrap().valid);
     fs::write(&ht, &orig_ht).unwrap();
@@ -887,8 +894,8 @@ fn raster_inspect_verifies_valid_and_detects_corrupt_checkpoints() {
         .unwrap();
     assert!(f2_cli.status.success());
 
-    // Corrupt `cold-index-token` -> F2 root inspection must fail!
-    let cold_idx_dir = f2_root.join("cold/data/checkpoints/index-checkpoints");
+    // Corrupt `cold-index-token` override -> F2 root inspection must fail!
+    let cold_idx_dir = f2_root.join("cold/index-checkpoints");
     let cold_tok_dir = fs::read_dir(&cold_idx_dir)
         .unwrap()
         .flatten()
@@ -896,31 +903,36 @@ fn raster_inspect_verifies_valid_and_detects_corrupt_checkpoints() {
         .unwrap()
         .path();
     let pair_file = cold_tok_dir.join("cold-index-token");
+    fs::write(&pair_file, b"corrupt-override").unwrap();
     assert_eq!(
         inspect_path(&pair_file).unwrap().artifacts[0].kind,
         ArtifactKind::ColdIndexToken
     );
-    let mut bad_pair = fs::read(&pair_file).unwrap();
-    bad_pair[12] ^= 0x55;
-    fs::write(&pair_file, &bad_pair).unwrap();
+    assert!(!inspect_path(&pair_file).unwrap().valid);
     assert!(!inspect_path(&f2_root).unwrap().valid);
+    fs::remove_file(&pair_file).unwrap();
+    assert!(inspect_path(&f2_root).unwrap().valid);
 
-    // 6. Verify RASTERH2 (v2 4096-byte header) synthetic file + non-zero padding rejection.
+    // 6. Verify 8-entry C++ ColdIndex `ht.dat` (`cpp-cold-ht`) inspection + reserved-bit rejection.
     {
-        let mut v2 = vec![0u8; 4096 + orig_ht.len() - 24];
-        v2[0..8].copy_from_slice(&0x5241_5354_4552_4832u64.to_le_bytes());
-        v2[8..24].copy_from_slice(&orig_ht[8..24]);
-        v2[4096..].copy_from_slice(&orig_ht[24..]);
-        let v2_path = dir.path().join("ht_v2.dat");
-        fs::write(&v2_path, &v2).unwrap();
-        let v2_report = inspect_path(&v2_path).unwrap();
-        assert!(v2_report.valid, "expected valid RASTERH2: {v2_report:?}");
-        assert_eq!(v2_report.artifacts[0].kind, ArtifactKind::IndexHashTable);
-        assert!(v2_report.artifacts[0].summary.contains("RASTERH2"));
-        // Corrupt header padding byte -> must reject.
-        v2[32] = 1;
-        fs::write(&v2_path, &v2).unwrap();
-        assert!(!inspect_path(&v2_path).unwrap().valid);
+        let ci_tok_dir = fs::read_dir(f2_root.join("cold/cold-index/index-checkpoints"))
+            .unwrap()
+            .flatten()
+            .next()
+            .unwrap()
+            .path();
+        let ci_ht_path = ci_tok_dir.join("ht.dat");
+        let ci_report = inspect_path(&ci_tok_dir).unwrap();
+        assert!(ci_report.valid, "expected valid cpp-cold-ht: {ci_report:?}");
+        assert!(ci_report.artifacts[0].summary.contains("cpp-cold-ht"));
+        let orig_ci_ht = fs::read(&ci_ht_path).unwrap();
+        let mut bad_ci_ht = orig_ci_ht.clone();
+        // Set reserved bit in ColdLogIndexHashBucketEntry (bits 51..62 -> byte 7 bit 0x20).
+        bad_ci_ht[0] = 64;
+        bad_ci_ht[7] |= 0x20;
+        fs::write(&ci_ht_path, &bad_ci_ht).unwrap();
+        assert!(!inspect_path(&ci_tok_dir).unwrap().valid);
+        fs::write(&ci_ht_path, &orig_ci_ht).unwrap();
     }
 
     // 7. Unknown flag exits with code 2 and still emits JSON when --json follows.

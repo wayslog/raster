@@ -3,7 +3,6 @@
 
 use crate::common::checksum::{checksum_word, crc32c};
 use crate::device::segment_cache::{parent_dir, sync_dir};
-use crate::types::address::Address;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -71,18 +70,6 @@ impl<'a> Decoder<'a> {
 
     pub(crate) fn u128(&mut self) -> io::Result<u128> {
         self.take::<16>().map(u128::from_le_bytes)
-    }
-
-    pub(crate) fn u32_from_u64(&mut self) -> io::Result<u32> {
-        u32::try_from(self.u64()?).map_err(|_| invalid("checkpoint field overflows u32"))
-    }
-
-    pub(crate) fn address(&mut self) -> io::Result<Address> {
-        let raw = self.u64()?;
-        if raw > Address::MAX.control() {
-            return Err(invalid("address exceeds 48-bit range"));
-        }
-        Ok(Address::from_control(raw))
     }
 
     pub(crate) fn magic(&mut self, magic: u64) -> io::Result<()> {

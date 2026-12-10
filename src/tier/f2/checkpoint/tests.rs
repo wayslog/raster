@@ -115,7 +115,7 @@ fn retains_the_previous_generation_until_the_next_publication() {
         }
     }
     let first = store.checkpoint().unwrap();
-    let segment = fixture.config.root.join("hot/log/log.0");
+    let segment = fixture.config.root.join("hot/log.log0");
     assert!(segment.is_file());
 
     let cutoff = store.hot_compaction_limit();
@@ -141,9 +141,9 @@ fn component_checkpoint_failures_leave_the_catalog_visible() {
     let mut store = fixture.open();
     let previous = store.checkpoint().unwrap();
     for relative in [
-        "hot/checkpoints/index-checkpoints",
-        "cold/index/checkpoints/index-checkpoints",
-        "cold/data/checkpoints/index-checkpoints",
+        "hot/index-checkpoints",
+        "cold/cold-index/index-checkpoints",
+        "cold/index-checkpoints",
     ] {
         let target = fixture.config.root.join(relative);
         let saved = target.with_extension("saved");
@@ -214,7 +214,7 @@ fn component_load_failure_poisons_the_recovery_instance() {
 fn rejects_overlapping_layer_directories() {
     let fixture = Fixture::new();
     let mut config = fixture.config.clone();
-    config.hot_dir = config.cold_dir.join("index");
+    config.hot_dir = config.cold_dir.join("cold-index");
     let result = Store::open(config);
     assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::InvalidInput));
 }
@@ -288,7 +288,7 @@ fn uncheckpointed_compaction_deletes_hot_cold_data_and_cold_index_segments() {
             assert_eq!(session.upsert(&mut Put(key), key + 1), Status::Ok);
         }
     }
-    let hot_seg0 = fixture.config.root.join("hot/log/log.0");
+    let hot_seg0 = fixture.config.root.join("hot/log.log0");
     assert!(hot_seg0.is_file());
     let hot_cut = store.hot_compaction_limit();
     assert!(hot_cut.page() > 0);
@@ -322,12 +322,16 @@ fn uncheckpointed_compaction_deletes_hot_cold_data_and_cold_index_segments() {
         cold_cut
     );
     assert!(
-        !fixture.config.root.join("cold/data/log/log.0").exists(),
+        !fixture.config.root.join("cold/log.log0").exists(),
         "uncheckpointed cold/data log.0 must be deleted"
     );
     assert!(
-        !fixture.config.root.join("cold/index/log/log.0").exists(),
-        "uncheckpointed cold/index log.0 must be deleted"
+        !fixture
+            .config
+            .root
+            .join("cold/cold-index/log.log0")
+            .exists(),
+        "uncheckpointed cold/cold-index log.log0 must be deleted"
     );
 
     let mut session = store.try_start_session().unwrap();
@@ -346,7 +350,7 @@ fn deferred_truncation_preserves_segments_for_pending_reads_and_reclaims_on_drai
             assert_eq!(session.upsert(&mut Put(key), key + 1), Status::Ok);
         }
     }
-    let hot_seg0 = fixture.config.root.join("hot/log/log.0");
+    let hot_seg0 = fixture.config.root.join("hot/log.log0");
     assert!(hot_seg0.is_file());
 
     // Part A: Pending read on hot/log/log.0 defers truncation until complete_pending drains.
@@ -395,7 +399,7 @@ fn deferred_truncation_preserves_segments_for_pending_reads_and_reclaims_on_drai
             let _ = store.compact_hot(cut, 2).unwrap();
         }
     }
-    let cold_seg0 = fixture.config.root.join("cold/data/log/log.0");
+    let cold_seg0 = fixture.config.root.join("cold/log.log0");
     assert!(cold_seg0.is_file());
     {
         let mut drop_reader = store.try_start_session().unwrap();
@@ -438,9 +442,9 @@ fn retired_and_abandoned_checkpoint_directories_are_removed() {
     // Plant orphan directories simulating a prior crashed checkpoint.
     let orphan = Guid::new();
     let component_dirs = [
-        fixture.config.root.join("hot/checkpoints"),
-        fixture.config.root.join("cold/data/checkpoints"),
-        fixture.config.root.join("cold/index/checkpoints"),
+        fixture.config.root.join("hot"),
+        fixture.config.root.join("cold"),
+        fixture.config.root.join("cold/cold-index"),
     ];
     for root in &component_dirs {
         for kind in ["index-checkpoints", "cpr-checkpoints"] {
@@ -668,7 +672,7 @@ fn deferred_truncation_under_pending_rmw_and_read_cache() {
             assert_eq!(session.upsert(&mut Put(key), key + 1), Status::Ok);
         }
     }
-    let hot_seg0 = fixture.config.root.join("hot/log/log.0");
+    let hot_seg0 = fixture.config.root.join("hot/log.log0");
     assert!(hot_seg0.is_file());
     {
         let mut session = store.try_start_session().unwrap();
@@ -715,7 +719,7 @@ fn deferred_truncation_under_pending_rmw_and_read_cache() {
             let _ = rc_store.compact_hot(cut, 2).unwrap();
         }
     }
-    let cold_seg0 = rc_fixture.config.root.join("cold/data/log/log.0");
+    let cold_seg0 = rc_fixture.config.root.join("cold/log.log0");
     assert!(cold_seg0.is_file());
     {
         let mut session = rc_store.try_start_session().unwrap();
@@ -1179,12 +1183,12 @@ fn f2_compact_hot_and_checkpoint_async_rollback_cleanly_on_cold_index_fault() {
     assert_eq!(store.wait_for_checkpoint(), Err(Status::IoError));
     assert_eq!(store.checkpoint_phase(), F2CheckpointPhase::Rest);
     for dir in [
-        root.join("hot/checkpoints/index-checkpoints"),
-        root.join("hot/checkpoints/cpr-checkpoints"),
-        root.join("cold/data/checkpoints/index-checkpoints"),
-        root.join("cold/data/checkpoints/cpr-checkpoints"),
-        root.join("cold/index/checkpoints/index-checkpoints"),
-        root.join("cold/index/checkpoints/cpr-checkpoints"),
+        root.join("hot/index-checkpoints"),
+        root.join("hot/cpr-checkpoints"),
+        root.join("cold/index-checkpoints"),
+        root.join("cold/cpr-checkpoints"),
+        root.join("cold/cold-index/index-checkpoints"),
+        root.join("cold/cold-index/cpr-checkpoints"),
     ] {
         let count = fs::read_dir(&dir)
             .map(|it| it.flatten().count())

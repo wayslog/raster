@@ -105,20 +105,6 @@ impl AlignedBuf {
         // SAFETY: `len <= self.layout.size()` and `self.ptr` owns initialized bytes.
         unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), len) }
     }
-
-    #[cfg(target_endian = "little")]
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    #[inline]
-    pub(crate) fn as_u64_slice(&self, words: usize) -> &[u64] {
-        assert!(self.layout.align() >= align_of::<u64>());
-        assert!(
-            words
-                .checked_mul(8)
-                .is_some_and(|b| b <= self.layout.size())
-        );
-        // SAFETY: alignment >= `align_of::<u64>()` and all bytes are initialized.
-        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr().cast::<u64>(), words) }
-    }
 }
 
 impl Drop for AlignedBuf {

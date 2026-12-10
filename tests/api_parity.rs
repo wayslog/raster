@@ -504,8 +504,8 @@ fn store_config_and_f2_config_device_options_and_validation() {
                 Status::Ok
             );
         }
-        assert!(dir.0.join("log/log.0").is_file());
-        assert!(dir.0.join("log/log.1").is_file());
+        assert!(dir.0.join("log/log.log0").is_file());
+        assert!(dir.0.join("log/log.log1").is_file());
         assert_eq!(read_faster(&mut session, 0, 2000), (Status::Ok, 0));
         assert_eq!(read_faster(&mut session, 10, 2001), (Status::Ok, 30));
         let token = store.checkpoint(None, None).unwrap();
@@ -545,13 +545,13 @@ fn store_config_and_f2_config_device_options_and_validation() {
             );
         }
     }
-    assert!(f2_dir.0.join("hot/log/log.0").is_file());
-    assert!(f2_dir.0.join("hot/log/log.1").is_file());
+    assert!(f2_dir.0.join("hot/log.log0").is_file());
+    assert!(f2_dir.0.join("hot/log.log1").is_file());
     let cut = f2.hot_compaction_limit();
     assert!(cut.page() > 0);
     assert_eq!(f2.compact_hot(cut, 2).unwrap().begin_address, cut);
-    assert!(!f2_dir.0.join("hot/log/log.0").exists());
-    assert!(f2_dir.0.join("cold/data/log/log.0").is_file());
+    assert!(!f2_dir.0.join("hot/log.log0").exists());
+    assert!(f2_dir.0.join("cold/log.log0").is_file());
     let mut s = f2.start_session();
     assert_eq!(read_f2(&mut s, 0, 1), (Status::Ok, 5));
     assert_eq!(read_f2(&mut s, 2047, 2), (Status::Ok, 2052));

@@ -63,13 +63,14 @@ fn validate_config(config: &ColdStoreConfig) -> io::Result<()> {
 }
 
 impl<K: Key, V: Value> ColdStore<K, V> {
-    /// Opens separate cold data and index logs under `root`.
+    /// Opens cold data directly at `root` (`log.log0..N`, `{index,cpr}-checkpoints/<token>/`)
+    /// and cold index at `root/cold-index/`, matching C++ FASTER `ColdStore` (`f2.h` / `cold_index.h:78`).
     pub fn open(root: impl AsRef<Path>, config: ColdStoreConfig) -> io::Result<Self> {
         validate_config(&config)?;
-        let root = root.as_ref();
+        let root = root.as_ref().to_path_buf();
         Ok(Self {
             index: ColdIndex::open(
-                root.join("index"),
+                root.join("cold-index"),
                 ColdIndexConfig {
                     index_buckets: config.index_buckets,
                     log: config.index_log,
@@ -77,16 +78,19 @@ impl<K: Key, V: Value> ColdStore<K, V> {
                     max_sessions: config.max_sessions,
                 },
             )?,
-            data: FasterKv::open(StoreConfig {
-                // The cold index owns all record-chain heads.
-                index_buckets: 1,
-                filepath: Some(root.join("data").join("log")),
-                checkpoint_dir: Some(root.join("data").join("checkpoints")),
-                device: config.data_device,
-                max_sessions: config.max_sessions,
-                log: config.data_log,
-                ..StoreConfig::default()
-            })?,
+            data: FasterKv::open_cold_data_store(
+                StoreConfig {
+                    // The cold index owns all record-chain heads.
+                    index_buckets: 1,
+                    filepath: Some(root.clone()),
+                    checkpoint_dir: Some(root),
+                    device: config.data_device,
+                    max_sessions: config.max_sessions,
+                    log: config.data_log,
+                    ..StoreConfig::default()
+                },
+                config.index_buckets,
+            )?,
             ready: true,
             in_flight_ckpt: Mutex::default(),
         })
@@ -103,12 +107,8 @@ impl<K: Key, V: Value> ColdStore<K, V> {
         data_device: Arc<dyn Device>,
     ) -> io::Result<Self> {
         validate_config(&config)?;
-        let index_ckpt = checkpoint_root
-            .as_ref()
-            .map(|root| root.join("index").join("checkpoints"));
-        let data_ckpt = checkpoint_root
-            .as_ref()
-            .map(|root| root.join("data").join("checkpoints"));
+        let index_ckpt = checkpoint_root.as_ref().map(|root| root.join("cold-index"));
+        let data_ckpt = checkpoint_root;
         Ok(Self {
             index: ColdIndex::with_device(
                 ColdIndexConfig {
@@ -120,7 +120,7 @@ impl<K: Key, V: Value> ColdStore<K, V> {
                 index_ckpt,
                 index_device,
             )?,
-            data: FasterKv::with_device(
+            data: FasterKv::with_device_cold_data_store(
                 StoreConfig {
                     index_buckets: 1,
                     filepath: None,
@@ -131,6 +131,7 @@ impl<K: Key, V: Value> ColdStore<K, V> {
                     ..StoreConfig::default()
                 },
                 data_device,
+                config.index_buckets,
             ),
             ready: true,
             in_flight_ckpt: Mutex::default(),

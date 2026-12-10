@@ -689,8 +689,8 @@ fn cold_store_prune_checkpoints_except_and_corrupt_token_guard() {
         tokens.push(cold.checkpoint().unwrap());
     }
 
-    let data_idx_dir = dir.path().join("data/checkpoints/index-checkpoints");
-    let index_idx_dir = dir.path().join("index/checkpoints/index-checkpoints");
+    let data_idx_dir = dir.path().join("index-checkpoints");
+    let index_idx_dir = dir.path().join("cold-index/index-checkpoints");
     assert_eq!(count_guid_dirs(&data_idx_dir), 3);
     assert_eq!(count_guid_dirs(&index_idx_dir), 3);
 
@@ -720,8 +720,8 @@ fn cold_store_prune_checkpoints_except_and_corrupt_token_guard() {
         assert_eq!(r.out, Some(33));
     }
 
-    // Corrupting OR removing the kept checkpoint's `cold-index-token` must fail pruning
-    // with InvalidData BEFORE deleting the paired cold index directory.
+    // Corrupting `cold-index-token` OR missing paired cold-index dir must fail pruning
+    // with InvalidData BEFORE deleting the kept checkpoint directory.
     let token_file = data_idx_dir
         .join(tokens[2].to_string())
         .join("cold-index-token");
@@ -731,7 +731,12 @@ fn cold_store_prune_checkpoints_except_and_corrupt_token_guard() {
     assert_eq!(count_guid_dirs(&index_idx_dir), 1);
 
     std::fs::remove_file(&token_file).unwrap();
+    let ci_cpr_dir = dir
+        .path()
+        .join("cold-index/cpr-checkpoints")
+        .join(tokens[2].to_string());
+    std::fs::remove_dir_all(&ci_cpr_dir).unwrap();
     let err = reopened.prune_checkpoints_except(&[tokens[2]]).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-    assert_eq!(count_guid_dirs(&index_idx_dir), 1);
+    assert_eq!(count_guid_dirs(&data_idx_dir), 1);
 }

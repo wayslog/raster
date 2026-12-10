@@ -46,7 +46,7 @@ use self::maintenance::Maintenance;
 use self::state::AtomicSystemState;
 use crate::common::epoch::LightEpoch;
 use crate::device::{Device, NullDevice, open_device};
-use crate::index::{HashIndex, IndexStats};
+use crate::index::{HashIndex, IndexBucketFormat, IndexStats};
 use crate::log::read_cache::{ReadCache, ReadCacheConfig};
 use crate::log::{FIRST_VALID_OFFSET, HybridLog};
 use crate::types::address::{Address, AtomicAddress};
@@ -117,6 +117,11 @@ pub(crate) struct FasterKvCore<K: Key, V: Value> {
     pub(in crate::store) cpr_log_committed: std::sync::atomic::AtomicBool,
     /// Fast-path flag indicating whether `refresh_callback` is installed.
     pub(in crate::store) has_refresh_callback: std::sync::atomic::AtomicBool,
+    /// When `Some(table_size)`, this store's index is managed externally (i.e.
+    /// `ColdStore::data` backed by `ColdIndex`), so index checkpoints write only
+    /// outer `IndexMetadata` (`num_ht_bytes = 0, num_ofb_bytes = 0, ofb_count = 0`)
+    /// without `ht.dat` or `ofb.dat`, matching C++ `ColdIndex::WriteCheckpointMetadata`.
+    pub(in crate::store) external_index_buckets: Option<u64>,
     /// Optional callback invoked at the end of `Session::refresh()`.
     refresh_callback: std::sync::Mutex<Option<RefreshCallback>>,
     #[cfg(feature = "stats")]
@@ -387,7 +392,7 @@ impl<K: Key, V: Value> FasterKv<K, V> {
     /// Opens local storage for a configured filepath, or a memory-only store
     /// for an empty path. When `config.auto_compaction` is `Some`, starts
     /// background compaction automatically and stops it cleanly on `Drop`.
-    pub fn open(config: StoreConfig) -> std::io::Result<Self> {
+    pub fn open(mut config: StoreConfig) -> std::io::Result<Self> {
         if !config.index_buckets.is_power_of_two() || config.index_buckets > i32::MAX as u64 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -410,6 +415,9 @@ impl<K: Key, V: Value> FasterKv<K, V> {
         config.device.validate()?;
         if let Some(compaction) = config.auto_compaction {
             compaction.validate()?;
+        }
+        if config.checkpoint_dir.is_none() {
+            config.checkpoint_dir = config.filepath.clone();
         }
         let device: Arc<dyn Device> = match config.filepath.as_ref() {
             Some(path) => open_device(path, config.device)?,
@@ -474,7 +482,13 @@ impl<K: Key, V: Value> FasterKv<K, V> {
 
     pub fn with_device(config: StoreConfig, device: Arc<dyn Device>) -> Self {
         let read_cache = config.read_cache;
-        Self::with_options(config, device, read_cache)
+        Self::with_options(
+            config,
+            device,
+            read_cache,
+            IndexBucketFormat::Hot7PlusOverflow,
+            None,
+        )
     }
 
     /// A store that caches records read from the device in memory.
@@ -483,13 +497,21 @@ impl<K: Key, V: Value> FasterKv<K, V> {
         device: Arc<dyn Device>,
         read_cache: ReadCacheConfig,
     ) -> Self {
-        Self::with_options(config, device, Some(read_cache))
+        Self::with_options(
+            config,
+            device,
+            Some(read_cache),
+            IndexBucketFormat::Hot7PlusOverflow,
+            None,
+        )
     }
 
-    fn with_options(
+    pub(in crate::store) fn with_options(
         config: StoreConfig,
         device: Arc<dyn Device>,
         read_cache: Option<ReadCacheConfig>,
+        bucket_format: IndexBucketFormat,
+        external_index_buckets: Option<u64>,
     ) -> Self {
         let () = Layout::<K, V>::ALIGN_OK;
         if let Some(policy) = config.auto_compaction {
@@ -511,7 +533,7 @@ impl<K: Key, V: Value> FasterKv<K, V> {
             ),
             read_cache: read_cache
                 .map(|config| Box::new(ReadCache::new(config, record_align, epoch.clone()))),
-            index: HashIndex::new(config.index_buckets),
+            index: HashIndex::with_format(config.index_buckets, bucket_format),
             epoch,
             state: AtomicSystemState::new(SystemState::rest(1)),
             checkpoint_locks: AtomicPtr::new(std::ptr::null_mut()),
@@ -532,6 +554,7 @@ impl<K: Key, V: Value> FasterKv<K, V> {
             cpr_start_tail: AtomicAddress::new(Address::new(0, FIRST_VALID_OFFSET)),
             cpr_log_committed: std::sync::atomic::AtomicBool::new(false),
             has_refresh_callback: std::sync::atomic::AtomicBool::new(false),
+            external_index_buckets,
             refresh_callback: std::sync::Mutex::new(None),
             #[cfg(feature = "stats")]
             stats: Box::default(),

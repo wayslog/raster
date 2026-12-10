@@ -316,9 +316,9 @@ fn file_device_high_segment_truncate_is_incremental() {
     drop(dev);
 
     // Seed high-index segments on disk and verify reopening removes them cleanly.
-    std::fs::write(dir.join("log.1000000"), vec![0u8; 512]).unwrap();
-    std::fs::write(dir.join("log.1000001"), vec![0u8; 512]).unwrap();
-    std::fs::write(dir.join("log.1000002"), vec![0u8; 512]).unwrap();
+    std::fs::write(dir.join("log.log1000000"), vec![0u8; 512]).unwrap();
+    std::fs::write(dir.join("log.log1000001"), vec![0u8; 512]).unwrap();
+    std::fs::write(dir.join("log.log1000002"), vec![0u8; 512]).unwrap();
 
     let dev = FileDevice::open_with_options(&dir, segment_bits, 2, false, 8).unwrap();
     let start = Instant::now();
@@ -331,9 +331,9 @@ fn file_device_high_segment_truncate_is_incremental() {
     );
     assert_eq!(rx.recv().unwrap(), 1_000_002 * seg_size);
     assert!(start.elapsed() < Duration::from_secs(2));
-    assert!(!dir.join("log.1000000").exists());
-    assert!(!dir.join("log.1000001").exists());
-    assert!(dir.join("log.1000002").exists());
+    assert!(!dir.join("log.log1000000").exists());
+    assert!(!dir.join("log.log1000001").exists());
+    assert!(dir.join("log.log1000002").exists());
 
     drop(dev);
     let _ = std::fs::remove_dir_all(&dir);

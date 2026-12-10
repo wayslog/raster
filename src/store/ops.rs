@@ -934,10 +934,12 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         // SAFETY: freshly allocated and not yet published.
         let guard = unsafe { ReservationGuard::new(record, size) };
         if source.is_some() && address < self.hlog.head.load() {
-            // Allocation refreshed the epoch and evicted the source. Dropping
-            // `guard` writes an atomic skip header without ever publishing an
-            // uninitialized or transient non-tombstone record.
-            drop(guard);
+            // Allocation refreshed the epoch and evicted the source. Initialize
+            // key and empty value headers with `INVALID` set so both Rust and C++
+            // FASTER page scanners/recovery compute the exact allocated `Record::size()`.
+            // SAFETY: freshly allocated and not yet published.
+            unsafe { record.initialize_tombstone(info.with_invalid(), ctx, value_size) };
+            guard.disarm();
             #[cfg(feature = "stats")]
             {
                 *invalidations = invalidations.saturating_add(1);

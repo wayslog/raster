@@ -1,8 +1,10 @@
 //! Cooperative asynchronous `O_DIRECT` + `io_uring` hash-index checkpointing
-//! (`AsyncDirectIndexCheckpoint`).
+//! (`AsyncDirectIndexCheckpoint`) writing C++ FASTER-compatible headerless
+//! `ht.dat` and single sparse 64 MiB-slab `ofb.dat`.
 
-use super::{HEADER_SIZE_V2, IndexCheckpointSummary, sync_parent_dirs, words_as_bytes};
-use crate::common::checksum::{Crc32c, combine_part_crcs};
+use super::{
+    IndexCheckpointSummary, finalize_sparse_ofb, open_direct_ht, sync_parent_dirs, words_as_bytes,
+};
 use crate::device::aligned_buf::UninitAlignedBuf;
 use crate::device::io_uring::DirectWriter;
 use crate::index::bucket::Resolve;
@@ -13,9 +15,6 @@ use std::path::Path;
 
 /// Incremental, zero-thread asynchronous `O_DIRECT` + `io_uring` index
 /// checkpoint state polled cooperatively from `FasterKvCore::index_checkpoint_complete`.
-///
-/// Keeps worker threads serving user operations during `Phase::IndexCheckpoint`
-/// instead of blocking one worker for the full duration of `ht.dat` writes and `fsync`.
 #[cfg(all(target_os = "linux", feature = "io_uring", not(miri)))]
 pub(crate) struct AsyncDirectIndexCheckpoint {
     // Declared FIRST so `DirectWriter::drop` drains all in-flight kernel SQEs/CQEs
@@ -26,18 +25,12 @@ pub(crate) struct AsyncDirectIndexCheckpoint {
     ht_file: File,
     ht_path: std::path::PathBuf,
     ofb_path: std::path::PathBuf,
-    parts: usize,
-    part: usize,
-    part_end: usize,
+    total_buckets: usize,
     next_bucket: usize,
-    ofb_file: Option<File>,
-    ofb_count: u64,
-    ofb_total: u64,
+    ofb_file: File,
+    /// `MallocFixedPageSize` slot counter: starts at `1` because slot `0` is the null pointer.
+    ofb_slots: u64,
     overflow: Vec<u64>,
-    part_ht_crc: Crc32c,
-    part_ofb_crc: Crc32c,
-    ht_part_crcs: Vec<u32>,
-    ofb_part_crcs: Vec<u32>,
     fsync_submitted: bool,
 }
 
@@ -54,18 +47,21 @@ impl AsyncDirectIndexCheckpoint {
         resolve: Option<Resolve<'_>>,
     ) -> io::Result<Option<Self>> {
         use std::os::fd::AsRawFd;
+        // Require 4 KiB multiple (`64 * 64 == 4096`) for `O_DIRECT` writes.
         if table.buckets.len() < 64 {
             return Ok(None);
         }
-        let parts = table.checkpoint_parts();
-        let Some(ht_file) = table.try_open_direct_v2(ht, parts)? else {
+        let Some(ht_file) = open_direct_ht(ht)? else {
             return Ok(None);
         };
         let Ok(writer) = DirectWriter::new(ht_file.as_raw_fd()) else {
             return Ok(None);
         };
-        let part_len = table.buckets.len() / parts;
-        let buf_bytes = (part_len.min(Self::DIRECT_CHUNK_BUCKETS) * 64).max(HEADER_SIZE_V2);
+        let mut ofb_file = File::create(ofb)?;
+        // Slot 0 in `ofb.dat` is reserved as the null `FixedPageAddress(0)`.
+        ofb_file.write_all(&[0u8; 64])?;
+
+        let buf_bytes = (table.buckets.len().min(Self::DIRECT_CHUNK_BUCKETS) * 64).max(4096);
         let bufs = [
             UninitAlignedBuf::new_direct(buf_bytes),
             UninitAlignedBuf::new_direct(buf_bytes),
@@ -77,18 +73,11 @@ impl AsyncDirectIndexCheckpoint {
             ht_file,
             ht_path: ht.to_path_buf(),
             ofb_path: ofb.to_path_buf(),
-            parts,
-            part: 0,
-            part_end: 0,
+            total_buckets: table.buckets.len(),
             next_bucket: 0,
-            ofb_file: None,
-            ofb_count: 0,
-            ofb_total: 0,
+            ofb_file,
+            ofb_slots: 1,
             overflow: Vec::new(),
-            part_ht_crc: Crc32c::new(),
-            part_ofb_crc: Crc32c::new(),
-            ht_part_crcs: Vec::with_capacity(parts),
-            ofb_part_crcs: Vec::with_capacity(parts),
             fsync_submitted: false,
         };
         state.fill_slots(table, resolve)?;
@@ -105,9 +94,9 @@ impl AsyncDirectIndexCheckpoint {
             if done_id == Self::FSYNC_SLOT_ID {
                 sync_parent_dirs(&self.ht_path, &self.ofb_path)?;
                 return Ok(Some(IndexCheckpointSummary {
-                    ofb_count: self.ofb_total,
-                    ht_crc: combine_part_crcs(&self.ht_part_crcs),
-                    ofb_crc: combine_part_crcs(&self.ofb_part_crcs),
+                    num_ht_bytes: (self.total_buckets as u64) * 64,
+                    num_ofb_bytes: self.ofb_slots * 64,
+                    ofb_count: self.ofb_slots,
                 }));
             }
             if res == 0 {
@@ -130,7 +119,13 @@ impl AsyncDirectIndexCheckpoint {
         }
         if !self.fsync_submitted {
             self.fill_slots(table, resolve)?;
-            if self.part >= self.parts && self.writer.in_flight() == 0 {
+            if self.next_bucket >= self.total_buckets && self.writer.in_flight() == 0 {
+                if !self.overflow.is_empty() {
+                    let ofb_bytes = words_as_bytes(&self.overflow);
+                    self.ofb_file.write_all(&ofb_bytes)?;
+                    self.overflow.clear();
+                }
+                finalize_sparse_ofb(&self.ofb_file, self.ofb_slots)?;
                 self.writer.submit_fsync(Self::FSYNC_SLOT_ID)?;
                 self.fsync_submitted = true;
             }
@@ -139,35 +134,25 @@ impl AsyncDirectIndexCheckpoint {
     }
 
     fn fill_slots(&mut self, table: &Table, resolve: Option<Resolve<'_>>) -> io::Result<()> {
-        while self.part < self.parts {
+        while self.next_bucket < self.total_buckets {
             let Some(slot) = self.pending.iter().position(Option::is_none) else {
                 break;
             };
-            if self.ofb_file.is_none() {
-                let ofb_out = File::create(Table::overflow_path(&self.ofb_path, self.part))?;
-                let range = table.part_range(self.part, self.parts);
-                self.next_bucket = range.start;
-                self.part_end = range.end;
-                self.ofb_count = 0;
-                self.overflow.clear();
-                self.part_ht_crc = Crc32c::new();
-                self.part_ofb_crc = Crc32c::new();
-                self.ofb_file = Some(ofb_out);
-            }
-            let chunk_end = (self.next_bucket + Self::DIRECT_CHUNK_BUCKETS).min(self.part_end);
+            let chunk_end = (self.next_bucket + Self::DIRECT_CHUNK_BUCKETS).min(self.total_buckets);
             let chunk = &table.buckets[self.next_bucket..chunk_end];
             let byte_len = chunk.len() * 64;
-            let offset = HEADER_SIZE_V2 as u64 + self.next_bucket as u64 * 64;
+            let offset = self.next_bucket as u64 * 64;
+            let mut allocated = self.ofb_slots - 1;
             Table::encode_chunk_direct(
                 chunk,
                 &mut self.bufs[slot],
                 resolve,
-                &mut self.ofb_count,
+                &mut allocated,
                 &mut self.overflow,
             );
+            self.ofb_slots = allocated + 1;
             // SAFETY: `encode_chunk_direct` initialized `0..byte_len`.
             let slice = unsafe { self.bufs[slot].as_slice_init(byte_len) };
-            self.part_ht_crc.update(slice);
             let ptr = slice.as_ptr();
             // SAFETY: `self.writer` is declared before `self.bufs` so drop drains
             // all in-flight writes before `self.bufs` is freed; `self.pending[slot]`
@@ -179,28 +164,10 @@ impl AsyncDirectIndexCheckpoint {
             self.pending[slot] = Some((offset, byte_len));
             self.next_bucket = chunk_end;
 
-            if self.overflow.len() >= Self::OFB_FLUSH_WORDS
-                && let Some(ofb_out) = self.ofb_file.as_mut()
-            {
+            if self.overflow.len() >= Self::OFB_FLUSH_WORDS {
                 let ofb_bytes = words_as_bytes(&self.overflow);
-                self.part_ofb_crc.update(&ofb_bytes);
-                ofb_out.write_all(&ofb_bytes)?;
+                self.ofb_file.write_all(&ofb_bytes)?;
                 self.overflow.clear();
-            }
-            if self.next_bucket >= self.part_end {
-                if let Some(mut ofb_out) = self.ofb_file.take() {
-                    if !self.overflow.is_empty() {
-                        let ofb_bytes = words_as_bytes(&self.overflow);
-                        self.part_ofb_crc.update(&ofb_bytes);
-                        ofb_out.write_all(&ofb_bytes)?;
-                        self.overflow.clear();
-                    }
-                    ofb_out.sync_all()?;
-                }
-                self.ht_part_crcs.push(self.part_ht_crc.finalize());
-                self.ofb_part_crcs.push(self.part_ofb_crc.finalize());
-                self.ofb_total += self.ofb_count;
-                self.part += 1;
             }
         }
         Ok(())

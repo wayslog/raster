@@ -16,12 +16,25 @@ pub struct CheckpointDirs {
 }
 
 impl CheckpointDirs {
+    fn resolve_token_dir(parent: PathBuf, token: Guid) -> PathBuf {
+        let lower = token.to_string();
+        let lower_path = parent.join(&lower);
+        if lower_path.exists() {
+            return lower_path;
+        }
+        let upper_path = parent.join(lower.to_ascii_uppercase());
+        if upper_path.exists() {
+            return upper_path;
+        }
+        lower_path
+    }
+
     pub fn index(&self, token: Guid) -> PathBuf {
-        self.root.join("index-checkpoints").join(token.to_string())
+        Self::resolve_token_dir(self.root.join("index-checkpoints"), token)
     }
 
     pub fn log(&self, token: Guid) -> PathBuf {
-        self.root.join("cpr-checkpoints").join(token.to_string())
+        Self::resolve_token_dir(self.root.join("cpr-checkpoints"), token)
     }
 
     /// Creates fresh, empty directories for `token` and syncs parent entries.
@@ -89,7 +102,7 @@ impl CheckpointDirs {
                 let Some(token) = Guid::parse(name) else {
                     continue;
                 };
-                if name != token.to_string() || keep_set.contains(&token) {
+                if !name.eq_ignore_ascii_case(&token.to_string()) || keep_set.contains(&token) {
                     continue;
                 }
                 match fs::remove_dir_all(entry.path()) {

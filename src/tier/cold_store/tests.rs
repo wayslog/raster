@@ -320,7 +320,7 @@ fn replay_waits_for_a_disk_backed_index_update() {
 
     {
         let mut index = ColdIndex::open(
-            root.join("index"),
+            root.join("cold-index"),
             ColdIndexConfig {
                 index_buckets: 256,
                 log: SMALL_LOG,
@@ -473,7 +473,7 @@ fn data_flush_failure_propagates_io_error_across_cold_ops() {
     let root = std::env::temp_dir().join(format!("raster-cold-flush-err-{}", Guid::new()));
     let store = ColdStore::<u64, u64> {
         index: ColdIndex::open(
-            root.join("index"),
+            root.join("cold-index"),
             ColdIndexConfig {
                 index_buckets: 256,
                 log: SMALL_LOG,
@@ -481,13 +481,14 @@ fn data_flush_failure_propagates_io_error_across_cold_ops() {
             },
         )
         .unwrap(),
-        data: FasterKv::with_device(
+        data: FasterKv::with_device_cold_data_store(
             StoreConfig {
                 index_buckets: 1,
                 log: SMALL_LOG,
                 ..StoreConfig::default()
             },
             Arc::new(FailingDataWrite),
+            256,
         ),
         ready: true,
         in_flight_ckpt: Mutex::default(),
@@ -592,7 +593,7 @@ fn standalone_checkpoint_failure_cleans_up_orphan_index_checkpoint_dir() {
     let root = std::env::temp_dir().join(format!("raster-cold-ckpt-cleanup-{}", Guid::new()));
     let mut store = ColdStore::<u64, u64> {
         index: ColdIndex::open(
-            root.join("index"),
+            root.join("cold-index"),
             ColdIndexConfig {
                 index_buckets: 256,
                 log: SMALL_LOG,
@@ -600,14 +601,15 @@ fn standalone_checkpoint_failure_cleans_up_orphan_index_checkpoint_dir() {
             },
         )
         .unwrap(),
-        data: FasterKv::with_device(
+        data: FasterKv::with_device_cold_data_store(
             StoreConfig {
                 index_buckets: 1,
-                checkpoint_dir: Some(root.join("data/checkpoints")),
+                checkpoint_dir: Some(root.clone()),
                 log: SMALL_LOG,
                 ..StoreConfig::default()
             },
             Arc::new(FailSyncDevice),
+            256,
         ),
         ready: true,
         in_flight_ckpt: Mutex::default(),
@@ -624,10 +626,10 @@ fn standalone_checkpoint_failure_cleans_up_orphan_index_checkpoint_dir() {
     // checkpoint directories must be cleaned up with zero orphan token dirs remaining.
     assert_eq!(store.checkpoint(), Err(Status::IoError));
     for dir in [
-        root.join("index/checkpoints/index-checkpoints"),
-        root.join("index/checkpoints/cpr-checkpoints"),
-        root.join("data/checkpoints/index-checkpoints"),
-        root.join("data/checkpoints/cpr-checkpoints"),
+        root.join("cold-index/index-checkpoints"),
+        root.join("cold-index/cpr-checkpoints"),
+        root.join("index-checkpoints"),
+        root.join("cpr-checkpoints"),
     ] {
         let count = std::fs::read_dir(&dir)
             .map(|it| it.flatten().count())
@@ -819,10 +821,10 @@ fn checkpoint_concurrent_cleans_up_orphans_on_phase1_and_phase2_sync_failures() 
     data_dev.fail_sync.store(false, Ordering::Release);
 
     for dir in [
-        root.join("index/checkpoints/index-checkpoints"),
-        root.join("index/checkpoints/cpr-checkpoints"),
-        root.join("data/checkpoints/index-checkpoints"),
-        root.join("data/checkpoints/cpr-checkpoints"),
+        root.join("cold-index/index-checkpoints"),
+        root.join("cold-index/cpr-checkpoints"),
+        root.join("index-checkpoints"),
+        root.join("cpr-checkpoints"),
     ] {
         let count = std::fs::read_dir(&dir)
             .map(|it| it.flatten().count())

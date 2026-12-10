@@ -1,8 +1,10 @@
-//! Two-phase checkpointing, pruning, and recovery for [`ColdStore`].
+//! Two-phase checkpointing, pruning, and recovery for [`ColdStore`], using
+//! C++ FASTER's shared-token convention (`<cold_root>/{index,cpr}-checkpoints/<T>`
+//! paired directly with `<cold_root>/cold-index/{index,cpr}-checkpoints/<T>`).
 
 use super::super::cold_index::{ColdIndexOutcome, ColdIndexUpdate};
 use super::ColdStore;
-use crate::codec::{read_cold_index_token, write_cold_index_token};
+use crate::codec::read_cold_index_token;
 use crate::store::Status;
 use crate::store::checkpoint_dirs::CheckpointDirs;
 use crate::store::recovery::RecoveryInfo;
@@ -22,30 +24,61 @@ pub(super) struct InFlightColdCheckpoint {
 }
 
 impl<K: Key, V: Value> ColdStore<K, V> {
+    /// Resolves the `ColdIndex` checkpoint token paired with `data_token`.
+    ///
+    /// By default (matching C++ FASTER `ColdIndex::Checkpoint`), both the cold
+    /// data store and `ColdIndex` share the identical `data_token` without
+    /// writing any extra files into `index-checkpoints/<data_token>/`. If an
+    /// explicit `cold-index-token` override file exists (used in synthetic
+    /// staggered-cut replay tests), it is decoded and verified.
     pub(crate) fn paired_index_token(&self, data_token: Guid) -> Result<Guid, Status> {
         let dirs = self
             .data
             .checkpoint_dirs()
             .expect("cold data checkpoint directories");
-        read_cold_index_token(&dirs.index(data_token).join("cold-index-token")).map_err(|err| {
-            if err.kind() == io::ErrorKind::InvalidData {
-                Status::Corruption
-            } else {
-                Status::IoError
-            }
-        })
+        let override_path = dirs.index(data_token).join("cold-index-token");
+        if override_path.exists() {
+            return read_cold_index_token(&override_path).map_err(|err| {
+                if err.kind() == io::ErrorKind::InvalidData {
+                    Status::Corruption
+                } else {
+                    Status::IoError
+                }
+            });
+        }
+        let ci_dirs = self.index.checkpoint_dirs();
+        if !ci_dirs.index(data_token).is_dir() || !ci_dirs.log(data_token).is_dir() {
+            return Err(Status::Corruption);
+        }
+        Ok(data_token)
     }
 
-    /// Checkpoints the cold index and data log at a drained session boundary.
-    /// The data token identifies the pair after both components are durable.
-    /// Automatically removes partially written checkpoint directories on failure.
+    /// Checkpoints the cold index and data log at a drained session boundary
+    /// under one shared `Guid` token (matching C++ `ColdStore`).
     pub fn checkpoint(&mut self) -> Result<Guid, Status> {
+        self.checkpoint_with_token(None, Vec::new())
+    }
+
+    pub(crate) fn checkpoint_with_token(
+        &mut self,
+        explicit_token: Option<Guid>,
+        extra_sessions: Vec<(Guid, u64)>,
+    ) -> Result<Guid, Status> {
+        let shared_token = match explicit_token.filter(|t| !t.is_null()) {
+            Some(tok) => tok,
+            None => Guid::new(),
+        };
         let mut session = self.try_start_session().ok_or(Status::Aborted)?;
+        let driver_guid = session.guid();
+
         let index_status = Arc::new(Mutex::new(Status::Pending));
         let completion = index_status.clone();
         let index_token = self
             .index
-            .checkpoint(
+            .start_checkpoint_with_token(
+                Some(shared_token),
+                Some(driver_guid),
+                Vec::new(),
                 None,
                 Some(Arc::new(move |status, _| {
                     *completion.lock().unwrap_or_else(|e| e.into_inner()) = status;
@@ -58,9 +91,13 @@ impl<K: Key, V: Value> ColdStore<K, V> {
             self.index.checkpoint_dirs().remove(index_token);
             return Err(status);
         }
+
         let data_status = Arc::new(Mutex::new(Status::Pending));
         let completion = data_status.clone();
-        let Some(data_token) = self.data.checkpoint(
+        let Some(data_token) = self.data.start_checkpoint_with_token(
+            Some(shared_token),
+            Some(driver_guid),
+            extra_sessions,
             None,
             Some(Arc::new(move |status, _| {
                 *completion.lock().unwrap_or_else(|e| e.into_inner()) = status;
@@ -78,17 +115,7 @@ impl<K: Key, V: Value> ColdStore<K, V> {
             self.index.checkpoint_dirs().remove(index_token);
             return Err(status);
         }
-        let Some(dirs) = self.data.checkpoint_dirs() else {
-            self.index.checkpoint_dirs().remove(index_token);
-            return Err(Status::IoError);
-        };
-        if write_cold_index_token(
-            &dirs.index(data_token).join("cold-index-token"),
-            index_token,
-        )
-        .is_err()
-        {
-            dirs.remove(data_token);
+        if self.data.checkpoint_dirs().is_none() {
             self.index.checkpoint_dirs().remove(index_token);
             return Err(Status::IoError);
         }
@@ -98,11 +125,6 @@ impl<K: Key, V: Value> ColdStore<K, V> {
     /// Prunes retired cold data and cold index checkpoint directories, keeping
     /// every data token in `keep_data_tokens`, its paired cold-index token, and
     /// any currently in-flight checkpoint.
-    ///
-    /// Returns the total number of unique checkpoint tokens removed across the
-    /// cold data and cold index checkpoint directories (`data_pruned + index_pruned`).
-    /// Returns `Err(InvalidData)` without pruning anything if an existing kept
-    /// data checkpoint directory is missing or has a corrupt `cold-index-token`.
     pub fn prune_checkpoints_except(&self, keep_data_tokens: &[Guid]) -> io::Result<usize> {
         let Some(data_dirs) = self.data.checkpoint_dirs() else {
             return Ok(0);
@@ -120,6 +142,7 @@ impl<K: Key, V: Value> ColdStore<K, V> {
         if let Some(tok) = in_flight.index_token {
             keep_index.push(tok);
         }
+        let ci_dirs = self.index.checkpoint_dirs();
         for &tok in keep_data_tokens {
             if in_flight.data_token == Some(tok) {
                 continue;
@@ -128,13 +151,22 @@ impl<K: Key, V: Value> ColdStore<K, V> {
             if !index_dir.is_dir() && !data_dirs.log(tok).is_dir() {
                 continue;
             }
-            let paired =
-                read_cold_index_token(&index_dir.join("cold-index-token")).map_err(|err| {
+            let override_path = index_dir.join("cold-index-token");
+            let paired = if override_path.exists() {
+                read_cold_index_token(&override_path).map_err(|err| {
                     io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!("cannot resolve paired cold-index-token for {tok}: {err}"),
                     )
-                })?;
+                })?
+            } else if ci_dirs.index(tok).is_dir() && ci_dirs.log(tok).is_dir() {
+                tok
+            } else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("missing paired cold-index checkpoint directories for {tok}"),
+                ));
+            };
             keep_index.push(paired);
         }
         let data_pruned = self.data.prune_checkpoints_except(&keep_data)?;
@@ -142,11 +174,18 @@ impl<K: Key, V: Value> ColdStore<K, V> {
         Ok(data_pruned + index_pruned)
     }
 
-    /// Concurrently checkpoints the cold index and cold data log while active
-    /// user sessions continue reading and refreshing. Uses an optional driver
-    /// session when an epoch slot is available, falling back to waiting on
-    /// active user sessions when all `MAX_SLOTS` slots are occupied.
+    /// Concurrently checkpoints the cold index and cold data log under one
+    /// shared `Guid` token while active user sessions continue reading and refreshing.
+    #[cfg(test)]
     pub(crate) fn checkpoint_concurrent(&self) -> Result<(Guid, Guid), Status> {
+        self.checkpoint_concurrent_with_token(None, Vec::new())
+    }
+
+    pub(crate) fn checkpoint_concurrent_with_token(
+        &self,
+        explicit_token: Option<Guid>,
+        extra_sessions: Vec<(Guid, u64)>,
+    ) -> Result<(Guid, Guid), Status> {
         struct InFlightGuard<'a>(&'a Mutex<InFlightColdCheckpoint>);
         impl Drop for InFlightGuard<'_> {
             fn drop(&mut self) {
@@ -163,10 +202,15 @@ impl<K: Key, V: Value> ColdStore<K, V> {
             dirs.remove(token);
         };
 
+        let shared_token = match explicit_token.filter(|t| !t.is_null()) {
+            Some(tok) => tok,
+            None => Guid::new(),
+        };
+
         // Phase 1: ColdIndex concurrent CPR checkpoint.
-        let index_token = self
-            .index
-            .run_cpr_checkpoint_blocking(|driver_guid, start| {
+        let index_token = self.index.run_cpr_checkpoint_blocking_with_token(
+            Some(shared_token),
+            |driver_guid, start| {
                 let mut in_flight = self
                     .in_flight_ckpt
                     .lock()
@@ -175,10 +219,13 @@ impl<K: Key, V: Value> ColdStore<K, V> {
                 in_flight.index_token = Some(token);
                 in_flight.index_driver_guid = driver_guid;
                 Some(token)
-            })?;
+            },
+        )?;
 
-        // Phase 2: Cold data hybrid log concurrent CPR checkpoint.
-        let data_token = match self.data.run_cpr_checkpoint_blocking(
+        // Phase 2: Cold data hybrid log concurrent CPR checkpoint under the SAME `shared_token`.
+        let data_token = match self.data.run_cpr_checkpoint_blocking_with_token(
+            Some(shared_token),
+            extra_sessions,
             |_| None,
             |driver_guid, start| {
                 let mut in_flight = self
@@ -203,24 +250,12 @@ impl<K: Key, V: Value> ColdStore<K, V> {
                 return Err(status);
             }
         };
+
         let mut in_flight = self
             .in_flight_ckpt
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let Some(dirs) = self.data.checkpoint_dirs() else {
-            cleanup(self.index.checkpoint_dirs(), index_token);
-            in_flight.index_token = None;
-            in_flight.data_token = None;
-            return Err(Status::IoError);
-        };
-
-        if write_cold_index_token(
-            &dirs.index(data_token).join("cold-index-token"),
-            index_token,
-        )
-        .is_err()
-        {
-            cleanup(dirs, data_token);
+        if self.data.checkpoint_dirs().is_none() {
             cleanup(self.index.checkpoint_dirs(), index_token);
             in_flight.index_token = None;
             in_flight.data_token = None;

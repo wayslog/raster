@@ -2,8 +2,9 @@
 //! deterministic corruption smoke tests.
 
 use crate::codec::{
-    COLD_TOKEN_MAGIC, F2_CATALOG_MAGIC, F2Catalog, INDEX_MAGIC, IndexMetadata, LOG_MAGIC,
-    LogMetadata, SESSION_MAGIC, SessionRecord, decode_cold_index_token,
+    COLD_TOKEN_MAGIC, CPP_INDEX_METADATA_FILE_BYTES, CPP_LOG_METADATA_FILE_BYTES,
+    CPP_SESSION_RECORD_FILE_BYTES, F2_CATALOG_MAGIC, F2Catalog, IndexMetadata, LogMetadata,
+    SessionRecord, decode_cold_index_token,
 };
 use crate::common::checksum::{checksum_word, crc32c};
 use crate::index::checkpoint::stream::verify_ht_in_memory;
@@ -14,13 +15,7 @@ use crate::tier::f2::F2Config;
 use crate::types::address::Address;
 use crate::types::bytes::{AtomicSpanByte, SpanByte, SpanByteKey};
 
-const METADATA_MAGICS: [u64; 5] = [
-    INDEX_MAGIC,
-    LOG_MAGIC,
-    SESSION_MAGIC,
-    COLD_TOKEN_MAGIC,
-    F2_CATALOG_MAGIC,
-];
+const METADATA_MAGICS: [u64; 2] = [COLD_TOKEN_MAGIC, F2_CATALOG_MAGIC];
 
 fn run_all_metadata_decoders(bytes: &[u8]) {
     let _ = IndexMetadata::decode_bytes(bytes);
@@ -41,12 +36,22 @@ fn wrap_with_crc(magic: Option<u64>, payload: &[u8]) -> Vec<u8> {
     buf
 }
 
-/// Fuzzes all `RASTER*` v2 metadata/catalog decoders both on raw `bytes` and on
-/// CRC32C-wrapped payloads with each known magic header so fuzzers exercise
-/// field bounds and overflow checks past the checksum gate.
+/// Fuzzes all C++ FASTER metadata decoders (`IndexMetadata`, `LogMetadata`,
+/// `SessionRecord`) and `F2Catalog` decoders across raw, exact-size padded,
+/// and CRC-wrapped inputs.
 pub fn fuzz_checkpoint_metadata(bytes: &[u8]) {
     run_all_metadata_decoders(bytes);
     if bytes.len() <= 64 * 1024 {
+        for exact_len in [
+            CPP_SESSION_RECORD_FILE_BYTES,
+            CPP_INDEX_METADATA_FILE_BYTES,
+            CPP_LOG_METADATA_FILE_BYTES,
+        ] {
+            let mut padded = vec![0u8; exact_len];
+            let copy_len = bytes.len().min(exact_len);
+            padded[..copy_len].copy_from_slice(&bytes[..copy_len]);
+            run_all_metadata_decoders(&padded);
+        }
         let checked = wrap_with_crc(None, bytes);
         run_all_metadata_decoders(&checked);
         for magic in METADATA_MAGICS {

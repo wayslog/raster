@@ -1220,7 +1220,7 @@ fn f2_stats_routing_cross_tier_rmw_compaction_and_read_cache() {
     let hot_until = f2.hot_read_only_compaction_limit();
     let _ = f2.compact_hot(hot_until, 1).unwrap();
 
-    {
+    let rmw2_pending = {
         let mut session = f2.start_session();
         // Cold fallback read for key 1 (populates hot read cache).
         let mut r1 = U64Op::new(1, 0);
@@ -1235,7 +1235,8 @@ fn f2_stats_routing_cross_tier_rmw_compaction_and_read_cache() {
         // Cross-tier RMW on key 2 (cold -> hot publish) without double-counting!
         let mut rmw2 = U64Op::new(2, 7);
         let rmw2_out = rmw2.out.clone();
-        if session.rmw(&mut rmw2, 701) == Status::Pending {
+        let rmw2_pending = session.rmw(&mut rmw2, 701) == Status::Pending;
+        if rmw2_pending {
             assert!(session.complete_pending(true));
             assert_eq!(rmw2_out.get().unwrap().0, Status::Ok);
         }
@@ -1256,7 +1257,8 @@ fn f2_stats_routing_cross_tier_rmw_compaction_and_read_cache() {
             assert_eq!(session.upsert(&mut U64Op::new(k, k), k), Status::Ok);
         }
         session.refresh();
-    }
+        rmw2_pending
+    };
     let hot_until2 = f2.hot_read_only_compaction_limit();
     let _ = f2.compact_hot(hot_until2, 1).unwrap();
     {
@@ -1284,8 +1286,8 @@ fn f2_stats_routing_cross_tier_rmw_compaction_and_read_cache() {
     assert_op_invariants(&stats.hot.upserts, true);
     assert_op_invariants(&stats.hot.rmws, true);
     assert_eq!(stats.hot.rmws.total, 3, "1 hot RMW + 2 cross-tier RMWs");
-    assert_eq!(stats.hot.rmws.sync, 1);
-    assert_eq!(stats.hot.rmws.pending, 2);
+    assert_eq!(stats.hot.rmws.sync, 1 + u64::from(!rmw2_pending));
+    assert_eq!(stats.hot.rmws.pending, 1 + u64::from(rmw2_pending));
     assert!(stats.cold.data.reads.total >= 3);
     assert!(stats.cold.data.conditional_inserts.copied >= 2);
     assert!(stats.hot.read_cache.is_some());

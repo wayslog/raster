@@ -566,7 +566,7 @@ mod tests {
             return;
         }
 
-        std::fs::write(dir.join("log.0"), vec![0xABu8; 600]).unwrap();
+        std::fs::write(dir.join("log.log0"), vec![0xABu8; 600]).unwrap();
 
         let (tx, rx) = mpsc::channel();
         device.read_async(0, 800, Box::new(move |r| tx.send(r).unwrap()));
@@ -702,8 +702,8 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         device.truncate(8192, Box::new(move |at| tx.send(at).unwrap()));
         assert_eq!(rx.recv().unwrap(), 8192);
-        assert!(!dir.join("log.0").exists());
-        assert!(dir.join("log.1").exists());
+        assert!(!dir.join("log.log0").exists());
+        assert!(dir.join("log.log1").exists());
 
         drop(device);
         std::fs::remove_dir_all(dir).unwrap();

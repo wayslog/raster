@@ -232,7 +232,7 @@ fn shift_begin_address_truncates_segments_and_index() {
     assert_eq!(completed.load(Ordering::SeqCst), 1);
     let offset = truncated.lock().unwrap().expect("truncate callback ran");
     assert!(offset > 0 && offset <= store.log_device_offset(cut));
-    assert!(!dir.join("log.0").exists(), "first segment removed");
+    assert!(!dir.join("log.log0").exists(), "first segment removed");
 
     let mut found = 0;
     for key in 0..KEYS {

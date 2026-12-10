@@ -16,10 +16,7 @@ struct Key {
   uint64_t value;
   uint32_t size() const { return sizeof(Key); }
   KeyHash GetHash() const {
-    // Exactly the same FNV-1a of eight little-endian bytes as RasterKV U64Key.
-    uint64_t hash = 0xcbf29ce484222325ULL;
-    for (unsigned i = 0; i < 8; ++i) hash = (hash ^ ((value >> (8 * i)) & 255)) * 0x100000001b3ULL;
-    return KeyHash{hash};
+    return KeyHash{Utility::FasterHash::compute(value)};
   }
   bool operator==(const Key& other) const { return value == other.value; }
   bool operator!=(const Key& other) const { return !(*this == other); }

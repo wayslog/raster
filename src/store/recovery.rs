@@ -132,9 +132,12 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         };
         let index_meta = IndexMetadata::read(&index_dir).map_err(meta_err)?;
         let log_meta = LogMetadata::read(&log_dir).map_err(meta_err)?;
-        if index_meta.version != log_meta.version
-            || log_meta.use_snapshot_file
-            || log_meta.flushed_address < log_meta.final_address
+        if index_meta.version != log_meta.version {
+            return Err(Status::Corruption);
+        }
+        if log_meta.use_snapshot_file
+            && (log_meta.flushed_address > log_meta.final_address
+                || !self.hlog.valid_address(log_meta.flushed_address))
         {
             return Err(Status::Corruption);
         }
@@ -156,6 +159,12 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             | std::io::ErrorKind::NotFound => Status::Corruption,
             _ => Status::IoError,
         };
+        let snapshot_source = if log_meta.use_snapshot_file {
+            let file = std::fs::File::open(log_dir.join("snapshot.dat")).map_err(artifact_err)?;
+            Some((file, log_meta.flushed_address.page()))
+        } else {
+            None
+        };
         let mut tokens = std::collections::HashMap::new();
         for &guid in &log_meta.sessions {
             let record = SessionRecord::read(&log_dir, guid).map_err(artifact_err)?;
@@ -169,12 +178,17 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         }
         *index_load_started = true;
         if replay.is_none() {
+            if index_meta.num_ht_bytes == 0
+                || index_meta.num_ht_bytes != index_meta.table_size.saturating_mul(64)
+            {
+                return Err(Status::Corruption);
+            }
             let valid_boundary = |address| self.hlog.valid_record_boundary(address);
             let verify = CheckpointVerify {
                 expected_table_size: index_meta.table_size,
+                expected_num_ht_bytes: index_meta.num_ht_bytes,
+                expected_num_ofb_bytes: index_meta.num_ofb_bytes,
                 expected_ofb_count: index_meta.ofb_count,
-                expected_ht_crc: index_meta.ht_crc,
-                expected_ofb_crc: index_meta.ofb_crc,
                 final_address: end,
                 valid_record_boundary: &valid_boundary,
             };
@@ -192,17 +206,24 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             let mut page = start.page();
             let mut invalidated = false;
             while page <= end.page() && Address::new(page, 0) < end {
-                invalidated |= self.recover_page(page, start, end, log_meta.version, replay)?;
+                invalidated |= self.recover_page_from(
+                    page,
+                    start,
+                    end,
+                    log_meta.version,
+                    snapshot_source.as_ref(),
+                    replay,
+                )?;
                 if page == Address::MAX_PAGE {
                     break;
                 }
                 page += 1;
             }
-            if invalidated {
+            if invalidated && snapshot_source.is_none() {
                 self.hlog.sync_device().map_err(|_| Status::IoError)?;
             }
         }
-        self.restore_hybrid_log(index_meta.log_begin_address, end)?;
+        self.restore_hybrid_log_from(index_meta.log_begin_address, end, snapshot_source.as_ref())?;
         self.cpr_start_tail.store(end);
         *self
             .continue_tokens
@@ -214,14 +235,36 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         })
     }
 
-    /// Reads `[page start, min(page end, end))` from the device.
-    fn read_page_prefix(&self, page: u64, end: Address) -> Result<Vec<u8>, Status> {
+    /// Reads `[page start, min(page end, end))` from `snapshot.dat` (when
+    /// `snapshot` covers `page >= start_page`) or from the backing HLog device.
+    fn read_page_prefix_from(
+        &self,
+        page: u64,
+        end: Address,
+        snapshot: Option<&(std::fs::File, u64)>,
+    ) -> Result<Vec<u8>, Status> {
         let page_start = Address::new(page, 0);
         let limit = if end.page() == page {
             end.offset()
         } else {
             self.hlog.page_size()
         };
+        if let Some((file, snap_start_page)) = snapshot
+            && page >= *snap_start_page
+        {
+            let file_offset = (page - *snap_start_page) * self.hlog.page_size();
+            let mut buf = vec![0u8; limit as usize];
+            crate::device::segment_cache::read_exact_at(file, &mut buf, file_offset).map_err(
+                |err| {
+                    if err.kind() == std::io::ErrorKind::UnexpectedEof {
+                        Status::Corruption
+                    } else {
+                        Status::IoError
+                    }
+                },
+            )?;
+            return Ok(buf);
+        }
         let (tx, rx) = mpsc::channel();
         self.hlog.read_async(
             page_start,
@@ -240,15 +283,16 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
 
     /// Replays the records of `page` within `[start, end)` into the index and
     /// invalidates records newer than `version` (FASTER `RecoverFromPage`).
-    fn recover_page(
+    fn recover_page_from(
         &self,
         page: u64,
         start: Address,
         end: Address,
         version: u32,
+        snapshot: Option<&(std::fs::File, u64)>,
         replay: &mut Option<&mut ReplayUpdate<'_>>,
     ) -> Result<bool, Status> {
-        let mut input = self.read_page_prefix(page, end)?;
+        let mut input = self.read_page_prefix_from(page, end, snapshot)?;
         let align = Layout::<K, V>::RECORD_ALIGN;
         let mut aligned = None;
         let bytes = if input.as_ptr().align_offset(align) == 0 {
@@ -324,7 +368,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 }
             }
         }
-        if changed {
+        if changed && snapshot.is_none() {
             self.write_page_prefix(page, bytes)?;
         }
         Ok(changed)
@@ -369,8 +413,18 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         })
     }
 
-    /// Loads the last pages into memory and resets the log boundaries.
+    #[cfg(test)]
     fn restore_hybrid_log(&mut self, begin: Address, tail: Address) -> Result<(), Status> {
+        self.restore_hybrid_log_from(begin, tail, None)
+    }
+
+    /// Loads the last pages into memory and resets the log boundaries.
+    fn restore_hybrid_log_from(
+        &mut self,
+        begin: Address,
+        tail: Address,
+        snapshot: Option<&(std::fs::File, u64)>,
+    ) -> Result<(), Status> {
         if begin > tail || !self.hlog.valid_address(begin) || !self.hlog.valid_address(tail) {
             return Err(Status::Corruption);
         }
@@ -385,7 +439,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             .saturating_sub(self.hlog.frames().saturating_sub(4).max(1))
             .max(begin.page());
         for page in start_page..end_page {
-            let mut bytes = self.read_page_prefix(page, tail)?;
+            let mut bytes = self.read_page_prefix_from(page, tail, snapshot)?;
             let page_floor = if page == 0 { FIRST_VALID_OFFSET } else { 0 };
             let start_offset = if page == begin.page() {
                 begin.offset().max(page_floor) as usize
@@ -644,11 +698,11 @@ mod tests {
             IndexMetadata {
                 version: 1,
                 table_size: 16,
+                num_ht_bytes: summary.num_ht_bytes,
+                num_ofb_bytes: summary.num_ofb_bytes,
                 ofb_count: summary.ofb_count,
                 log_begin_address: Address::new(0, begin),
                 checkpoint_start_address: Address::new(0, start),
-                ht_crc: summary.ht_crc,
-                ofb_crc: summary.ofb_crc,
             }
             .write(&dirs.index(token))
             .unwrap();
@@ -702,11 +756,11 @@ mod tests {
             IndexMetadata {
                 version: 1,
                 table_size: 16,
+                num_ht_bytes: summary.num_ht_bytes,
+                num_ofb_bytes: summary.num_ofb_bytes,
                 ofb_count: summary.ofb_count,
                 log_begin_address: begin,
                 checkpoint_start_address: start,
-                ht_crc: summary.ht_crc,
-                ofb_crc: summary.ofb_crc,
             }
             .write(&dirs.index(token))
             .unwrap();

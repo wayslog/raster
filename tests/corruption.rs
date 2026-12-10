@@ -9,11 +9,12 @@ use raster::{
     LogMetadata, ReadContext, RmwContext, Status, StoreConfig, UpsertContext, ValueSlot,
 };
 use std::cell::Cell;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 fn copy_dir_all(src: &Path, dst: &Path) {
+    use std::io::{Read, Write};
     std::fs::create_dir_all(dst).unwrap();
     for entry in std::fs::read_dir(src).unwrap() {
         let entry = entry.unwrap();
@@ -21,6 +22,16 @@ fn copy_dir_all(src: &Path, dst: &Path) {
         let target = dst.join(entry.file_name());
         if ty.is_dir() {
             copy_dir_all(&entry.path(), &target);
+        } else if entry.file_name() == "ofb.dat" {
+            // Preserve sparse 64 MiB `ofb.dat` slabs without writing 64 MiB of zeroes per test copy.
+            let mut src_f = std::fs::File::open(entry.path()).unwrap();
+            let total_len = src_f.metadata().unwrap().len();
+            let prefix_len = total_len.min(65_536) as usize;
+            let mut buf = vec![0u8; prefix_len];
+            src_f.read_exact(&mut buf).unwrap();
+            let mut dst_f = std::fs::File::create(&target).unwrap();
+            dst_f.write_all(&buf).unwrap();
+            dst_f.set_len(total_len).unwrap();
         } else {
             std::fs::copy(entry.path(), target).unwrap();
         }
@@ -28,15 +39,24 @@ fn copy_dir_all(src: &Path, dst: &Path) {
 }
 
 fn flip_bit(path: &Path, offset: usize) {
-    let mut bytes = std::fs::read(path).unwrap();
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
+    let len = f.metadata().unwrap().len();
     assert!(
-        offset < bytes.len(),
-        "offset {offset} out of bounds for {} (len {})",
+        (offset as u64) < len,
+        "offset {offset} out of bounds for {} (len {len})",
         path.display(),
-        bytes.len()
     );
-    bytes[offset] ^= 0x01;
-    std::fs::write(path, bytes).unwrap();
+    f.seek(SeekFrom::Start(offset as u64)).unwrap();
+    let mut b = [0u8; 1];
+    f.read_exact(&mut b).unwrap();
+    b[0] ^= 0x01;
+    f.seek(SeekFrom::Start(offset as u64)).unwrap();
+    f.write_all(&b).unwrap();
 }
 
 #[derive(Clone)]
@@ -228,7 +248,7 @@ fn single_bit_flip_in_every_checkpoint_artifact_returns_corruption() {
                 }
                 .index(token)
                 .join("info.dat");
-                flip_bit(&p, 16);
+                flip_bit(&p, 8);
             }),
         ),
         (
@@ -239,7 +259,7 @@ fn single_bit_flip_in_every_checkpoint_artifact_returns_corruption() {
                 }
                 .log(token)
                 .join("info.dat");
-                flip_bit(&p, 16);
+                flip_bit(&p, 8);
             }),
         ),
         (
@@ -261,7 +281,7 @@ fn single_bit_flip_in_every_checkpoint_artifact_returns_corruption() {
                 }
                 .index(token)
                 .join("ht.dat");
-                flip_bit(&p, 32);
+                flip_bit(&p, 0);
             }),
         ),
         (
@@ -284,22 +304,25 @@ fn single_bit_flip_in_every_checkpoint_artifact_returns_corruption() {
                     root: root.join("checkpoints"),
                 }
                 .index(token)
-                .join("ofb.0.dat");
-                assert!(std::fs::metadata(&p).unwrap().len() >= 64);
-                flip_bit(&p, 8);
+                .join("ofb.dat");
+                assert!(std::fs::metadata(&p).unwrap().len() >= 128);
+                flip_bit(&p, 64);
             }),
         ),
         (
-            "ofb_trailing_bucket",
+            "ofb_truncated_below_ofb_count",
             Box::new(move |root| {
                 let p = CheckpointDirs {
                     root: root.join("checkpoints"),
                 }
                 .index(token)
-                .join("ofb.0.dat");
-                let mut bytes = std::fs::read(&p).unwrap();
-                bytes.extend_from_slice(&[0u8; 64]);
-                std::fs::write(&p, bytes).unwrap();
+                .join("ofb.dat");
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&p)
+                    .unwrap()
+                    .set_len(64)
+                    .unwrap();
             }),
         ),
     ];
@@ -368,25 +391,18 @@ fn corrupt_f2_catalog_and_cold_index_token_return_corruption() {
         std::fs::remove_dir_all(&copy).unwrap();
     }
 
-    // 2. Bit flip in `cold-index-token` must fail with Corruption.
+    // 2. Corrupt `cold-index-token` override file must fail with Corruption.
     {
         let copy = std::env::temp_dir().join(format!("raster-corrupt-f2-cit-{}", Guid::new()));
         copy_dir_all(&base, &copy);
-        let cold_index_root = copy
-            .join("cold")
-            .join("data")
-            .join("checkpoints")
-            .join("index-checkpoints");
-        let mut found = None::<PathBuf>;
-        for entry in std::fs::read_dir(&cold_index_root).unwrap() {
-            let p = entry.unwrap().path().join("cold-index-token");
-            if p.exists() {
-                found = Some(p);
-                break;
-            }
-        }
-        let token_file = found.expect("cold-index-token must exist after F2 checkpoint");
-        flip_bit(&token_file, 10);
+        let cold_index_root = copy.join("cold").join("index-checkpoints");
+        let entry = std::fs::read_dir(&cold_index_root)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        let token_file = entry.path().join("cold-index-token");
+        std::fs::write(&token_file, b"corrupt-cold-index-token").unwrap();
         let mut store = F2Kv::<u64, AtomicU64>::open(make_cfg(&copy)).unwrap();
         assert_eq!(store.recover(token).unwrap_err(), Status::Corruption);
         std::fs::remove_dir_all(&copy).unwrap();
@@ -417,7 +433,7 @@ fn mid_page_zero_header_rejected_in_restore_and_replay() {
     {
         let copy = std::env::temp_dir().join(format!("raster-corrupt-zero-a-{}", Guid::new()));
         copy_dir_all(&base, &copy);
-        let seg0 = copy.join("log").join("log.0");
+        let seg0 = copy.join("log").join("log.log0");
         let mut bytes = std::fs::read(&seg0).unwrap();
         // Zero out the 8-byte header of the first record at FIRST_VALID_OFFSET (64)
         // while subsequent records remain non-zero.
@@ -459,7 +475,7 @@ fn mid_page_zero_header_rejected_in_restore_and_replay() {
         (token, replay_start)
     };
     {
-        let seg0 = base_b.join("log").join("log.0");
+        let seg0 = base_b.join("log").join("log.log0");
         let mut bytes = std::fs::read(&seg0).unwrap();
         bytes[replay_start_offset..replay_start_offset + 8].fill(0);
         std::fs::write(&seg0, bytes).unwrap();
@@ -511,7 +527,7 @@ fn cyclic_previous_pointer_on_disk_returns_corruption_for_read_rmw_compact_and_r
     // With `memory_pages = 4` (`frames - 4 = 0`, clamped to 1 resident page), only the last
     // page is loaded into memory during recovery, leaving page 0 on disk for runtime reads.
     let corrupt_page0_cycle = |root: &Path| {
-        let seg0 = root.join("log").join("log.0");
+        let seg0 = root.join("log").join("log.log0");
         let mut bytes = std::fs::read(&seg0).unwrap();
         let target_offset = 64usize + 24;
         let orig = u64::from_le_bytes(bytes[target_offset..target_offset + 8].try_into().unwrap());
@@ -579,7 +595,7 @@ fn cyclic_previous_pointer_on_disk_returns_corruption_for_read_rmw_compact_and_r
         };
         let log_meta = LogMetadata::read(&dirs.log(token)).unwrap();
         let last_page = log_meta.final_address.page();
-        let seg0 = copy.join("log").join("log.0");
+        let seg0 = copy.join("log").join("log.log0");
         let mut bytes = std::fs::read(&seg0).unwrap();
         let target_offset = (last_page as usize) * 4096;
         let orig = u64::from_le_bytes(bytes[target_offset..target_offset + 8].try_into().unwrap());
@@ -643,7 +659,7 @@ fn recover_page_rejects_corrupt_previous_on_v_and_v_plus_one_records() {
         let copy =
             std::env::temp_dir().join(format!("raster-corrupt-replay-{label}-{}", Guid::new()));
         copy_dir_all(&base, &copy);
-        let seg0 = copy.join("log").join("log.0");
+        let seg0 = copy.join("log").join("log.log0");
         let mut bytes = std::fs::read(&seg0).unwrap();
         let orig = u64::from_le_bytes(bytes[target_offset..target_offset + 8].try_into().unwrap());
         // Patch `previous` to point forward (`target_offset + 24 > target_offset`).
@@ -684,7 +700,7 @@ fn mid_page_zero_sector_on_disk_rejected_by_scanner_and_compaction() {
     };
 
     // Zero out a record header in the middle of page 0 (leaving later records non-zero).
-    let seg0 = base.join("log").join("log.0");
+    let seg0 = base.join("log").join("log.log0");
     let mut bytes = std::fs::read(&seg0).unwrap();
     bytes[64 + 24..64 + 32].fill(0);
     std::fs::write(&seg0, bytes).unwrap();

@@ -10,10 +10,15 @@
 
 void require(bool value) { if (!value) throw std::runtime_error("invalid oracle workload"); }
 uint64_t next(uint64_t& state) { state ^= state << 13; state ^= state >> 7; state ^= state << 17; return state; }
-uint64_t hash(uint64_t key) {
-  uint64_t value = 0xcbf29ce484222325ULL;
-  for (unsigned i = 0; i < 8; ++i) value = (value ^ ((key >> (8 * i)) & 255)) * 0x100000001b3ULL;
-  return value;
+uint64_t hash(uint64_t input) {
+  constexpr uint64_t magic = 40343;
+  uint64_t state = 8;
+  state = magic * state + (input & 0xFFFF);
+  state = magic * state + ((input >> 16) & 0xFFFF);
+  state = magic * state + ((input >> 32) & 0xFFFF);
+  state = magic * state + (input >> 48);
+  uint64_t out = magic * state;
+  return (out >> 43) | (out << 21);
 }
 uint32_t length(uint64_t key, uint32_t minimum, uint32_t maximum) {
   return (minimum + hash(key) % (maximum - minimum + 1)) & ~7U;
