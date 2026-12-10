@@ -1,13 +1,13 @@
 //! Integration tests for I/O error resilience, bounded segment FDs,
 //! O(delta) truncation, buffer-pool memory caps, and config validation (#41).
 
-use raster::core::device::{
+use raster::device::{
     DEFAULT_MAX_OPEN_SEGMENTS, Device, DeviceOptions, FileDevice, ReadCallback, WriteCallback,
 };
-use raster::core::{
-    Address, AlignedBufferPool, ColdStore, DEFAULT_MAX_POOL_BYTES, DeleteContext, F2Config, F2Kv,
-    FasterKv, KeyContext, LogConfig, ReadCacheConfig, ReadContext, RmwContext, Status, StoreConfig,
-    UpsertContext, ValueSlot,
+use raster::{
+    Address, ColdStore, ColdStoreConfig, DeleteContext, F2Config, F2Kv, FasterKv, KeyContext,
+    LogConfig, ReadCacheConfig, ReadContext, RmwContext, Status, StoreConfig, UpsertContext,
+    ValueSlot,
 };
 use std::io;
 use std::path::PathBuf;
@@ -422,11 +422,14 @@ in_mem_size_mb = 128
 table_size = 1024
 "#;
     let default_store = StoreConfig::from_toml_str(base_store_toml).unwrap();
-    assert_eq!(default_store.max_open_segments, DEFAULT_MAX_OPEN_SEGMENTS);
+    assert_eq!(
+        default_store.device.max_open_segments,
+        DEFAULT_MAX_OPEN_SEGMENTS
+    );
 
     let custom_store =
         StoreConfig::from_toml_str(&format!("max_open_segments = 16\n{base_store_toml}")).unwrap();
-    assert_eq!(custom_store.max_open_segments, 16);
+    assert_eq!(custom_store.device.max_open_segments, 16);
 
     let base_f2_toml = r#"
 [f2]
@@ -446,21 +449,27 @@ table_size = 1024
 in_mem_size_mb = 128
 "#;
     let default_f2 = F2Config::from_toml_str(base_f2_toml).unwrap();
-    assert_eq!(default_f2.max_open_segments, DEFAULT_MAX_OPEN_SEGMENTS);
+    assert_eq!(
+        default_f2.device.max_open_segments,
+        DEFAULT_MAX_OPEN_SEGMENTS
+    );
 
     let custom_f2 =
         F2Config::from_toml_str(&base_f2_toml.replace("[f2]\n", "[f2]\nmax_open_segments = 12\n"))
             .unwrap();
-    assert_eq!(custom_f2.max_open_segments, 12);
+    assert_eq!(custom_f2.device.max_open_segments, 12);
 
     // End-to-end FasterKv and F2Kv open with small segment_bits and max_open_segments.
     let dir = temp_dir("store_fd_cap");
     let store = FasterKv::<u64, AtomicU64>::open(StoreConfig {
         index_buckets: 1024,
         filepath: Some(dir.join("log")),
-        segment_bits: 12,
-        io_threads: 2,
-        max_open_segments: 4,
+        device: raster::DeviceOptions {
+            segment_bits: 12,
+            io_threads: 2,
+            max_open_segments: 4,
+            ..Default::default()
+        },
         log: LogConfig {
             page_bits: 12,
             memory_pages: 4,
@@ -482,9 +491,9 @@ in_mem_size_mb = 128
     let mut f2_cfg = F2Config::new(&f2_dir);
     f2_cfg.hot_index_buckets = 256;
     f2_cfg.cold_index_buckets = 256;
-    f2_cfg.segment_bits = 12;
-    f2_cfg.io_threads = 2;
-    f2_cfg.max_open_segments = 4;
+    f2_cfg.device.segment_bits = 12;
+    f2_cfg.device.io_threads = 2;
+    f2_cfg.device.max_open_segments = 4;
     f2_cfg.hot_log = LogConfig {
         page_bits: 12,
         memory_pages: 4,
@@ -501,23 +510,6 @@ in_mem_size_mb = 128
     drop(f2_session);
     drop(f2);
     let _ = std::fs::remove_dir_all(&f2_dir);
-}
-
-#[test]
-fn buffer_pool_default_and_custom_byte_caps_bound_memory() {
-    let pool = AlignedBufferPool::with_max_bytes(4 * 1024 * 1024);
-    let buffers: Vec<_> = (0..12).map(|_| pool.acquire(1024 * 1024)).collect();
-    drop(buffers);
-    assert!(pool.cached_bytes() <= 4 * 1024 * 1024);
-    assert_eq!(pool.total_pooled(), 4);
-
-    let default_pool = AlignedBufferPool::new();
-    let big: Vec<_> = (0..5)
-        .map(|_| default_pool.acquire(32 * 1024 * 1024))
-        .collect();
-    drop(big);
-    assert!(default_pool.cached_bytes() <= DEFAULT_MAX_POOL_BYTES);
-    assert_eq!(default_pool.total_pooled(), 2);
 }
 
 #[test]
@@ -669,23 +661,26 @@ fn invalid_log_and_store_configs_return_invalid_input_without_panicking() {
         );
     }
 
-    // ColdStore::open_with_options validates data_log BEFORE creating <root>/index.
+    // ColdStore::open validates data_log BEFORE creating <root>/index.
     let cold_root = temp_dir("cold_invalid_data_log");
-    let cold_res = ColdStore::<u64, AtomicU64>::open_with_options(
+    let cold_res = ColdStore::<u64, AtomicU64>::open(
         &cold_root,
-        256,
-        LogConfig {
-            page_bits: 12,
-            memory_pages: 4,
-            ..LogConfig::default()
+        ColdStoreConfig {
+            index_buckets: 256,
+            index_log: LogConfig {
+                page_bits: 12,
+                memory_pages: 4,
+                ..LogConfig::default()
+            },
+            index_device: DeviceOptions::default(),
+            data_log: LogConfig {
+                page_bits: 10,
+                memory_pages: 4,
+                ..LogConfig::default()
+            },
+            data_device: DeviceOptions::default(),
+            ..ColdStoreConfig::default()
         },
-        DeviceOptions::default(),
-        LogConfig {
-            page_bits: 10,
-            memory_pages: 4,
-            ..LogConfig::default()
-        },
-        DeviceOptions::default(),
     );
     assert_eq!(
         cold_res.err().map(|e| e.kind()),
@@ -693,6 +688,6 @@ fn invalid_log_and_store_configs_return_invalid_input_without_panicking() {
     );
     assert!(
         !cold_root.exists(),
-        "ColdStore::open_with_options must validate data_log before creating directories"
+        "ColdStore::open must validate data_log before creating directories"
     );
 }

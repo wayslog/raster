@@ -1,0 +1,965 @@
+#[cfg(test)]
+mod unit_tests {
+    use crate::index::bucket::{Bucket, TAG_SHIFT};
+    use crate::index::*;
+    use std::sync::Arc;
+
+    #[cfg(all(test, not(feature = "stats")))]
+    const _: () = {
+        assert!(std::mem::size_of::<Bucket>() == 64);
+        assert!(std::mem::size_of::<Slot<'_>>() == 16);
+    };
+
+    #[test]
+    fn bucket_is_one_cache_line() {
+        assert_eq!(size_of::<Bucket>(), 64);
+    }
+
+    #[test]
+    fn create_update_find_with_overflow() {
+        let index = HashIndex::new(1);
+        // Same bucket, twenty distinct tags: forces two overflow buckets.
+        for tag in 0..20u64 {
+            let hash = tag << TAG_SHIFT;
+            let slot = index.find_or_create(hash);
+            assert_eq!(slot.entry.address(), Address::INVALID);
+            assert!(slot.try_update(Address::new(1, 64 + tag * 8)));
+        }
+        for tag in 0..20u64 {
+            let slot = index.find(tag << TAG_SHIFT).unwrap();
+            assert_eq!(slot.entry.address(), Address::new(1, 64 + tag * 8));
+        }
+        assert!(index.find(99 << TAG_SHIFT).is_none());
+    }
+
+    #[test]
+    fn concurrent_creation_yields_one_entry_per_tag() {
+        let index = Arc::new(HashIndex::new(1));
+        let threads: Vec<_> = (0..4)
+            .map(|t| {
+                let index = index.clone();
+                std::thread::spawn(move || {
+                    for tag in 0..64u64 {
+                        let slot = index.find_or_create(tag << TAG_SHIFT);
+                        slot.try_update(Address::new(1, 64 + t * 8));
+                    }
+                })
+            })
+            .collect();
+        threads.into_iter().for_each(|t| t.join().unwrap());
+        let mut seen = std::collections::HashMap::new();
+        let mut bucket = Some(&index.table().buckets[0]);
+        while let Some(b) = bucket {
+            for atomic in &b.entries {
+                let entry = Entry(atomic.load(Ordering::Acquire));
+                if !entry.unused() {
+                    *seen.entry(entry.tag()).or_insert(0) += 1;
+                }
+            }
+            bucket = Table::next(b);
+        }
+        assert_eq!(seen.len(), 64);
+        assert!(seen.values().all(|&n| n == 1));
+    }
+
+    #[test]
+    fn try_clear_removes_slot_and_rejects_stale_snapshot() {
+        let index = HashIndex::new(4);
+        let hash = 7u64 << TAG_SHIFT | 1;
+        let slot = index.find_or_create(hash);
+        let rc = Address::new(1, 64).to_read_cache();
+        assert!(slot.try_update(rc));
+        let stale = slot;
+        let current = index.find(hash).unwrap();
+        assert_eq!(current.entry.address(), rc);
+        assert!(!stale.try_clear());
+        assert!(current.try_clear());
+        assert!(index.find(hash).is_none());
+        let recreated = index.find_or_create(hash);
+        assert_eq!(recreated.entry.address(), Address::INVALID);
+    }
+
+    #[test]
+    fn checkpoint_and_split_drop_cold_only_read_cache_entries() {
+        let dir = std::env::temp_dir().join(format!(
+            "raster-index-cold-rc-{}",
+            crate::types::guid::Guid::new()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let index = HashIndex::new(2);
+        let live_hash = 3u64 << TAG_SHIFT;
+        let cold_hash = 5u64 << TAG_SHIFT;
+        let live_addr = Address::new(2, 64);
+        let cold_rc = Address::new(1, 64).to_read_cache();
+        assert!(index.find_or_create(live_hash).try_update(live_addr));
+        assert!(index.find_or_create(cold_hash).try_update(cold_rc));
+
+        let resolve = |address: Address| {
+            if address == cold_rc {
+                Address::INVALID
+            } else {
+                address
+            }
+        };
+        let (ht, ofb) = (dir.join("ht.dat"), dir.join("ofb.dat"));
+        index.write_checkpoint(&ht, &ofb, &resolve).unwrap();
+        let restored = HashIndex::new(2);
+        restored.read_checkpoint(&ht, &ofb).unwrap();
+        assert_eq!(restored.find(live_hash).unwrap().entry.address(), live_addr);
+        assert!(restored.find(cold_hash).is_none());
+
+        let grown = Table::new(4);
+        index.table().split_chunk(
+            &grown,
+            0,
+            &|address| {
+                assert_eq!(address, live_addr);
+                Route::Side {
+                    upper: false,
+                    other: None,
+                }
+            },
+            &resolve,
+        );
+        assert_eq!(grown.find(live_hash).unwrap().entry.address(), live_addr);
+        assert!(grown.find(cold_hash).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn count_linked_overflow_buckets(table: &Table) -> u64 {
+        let mut count = 0u64;
+        for primary in &table.buckets {
+            let mut next = Table::next(primary);
+            while let Some(bucket) = next {
+                count += 1;
+                next = Table::next(bucket);
+            }
+        }
+        count
+    }
+
+    #[test]
+    fn gc_reclaims_all_empty_overflow_buckets_via_epoch() {
+        let index = HashIndex::new(1);
+        let epoch = LightEpoch::new();
+        let reader = epoch.reserve().unwrap();
+        epoch.protect(&reader);
+
+        // 28 distinct tags in 1 primary bucket => primary + 3 overflow buckets.
+        for tag in 0..28u64 {
+            let hash = tag << TAG_SHIFT;
+            assert!(
+                index
+                    .find_or_create(hash)
+                    .try_update(Address::new(1, 64 + tag * 8))
+            );
+        }
+        assert_eq!(index.overflow_bucket_count(), 3);
+        assert_eq!(count_linked_overflow_buckets(index.table()), 3);
+
+        let mut retired = RetiredBuckets::default();
+        index.garbage_collect_chunk(0, Address::new(2, 0), &|a| a, &mut retired);
+        assert_eq!(retired.len(), 3);
+        assert_eq!(index.overflow_bucket_count(), 0);
+        assert_eq!(count_linked_overflow_buckets(index.table()), 0);
+
+        index.retire_buckets(&epoch, retired);
+        let stats = index.stats();
+        assert_eq!(stats.primary_buckets, 1);
+        assert_eq!(stats.overflow_buckets, 0);
+        assert_eq!(stats.pending_reclaim_overflow_buckets, 3);
+        assert_eq!(stats.reclaimed_overflow_buckets, 0);
+
+        // Advancing the reader past the retirement epoch frees the buckets.
+        epoch.protect_and_drain(&reader);
+        let stats = index.stats();
+        assert_eq!(stats.pending_reclaim_overflow_buckets, 0);
+        assert_eq!(stats.reclaimed_overflow_buckets, 3);
+        epoch.release(reader);
+    }
+
+    #[test]
+    fn gc_unlinks_empty_middle_and_tail_buckets_preserving_live_entries() {
+        let index = HashIndex::new(1);
+        let begin = Address::new(5, 0);
+        // 35 distinct tags across primary + 4 overflow buckets (B1..B4).
+        // Keep primary (0..7), B2 (14..21), and B4 (28..35) live; expire B1 (7..14) and B3 (21..28).
+        for tag in 0..35u64 {
+            let live = tag < 7 || (14..21).contains(&tag) || tag >= 28;
+            let addr = if live {
+                Address::new(5, 64 + tag * 8)
+            } else {
+                Address::new(1, 64 + tag * 8)
+            };
+            assert!(index.find_or_create(tag << TAG_SHIFT).try_update(addr));
+        }
+        assert_eq!(index.overflow_bucket_count(), 4);
+        assert_eq!(count_linked_overflow_buckets(index.table()), 4);
+
+        let mut retired = RetiredBuckets::default();
+        index.garbage_collect_chunk(0, begin, &|a| a, &mut retired);
+        assert_eq!(retired.len(), 2);
+        assert_eq!(index.overflow_bucket_count(), 2);
+        assert_eq!(count_linked_overflow_buckets(index.table()), 2);
+        drop(retired);
+
+        for tag in 0..35u64 {
+            let live = tag < 7 || (14..21).contains(&tag) || tag >= 28;
+            let found = index.find(tag << TAG_SHIFT).map(|s| s.entry.address());
+            if live {
+                assert_eq!(found, Some(Address::new(5, 64 + tag * 8)));
+            } else {
+                assert_eq!(found, None);
+            }
+        }
+    }
+
+    #[test]
+    fn concurrent_find_create_append_and_gc_reclamation_with_tag_zero() {
+        use std::sync::atomic::AtomicBool;
+
+        let index = Arc::new(HashIndex::new(2));
+        let epoch = Arc::new(LightEpoch::new());
+        let done = Arc::new(AtomicBool::new(false));
+        let live_begin = Address::new(10, 0);
+
+        // Seed live keys (including tag == 0 in bucket 0) that must never be lost.
+        for bucket in 0..2u64 {
+            for tag in [0u64, 1, 2] {
+                let hash = (tag << TAG_SHIFT) | bucket;
+                assert!(
+                    index
+                        .find_or_create(hash)
+                        .try_update(Address::new(10, 64 + (tag * 2 + bucket) * 8))
+                );
+            }
+        }
+        // Pre-seed enough expired entries in bucket 0 (with tags disjoint from
+        // churners' `10..=73` and `200..=201`) so at least one overflow bucket
+        // is guaranteed to exist before `gc_thread` begins reclaiming.
+        for i in 0..8u64 {
+            let tag = 300 + i;
+            let hash = tag << TAG_SHIFT;
+            assert!(
+                index
+                    .find_or_create(hash)
+                    .try_update(Address::new(1, 64 + i * 8))
+            );
+        }
+
+        let gc_thread = {
+            let index = index.clone();
+            let epoch = epoch.clone();
+            let done = done.clone();
+            std::thread::spawn(move || {
+                let slot = epoch.reserve().unwrap();
+                while !done.load(Ordering::Acquire) {
+                    epoch.protect_and_drain(&slot);
+                    let mut retired = RetiredBuckets::default();
+                    index.garbage_collect_chunk(0, live_begin, &|a| a, &mut retired);
+                    index.retire_buckets(&epoch, retired);
+                    std::thread::yield_now();
+                }
+                epoch.release(slot);
+            })
+        };
+
+        let churners: Vec<_> = (0..2u64)
+            .map(|tid| {
+                let index = index.clone();
+                let epoch = epoch.clone();
+                std::thread::spawn(move || {
+                    let slot = epoch.reserve().unwrap();
+                    for round in 0..12u64 {
+                        epoch.protect_and_drain(&slot);
+                        // Mix expired tags (cleared by GC) and tag == 0 lookups/updates.
+                        for i in 0..16u64 {
+                            let tag = 10 + tid * 32 + i + (round % 2) * 16;
+                            let hash = (tag << TAG_SHIFT) | (i & 1);
+                            let s = index.find_or_create(hash);
+                            let _ = s.try_update(Address::new(1, 64 + i * 8));
+                        }
+                        // Exercise tag == 0 (shares tag bits with RETIRED_SLOT).
+                        let zero_hash = tid & 1;
+                        let found = index.find(zero_hash).expect("live tag 0 present");
+                        assert_eq!(found.entry.address(), Address::new(10, 64 + (tid & 1) * 8));
+                        // Also exercise create + try_clear under concurrent GC.
+                        let scratch = index.find_or_create((200 + tid) << TAG_SHIFT);
+                        let _ = scratch.try_clear();
+                    }
+                    epoch.release(slot);
+                })
+            })
+            .collect();
+
+        for t in churners {
+            t.join().unwrap();
+        }
+        done.store(true, Ordering::Release);
+        gc_thread.join().unwrap();
+
+        // Final GC pass clears all remaining expired entries and reclaims emptied buckets.
+        let slot = epoch.reserve().unwrap();
+        epoch.protect_and_drain(&slot);
+        let mut retired = RetiredBuckets::default();
+        index.garbage_collect_chunk(0, live_begin, &|a| a, &mut retired);
+        index.retire_buckets(&epoch, retired);
+        epoch.protect_and_drain(&slot);
+        epoch.release(slot);
+        epoch.drain_all();
+
+        let stats = index.stats();
+        assert_eq!(
+            stats.overflow_buckets,
+            count_linked_overflow_buckets(index.table())
+        );
+        assert_eq!(stats.overflow_buckets, 0);
+        assert_eq!(stats.pending_reclaim_overflow_buckets, 0);
+        assert!(stats.reclaimed_overflow_buckets > 0);
+        // Every seeded live key (including tag == 0) is still intact.
+        for bucket in 0..2u64 {
+            for tag in [0u64, 1, 2] {
+                let hash = (tag << TAG_SHIFT) | bucket;
+                assert_eq!(
+                    index.find(hash).map(|s| s.entry.address()),
+                    Some(Address::new(10, 64 + (tag * 2 + bucket) * 8))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn concurrent_gc_threads_on_same_chunk_retire_each_bucket_once() {
+        use std::sync::Barrier;
+
+        let index = Arc::new(HashIndex::new(1));
+        let epoch = Arc::new(LightEpoch::new());
+        for tag in 0..35u64 {
+            assert!(
+                index
+                    .find_or_create(tag << TAG_SHIFT)
+                    .try_update(Address::new(1, 64 + tag * 8))
+            );
+        }
+        assert_eq!(index.overflow_bucket_count(), 4);
+
+        let barrier = Arc::new(Barrier::new(2));
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let index = index.clone();
+                let epoch = epoch.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    let slot = epoch.reserve().unwrap();
+                    epoch.protect_and_drain(&slot);
+                    barrier.wait();
+                    let mut retired = RetiredBuckets::default();
+                    index.garbage_collect_chunk(0, Address::new(2, 0), &|a| a, &mut retired);
+                    let count = retired.len();
+                    index.retire_buckets(&epoch, retired);
+                    epoch.release(slot);
+                    count
+                })
+            })
+            .collect();
+        let total_retired: usize = handles.into_iter().map(|h| h.join().unwrap()).sum();
+        epoch.drain_all();
+
+        assert_eq!(total_retired, 4);
+        assert_eq!(index.overflow_bucket_count(), 0);
+        assert_eq!(count_linked_overflow_buckets(index.table()), 0);
+        let stats = index.stats();
+        assert_eq!(stats.pending_reclaim_overflow_buckets, 0);
+        assert_eq!(stats.reclaimed_overflow_buckets, 4);
+    }
+
+    #[test]
+    fn split_chunk_tracks_overflow_bucket_count() {
+        let index = HashIndex::new(1);
+        for tag in 0..20u64 {
+            assert!(
+                index
+                    .find_or_create(tag << TAG_SHIFT)
+                    .try_update(Address::new(2, 64 + tag * 8))
+            );
+        }
+        assert_eq!(index.overflow_bucket_count(), 2);
+
+        let grown = Table::new(2);
+        index.table().split_chunk(
+            &grown,
+            0,
+            &|address| Route::Side {
+                upper: (address.offset() / 8) % 2 == 1,
+                other: None,
+            },
+            &|a| a,
+        );
+        // 10 entries in lower (1 overflow) + 10 entries in upper (1 overflow) = 2 overflow buckets.
+        assert_eq!(grown.overflow_bucket_count(), 2);
+        assert_eq!(count_linked_overflow_buckets(&grown), 2);
+    }
+
+    #[cfg(feature = "stats")]
+    #[test]
+    fn op_stats_track_find_create_update_clear_reload_and_store() {
+        let index = HashIndex::new(4);
+        assert_eq!(index.op_stats(), crate::stats::HashIndexOpStats::default());
+
+        let h1 = 1u64 << TAG_SHIFT;
+        let h2 = 2u64 << TAG_SHIFT | 1;
+        assert!(index.find(h1).is_none());
+
+        let s1 = index.find_or_create(h1);
+        assert!(s1.try_update(Address::new(1, 64)));
+        // Stale update fails and counts as a failed try_update call.
+        assert!(!s1.try_update(Address::new(1, 128)));
+
+        // Reload preserves stats tracking.
+        let reloaded = s1.reload();
+        assert_eq!(reloaded.entry.address(), Address::new(1, 64));
+        assert!(reloaded.try_update(Address::new(1, 192)));
+        let found = index.find(h1).unwrap();
+        assert!(found.try_clear());
+
+        // Recovery store increments update_entry_calls.
+        let s2 = index.find_or_create(h2);
+        s2.store(Address::new(2, 64));
+
+        let stats = index.op_stats();
+        assert_eq!(stats.find_entry_calls, 2);
+        assert_eq!(stats.find_entry_success_count, 1);
+        assert_eq!(stats.find_or_create_entry_calls, 2);
+        assert_eq!(stats.try_update_entry_calls, 4);
+        assert_eq!(stats.try_update_entry_success_count, 3);
+        assert_eq!(stats.update_entry_calls, 1);
+
+        index.disable_stats_collection();
+        let _ = index.find(h2);
+        let _ = index.find_or_create(3u64 << TAG_SHIFT);
+        s2.store(Address::new(2, 128));
+        assert_eq!(index.op_stats(), stats);
+
+        index.enable_stats_collection();
+        index.reset_op_stats();
+        assert_eq!(index.op_stats(), crate::stats::HashIndexOpStats::default());
+    }
+}
+
+#[cfg(test)]
+mod checkpoint_tests {
+    use crate::device::aligned_buf::AlignedBuf;
+    use crate::index::bucket::{RESERVED_BIT, RETIRED_SLOT, TAG_SHIFT};
+    use crate::index::checkpoint::{
+        CHECKPOINT_MAGIC, CHECKPOINT_MAGIC_V2, HEADER_SIZE_V2, fill_v2_header, sync_parent_dirs,
+    };
+    use crate::index::*;
+
+    #[test]
+    fn checkpoint_round_trip_with_overflow_and_tentative_entries() {
+        let dir = std::env::temp_dir().join(format!("raster-index-ckpt-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let index = HashIndex::new(2);
+        for tag in 0..40u64 {
+            let slot = index.find_or_create(tag << TAG_SHIFT | (tag & 1));
+            slot.try_update(Address::new(3, 64 + tag * 24));
+        }
+        // A leftover tentative entry must not survive recovery.
+        index.table().buckets[0].entries[0]
+            .store(Entry::new(Address::INVALID, 99, true).0, Ordering::Release);
+        let (ht, ofb) = (dir.join("ht.dat"), dir.join("ofb.dat"));
+        assert!(index.write_checkpoint(&ht, &ofb, &|a| a).unwrap() > 0);
+        let restored = HashIndex::new(2);
+        restored.read_checkpoint(&ht, &ofb).unwrap();
+        for tag in 1..40u64 {
+            let slot = restored.find(tag << TAG_SHIFT | (tag & 1)).unwrap();
+            assert_eq!(slot.entry.address(), Address::new(3, 64 + tag * 24));
+        }
+        assert!(restored.find(99 << TAG_SHIFT).is_none());
+        // A different configured size is replaced by the checkpoint's size.
+        let resized = HashIndex::new(4);
+        resized.read_checkpoint(&ht, &ofb).unwrap();
+        assert_eq!(resized.buckets(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn write_table_v2_buffered(
+        table: &Table,
+        ht: &Path,
+        ofb: &Path,
+        resolve: Resolve<'_>,
+    ) -> io::Result<IndexCheckpointSummary> {
+        assert!(table.buckets.len() >= 64);
+        let parts = table.checkpoint_parts();
+        let ht_file = File::create(ht)?;
+        let mut header = AlignedBuf::new_direct(HEADER_SIZE_V2);
+        let bytes = header.as_mut_prefix(HEADER_SIZE_V2);
+        fill_v2_header(bytes, table.buckets(), parts);
+        crate::device::segment_cache::write_all_at(&ht_file, bytes, 0)?;
+        let summary = table.write_checkpoint_v2_parts(&ht_file, ofb, parts, Some(resolve))?;
+        sync_parent_dirs(ht, ofb)?;
+        Ok(summary)
+    }
+
+    #[test]
+    fn direct_checkpoint_round_trip_small_and_fallback() {
+        let dir = std::env::temp_dir().join(format!(
+            "raster-index-direct-small-{}",
+            crate::types::guid::Guid::new()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // buckets < 64 falls back to v1 even when `direct == true`.
+        let small = HashIndex::new(16);
+        let small_hash = 5u64 << TAG_SHIFT | 3;
+        let small_addr = Address::new(2, 64);
+        assert!(small.find_or_create(small_hash).try_update(small_addr));
+        let (ht_small, ofb_small) = (dir.join("small_ht.dat"), dir.join("small_ofb.dat"));
+        assert_eq!(
+            small
+                .write_checkpoint_with_direct(&ht_small, &ofb_small, None, true)
+                .unwrap()
+                .ofb_count,
+            0
+        );
+        let header_bytes = std::fs::read(&ht_small).unwrap();
+        assert_eq!(
+            u64::from_le_bytes(header_bytes[..8].try_into().unwrap()),
+            CHECKPOINT_MAGIC
+        );
+        let restored_small = HashIndex::new(16);
+        restored_small
+            .read_checkpoint(&ht_small, &ofb_small)
+            .unwrap();
+        assert_eq!(
+            restored_small.find(small_hash).unwrap().entry.address(),
+            small_addr
+        );
+
+        // buckets == 64: exercises both `write_checkpoint_with_direct(..., true)`
+        // and the v2 4096-byte-header + aligned-chunk path with overflow & read-cache.
+        let index = HashIndex::new(64);
+        let cold_rc = Address::new(1, 64).to_read_cache();
+        let live_rc = Address::new(1, 128).to_read_cache();
+        let live_log = Address::new(4, 256);
+        for tag in 0..20u64 {
+            let hash = (tag << TAG_SHIFT) | 7;
+            let addr = Address::new(3, 64 + tag * 24);
+            assert!(index.find_or_create(hash).try_update(addr));
+        }
+        let rc_hash = 30u64 << TAG_SHIFT | 7;
+        let cold_hash = 31u64 << TAG_SHIFT | 7;
+        assert!(index.find_or_create(rc_hash).try_update(live_rc));
+        assert!(index.find_or_create(cold_hash).try_update(cold_rc));
+
+        let resolve = |addr: Address| {
+            if addr == live_rc {
+                live_log
+            } else if addr == cold_rc {
+                Address::INVALID
+            } else {
+                addr
+            }
+        };
+
+        let (ht_direct, ofb_direct) = (dir.join("direct_ht.dat"), dir.join("direct_ofb.dat"));
+        let summary = index
+            .write_checkpoint_with_direct(&ht_direct, &ofb_direct, Some(&resolve), true)
+            .unwrap();
+        assert!(summary.ofb_count > 0);
+        let restored = HashIndex::new(8);
+        restored.read_checkpoint(&ht_direct, &ofb_direct).unwrap();
+        assert_eq!(restored.buckets(), 64);
+        for tag in 0..20u64 {
+            assert_eq!(
+                restored
+                    .find((tag << TAG_SHIFT) | 7)
+                    .unwrap()
+                    .entry
+                    .address(),
+                Address::new(3, 64 + tag * 24)
+            );
+        }
+        assert_eq!(restored.find(rc_hash).unwrap().entry.address(), live_log);
+        assert!(restored.find(cold_hash).is_none());
+
+        // Also test the v2 format writer/reader explicitly on all platforms.
+        let (ht_v2, ofb_v2) = (dir.join("v2_ht.dat"), dir.join("v2_ofb.dat"));
+        assert_eq!(
+            write_table_v2_buffered(index.table(), &ht_v2, &ofb_v2, &resolve).unwrap(),
+            summary
+        );
+        let v2_bytes = std::fs::read(&ht_v2).unwrap();
+        assert_eq!(v2_bytes.len(), HEADER_SIZE_V2 + 64 * 64);
+        assert_eq!(
+            u64::from_le_bytes(v2_bytes[..8].try_into().unwrap()),
+            CHECKPOINT_MAGIC_V2
+        );
+        let restored_v2 = HashIndex::new(4);
+        restored_v2.read_checkpoint(&ht_v2, &ofb_v2).unwrap();
+        assert_eq!(restored_v2.buckets(), 64);
+        assert_eq!(restored_v2.find(rc_hash).unwrap().entry.address(), live_log);
+        assert!(restored_v2.find(cold_hash).is_none());
+        for tag in 0..20u64 {
+            assert_eq!(
+                restored_v2
+                    .find((tag << TAG_SHIFT) | 7)
+                    .unwrap()
+                    .entry
+                    .address(),
+                Address::new(3, 64 + tag * 24)
+            );
+        }
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn direct_v2_multi_part_round_trip() {
+        let dir = std::env::temp_dir().join(format!(
+            "raster-index-v2-parts-{}",
+            crate::types::guid::Guid::new()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let index = HashIndex::new(1 << 17);
+        assert_eq!(index.table().checkpoint_parts(), 2);
+        let buckets = [5u64, (1 << 16) + 9];
+        for &bucket in &buckets {
+            for tag in 0..20u64 {
+                assert!(
+                    index
+                        .find_or_create((tag << TAG_SHIFT) | bucket)
+                        .try_update(Address::new(2, 64 + tag * 24 + bucket))
+                );
+            }
+        }
+        let (ht, ofb) = (dir.join("ht.dat"), dir.join("ofb.dat"));
+        assert_eq!(
+            write_table_v2_buffered(index.table(), &ht, &ofb, &|a| a)
+                .unwrap()
+                .ofb_count,
+            4
+        );
+        assert_eq!(
+            std::fs::metadata(&ht).unwrap().len(),
+            HEADER_SIZE_V2 as u64 + (1u64 << 17) * 64
+        );
+        let restored = HashIndex::new(1 << 17);
+        restored.read_checkpoint(&ht, &ofb).unwrap();
+        for &bucket in &buckets {
+            for tag in 0..20u64 {
+                assert_eq!(
+                    restored
+                        .find((tag << TAG_SHIFT) | bucket)
+                        .unwrap()
+                        .entry
+                        .address(),
+                    Address::new(2, 64 + tag * 24 + bucket)
+                );
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn read_checkpoint_rejects_truncated_v2_and_bad_magic() {
+        let dir = std::env::temp_dir().join(format!(
+            "raster-index-invalid-{}",
+            crate::types::guid::Guid::new()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ofb = dir.join("ofb.dat");
+
+        // Truncated v2 header (100 bytes < 4096).
+        let ht_trunc = dir.join("trunc_ht.dat");
+        let mut trunc = vec![0u8; 100];
+        trunc[0..8].copy_from_slice(&CHECKPOINT_MAGIC_V2.to_le_bytes());
+        trunc[8..16].copy_from_slice(&64u64.to_le_bytes());
+        trunc[16..24].copy_from_slice(&1u64.to_le_bytes());
+        std::fs::write(&ht_trunc, &trunc).unwrap();
+        let table = HashIndex::new(64);
+        let err = table.read_checkpoint(&ht_trunc, &ofb).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+        // Invalid magic with huge power-of-two bucket count must fail before resizing.
+        let ht_bad = dir.join("bad_ht.dat");
+        let mut bad = Vec::with_capacity(24);
+        bad.extend_from_slice(&0xBAD0_0000_0000_0001u64.to_le_bytes());
+        bad.extend_from_slice(&(1u64 << 50).to_le_bytes());
+        bad.extend_from_slice(&1u64.to_le_bytes());
+        std::fs::write(&ht_bad, &bad).unwrap();
+        let small = HashIndex::new(8);
+        let err = small.read_checkpoint(&ht_bad, &ofb).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(small.buckets(), 8);
+
+        // Valid magic with huge power-of-two bucket count on a small file must fail
+        // before resizing (no OOM).
+        let ht_huge = dir.join("huge_ht.dat");
+        let mut huge = Vec::with_capacity(24);
+        huge.extend_from_slice(&CHECKPOINT_MAGIC.to_le_bytes());
+        huge.extend_from_slice(&(1u64 << 50).to_le_bytes());
+        huge.extend_from_slice(&1u64.to_le_bytes());
+        std::fs::write(&ht_huge, &huge).unwrap();
+        let err = small.read_checkpoint(&ht_huge, &ofb).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(small.buckets(), 8);
+
+        // Non-zero byte in v2 header padding must be rejected.
+        let ht_pad = dir.join("bad_pad_ht.dat");
+        let mut bad_pad = vec![0u8; HEADER_SIZE_V2 + 64 * 64];
+        fill_v2_header(&mut bad_pad, 64, 1);
+        bad_pad[100] = 1;
+        std::fs::write(&ht_pad, &bad_pad).unwrap();
+        let err = HashIndex::new(64)
+            .read_checkpoint(&ht_pad, &ofb)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn read_checkpoint_verified_checks_entries_retired_slots_and_invalid_addr() {
+        let dir = std::env::temp_dir().join(format!(
+            "raster-index-verify-entries-{}",
+            crate::types::guid::Guid::new()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let valid_boundary =
+            |a: Address| !a.in_read_cache() && a.offset() < 4096 && a.offset().is_multiple_of(8);
+        let final_address = Address::new(2, 128);
+
+        // Valid checkpoint containing: live address, non-tentative Address::INVALID
+        // (left by find_or_create before CAS), and RETIRED_SLOT (tentative + bit 62).
+        let index = HashIndex::new(4);
+        let live_hash = 1u64 << TAG_SHIFT;
+        let empty_hash = 2u64 << TAG_SHIFT;
+        assert!(
+            index
+                .find_or_create(live_hash)
+                .try_update(Address::new(1, 64))
+        );
+        let _ = index.find_or_create(empty_hash); // clears tentative, leaves Address::INVALID
+        index.table().buckets[0].entries[2].store(RETIRED_SLOT, Ordering::Release);
+
+        let (ht, ofb) = (dir.join("ht.dat"), dir.join("ofb.dat"));
+        let summary = index
+            .write_checkpoint_with_direct(&ht, &ofb, None, false)
+            .unwrap();
+        let verify = CheckpointVerify {
+            expected_table_size: 4,
+            expected_ofb_count: summary.ofb_count,
+            expected_ht_crc: summary.ht_crc,
+            expected_ofb_crc: summary.ofb_crc,
+            final_address,
+            valid_record_boundary: &valid_boundary,
+        };
+        let restored = HashIndex::new(4);
+        restored
+            .read_checkpoint_verified(&ht, &ofb, &verify)
+            .unwrap();
+        assert_eq!(
+            restored.find(live_hash).unwrap().entry.address(),
+            Address::new(1, 64)
+        );
+        assert_eq!(
+            restored.find(empty_hash).unwrap().entry.address(),
+            Address::INVALID
+        );
+        assert_eq!(
+            restored.table().buckets[0].entries[2].load(Ordering::Relaxed),
+            0
+        );
+
+        // Each corrupt non-tentative entry (even with a matching CRC) must be rejected.
+        let bad_entries = [
+            Entry::new(final_address, 3, false).0,       // == final_address
+            Entry::new(Address::new(1, 65), 3, false).0, // unaligned offset
+            Entry::new(Address::new(1, 64).to_read_cache(), 3, false).0, // read-cache bit
+            Entry::new(Address::new(1, 64), 3, false).0 | RESERVED_BIT, // reserved bit 62
+        ];
+        for (i, bad_word) in bad_entries.into_iter().enumerate() {
+            let bad_index = HashIndex::new(4);
+            bad_index.table().buckets[0].entries[0].store(bad_word, Ordering::Release);
+            let (bht, bofb) = (
+                dir.join(format!("bad_{i}_ht.dat")),
+                dir.join(format!("bad_{i}_ofb.dat")),
+            );
+            let bad_summary = bad_index
+                .write_checkpoint_with_direct(&bht, &bofb, None, false)
+                .unwrap();
+            let bad_verify = CheckpointVerify {
+                expected_table_size: 4,
+                expected_ofb_count: bad_summary.ofb_count,
+                expected_ht_crc: bad_summary.ht_crc,
+                expected_ofb_crc: bad_summary.ofb_crc,
+                final_address,
+                valid_record_boundary: &valid_boundary,
+            };
+            let err = HashIndex::new(4)
+                .read_checkpoint_verified(&bht, &bofb, &bad_verify)
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "bad entry case {i}");
+        }
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn index_checkpoint_v1_v2_compat_and_header_validation() {
+        let dir = std::env::temp_dir().join(format!(
+            "raster-ckpt-v1-v2-compat-{}",
+            crate::types::guid::Guid::new()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let index = HashIndex::new(64);
+        let live_rc = Address::new(1, 64).to_read_cache();
+        let live_log = Address::new(4, 128);
+        let cold_rc = Address::new(1, 192).to_read_cache();
+
+        for tag in 0..20u64 {
+            let hash = (tag << 48) | 5;
+            assert!(
+                index
+                    .find_or_create(hash)
+                    .try_update(Address::new(2, 64 + tag * 24))
+            );
+        }
+        let live_rc_hash = (30u64 << 48) | 5;
+        let cold_rc_hash = (31u64 << 48) | 5;
+        assert!(index.find_or_create(live_rc_hash).try_update(live_rc));
+        assert!(index.find_or_create(cold_rc_hash).try_update(cold_rc));
+
+        let (ht_v1, ofb) = (dir.join("v1_ht.dat"), dir.join("ofb.dat"));
+        let ofb_count = index
+            .write_checkpoint(&ht_v1, &ofb, &|addr| {
+                if addr == live_rc {
+                    live_log
+                } else if addr == cold_rc {
+                    Address::INVALID
+                } else {
+                    addr
+                }
+            })
+            .unwrap();
+        assert!(ofb_count > 0);
+
+        let v1_bytes = std::fs::read(&ht_v1).unwrap();
+        assert_eq!(
+            u64::from_le_bytes(v1_bytes[..8].try_into().unwrap()),
+            CHECKPOINT_MAGIC
+        );
+        let restored_v1 = HashIndex::new(8);
+        restored_v1.read_checkpoint(&ht_v1, &ofb).unwrap();
+        assert_eq!(restored_v1.buckets(), 64);
+        assert_eq!(
+            restored_v1.find(live_rc_hash).unwrap().entry.address(),
+            live_log
+        );
+        assert!(restored_v1.find(cold_rc_hash).is_none());
+
+        let ht_v2 = dir.join("v2_ht.dat");
+        let mut v2_bytes = vec![0u8; HEADER_SIZE_V2 + v1_bytes.len() - 24];
+        v2_bytes[0..8].copy_from_slice(&CHECKPOINT_MAGIC_V2.to_le_bytes());
+        v2_bytes[8..24].copy_from_slice(&v1_bytes[8..24]);
+        v2_bytes[HEADER_SIZE_V2..].copy_from_slice(&v1_bytes[24..]);
+        std::fs::write(&ht_v2, &v2_bytes).unwrap();
+
+        let restored_v2 = HashIndex::new(4);
+        restored_v2.read_checkpoint(&ht_v2, &ofb).unwrap();
+        assert_eq!(restored_v2.buckets(), 64);
+        for tag in 0..20u64 {
+            assert_eq!(
+                restored_v2.find((tag << 48) | 5).unwrap().entry.address(),
+                Address::new(2, 64 + tag * 24)
+            );
+        }
+        assert_eq!(
+            restored_v2.find(live_rc_hash).unwrap().entry.address(),
+            live_log
+        );
+        assert!(restored_v2.find(cold_rc_hash).is_none());
+
+        let ht_trunc = dir.join("trunc_v2_ht.dat");
+        std::fs::write(&ht_trunc, &v2_bytes[..512]).unwrap();
+        let trunc_err = HashIndex::new(64)
+            .read_checkpoint(&ht_trunc, &ofb)
+            .unwrap_err();
+        assert_eq!(trunc_err.kind(), io::ErrorKind::UnexpectedEof);
+
+        let ht_bad = dir.join("bad_magic_ht.dat");
+        let mut bad = [0u8; 24];
+        bad[0..8].copy_from_slice(&0xDEAD_BEEF_DEAD_BEEFu64.to_le_bytes());
+        bad[8..16].copy_from_slice(&(1u64 << 50).to_le_bytes());
+        bad[16..24].copy_from_slice(&1u64.to_le_bytes());
+        std::fs::write(&ht_bad, bad).unwrap();
+        let untouched = HashIndex::new(8);
+        let bad_err = untouched.read_checkpoint(&ht_bad, &ofb).unwrap_err();
+        assert_eq!(bad_err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(untouched.buckets(), 8);
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod parallel_checkpoint_tests {
+    use crate::index::bucket::TAG_SHIFT;
+    use crate::index::*;
+
+    #[test]
+    fn multi_part_checkpoint_round_trips_overflow_in_every_part() {
+        let dir = std::env::temp_dir().join(format!("raster-index-parts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let index = HashIndex::new(1 << 17);
+        assert_eq!(index.table().checkpoint_parts(), 2);
+        // Twenty tags in a bucket of each part force overflow chains in both.
+        let buckets = [5u64, (1 << 16) + 9];
+        for &bucket in &buckets {
+            for tag in 0..20u64 {
+                let slot = index.find_or_create(tag << TAG_SHIFT | bucket);
+                slot.try_update(Address::new(2, 64 + tag * 24 + bucket));
+            }
+        }
+        let (ht, ofb) = (dir.join("ht.dat"), dir.join("ofb.dat"));
+        assert_eq!(index.write_checkpoint(&ht, &ofb, &|a| a).unwrap(), 4);
+        let restored = HashIndex::new(1 << 17);
+        restored.read_checkpoint(&ht, &ofb).unwrap();
+        for &bucket in &buckets {
+            for tag in 0..20u64 {
+                let slot = restored.find(tag << TAG_SHIFT | bucket).unwrap();
+                assert_eq!(
+                    slot.entry.address(),
+                    Address::new(2, 64 + tag * 24 + bucket)
+                );
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod checkpoint_timing {
+    use crate::index::*;
+
+    /// `cargo test --release --lib checkpoint_timing -- --ignored --nocapture`
+    #[test]
+    #[ignore = "timing only"]
+    fn time_large_index_checkpoint() {
+        let dir = std::env::temp_dir().join(format!("raster-index-time-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let index = HashIndex::new(1 << 22);
+        for key in 0..4_000_000u64 {
+            let hash = key.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            index.find_or_create(hash).try_update(Address::new(1, 64));
+        }
+        let (ht, ofb) = (dir.join("ht.dat"), dir.join("ofb.dat"));
+        for _ in 0..3 {
+            let started = std::time::Instant::now();
+            index.write_checkpoint(&ht, &ofb, &|a| a).unwrap();
+            eprintln!("write_checkpoint: {:?}", started.elapsed());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

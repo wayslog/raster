@@ -1,9 +1,7 @@
 mod common;
 
 use common::varlen::{TestDirectory, VarKey, VarRequest, VarValue};
-use raster::core::LogConfig;
-use raster::core::f2::{F2Config, F2Kv, F2Session};
-use raster::core::{ReadContext, Status};
+use raster::{F2Config, F2Kv, F2Session, LogConfig, ReadContext, Status};
 
 type Store = F2Kv<VarKey, VarValue>;
 
@@ -205,9 +203,7 @@ fn multi_generation_checkpoints_remove_retired_dirs_and_bound_catalog_size() {
 }
 
 fn run_multi_worker_recovery(workers: usize, hot_read_cache: bool, auto_compaction: bool) {
-    use raster::core::ReadCacheConfig;
-    use raster::core::auto_compact::AutoCompactionConfig;
-    use raster::core::guid::Guid;
+    use raster::{AutoCompactionConfig, Guid, ReadCacheConfig};
     use std::sync::{Arc, Barrier};
     use std::time::Duration;
 
@@ -378,9 +374,7 @@ fn run_concurrent_f2_recovery(
     auto_compaction: bool,
     lazy: bool,
 ) {
-    use raster::core::auto_compact::AutoCompactionConfig;
-    use raster::core::guid::Guid;
-    use raster::core::{F2CheckpointPhase, LogCallback, ReadCacheConfig};
+    use raster::{AutoCompactionConfig, F2CheckpointPhase, Guid, LogCallback, ReadCacheConfig};
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Barrier, Mutex};
@@ -630,7 +624,7 @@ fn concurrent_f2_recovery_matrix() {
 
 #[test]
 fn concurrent_f2_zero_sessions_and_reopen() {
-    use raster::core::F2CheckpointPhase;
+    use raster::F2CheckpointPhase;
 
     let dir = TestDirectory::new("f2-conc-zero-sessions");
     let cfg = config(&dir);
@@ -662,8 +656,8 @@ fn concurrent_f2_zero_sessions_and_reopen() {
 
 #[test]
 fn concurrent_f2_full_128_slots_without_driver_session() {
-    use raster::core::MAX_SESSIONS;
-    use raster::core::{F2CheckpointPhase, LogCallback};
+    use raster::MAX_SESSIONS;
+    use raster::{F2CheckpointPhase, LogCallback};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -721,7 +715,7 @@ fn concurrent_f2_full_128_slots_without_driver_session() {
 
 #[test]
 fn concurrent_f2_lazy_window_clamps_mid_page_hot_compaction_and_wakes_early() {
-    use raster::core::F2CheckpointPhase;
+    use raster::F2CheckpointPhase;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
@@ -794,7 +788,7 @@ fn concurrent_f2_lazy_window_clamps_mid_page_hot_compaction_and_wakes_early() {
         compact_res.until,
         tail_at_ckpt_start
     );
-    assert!(compact_res.until > raster::core::Address::new(0, 64));
+    assert!(compact_res.until > raster::Address::new(0, 64));
 
     // Drive the cold checkpoint to completion on active_session.
     while store.checkpoint_phase() != F2CheckpointPhase::Rest {
@@ -833,7 +827,7 @@ fn concurrent_f2_lazy_window_clamps_mid_page_hot_compaction_and_wakes_early() {
 
 #[test]
 fn concurrent_f2_cold_compaction_runs_during_hot_checkpoint_and_lazy_window() {
-    use raster::core::F2CheckpointPhase;
+    use raster::F2CheckpointPhase;
     use std::time::Duration;
 
     let dir = TestDirectory::new("f2-conc-cold-compact");
@@ -927,7 +921,7 @@ fn concurrent_f2_cold_compaction_runs_during_hot_checkpoint_and_lazy_window() {
 
 #[test]
 fn concurrent_f2_rejection_and_failure_isolation() {
-    use raster::core::{F2CheckpointPhase, LogCallback};
+    use raster::{F2CheckpointPhase, LogCallback};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -1068,7 +1062,7 @@ fn concurrent_f2_rejection_and_failure_isolation() {
 
 #[test]
 fn concurrent_f2_mid_checkpoint_session_drop_and_store_drop_during_lazy_wait() {
-    use raster::core::{F2CheckpointPhase, LogCallback};
+    use raster::{F2CheckpointPhase, LogCallback};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Barrier};
     use std::time::{Duration, Instant};
@@ -1157,7 +1151,7 @@ fn concurrent_f2_mid_checkpoint_session_drop_and_store_drop_during_lazy_wait() {
 
 #[test]
 fn concurrent_f2_callback_panic_resilience() {
-    use raster::core::{F2CheckpointPhase, LogCallback};
+    use raster::{F2CheckpointPhase, LogCallback};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Barrier};
 
@@ -1228,7 +1222,7 @@ fn concurrent_f2_callback_panic_resilience() {
 
 #[test]
 fn concurrent_f2_routed_rmw_disk_collision_and_shared_key_cpr() {
-    use raster::core::{F2CheckpointPhase, LogCallback};
+    use raster::{F2CheckpointPhase, LogCallback};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Barrier, Mutex};
 
@@ -1349,7 +1343,7 @@ fn concurrent_f2_routed_rmw_disk_collision_and_shared_key_cpr() {
 
 #[test]
 fn concurrent_f2_simultaneous_checkpoint_starts_and_drop_op_panic() {
-    use raster::core::{F2CheckpointPhase, KeyContext, LogCallback};
+    use raster::{F2CheckpointPhase, KeyContext, LogCallback};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Barrier};
     use std::time::Duration;
@@ -1432,7 +1426,9 @@ fn concurrent_f2_simultaneous_checkpoint_starts_and_drop_op_panic() {
     }
     let cut = store.hot_compaction_limit();
     assert!(cut.page() > 0);
-    assert_eq!(store.compact_hot(cut, 2).unwrap().begin_address, cut);
+    // Use 1 compaction worker so key 0 is migrated first deterministically and
+    // evicted below `cold.head_address()` (2 threads can race and place key 0 in RAM).
+    assert_eq!(store.compact_hot(cut, 1).unwrap().begin_address, cut);
 
     let ok_callbacks = Arc::new(AtomicUsize::new(0));
     let ok_cb_count = ok_callbacks.clone();
@@ -1448,17 +1444,27 @@ fn concurrent_f2_simultaneous_checkpoint_starts_and_drop_op_panic() {
         let ready1 = &ready;
         let active1 = &ckpt_active;
         let panicker = scope.spawn(move || {
-            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut session = store1.try_start_session().unwrap();
-                let mut req = PanickingRead(VarRequest::<false>::new(0, 73, 0));
-                assert_eq!(session.read(&mut req, 1), Status::Pending);
-                ready1.wait();
-                active1.wait();
-                // Dropping `session` drives the pending cold read, whose
-                // `on_complete` panics mid-checkpoint!
+            let mut session = store1.try_start_session().unwrap();
+            let mut req = PanickingRead(VarRequest::<false>::new(0, 73, 0));
+            assert_eq!(session.read(&mut req, 1), Status::Pending);
+            ready1.wait();
+            active1.wait();
+            // Dropping `session` drives the pending cold read, whose
+            // `on_complete` panics mid-checkpoint! Only wrap `drop(session)`
+            // so a setup assertion failure can never silently skip the barriers.
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                 drop(session);
             }));
-            assert!(res.is_err(), "panicking read callback must unwind drop");
+            let payload = res.expect_err("panicking read callback must unwind drop");
+            let msg = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("");
+            assert!(
+                msg.contains("simulated user read callback panic"),
+                "unexpected panic payload: {msg}"
+            );
         });
 
         let store2 = &store;

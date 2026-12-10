@@ -2,7 +2,7 @@
 
 ## 当前 RasterKV API
 
-Rust 入口为 `raster::core::*`（F2 入口位于 `raster::core::f2::*`、`raster::core::cold_store::*`、`raster::core::cold_index::*`）。这部分描述当前实现：已提供跨平台 `FileDevice`（含 Linux `O_DIRECT` 与 Windows IOCP `FILE_FLAG_NO_BUFFERING`）、Linux 可选 `--features io_uring` `IoUringDevice`、`NullDevice` 与 `DeviceOptions`，以及可选 `--features stats` 统计接口；后面的 C++ API 调查保留历史证据，其中 `StorageDevice`/Azure Blob 与 C++ 二进制检查点互通已由 [ADR 0005](adr/0005-extended-storage-and-checkpoint-format-scope.md) 正式裁决为不支持（`wontfix`）。
+Rust 公共入口为 crate 根 `raster::*` 与分层子模块 `raster::{types, device, scan, store, tier, inspect}`（及可选 `raster::stats`；其中 F2 位于 `raster::tier::f2`、`raster::tier::cold_store`、`raster::tier::cold_index`）。这部分描述当前实现：已提供跨平台 `FileDevice`（含 Linux `O_DIRECT` 与 Windows IOCP `FILE_FLAG_NO_BUFFERING`）、Linux 可选 `--features io_uring` `IoUringDevice`、`NullDevice` 与组合化 `DeviceOptions`（嵌入 `StoreConfig::device`、`F2Config::device`、`ColdIndexConfig::device`、`ColdStoreConfig::{index_device,data_device}`），以及可选 `--features stats` / `--features tracing` 可观测接口；分层边界详见 [ADR 0008](adr/0008-layered-module-architecture-and-clean-crate-surface.md)。后面的 C++ API 调查保留历史证据，其中 `StorageDevice`/Azure Blob 与 C++ 二进制检查点互通已由 [ADR 0005](adr/0005-extended-storage-and-checkpoint-format-scope.md) 正式裁决为不支持（`wontfix`）。
 
 ### 键、值和上下文
 
@@ -69,6 +69,7 @@ DeleteContext 不携带 V 参数，因此用 None 表达固定头默认值。变
 
 | 入口 | 行为 |
 | --- | --- |
+| `ColdIndex::open(root, ColdIndexConfig)` / `ColdStore::open(root, ColdStoreConfig)` | 独立打开可落盘冷索引或冷存储，通过配置结构体统一指定桶数、日志与 `DeviceOptions` |
 | `F2Kv::open(F2Config)` / `F2Kv::new(hot, cold)` | `open` 打开带持久化目录的 F2 实例（若根目录已有 `f2-checkpoints`，须先 `recover` 才允许开启会话）；`new` 组装非持久化实例（调用检查点/恢复接口返回 `InvalidArgument`） |
 | `try_start_session()` / `continue_session(guid)` | 启动新 `F2Session`，或按已恢复 GUID 一次性续接并返回 `(F2Session, serial)` |
 | `F2Session::{read, upsert, rmw, delete, refresh, complete_pending}` | `read` 先热后冷（热墓碑直接返回 `NotFound`；启用 `hot_read_cache` 时冷命中以 `in_cold_hlog` 插入热读缓存）；`upsert` / `delete`（强制墓碑）写热层；`rmw` 热层未命中时读冷层并条件发布回热层 |

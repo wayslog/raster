@@ -4,11 +4,7 @@
 //! record alignment (`u128`, `i128`, 32-byte and 64-byte aligned structs)
 //! across both `FasterKv` and `F2Kv`.
 
-use raster::core::device::Device;
-use raster::core::f2::{F2Config, F2Kv};
-use raster::core::read_cache::ReadCacheConfig;
-use raster::core::scan::LogBuffering;
-use raster::core::*;
+use raster::*;
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};

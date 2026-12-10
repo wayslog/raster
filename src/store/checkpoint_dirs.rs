@@ -1,0 +1,130 @@
+//! Checkpoint directory layout and durable directory management.
+//!
+//! ```text
+//! <root>/index-checkpoints/<token>/{info.dat, ht.dat, ofb.<part>.dat ...}
+//! <root>/cpr-checkpoints/<token>/{info.dat, <session-guid>.dat ...}
+//! ```
+use crate::device::segment_cache::{parent_dir, sync_dir};
+use crate::types::guid::Guid;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug)]
+pub struct CheckpointDirs {
+    pub root: PathBuf,
+}
+
+impl CheckpointDirs {
+    pub fn index(&self, token: Guid) -> PathBuf {
+        self.root.join("index-checkpoints").join(token.to_string())
+    }
+
+    pub fn log(&self, token: Guid) -> PathBuf {
+        self.root.join("cpr-checkpoints").join(token.to_string())
+    }
+
+    /// Creates fresh, empty directories for `token` and syncs parent entries.
+    pub fn create(&self, token: Guid) -> io::Result<()> {
+        self.create_for(token, true, true)
+    }
+
+    /// Creates fresh, empty subdirectories for `token` according to which
+    /// checkpoint artifacts (`index`, `log`) will be written, then syncs parent
+    /// directory metadata.
+    pub(crate) fn create_for(&self, token: Guid, index: bool, log: bool) -> io::Result<()> {
+        if index {
+            let dir = self.index(token);
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir)?;
+        }
+        if log {
+            let dir = self.log(token);
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir)?;
+        }
+        self.sync_parents()?;
+        Ok(())
+    }
+
+    /// Removes the `index-checkpoints/<token>` and/or `cpr-checkpoints/<token>`
+    /// directories if present (ignoring missing directories).
+    pub(crate) fn remove_for(&self, token: Guid, index: bool, log: bool) {
+        if index {
+            let _ = fs::remove_dir_all(self.index(token));
+        }
+        if log {
+            let _ = fs::remove_dir_all(self.log(token));
+        }
+    }
+
+    /// Removes both index and log checkpoint directories for `token` if present.
+    pub fn remove(&self, token: Guid) {
+        self.remove_for(token, true, true);
+    }
+
+    /// Removes all canonical `<Guid>` checkpoint subdirectories under
+    /// `index-checkpoints` and `cpr-checkpoints` whose token is not in `keep`.
+    /// Non-GUID entries are left untouched. Returns the number of unique
+    /// checkpoint tokens pruned.
+    pub fn prune_except(&self, keep: &[Guid]) -> io::Result<usize> {
+        let keep_set: std::collections::HashSet<Guid> = keep.iter().copied().collect();
+        let mut pruned_tokens = std::collections::HashSet::new();
+        for child in ["index-checkpoints", "cpr-checkpoints"] {
+            let dir = self.root.join(child);
+            let entries = match fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err),
+            };
+            for entry in entries {
+                let entry = entry?;
+                if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    continue;
+                }
+                let file_name = entry.file_name();
+                let Some(name) = file_name.to_str() else {
+                    continue;
+                };
+                let Some(token) = Guid::parse(name) else {
+                    continue;
+                };
+                if name != token.to_string() || keep_set.contains(&token) {
+                    continue;
+                }
+                match fs::remove_dir_all(entry.path()) {
+                    Ok(()) => {
+                        pruned_tokens.insert(token);
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+        if !pruned_tokens.is_empty() {
+            let _ = self.sync_parents();
+        }
+        Ok(pruned_tokens.len())
+    }
+
+    /// Flushes the root, `index-checkpoints`, and `cpr-checkpoints` directory
+    /// metadata so newly created token subdirectories survive power loss.
+    pub fn sync_parents(&self) -> io::Result<()> {
+        let root = if self.root.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            self.root.as_path()
+        };
+        if root.parent().is_some() {
+            sync_dir(parent_dir(root))?;
+        }
+        sync_dir(root)?;
+        for sub in ["index-checkpoints", "cpr-checkpoints"] {
+            let dir = root.join(sub);
+            if dir.exists() {
+                sync_dir(&dir)?;
+            }
+        }
+        Ok(())
+    }
+}

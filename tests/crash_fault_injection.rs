@@ -1,15 +1,15 @@
 //! Crash, power-loss, torn-write, subprocess SIGKILL, and decoder fuzz-smoke
 //! fault-injection tests (Issue #46).
 
-use raster::core::checkpoint::inspect_path;
-use raster::core::device::{Device, ReadCallback, WriteCallback};
-use raster::core::fuzz_support::{
+use raster::device::{Device, ReadCallback, WriteCallback};
+use raster::fuzz_support::{
     fuzz_checkpoint_metadata, fuzz_index_ht, fuzz_record_page, fuzz_toml_config,
 };
-use raster::core::{
-    BytesRead, BytesUpsert, ColdStore, F2CheckpointPhase, F2Config, F2Kv, FasterKv, Guid,
-    KeyContext, LogConfig, ReadContext, SpanByte, SpanByteKey, Status, StoreConfig, UpsertContext,
-    ValueSlot,
+use raster::inspect::inspect_path;
+use raster::{
+    BytesRead, BytesUpsert, ColdStore, ColdStoreConfig, F2CheckpointPhase, F2Config, F2Kv,
+    FasterKv, Guid, KeyContext, LogConfig, ReadContext, SpanByte, SpanByteKey, Status, StoreConfig,
+    UpsertContext, ValueSlot,
 };
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -355,9 +355,9 @@ impl Device for PowerLossDevice {
     }
 }
 
-fn run_checkpoint_sync<K: raster::core::Key, V: raster::core::Value>(
+fn run_checkpoint_sync<K: raster::Key, V: raster::Value>(
     store: &FasterKv<K, V>,
-    session: &mut raster::core::Session<'_, K, V>,
+    session: &mut raster::Session<'_, K, V>,
 ) -> Result<Guid, Status> {
     let result = Arc::new(Mutex::new(None));
     let out = result.clone();
@@ -376,11 +376,7 @@ fn run_checkpoint_sync<K: raster::core::Key, V: raster::core::Value>(
     }
 }
 
-fn read_u64(
-    session: &mut raster::core::Session<'_, u64, u64>,
-    key: u64,
-    serial: u64,
-) -> (Status, u64) {
+fn read_u64(session: &mut raster::Session<'_, u64, u64>, key: u64, serial: u64) -> (Status, u64) {
     let mut op = U64Op::new(key, 0);
     let out = op.out.clone();
     let st = session.read(&mut op, serial);
@@ -811,7 +807,16 @@ fn sigkill_worker_cold_store() {
         return;
     }
     let root = PathBuf::from(std::env::var(WORKER_DIR_ENV).unwrap());
-    let mut cs = ColdStore::<u64, u64>::open(&root, 256, SMALL_LOG, SMALL_LOG).unwrap();
+    let mut cs = ColdStore::<u64, u64>::open(
+        &root,
+        ColdStoreConfig {
+            index_buckets: 256,
+            index_log: SMALL_LOG,
+            data_log: SMALL_LOG,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     {
         let mut s = cs.try_start_session().unwrap();
         for k in 0..300u64 {
@@ -850,7 +855,16 @@ fn sigkill_cold_store_recovery() {
     std::thread::sleep(Duration::from_millis(40));
     worker.kill_and_wait();
 
-    let mut recovered = ColdStore::<u64, u64>::open(dir.path(), 256, SMALL_LOG, SMALL_LOG).unwrap();
+    let mut recovered = ColdStore::<u64, u64>::open(
+        dir.path(),
+        ColdStoreConfig {
+            index_buckets: 256,
+            index_log: SMALL_LOG,
+            data_log: SMALL_LOG,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     recovered.recover(token).unwrap();
     let mut s = recovered.try_start_session().unwrap();
     for k in [0u64, 5, 100, 299] {

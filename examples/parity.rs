@@ -1,6 +1,5 @@
 //! Direct-engine resident benchmark paired line by line with tools/performance/memory.cc.
-use raster::core::LogConfig;
-use raster::core::*;
+use raster::*;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -93,7 +92,10 @@ fn main() {
     let store = FasterKv::<u64, AtomicU64>::new(StoreConfig {
         index_buckets: 1024,
         filepath: None,
-        pre_allocate: true,
+        device: raster::DeviceOptions {
+            pre_allocate: true,
+            ..Default::default()
+        },
         read_cache: None,
         auto_compaction: None,
         log_size_budget: 0,

@@ -1,8 +1,5 @@
 //! Log truncation with ShiftBeginAddress, after FASTER's GC tests.
-use raster::core::LogConfig;
-use raster::core::address::Address;
-use raster::core::device::FileDevice;
-use raster::core::*;
+use raster::*;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -190,7 +187,10 @@ fn shift_begin_address_truncates_segments_and_index() {
         StoreConfig {
             index_buckets: 1 << 12,
             filepath: None,
-            pre_allocate: true,
+            device: raster::DeviceOptions {
+                pre_allocate: true,
+                ..Default::default()
+            },
             read_cache: None,
             auto_compaction: None,
             log_size_budget: 0,
@@ -267,7 +267,10 @@ fn gc_completes_while_sessions_keep_writing() {
         StoreConfig {
             index_buckets: 1 << 12,
             filepath: None,
-            pre_allocate: true,
+            device: raster::DeviceOptions {
+                pre_allocate: true,
+                ..Default::default()
+            },
             read_cache: None,
             auto_compaction: None,
             log_size_budget: 0,

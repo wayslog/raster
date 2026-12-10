@@ -1,9 +1,5 @@
 //! Read cache, after FASTER's read-cache tests.
-use raster::core::LogConfig;
-use raster::core::Phase;
-use raster::core::address::Address;
-use raster::core::device::FileDevice;
-use raster::core::*;
+use raster::*;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -81,7 +77,10 @@ fn store(dir: &std::path::Path, buckets: u64) -> Store {
         StoreConfig {
             index_buckets: buckets,
             filepath: None,
-            pre_allocate: true,
+            device: raster::DeviceOptions {
+                pre_allocate: true,
+                ..Default::default()
+            },
             read_cache: None,
             auto_compaction: None,
             log_size_budget: 0,

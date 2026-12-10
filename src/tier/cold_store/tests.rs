@@ -1,0 +1,937 @@
+use super::super::cold_index::{
+    ColdIndex, ColdIndexConfig, ColdIndexEntry, ColdIndexOutcome, ColdIndexUpdate,
+};
+use super::*;
+use crate::codec::{IndexMetadata, LogMetadata, write_cold_index_token};
+use crate::device::{Device, ReadCallback, WriteCallback};
+use crate::log::LogConfig;
+use crate::types::address::Address;
+use crate::types::kv::{
+    DeleteContext, KeyContext, ReadContext, RmwContext, UpsertContext, ValueSlot,
+};
+use crate::types::options::DeleteOptions;
+use std::cell::Cell;
+use std::rc::Rc;
+
+#[derive(Clone)]
+struct Request {
+    key: u64,
+    value: u64,
+    completion: Rc<Cell<Option<(Status, u64)>>>,
+}
+
+// SAFETY: The request owns a complete fixed-size key.
+unsafe impl KeyContext<u64> for Request {
+    fn key(&self) -> &u64 {
+        &self.key
+    }
+}
+
+impl ReadContext<u64, u64> for Request {
+    fn get(&mut self, value: &u64) {
+        self.value = *value;
+    }
+
+    fn on_complete(&mut self, status: Status) {
+        assert!(
+            self.completion
+                .replace(Some((status, self.value)))
+                .is_none()
+        );
+    }
+}
+
+// SAFETY: Each put fully initializes a fixed-size value and declines
+// in-place mutation of shared data.
+unsafe impl UpsertContext<u64, u64> for Request {
+    fn put(&mut self, slot: ValueSlot<'_, u64>) {
+        slot.write(self.value);
+    }
+
+    fn put_atomic(&mut self, _: &u64) -> bool {
+        false
+    }
+
+    fn on_complete(&mut self, status: Status) {
+        ReadContext::on_complete(self, status);
+    }
+}
+
+// SAFETY: The request keeps its complete key through deferred deletion.
+unsafe impl DeleteContext<u64> for Request {
+    fn on_complete(&mut self, status: Status) {
+        ReadContext::on_complete(self, status);
+    }
+}
+
+// SAFETY: Each RMW fully initializes a fixed-size value and declines
+// in-place mutation of shared data.
+unsafe impl RmwContext<u64, u64> for Request {
+    fn rmw_initial(&mut self, slot: ValueSlot<'_, u64>) {
+        slot.write(self.value);
+    }
+
+    fn rmw_copy(&mut self, old: &u64, slot: ValueSlot<'_, u64>) {
+        slot.write(old.wrapping_add(self.value));
+    }
+
+    fn rmw_atomic(&mut self, _: &u64) -> bool {
+        false
+    }
+
+    fn on_complete(&mut self, status: Status) {
+        ReadContext::on_complete(self, status);
+    }
+}
+
+const SMALL_LOG: LogConfig = LogConfig {
+    page_bits: 12,
+    memory_pages: 4,
+    mutable_fraction: 0.5,
+};
+
+fn test_config(index_buckets: u64) -> ColdStoreConfig {
+    ColdStoreConfig {
+        index_buckets,
+        index_log: SMALL_LOG,
+        data_log: SMALL_LOG,
+        ..ColdStoreConfig::default()
+    }
+}
+
+fn request(key: u64, value: u64) -> Request {
+    Request {
+        key,
+        value,
+        completion: Rc::new(Cell::new(None)),
+    }
+}
+
+fn finish(session: &mut ColdStoreSession<'_, u64, u64>, op: &Request, status: Status) -> Status {
+    if status == Status::Pending {
+        assert!(session.complete_pending(true));
+        op.completion.take().expect("deferred result").0
+    } else {
+        status
+    }
+}
+
+#[test]
+fn evicted_index_and_data_complete_one_read() {
+    let root = std::env::temp_dir().join(format!("raster-cold-data-{}", Guid::new()));
+    let store = ColdStore::<u64, u64>::open(&root, test_config(256)).unwrap();
+    let observed = Rc::new(Cell::new(None));
+    let mut request = Request {
+        key: 0,
+        value: 97,
+        completion: observed.clone(),
+    };
+    let address = {
+        let mut data = store.data.start_session();
+        assert_eq!(data.upsert(&mut request, 1), Status::Ok);
+        let address = store.data.find_index_address(0u64.hash()).unwrap();
+        for key in 1..=1024 {
+            request.key = key;
+            assert_eq!(data.upsert(&mut request, key + 1), Status::Ok);
+        }
+        assert!(address < store.data.head_address());
+        address
+    };
+
+    let hash = 0u64.hash();
+    {
+        let mut index = store.index.try_start_session().unwrap();
+        assert_eq!(
+            index.update(hash, ColdIndexUpdate::Set(address), 1, |_| {}),
+            Ok(ColdIndexOutcome::Entry(ColdIndexEntry::Published(address)))
+        );
+        let filler_tag = (hash ^ (1 << 48)) & (7 << 48);
+        for bucket in 0..128 {
+            let filler = Address::new(0, 64);
+            assert_eq!(
+                index.update(
+                    filler_tag | bucket,
+                    ColdIndexUpdate::Set(filler),
+                    bucket + 2,
+                    |_| {}
+                ),
+                Ok(ColdIndexOutcome::Entry(ColdIndexEntry::Published(filler)))
+            );
+        }
+        assert_eq!(index.lookup(hash, 130, |_| {}), Err(Status::Pending));
+    }
+
+    request.key = 0;
+    request.value = 0;
+    {
+        let mut session = store.try_start_session().unwrap();
+        assert_eq!(session.read(&mut request, 1), Status::Pending);
+        assert!(observed.get().is_none());
+        assert!(session.complete_pending(true));
+        assert_eq!(observed.get(), Some((Status::Ok, 97)));
+        observed.set(None);
+        request.value = 101;
+        assert_eq!(session.upsert(&mut request, 2), Status::Pending);
+        assert!(session.complete_pending(true));
+        assert_eq!(observed.get(), Some((Status::Ok, 101)));
+        observed.set(None);
+        assert_eq!(session.read(&mut request, 3), Status::Ok);
+        assert_eq!(request.value, 101);
+        assert!(observed.get().is_none());
+    }
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn cold_delete_checks_an_evicted_key_and_preserves_collisions() {
+    let root = std::env::temp_dir().join(format!("raster-cold-delete-{}", Guid::new()));
+    let store = ColdStore::<u64, u64>::open(&root, test_config(1)).unwrap();
+    let mut session = store.try_start_session().unwrap();
+    let mut target = request(0, 97);
+    let hash_slot = (0u64.hash() >> 48) & 255;
+    let collision = (1..)
+        .find(|key: &u64| (key.hash() >> 48) & 255 == hash_slot)
+        .unwrap();
+    let mut other = request(collision, 88);
+    assert_eq!(session.upsert(&mut target, 1), Status::Ok);
+    for serial in 2..=1024 {
+        let status = session.upsert(&mut other, serial);
+        assert_eq!(finish(&mut session, &other, status), Status::Ok);
+    }
+    assert!(store.data.head_address() > Address::new(0, 64));
+    let status = session.delete(&target, 1025, DeleteOptions::default());
+    assert_eq!(status, Status::Pending);
+    assert_eq!(finish(&mut session, &target, status), Status::Ok);
+    assert_eq!(session.read(&mut target, 1026), Status::NotFound);
+    assert_eq!(session.read(&mut other, 1027), Status::Ok);
+    assert_eq!(other.value, 88);
+    assert_eq!(
+        session.delete(&target, 1028, DeleteOptions::default()),
+        Status::NotFound
+    );
+    drop(session);
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn conditional_inserts_publish_only_one_winner() {
+    let root = std::env::temp_dir().join(format!("raster-cold-insert-{}", Guid::new()));
+    let store = ColdStore::<u64, u64>::open(&root, test_config(1)).unwrap();
+    let ready = std::sync::Barrier::new(2);
+    let results = std::thread::scope(|scope| {
+        let handles = [10, 20].map(|value| {
+            let (store, ready) = (&store, &ready);
+            scope.spawn(move || {
+                let mut session = store.try_start_session().unwrap();
+                let mut op = request(0, value);
+                ready.wait();
+                let status = session.conditional_insert(&mut op, ColdIndexEntry::Empty, 1);
+                (finish(&mut session, &op, status), value)
+            })
+        });
+        handles.map(|handle| handle.join().unwrap())
+    });
+    let [(status_a, value_a), (status_b, value_b)] = results;
+    let expected = match (status_a, status_b) {
+        (Status::Ok, Status::Aborted) => value_a,
+        (Status::Aborted, Status::Ok) => value_b,
+        _ => panic!("expected one winner, got {results:?}"),
+    };
+    let mut session = store.try_start_session().unwrap();
+    let mut op = request(0, 0);
+    assert_eq!(session.read(&mut op, 1), Status::Ok);
+    assert_eq!(op.value, expected);
+    drop(session);
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn cold_checkpoint_reopens_and_restores_tombstones() {
+    let root = std::env::temp_dir().join(format!("raster-cold-recover-{}", Guid::new()));
+    let token = {
+        let mut store = ColdStore::<u64, u64>::open(&root, test_config(64)).unwrap();
+        let mut session = store.try_start_session().unwrap();
+        let mut deleted = request(1, 55);
+        let mut kept = request(2, 66);
+        assert_eq!(session.upsert(&mut deleted, 1), Status::Ok);
+        assert_eq!(session.upsert(&mut kept, 2), Status::Ok);
+        assert_eq!(
+            session.delete(&deleted, 3, DeleteOptions::default()),
+            Status::Ok
+        );
+        drop(session);
+        store.checkpoint().unwrap()
+    };
+    let mut store = ColdStore::<u64, u64>::open(&root, test_config(64)).unwrap();
+    store.recover(token).unwrap();
+    let mut session = store.try_start_session().unwrap();
+    let mut deleted = request(1, 0);
+    let mut kept = request(2, 0);
+    assert_eq!(session.read(&mut deleted, 1), Status::NotFound);
+    assert_eq!(session.read(&mut kept, 2), Status::Ok);
+    assert_eq!(kept.value, 66);
+    deleted.value = 77;
+    assert_eq!(session.upsert(&mut deleted, 3), Status::Ok);
+    assert_eq!(session.read(&mut deleted, 4), Status::Ok);
+    assert_eq!(deleted.value, 77);
+    drop(session);
+    assert!(store.checkpoint().is_ok());
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn replay_waits_for_a_disk_backed_index_update() {
+    let root = std::env::temp_dir().join(format!("raster-cold-replay-{}", Guid::new()));
+    let (token, index_token) = {
+        let mut store = ColdStore::<u64, u64>::open(&root, test_config(256)).unwrap();
+        let mut session = store.try_start_session().unwrap();
+        for key in 0..128 {
+            let mut op = request(key, key + 1);
+            let status = session.upsert(&mut op, key + 1);
+            assert_eq!(finish(&mut session, &op, status), Status::Ok);
+        }
+        drop(session);
+        let baseline = store.checkpoint().unwrap();
+        let dirs = store.data.checkpoint_dirs().unwrap();
+        let index_token = store.paired_index_token(baseline).unwrap();
+        let cutoff = LogMetadata::read(&dirs.log(baseline))
+            .unwrap()
+            .final_address;
+
+        let mut session = store.try_start_session().unwrap();
+        let mut op = request(0, 500);
+        let status = session.upsert(&mut op, 1);
+        assert_eq!(finish(&mut session, &op, status), Status::Ok);
+        drop(session);
+        let token = store.checkpoint().unwrap();
+
+        // Pair an earlier index cut with a later data-log checkpoint.
+        let index_dir = store.data.checkpoint_dirs().unwrap().index(token);
+        let mut metadata = IndexMetadata::read(&index_dir).unwrap();
+        metadata.checkpoint_start_address = cutoff;
+        metadata.write(&index_dir).unwrap();
+        write_cold_index_token(&index_dir.join("cold-index-token"), index_token).unwrap();
+        (token, index_token)
+    };
+
+    {
+        let mut index = ColdIndex::open(
+            root.join("index"),
+            ColdIndexConfig {
+                index_buckets: 256,
+                log: SMALL_LOG,
+                ..ColdIndexConfig::default()
+            },
+        )
+        .unwrap();
+        index.recover(index_token).unwrap();
+        let mut session = index.try_start_session().unwrap();
+        assert_eq!(session.lookup(0u64.hash(), 1, |_| {}), Err(Status::Pending));
+    }
+    {
+        let mut store = ColdStore::<u64, u64>::open(&root, test_config(256)).unwrap();
+        let result =
+            store
+                .data
+                .recover_with_index(token, token, Some(&mut |_, _| Err(Status::IoError)));
+        assert!(matches!(result, Err(Status::IoError)));
+        assert!(store.try_start_session().is_none());
+    }
+    let mut store = ColdStore::<u64, u64>::open(&root, test_config(256)).unwrap();
+    store.recover(token).unwrap();
+    let mut session = store.try_start_session().unwrap();
+    let mut op = request(0, 0);
+    assert_eq!(session.read(&mut op, 1), Status::Ok);
+    assert_eq!(op.value, 500);
+    drop(session);
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn short_data_reads_and_io_errors_complete_once() {
+    struct FaultyRead(bool);
+    impl Device for FaultyRead {
+        unsafe fn write_async(&self, _: u64, _: *const u8, _: usize, done: WriteCallback) {
+            done(Ok(()));
+        }
+
+        fn read_async(&self, _: u64, len: usize, done: ReadCallback) {
+            if self.0 {
+                done(Ok(vec![0; len - 1]));
+            } else {
+                done(Err(io::Error::other("data device read failed")));
+            }
+        }
+    }
+
+    for short_read in [false, true] {
+        let root = std::env::temp_dir().join(format!("raster-cold-read-error-{}", Guid::new()));
+        let store = ColdStore::<u64, u64> {
+            index: ColdIndex::open(
+                &root,
+                ColdIndexConfig {
+                    index_buckets: 256,
+                    log: SMALL_LOG,
+                    ..ColdIndexConfig::default()
+                },
+            )
+            .unwrap(),
+            data: FasterKv::with_device(
+                StoreConfig {
+                    index_buckets: 1,
+                    log: SMALL_LOG,
+                    ..StoreConfig::default()
+                },
+                Arc::new(FaultyRead(short_read)),
+            ),
+            ready: true,
+            in_flight_ckpt: Mutex::default(),
+        };
+        let mut session = store.try_start_session().unwrap();
+        let mut op = request(0, 97);
+        assert_eq!(session.upsert(&mut op, 1), Status::Ok);
+        let mut filler = request(1, 99);
+        for serial in 2..=1024 {
+            let status = session.upsert(&mut filler, serial);
+            assert_eq!(finish(&mut session, &filler, status), Status::Ok);
+        }
+        let status = session.read(&mut op, 1025);
+        assert_eq!(status, Status::Pending);
+        assert_eq!(finish(&mut session, &op, status), Status::IoError);
+        assert!(session.complete_pending(true));
+        assert!(op.completion.get().is_none());
+        drop(session);
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn concurrent_sessions_page_both_logs_without_pinning_the_other_epoch() {
+    let root = std::env::temp_dir().join(format!("raster-cold-concurrent-{}", Guid::new()));
+    let store = ColdStore::<u64, u64>::open(&root, test_config(256)).unwrap();
+    let ready = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        for thread in 0..2 {
+            let (store, ready) = (&store, &ready);
+            scope.spawn(move || {
+                let mut session = store.try_start_session().unwrap();
+                ready.wait();
+                for serial in 1..=4096 {
+                    let key = serial * 2 + thread;
+                    let mut op = request(key, key);
+                    let status = session.upsert(&mut op, serial);
+                    assert_eq!(finish(&mut session, &op, status), Status::Ok);
+                }
+            });
+        }
+    });
+    let mut session = store.try_start_session().unwrap();
+    for (serial, key) in [2, 3, 8192, 8193].into_iter().enumerate() {
+        let mut op = request(key, 0);
+        match session.read(&mut op, serial as u64 + 1) {
+            Status::Ok => assert_eq!(op.value, key),
+            Status::Pending => {
+                assert!(session.complete_pending(true));
+                assert_eq!(op.completion.get(), Some((Status::Ok, key)));
+            }
+            status => panic!("read failed: {status:?}"),
+        }
+    }
+    drop(session);
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn data_flush_failure_propagates_io_error_across_cold_ops() {
+    struct FailingDataWrite;
+    impl Device for FailingDataWrite {
+        unsafe fn write_async(
+            &self,
+            _offset: u64,
+            _data: *const u8,
+            _len: usize,
+            done: WriteCallback,
+        ) {
+            done(Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                "injected cold ENOSPC",
+            )));
+        }
+
+        fn read_async(&self, _offset: u64, len: usize, done: ReadCallback) {
+            done(Ok(vec![0u8; len]));
+        }
+    }
+
+    let root = std::env::temp_dir().join(format!("raster-cold-flush-err-{}", Guid::new()));
+    let store = ColdStore::<u64, u64> {
+        index: ColdIndex::open(
+            root.join("index"),
+            ColdIndexConfig {
+                index_buckets: 256,
+                log: SMALL_LOG,
+                ..ColdIndexConfig::default()
+            },
+        )
+        .unwrap(),
+        data: FasterKv::with_device(
+            StoreConfig {
+                index_buckets: 1,
+                log: SMALL_LOG,
+                ..StoreConfig::default()
+            },
+            Arc::new(FailingDataWrite),
+        ),
+        ready: true,
+        in_flight_ckpt: Mutex::default(),
+    };
+
+    let mut session = store.try_start_session().unwrap();
+    let mut saw_upsert_io_error = false;
+    let mut last_ok_key = 0u64;
+    for k in 1..=2000u64 {
+        let mut op = request(k, k * 10);
+        let status = session.upsert(&mut op, k);
+        let final_status = finish(&mut session, &op, status);
+        if final_status == Status::IoError {
+            saw_upsert_io_error = true;
+            break;
+        }
+        assert_eq!(final_status, Status::Ok);
+        last_ok_key = k;
+    }
+    assert!(
+        saw_upsert_io_error,
+        "cold upsert must propagate Status::IoError once data flush fails"
+    );
+    assert!(last_ok_key > 0);
+
+    // Resident key written before flush failure remains readable.
+    let mut read_op = request(last_ok_key, 0);
+    let rs = session.read(&mut read_op, 10_000);
+    assert_eq!(finish(&mut session, &read_op, rs), Status::Ok);
+    assert_eq!(
+        read_op
+            .completion
+            .get()
+            .map(|(_, v)| v)
+            .unwrap_or(read_op.value),
+        last_ok_key * 10
+    );
+
+    // Cold conditional_insert, rmw, and delete must all propagate Status::IoError.
+    let mut ci_err = false;
+    for k in 50_000..50_500u64 {
+        let mut op = request(k, k);
+        let st = session.conditional_insert(&mut op, ColdIndexEntry::Empty, k);
+        if finish(&mut session, &op, st) == Status::IoError {
+            ci_err = true;
+            break;
+        }
+    }
+    assert!(
+        ci_err,
+        "cold conditional_insert must return Status::IoError"
+    );
+
+    let mut rmw_err = false;
+    for k in 60_000..60_500u64 {
+        let mut op = request(k, 1);
+        let st = session.rmw(&mut op, k);
+        if finish(&mut session, &op, st) == Status::IoError {
+            rmw_err = true;
+            break;
+        }
+    }
+    assert!(rmw_err, "cold rmw must return Status::IoError");
+
+    let mut del_err = false;
+    for k in 1..=last_ok_key {
+        let op = request(k, 0);
+        let st = session.delete(&op, 70_000 + k, DeleteOptions::default());
+        if finish(&mut session, &op, st) == Status::IoError {
+            del_err = true;
+            break;
+        }
+    }
+    assert!(del_err, "cold delete must return Status::IoError");
+
+    drop(session);
+    drop(store);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn standalone_checkpoint_failure_cleans_up_orphan_index_checkpoint_dir() {
+    struct FailSyncDevice;
+    impl Device for FailSyncDevice {
+        unsafe fn write_async(
+            &self,
+            _offset: u64,
+            _data: *const u8,
+            _len: usize,
+            done: WriteCallback,
+        ) {
+            done(Ok(()));
+        }
+        fn read_async(&self, _offset: u64, len: usize, done: ReadCallback) {
+            done(Ok(vec![0u8; len]));
+        }
+        fn sync(&self) -> io::Result<()> {
+            Err(io::Error::other("injected cold data sync failure"))
+        }
+    }
+
+    let root = std::env::temp_dir().join(format!("raster-cold-ckpt-cleanup-{}", Guid::new()));
+    let mut store = ColdStore::<u64, u64> {
+        index: ColdIndex::open(
+            root.join("index"),
+            ColdIndexConfig {
+                index_buckets: 256,
+                log: SMALL_LOG,
+                ..ColdIndexConfig::default()
+            },
+        )
+        .unwrap(),
+        data: FasterKv::with_device(
+            StoreConfig {
+                index_buckets: 1,
+                checkpoint_dir: Some(root.join("data/checkpoints")),
+                log: SMALL_LOG,
+                ..StoreConfig::default()
+            },
+            Arc::new(FailSyncDevice),
+        ),
+        ready: true,
+        in_flight_ckpt: Mutex::default(),
+    };
+
+    {
+        let mut session = store.try_start_session().unwrap();
+        let mut op = request(1, 42);
+        let st = session.upsert(&mut op, 1);
+        assert_eq!(finish(&mut session, &op, st), Status::Ok);
+    }
+
+    // Phase 1 (ColdIndex) succeeds, Phase 2 (data sync) fails -> BOTH index and data
+    // checkpoint directories must be cleaned up with zero orphan token dirs remaining.
+    assert_eq!(store.checkpoint(), Err(Status::IoError));
+    for dir in [
+        root.join("index/checkpoints/index-checkpoints"),
+        root.join("index/checkpoints/cpr-checkpoints"),
+        root.join("data/checkpoints/index-checkpoints"),
+        root.join("data/checkpoints/cpr-checkpoints"),
+    ] {
+        let count = std::fs::read_dir(&dir)
+            .map(|it| it.flatten().count())
+            .unwrap_or(0);
+        assert_eq!(count, 0, "expected zero orphan checkpoint dirs in {dir:?}");
+    }
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+struct InMemFaultDevice {
+    data: Mutex<Vec<u8>>,
+    fail_reads: Arc<std::sync::atomic::AtomicBool>,
+    fail_writes: std::sync::atomic::AtomicBool,
+    fail_sync: std::sync::atomic::AtomicBool,
+    read_count: std::sync::atomic::AtomicUsize,
+    failed_reads: std::sync::atomic::AtomicUsize,
+    on_read_arm: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
+}
+
+impl InMemFaultDevice {
+    fn new() -> Self {
+        Self {
+            data: Mutex::new(Vec::new()),
+            fail_reads: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fail_writes: std::sync::atomic::AtomicBool::new(false),
+            fail_sync: std::sync::atomic::AtomicBool::new(false),
+            read_count: std::sync::atomic::AtomicUsize::new(0),
+            failed_reads: std::sync::atomic::AtomicUsize::new(0),
+            on_read_arm: Mutex::new(None),
+        }
+    }
+}
+
+impl Device for InMemFaultDevice {
+    unsafe fn write_async(&self, offset: u64, data: *const u8, len: usize, done: WriteCallback) {
+        if self.fail_writes.load(std::sync::atomic::Ordering::Acquire) {
+            done(Err(io::Error::other("injected in-mem write failure")));
+            return;
+        }
+        // SAFETY: caller keeps `data..data + len` valid through synchronous callback.
+        let src = unsafe { std::slice::from_raw_parts(data, len) };
+        let mut buf = self.data.lock().unwrap();
+        let end = offset as usize + len;
+        if buf.len() < end {
+            buf.resize(end, 0);
+        }
+        buf[offset as usize..end].copy_from_slice(src);
+        drop(buf);
+        done(Ok(()));
+    }
+
+    fn read_async(&self, offset: u64, len: usize, done: ReadCallback) {
+        self.read_count
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        if let Some(target) = self.on_read_arm.lock().unwrap().as_ref() {
+            target.store(true, std::sync::atomic::Ordering::Release);
+        }
+        if self.fail_reads.load(std::sync::atomic::Ordering::Acquire) {
+            self.failed_reads
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            done(Err(io::Error::other("injected in-mem read failure")));
+            return;
+        }
+        let buf = self.data.lock().unwrap();
+        let start = offset as usize;
+        let end = start + len;
+        let mut out = vec![0u8; len];
+        if start < buf.len() {
+            let copy_end = end.min(buf.len());
+            out[..copy_end - start].copy_from_slice(&buf[start..copy_end]);
+        }
+        drop(buf);
+        done(Ok(out));
+    }
+
+    fn sync(&self) -> io::Result<()> {
+        if self.fail_sync.load(std::sync::atomic::Ordering::Acquire) {
+            Err(io::Error::other("injected in-mem sync failure"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[test]
+fn pure_in_memory_cold_store_evicted_ops_without_tempdir() {
+    use std::sync::atomic::Ordering;
+
+    let idx_dev = Arc::new(InMemFaultDevice::new());
+    let data_dev = Arc::new(InMemFaultDevice::new());
+    let store = ColdStore::<u64, u64>::with_devices(
+        test_config(64),
+        None,
+        idx_dev.clone(),
+        data_dev.clone(),
+    )
+    .unwrap();
+    let mut session = store.start_session();
+    // Insert until the cold data log head has genuinely evicted page 0 (where key 0 lives).
+    let mut next_key = 0u64;
+    while store.data.head_address().page() == 0 {
+        let mut op = request(next_key, next_key * 3 + 1);
+        let st = session.upsert(&mut op, next_key + 1);
+        assert_eq!(finish(&mut session, &op, st), Status::Ok);
+        next_key += 1;
+        assert!(next_key < 10_000, "cold data log must evict page 0");
+    }
+    let count = next_key;
+    assert!(store.data.head_address().page() > 0);
+    let data_reads_before = data_dev.read_count.load(Ordering::Acquire);
+
+    // Read evicted key 0 and verify the cold data device actually served a disk read.
+    let mut r = request(0, 0);
+    let st = session.read(&mut r, count + 1);
+    let (status, val) = if st == Status::Pending {
+        assert!(session.complete_pending(true));
+        r.completion.take().expect("pending read")
+    } else {
+        (st, r.value)
+    };
+    assert_eq!(status, Status::Ok);
+    assert_eq!(val, 1);
+    assert!(
+        data_dev.read_count.load(Ordering::Acquire) > data_reads_before,
+        "reading evicted key 0 must issue a cold data device read"
+    );
+    assert!(
+        idx_dev.read_count.load(Ordering::Acquire) > 0,
+        "evicted cold lookup should also exercise cold index device reads"
+    );
+
+    let mut rmw = request(0, 9);
+    let st = session.rmw(&mut rmw, count + 2);
+    assert_eq!(finish(&mut session, &rmw, st), Status::Ok);
+
+    let mut r2 = request(0, 0);
+    let st = session.read(&mut r2, count + 3);
+    let (status2, val2) = if st == Status::Pending {
+        assert!(session.complete_pending(true));
+        r2.completion.take().expect("pending read 2")
+    } else {
+        (st, r2.value)
+    };
+    assert_eq!(status2, Status::Ok);
+    assert_eq!(val2, 10);
+
+    // Delete evicted key 1.
+    let del = request(1, 0);
+    let st = session.delete(&del, count + 4, DeleteOptions::default());
+    assert_eq!(finish(&mut session, &del, st), Status::Ok);
+    let mut r_del = request(1, 0);
+    let st = session.read(&mut r_del, count + 5);
+    assert_eq!(finish(&mut session, &r_del, st), Status::NotFound);
+}
+
+#[test]
+fn checkpoint_concurrent_cleans_up_orphans_on_phase1_and_phase2_sync_failures() {
+    use std::sync::atomic::Ordering;
+
+    let root = std::env::temp_dir().join(format!("raster-cold-conc-fault-{}", Guid::new()));
+    let idx_dev = Arc::new(InMemFaultDevice::new());
+    let data_dev = Arc::new(InMemFaultDevice::new());
+    let store = ColdStore::<u64, u64>::with_devices(
+        test_config(64),
+        Some(root.clone()),
+        idx_dev.clone(),
+        data_dev.clone(),
+    )
+    .unwrap();
+    {
+        let mut s = store.start_session();
+        for k in 0..32u64 {
+            let mut op = request(k, k + 10);
+            let st = s.upsert(&mut op, k + 1);
+            assert_eq!(finish(&mut s, &op, st), Status::Ok);
+        }
+    }
+
+    // Phase 1 failure: ColdIndex sync fails.
+    idx_dev.fail_sync.store(true, Ordering::Release);
+    assert_eq!(store.checkpoint_concurrent(), Err(Status::IoError));
+    idx_dev.fail_sync.store(false, Ordering::Release);
+
+    // Phase 2 failure: ColdData sync fails after ColdIndex succeeded.
+    data_dev.fail_sync.store(true, Ordering::Release);
+    assert_eq!(store.checkpoint_concurrent(), Err(Status::IoError));
+    data_dev.fail_sync.store(false, Ordering::Release);
+
+    for dir in [
+        root.join("index/checkpoints/index-checkpoints"),
+        root.join("index/checkpoints/cpr-checkpoints"),
+        root.join("data/checkpoints/index-checkpoints"),
+        root.join("data/checkpoints/cpr-checkpoints"),
+    ] {
+        let count = std::fs::read_dir(&dir)
+            .map(|it| it.flatten().count())
+            .unwrap_or(0);
+        assert_eq!(count, 0, "expected zero orphan dirs in {dir:?}");
+    }
+
+    // Once faults clear, checkpoint_concurrent succeeds.
+    let (data_tok, idx_tok) = store.checkpoint_concurrent().unwrap();
+    assert_eq!(store.paired_index_token(data_tok), Ok(idx_tok));
+    drop(store);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn recover_cold_index_read_failure_during_replay_leaves_store_unready() {
+    use std::sync::atomic::Ordering;
+
+    let root = std::env::temp_dir().join(format!("raster-cold-replay-fault-{}", Guid::new()));
+    let idx_dev = Arc::new(InMemFaultDevice::new());
+    let data_dev = Arc::new(InMemFaultDevice::new());
+
+    let (token, _index_token) = {
+        let mut store = ColdStore::<u64, u64>::with_devices(
+            test_config(256),
+            Some(root.clone()),
+            idx_dev.clone(),
+            data_dev.clone(),
+        )
+        .unwrap();
+        let mut s = store.start_session();
+        for key in 0..128u64 {
+            let mut op = request(key, key + 1);
+            let st = s.upsert(&mut op, key + 1);
+            assert_eq!(finish(&mut s, &op, st), Status::Ok);
+        }
+        drop(s);
+        let base = store.checkpoint().unwrap();
+        let base_idx = store.paired_index_token(base).unwrap();
+        let dirs = store.data.checkpoint_dirs().unwrap();
+        let cutoff = LogMetadata::read(&dirs.log(base)).unwrap().final_address;
+
+        let mut s = store.start_session();
+        let mut op = request(0, 999);
+        let st = s.upsert(&mut op, 1);
+        assert_eq!(finish(&mut s, &op, st), Status::Ok);
+        drop(s);
+        let tok = store.checkpoint().unwrap();
+        // Force replay of key 0 against the earlier cold-index cut where chunk 0 is evicted.
+        let index_dir = store.data.checkpoint_dirs().unwrap().index(tok);
+        let mut meta = IndexMetadata::read(&index_dir).unwrap();
+        meta.checkpoint_start_address = cutoff;
+        meta.write(&index_dir).unwrap();
+        write_cold_index_token(&index_dir.join("cold-index-token"), base_idx).unwrap();
+        (tok, base_idx)
+    };
+
+    // Arm `idx_dev.fail_reads` ONLY once `data_dev` begins reading data log pages for
+    // replay (so `ColdIndex::recover` finishes cleanly and the fault hits inside replay).
+    data_dev.read_count.store(0, Ordering::Release);
+    idx_dev.failed_reads.store(0, Ordering::Release);
+    idx_dev.fail_reads.store(false, Ordering::Release);
+    *data_dev.on_read_arm.lock().unwrap() = Some(idx_dev.fail_reads.clone());
+
+    let mut recovering = ColdStore::<u64, u64>::with_devices(
+        test_config(256),
+        Some(root.clone()),
+        idx_dev.clone(),
+        data_dev.clone(),
+    )
+    .unwrap();
+    assert!(matches!(recovering.recover(token), Err(Status::IoError)));
+    assert!(
+        data_dev.read_count.load(Ordering::Acquire) > 0,
+        "fault must trigger after ColdIndex::recover once data-log replay begins"
+    );
+    assert!(
+        idx_dev.failed_reads.load(Ordering::Acquire) > 0,
+        "replay must hit the injected ColdIndex read failure"
+    );
+    assert!(
+        recovering.try_start_session().is_none(),
+        "failed replay must leave ColdStore unready"
+    );
+    drop(recovering);
+
+    // Clearing the fault allows a fresh ColdStore instance to recover completely.
+    *data_dev.on_read_arm.lock().unwrap() = None;
+    idx_dev.fail_reads.store(false, Ordering::Release);
+    let mut fresh = ColdStore::<u64, u64>::with_devices(
+        test_config(256),
+        Some(root.clone()),
+        idx_dev,
+        data_dev,
+    )
+    .unwrap();
+    fresh.recover(token).unwrap();
+    let mut s = fresh.start_session();
+    let mut op = request(0, 0);
+    let st = s.read(&mut op, 1);
+    let (status, val) = if st == Status::Pending {
+        assert!(s.complete_pending(true));
+        op.completion.take().expect("recovered read")
+    } else {
+        (st, op.value)
+    };
+    assert_eq!(status, Status::Ok);
+    assert_eq!(val, 999);
+    drop(s);
+    drop(fresh);
+    let _ = std::fs::remove_dir_all(&root);
+}

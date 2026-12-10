@@ -1,7 +1,5 @@
 //! Larger-than-memory behavior, after FASTER `cc/test/paging_test.h`.
-use raster::core::LogConfig;
-use raster::core::device::FileDevice;
-use raster::core::*;
+use raster::*;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -92,7 +90,10 @@ fn store(name: &str) -> (Store, std::path::PathBuf) {
     let config = StoreConfig {
         index_buckets: 1 << 14,
         filepath: None,
-        pre_allocate: true,
+        device: raster::DeviceOptions {
+            pre_allocate: true,
+            ..Default::default()
+        },
         read_cache: None,
         auto_compaction: None,
         log_size_budget: 0,

@@ -2,8 +2,7 @@
 //! Usage: disk OP THREADS KEYS COUNT SAMPLE_STRIDE DIR [READ_CACHE_MB]
 mod bench_support;
 use bench_support::{Sample, Samples};
-use raster::core::LogConfig;
-use raster::core::*;
+use raster::*;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -124,7 +123,10 @@ fn main() {
     let config = StoreConfig {
         index_buckets: 1 << 22,
         filepath: None,
-        pre_allocate: true,
+        device: raster::DeviceOptions {
+            pre_allocate: true,
+            ..Default::default()
+        },
         read_cache: None,
         auto_compaction: None,
         log_size_budget: 0,

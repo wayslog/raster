@@ -1,8 +1,7 @@
 //! Compaction benchmark paired with tools/performance/compact.cc.
 //! Usage: compact THREADS KEYS DIR
 mod bench_support;
-use raster::core::LogConfig;
-use raster::core::*;
+use raster::*;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -56,7 +55,10 @@ fn main() {
         StoreConfig {
             index_buckets: 1 << 22,
             filepath: None,
-            pre_allocate: true,
+            device: raster::DeviceOptions {
+                pre_allocate: true,
+                ..Default::default()
+            },
             read_cache: None,
             auto_compaction: None,
             log_size_budget: 0,

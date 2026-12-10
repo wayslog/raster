@@ -2,8 +2,8 @@
 //! tests targeting critical concurrency, durability, recovery, and corruption
 //! invariants across `FasterKv`, `ColdStore`, `F2Kv`, `ReadCache`, and `FileDevice`.
 
-use raster::core::device::{ReadCallback, WriteCallback};
-use raster::core::{
+use raster::device::{ReadCallback, WriteCallback};
+use raster::{
     Address, AtomicSpanByte, BytesDelete, BytesRead, BytesRmw, BytesUpsert, DeleteContext, Device,
     F2CheckpointPhase, F2CompactionOptions, F2Config, F2Kv, FasterKv, FileDevice, Key, KeyContext,
     LogBuffering, LogConfig, Phase, ReadCacheConfig, ReadContext, RmwContext, SpanByte,
@@ -129,7 +129,7 @@ unsafe impl RmwContext<CollidingKey, AtomicU64> for CollidingOp {
 unsafe impl DeleteContext<CollidingKey> for CollidingOp {}
 
 fn read_colliding(
-    session: &mut raster::core::Session<'_, CollidingKey, AtomicU64>,
+    session: &mut raster::Session<'_, CollidingKey, AtomicU64>,
     id: u64,
     forced_hash: u64,
     serial: u64,
@@ -154,12 +154,12 @@ fn read_colliding(
 }
 
 fn read_bytes_sync<V>(
-    session: &mut raster::core::Session<'_, SpanByteKey, V>,
+    session: &mut raster::Session<'_, SpanByteKey, V>,
     key: &[u8],
     serial: u64,
 ) -> Result<Option<Vec<u8>>, Status>
 where
-    V: raster::core::Value,
+    V: raster::Value,
     BytesRead<V>: ReadContext<SpanByteKey, V> + Clone + 'static,
 {
     let mut ctx = BytesRead::<V>::new(key.to_vec());
@@ -178,12 +178,12 @@ where
 }
 
 fn read_f2_bytes<V>(
-    session: &mut raster::core::F2Session<'_, SpanByteKey, V>,
+    session: &mut raster::F2Session<'_, SpanByteKey, V>,
     key: &[u8],
     serial: u64,
 ) -> Result<Option<Vec<u8>>, Status>
 where
-    V: raster::core::Value,
+    V: raster::Value,
     BytesRead<V>: ReadContext<SpanByteKey, V> + Clone + 'static,
 {
     let mut ctx = BytesRead::<V>::new(key.to_vec());
@@ -650,8 +650,8 @@ fn f2_concurrent_read_during_hot_compaction_never_resurrects_stale_or_deleted_co
         memory_pages: 4,
         mutable_fraction: 0.5,
     };
-    cfg.segment_bits = 14;
-    cfg.io_threads = 2;
+    cfg.device.segment_bits = 14;
+    cfg.device.io_threads = 2;
 
     let store = Arc::new(F2Kv::<SpanByteKey, SpanByte>::open(cfg).expect("open f2"));
 
@@ -808,7 +808,7 @@ fn f2_config_guards_duration_max_full_slot_panic_and_older_gen_recovery() {
             memory_pages: 4,
             mutable_fraction: 0.5,
         };
-        cfg.io_threads = 1;
+        cfg.device.io_threads = 1;
         let store = F2Kv::<SpanByteKey, SpanByte>::open(cfg).expect("open");
         let _tok = store
             .checkpoint_async_with_wait(Duration::MAX, None)
@@ -840,7 +840,7 @@ fn f2_config_guards_duration_max_full_slot_panic_and_older_gen_recovery() {
             mutable_fraction: 0.5,
         };
         cfg.max_sessions = 4;
-        cfg.io_threads = 1;
+        cfg.device.io_threads = 1;
 
         let store = Arc::new(F2Kv::<SpanByteKey, SpanByte>::open(cfg).expect("open"));
         let barrier = Arc::new(Barrier::new(5));
@@ -906,7 +906,7 @@ fn f2_config_guards_duration_max_full_slot_panic_and_older_gen_recovery() {
             memory_pages: 4,
             mutable_fraction: 0.5,
         };
-        cfg.io_threads = 1;
+        cfg.device.io_threads = 1;
 
         let mut store = F2Kv::<SpanByteKey, SpanByte>::open(cfg.clone()).expect("open");
         {
@@ -1351,8 +1351,8 @@ fn multithreaded_chaos_hammer_faster_kv_and_f2_kv() {
             memory_pages: 4,
             mutable_fraction: 0.5,
         };
-        cfg.segment_bits = 14;
-        cfg.io_threads = 2;
+        cfg.device.segment_bits = 14;
+        cfg.device.io_threads = 2;
         cfg.hot_read_cache = Some(ReadCacheConfig {
             pre_allocate: false,
             log: LogConfig {

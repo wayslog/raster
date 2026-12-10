@@ -2,8 +2,8 @@
 
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
-use raster::core::device::{ReadCallback, WriteCallback};
-use raster::core::{
+use raster::device::{ReadCallback, WriteCallback};
+use raster::{
     Address, AtomicSpanByte, BytesDelete, BytesRead, BytesRmw, BytesUpsert, DeleteContext, Device,
     FasterKv, Key, KeyContext, LogBuffering, LogConfig, PausedSession, Phase, ReadCacheConfig,
     ReadContext, RmwContext, Session, SpanByte, SpanByteKey, Status, StoreConfig, UpsertContext,
@@ -334,7 +334,10 @@ fn make_config(input: &FuzzInput, ckpt_dir: Option<PathBuf>) -> StoreConfig {
             memory_pages,
             mutable_fraction,
         },
-        pre_allocate: input.pre_allocate,
+        device: raster::DeviceOptions {
+            pre_allocate: input.pre_allocate,
+            ..Default::default()
+        },
         checkpoint_dir: ckpt_dir,
         read_cache,
         ..StoreConfig::default()
