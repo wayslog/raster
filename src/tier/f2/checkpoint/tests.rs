@@ -1205,3 +1205,228 @@ fn f2_compact_hot_and_checkpoint_async_rollback_cleanly_on_cold_index_fault() {
     drop(store);
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn f2_config_rejects_excess_max_completed_sessions_and_cpr_caps_extra_sessions() {
+    use crate::common::epoch::MAX_CONFIGURABLE_SLOTS;
+
+    let fixture = Fixture::new();
+    let root = fixture.config.root.clone();
+    let mut bad_cfg = fixture.config.clone();
+    bad_cfg.max_completed_sessions = MAX_CONFIGURABLE_SLOTS + 1;
+    let err = match F2Kv::<u64, u64>::open(bad_cfg) {
+        Ok(_) => {
+            panic!("expected InvalidInput for max_completed_sessions > MAX_CONFIGURABLE_SLOTS")
+        }
+        Err(err) => err,
+    };
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+    let bad_toml = format!(
+        r#"
+[f2]
+filepath = "{}"
+max_completed_sessions = {}
+
+[f2.hot]
+filepath = "hot"
+
+[f2.cold]
+filepath = "cold"
+"#,
+        root.display(),
+        MAX_CONFIGURABLE_SLOTS + 1
+    );
+    assert!(F2Config::from_toml_str(&bad_toml).is_err());
+
+    // Priority order in `SessionSnapshot::merge`: active participating -> newest completed -> resumable.
+    let mut history = SessionHistory::with_max_completed(4);
+    let g_resumable = Guid::new();
+    let g_old_done = Guid::new();
+    let g_new_done = Guid::new();
+    let g_active = Guid::new();
+    history.resumable.insert(g_resumable, 10);
+    history.record(g_old_done, 20);
+    history.record(g_new_done, 30);
+    let snap = history.snapshot_for_checkpoint();
+    let merged = snap.merge([(g_active, 40)]);
+    assert_eq!(
+        merged.priority_ordered,
+        vec![
+            (g_active, 40),
+            (g_new_done, 30),
+            (g_old_done, 20),
+            (g_resumable, 10),
+        ]
+    );
+
+    // 1. Verify exact MAX_CONFIGURABLE_SLOTS (4096) boundary truncation in priority order.
+    let active_guid = Guid::new();
+    let extra_4104: Vec<(Guid, u64)> = (0..MAX_CONFIGURABLE_SLOTS + 8)
+        .map(|i| (Guid::new(), (i + 1) as u64))
+        .collect();
+    let mut meta = LogMetadata {
+        use_snapshot_file: false,
+        version: 3,
+        flushed_address: Address::INVALID,
+        final_address: Address::new(0, 128),
+        sessions: vec![active_guid],
+    };
+    let mut persisted_count = 0usize;
+    assert!(crate::store::cpr::append_capped_extra_sessions(
+        &mut meta,
+        extra_4104.clone(),
+        MAX_CONFIGURABLE_SLOTS,
+        |_rec| {
+            persisted_count += 1;
+            Ok(())
+        },
+    ));
+    assert_eq!(persisted_count, MAX_CONFIGURABLE_SLOTS - 1);
+    assert_eq!(meta.sessions.len(), MAX_CONFIGURABLE_SLOTS);
+    assert_eq!(meta.sessions[0], active_guid);
+    assert_eq!(meta.sessions[1], extra_4104[0].0);
+    assert_eq!(
+        meta.sessions[MAX_CONFIGURABLE_SLOTS - 1],
+        extra_4104[MAX_CONFIGURABLE_SLOTS - 2].0
+    );
+    assert!(
+        !meta
+            .sessions
+            .contains(&extra_4104[MAX_CONFIGURABLE_SLOTS - 1].0)
+    );
+
+    // 2. End-to-end FasterKv CPR checkpoint + recovery with extra_sessions persisted to disk.
+    let store_dir = root.join("single-cap");
+    fs::create_dir_all(&store_dir).unwrap();
+    let store_cfg = || StoreConfig {
+        filepath: Some(store_dir.clone()),
+        checkpoint_dir: Some(store_dir.clone()),
+        index_buckets: 64,
+        log: LogConfig {
+            page_bits: 12,
+            memory_pages: 4,
+            mutable_fraction: 0.5,
+        },
+        ..StoreConfig::default()
+    };
+    let extra_disk: Vec<(Guid, u64)> = (0..16).map(|i| (Guid::new(), 500 + i as u64)).collect();
+    let (tok, disk_active_guid) = {
+        let store = FasterKv::<u64, u64>::open(store_cfg()).unwrap();
+        let mut session = store.start_session();
+        let active_guid = session.guid();
+        assert_eq!(session.upsert(&mut Put(777), 99), Status::Ok);
+        let tok = store
+            .start_checkpoint_with_token(Some(Guid::new()), None, extra_disk.clone(), None, None)
+            .unwrap();
+        assert!(session.complete_pending(true));
+        (tok, active_guid)
+    };
+
+    let mut recovered = FasterKv::<u64, u64>::open(store_cfg()).unwrap();
+    let info = recovered.recover(tok, tok).unwrap();
+    assert_eq!(info.sessions.len(), 1 + extra_disk.len());
+    assert!(info.sessions.contains(&disk_active_guid));
+    for &(g, expected_serial) in &extra_disk {
+        let (_s, serial) = recovered.continue_session(g).unwrap();
+        assert_eq!(serial, expected_serial);
+    }
+}
+
+#[test]
+fn catalog_less_latest_checkpoint_skips_corrupt_or_truncated_tokens() {
+    let fixture = Fixture::new();
+    let root = fixture.config.root.clone();
+    let hot_dir = root.join("cpp-hot");
+    let cold_dir = root.join("cpp-cold");
+    // Catalog-less layout (`root == ""`, standalone `hot_dir` and `cold_dir`, matching C++ TOML).
+    let make_catalog_less_cfg = || F2Config {
+        root: std::path::PathBuf::new(),
+        hot_dir: hot_dir.clone(),
+        cold_dir: cold_dir.clone(),
+        ..fixture.config.clone()
+    };
+
+    let tok_valid = {
+        let mut f2 = F2Kv::<u64, u64>::open(make_catalog_less_cfg()).unwrap();
+        {
+            let mut s = f2.start_session();
+            for k in 0..20u64 {
+                assert_eq!(s.upsert(&mut Put(k), k + 1), Status::Ok);
+            }
+        }
+        let tok = f2.checkpoint().unwrap();
+        assert!(!root.join("f2-checkpoints").exists());
+        tok
+    };
+
+    // Simulate two half-written C++ crash tokens:
+    // 1. `tok_half_hot`: truncated `hot/cpr-checkpoints/<tok>/info.dat`.
+    let tok_half_hot = Guid::new();
+    for base in [&hot_dir, &cold_dir, &cold_dir.join("cold-index")] {
+        for sub in ["index-checkpoints", "cpr-checkpoints"] {
+            let d = base.join(sub).join(tok_half_hot.to_string());
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join("info.dat"), b"truncated").unwrap();
+        }
+    }
+
+    // 2. `tok_half_cold_idx`: valid `hot` and `cold` metadata with a HIGHER `final_address`,
+    //    but truncated `cold/cold-index/cpr-checkpoints/<tok>/info.dat`.
+    let tok_half_cold_idx = Guid::new();
+    for base in [&hot_dir, &cold_dir] {
+        for sub in ["index-checkpoints", "cpr-checkpoints"] {
+            let src = base.join(sub).join(tok_valid.to_string()).join("info.dat");
+            let dst_dir = base.join(sub).join(tok_half_cold_idx.to_string());
+            fs::create_dir_all(&dst_dir).unwrap();
+            fs::copy(src, dst_dir.join("info.dat")).unwrap();
+        }
+    }
+    {
+        let p = hot_dir
+            .join("cpr-checkpoints")
+            .join(tok_half_cold_idx.to_string())
+            .join("info.dat");
+        let mut meta = LogMetadata::read(p.parent().unwrap()).unwrap();
+        meta.final_address = Address::new(9, 128);
+        meta.write(p.parent().unwrap()).unwrap();
+    }
+    {
+        let ci_idx = cold_dir
+            .join("cold-index/index-checkpoints")
+            .join(tok_half_cold_idx.to_string());
+        let ci_cpr = cold_dir
+            .join("cold-index/cpr-checkpoints")
+            .join(tok_half_cold_idx.to_string());
+        fs::create_dir_all(&ci_idx).unwrap();
+        fs::create_dir_all(&ci_cpr).unwrap();
+        fs::copy(
+            cold_dir
+                .join("cold-index/index-checkpoints")
+                .join(tok_valid.to_string())
+                .join("info.dat"),
+            ci_idx.join("info.dat"),
+        )
+        .unwrap();
+        fs::write(ci_cpr.join("info.dat"), [0u8; 17]).unwrap();
+    }
+
+    let mut reopened = F2Kv::<u64, u64>::open(make_catalog_less_cfg()).unwrap();
+    assert_eq!(reopened.latest_checkpoint(), Ok(tok_valid));
+    reopened.recover(tok_valid).unwrap();
+    {
+        let mut s = reopened.start_session();
+        for k in 0..20u64 {
+            let mut get = Get::new(k);
+            let st = s.read(&mut get, 1);
+            let val = if st == Status::Pending {
+                assert!(s.complete_pending(true));
+                get.done.get().unwrap().1
+            } else {
+                assert_eq!(st, Status::Ok);
+                get.value
+            };
+            assert_eq!(val, k);
+        }
+    }
+}

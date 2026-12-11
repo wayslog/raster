@@ -7,6 +7,7 @@ use super::checkpoint_locks::CheckpointLocks;
 use super::state::{Action, Phase, SystemState};
 use super::{FasterKv, FasterKvCore};
 use crate::codec::{IndexMetadata, LogMetadata, SessionRecord};
+use crate::common::epoch::MAX_CONFIGURABLE_SLOTS;
 use crate::common::observe::{trace_debug, trace_info, trace_warn};
 #[cfg(all(target_os = "linux", feature = "io_uring", not(miri)))]
 use crate::index::AsyncDirectIndexCheckpoint;
@@ -19,6 +20,37 @@ use std::io;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
+
+/// Appends priority-ordered `(guid, serial)` entries not already present in
+/// `meta.sessions` up to `max_total_sessions` (`MAX_CONFIGURABLE_SLOTS`),
+/// persisting each newly added [`SessionRecord`] via `write_record`.
+pub(crate) fn append_capped_extra_sessions(
+    meta: &mut LogMetadata,
+    extra_sessions: impl IntoIterator<Item = (Guid, u64)>,
+    max_total_sessions: usize,
+    mut write_record: impl FnMut(SessionRecord) -> io::Result<()>,
+) -> bool {
+    if meta.sessions.len() > max_total_sessions {
+        return false;
+    }
+    for (guid, serial) in extra_sessions {
+        if !meta.sessions.contains(&guid) {
+            if meta.sessions.len() >= max_total_sessions {
+                break;
+            }
+            let rec = SessionRecord {
+                guid,
+                serial,
+                version: meta.version,
+            };
+            if write_record(rec).is_err() {
+                return false;
+            }
+            meta.sessions.push(guid);
+        }
+    }
+    true
+}
 
 pub type IndexCallback = Box<dyn FnOnce(Status) + Send>;
 /// Called once per participating session with its persisted serial number.
@@ -746,21 +778,12 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             };
             let commit_ok = if let Some(mut meta) = log_meta {
                 let log_dir = dirs.log(token);
-                let mut extra_ok = true;
-                for (guid, serial) in extra_sessions {
-                    if !meta.sessions.contains(&guid) {
-                        let rec = SessionRecord {
-                            guid,
-                            serial,
-                            version: meta.version,
-                        };
-                        if rec.write(&log_dir).is_err() {
-                            extra_ok = false;
-                            break;
-                        }
-                        meta.sessions.push(guid);
-                    }
-                }
+                let extra_ok = append_capped_extra_sessions(
+                    &mut meta,
+                    extra_sessions,
+                    MAX_CONFIGURABLE_SLOTS,
+                    |rec| rec.write_file_synced(&log_dir),
+                );
                 extra_ok
                     && self.hlog.sync_device().is_ok()
                     && dirs.sync_parents().is_ok()

@@ -586,7 +586,13 @@ impl<K: Key, V: Value> F2Kv<K, V> {
             let h_log = LogMetadata::read(&hot_dirs.log(tok)).map_err(read_error)?;
             let c_idx = IndexMetadata::read(&cold_dirs.index(tok)).map_err(read_error)?;
             let c_log = LogMetadata::read(&cold_dirs.log(tok)).map_err(read_error)?;
-            if h_idx.version != h_log.version || c_idx.version != c_log.version {
+            let paired_idx = self.inner.cold.paired_index_token(tok)?;
+            let i_idx = IndexMetadata::read(&index_dirs.index(paired_idx)).map_err(read_error)?;
+            let i_log = LogMetadata::read(&index_dirs.log(paired_idx)).map_err(read_error)?;
+            if h_idx.version != h_log.version
+                || c_idx.version != c_log.version
+                || i_idx.version != i_log.version
+            {
                 return Ok(None);
             }
             Ok(Some((
@@ -628,7 +634,7 @@ impl<K: Key, V: Value> F2Kv<K, V> {
 
         let mut best: Option<(Guid, Rank)> = None;
         for tok in disk_tokens {
-            let Some(rank) = read_rank(tok)? else {
+            let Ok(Some(rank)) = read_rank(tok) else {
                 continue;
             };
             if best.is_none_or(|(_, r)| rank > r) {
@@ -699,8 +705,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             .unwrap_or_else(|e| e.into_inner())
             .snapshot_for_checkpoint();
         let merged = snapshot.merge(std::iter::empty());
-        let extra_sessions: Vec<(Guid, u64)> =
-            merged.sessions.iter().map(|(&g, &s)| (g, s)).collect();
+        let extra_sessions = merged.priority_ordered.clone();
         let token = Guid::new();
 
         let hot_dirs = self
@@ -946,11 +951,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             begin
         };
 
-        let carried_extra: Vec<(Guid, u64)> = session_snapshot
-            .merge(std::iter::empty())
-            .sessions
-            .into_iter()
-            .collect();
+        let carried_extra = session_snapshot.merge(std::iter::empty()).priority_ordered;
         let core_cb = self.clone();
         let mut hot_started = false;
         let hot_token = match self.hot.run_cpr_checkpoint_blocking_with_token(
@@ -1126,8 +1127,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
                 floors.in_flight[2] = in_flight_index_begin;
             }
             let merged = session_snapshot.merge(participating_sessions);
-            let merged_extra: Vec<(Guid, u64)> =
-                merged.sessions.iter().map(|(&g, &s)| (g, s)).collect();
+            let merged_extra = merged.priority_ordered.clone();
             let (cold_token, index_token) = match self
                 .cold
                 .checkpoint_concurrent_with_token(Some(joint_token), merged_extra)
