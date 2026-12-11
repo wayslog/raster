@@ -40,14 +40,19 @@ impl<K: Key, V: Value> ColdStore<K, V> {
         match std::fs::metadata(&override_path) {
             Ok(_) => {
                 return read_cold_index_token(&override_path).map_err(|err| match err.kind() {
-                    std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof => {
-                        Status::Corruption
-                    }
+                    std::io::ErrorKind::InvalidData
+                    | std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::IsADirectory
+                    | std::io::ErrorKind::NotADirectory => Status::Corruption,
                     std::io::ErrorKind::NotFound => Status::NotFound,
                     _ => Status::IoError,
                 });
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) => {}
             Err(_) => return Err(Status::IoError),
         }
         let ci_dirs = self.index.checkpoint_dirs();
@@ -55,7 +60,12 @@ impl<K: Key, V: Value> ColdStore<K, V> {
             match std::fs::metadata(&dir) {
                 Ok(meta) if meta.is_dir() => {}
                 Ok(_) => return Err(Status::Corruption),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
                     return Err(Status::Corruption);
                 }
                 Err(_) => return Err(Status::IoError),

@@ -573,8 +573,15 @@ impl<K: Key, V: Value> F2Kv<K, V> {
             .checkpoint_dirs()
             .ok_or(Status::InvalidArgument)?;
         let index_dirs = self.inner.cold.cold_index().checkpoint_dirs();
-        let disk_tokens =
-            shared_disk_tokens(hot_dirs, cold_dirs, index_dirs).map_err(|_| Status::IoError)?;
+        let mut excluded = Vec::new();
+        if let Some(ref cat) = catalog {
+            excluded.push(cat.current.token);
+            if let Some(ref prev) = cat.previous {
+                excluded.push(prev.token);
+            }
+        }
+        let disk_tokens = shared_disk_tokens(hot_dirs, cold_dirs, index_dirs, &excluded)
+            .map_err(|_| Status::IoError)?;
 
         // Rank checkpoints by monotonic fold-over HLog progress BEFORE `version`
         // because upstream C++ `FasterKv::Recover` (`cc/src/core/faster.h:3483-3485`)
@@ -582,7 +589,10 @@ impl<K: Key, V: Value> F2Kv<K, V> {
         // prior to `version + 1`, resetting C++ post-recovery checkpoint versions to 0.
         type Rank = (Address, Address, Address, Address, u64);
         let rank_read_error = |error: io::Error| match error.kind() {
-            io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => Status::Corruption,
+            io::ErrorKind::InvalidData
+            | io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::NotADirectory
+            | io::ErrorKind::IsADirectory => Status::Corruption,
             io::ErrorKind::NotFound => Status::NotFound,
             _ => Status::IoError,
         };
@@ -1574,7 +1584,14 @@ fn open_directories(config: &F2Config) -> io::Result<(Option<PathBuf>, Option<Pa
 fn is_regular_file(path: &Path) -> io::Result<bool> {
     match fs::metadata(path) {
         Ok(meta) => Ok(meta.is_file()),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(false)
+        }
         Err(err) => Err(err),
     }
 }
@@ -1583,11 +1600,19 @@ fn shared_disk_tokens(
     hot_dirs: &CheckpointDirs,
     cold_dirs: &CheckpointDirs,
     index_dirs: &CheckpointDirs,
+    excluded: &[Guid],
 ) -> io::Result<Vec<Guid>> {
     let cpr_parent = hot_dirs.root.join("cpr-checkpoints");
     let entries = match fs::read_dir(&cpr_parent) {
         Ok(entries) => entries,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(Vec::new());
+        }
         Err(err) => return Err(err),
     };
     let mut tokens = Vec::new();
@@ -1603,6 +1628,9 @@ fn shared_disk_tokens(
         let Some(token) = Guid::parse(name_str) else {
             continue;
         };
+        if excluded.contains(&token) {
+            continue;
+        }
         if !is_regular_file(&hot_dirs.index(token).join("info.dat"))?
             || !is_regular_file(&hot_dirs.log(token).join("info.dat"))?
             || !is_regular_file(&cold_dirs.index(token).join("info.dat"))?
@@ -1657,7 +1685,7 @@ fn has_existing_f2_checkpoint(
     let index_dirs = CheckpointDirs {
         root: cold_dir.join("cold-index"),
     };
-    Ok(!shared_disk_tokens(&hot_dirs, &cold_dirs, &index_dirs)?.is_empty())
+    Ok(!shared_disk_tokens(&hot_dirs, &cold_dirs, &index_dirs, &[])?.is_empty())
 }
 
 fn checkpoint_hot<K: Key, V: Value>(
