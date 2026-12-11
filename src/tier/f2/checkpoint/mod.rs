@@ -581,14 +581,20 @@ impl<K: Key, V: Value> F2Kv<K, V> {
         // calls `checkpoint_.RecoverDone()` (`log_metadata.version = UINT32_MAX`)
         // prior to `version + 1`, resetting C++ post-recovery checkpoint versions to 0.
         type Rank = (Address, Address, Address, Address, u64);
+        let rank_read_error = |error: io::Error| match error.kind() {
+            io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => Status::Corruption,
+            io::ErrorKind::NotFound => Status::NotFound,
+            _ => Status::IoError,
+        };
         let read_rank = |tok: Guid| -> Result<Option<Rank>, Status> {
-            let h_idx = IndexMetadata::read(&hot_dirs.index(tok)).map_err(read_error)?;
-            let h_log = LogMetadata::read(&hot_dirs.log(tok)).map_err(read_error)?;
-            let c_idx = IndexMetadata::read(&cold_dirs.index(tok)).map_err(read_error)?;
-            let c_log = LogMetadata::read(&cold_dirs.log(tok)).map_err(read_error)?;
+            let h_idx = IndexMetadata::read(&hot_dirs.index(tok)).map_err(rank_read_error)?;
+            let h_log = LogMetadata::read(&hot_dirs.log(tok)).map_err(rank_read_error)?;
+            let c_idx = IndexMetadata::read(&cold_dirs.index(tok)).map_err(rank_read_error)?;
+            let c_log = LogMetadata::read(&cold_dirs.log(tok)).map_err(rank_read_error)?;
             let paired_idx = self.inner.cold.paired_index_token(tok)?;
-            let i_idx = IndexMetadata::read(&index_dirs.index(paired_idx)).map_err(read_error)?;
-            let i_log = LogMetadata::read(&index_dirs.log(paired_idx)).map_err(read_error)?;
+            let i_idx =
+                IndexMetadata::read(&index_dirs.index(paired_idx)).map_err(rank_read_error)?;
+            let i_log = LogMetadata::read(&index_dirs.log(paired_idx)).map_err(rank_read_error)?;
             if h_idx.version != h_log.version
                 || c_idx.version != c_log.version
                 || i_idx.version != i_log.version
@@ -622,9 +628,12 @@ impl<K: Key, V: Value> F2Kv<K, V> {
                 {
                     continue;
                 }
-                if let Ok(Some(rank)) = read_rank(tok)
-                    && rank > best_rank
-                {
+                let rank = match read_rank(tok) {
+                    Ok(Some(rank)) => rank,
+                    Ok(None) | Err(Status::Corruption | Status::NotFound) => continue,
+                    Err(err) => return Err(err),
+                };
+                if rank > best_rank {
                     best_tok = tok;
                     best_rank = rank;
                 }
@@ -634,8 +643,10 @@ impl<K: Key, V: Value> F2Kv<K, V> {
 
         let mut best: Option<(Guid, Rank)> = None;
         for tok in disk_tokens {
-            let Ok(Some(rank)) = read_rank(tok) else {
-                continue;
+            let rank = match read_rank(tok) {
+                Ok(Some(rank)) => rank,
+                Ok(None) | Err(Status::Corruption | Status::NotFound) => continue,
+                Err(err) => return Err(err),
             };
             if best.is_none_or(|(_, r)| rank > r) {
                 best = Some((tok, rank));
@@ -1560,6 +1571,14 @@ fn open_directories(config: &F2Config) -> io::Result<(Option<PathBuf>, Option<Pa
     Ok((Some(root), hot, cold))
 }
 
+fn is_regular_file(path: &Path) -> io::Result<bool> {
+    match fs::metadata(path) {
+        Ok(meta) => Ok(meta.is_file()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
 fn shared_disk_tokens(
     hot_dirs: &CheckpointDirs,
     cold_dirs: &CheckpointDirs,
@@ -1574,7 +1593,7 @@ fn shared_disk_tokens(
     let mut tokens = Vec::new();
     for entry in entries {
         let entry = entry?;
-        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+        if !entry.file_type()?.is_dir() {
             continue;
         }
         let name = entry.file_name();
@@ -1584,24 +1603,34 @@ fn shared_disk_tokens(
         let Some(token) = Guid::parse(name_str) else {
             continue;
         };
-        if !hot_dirs.index(token).join("info.dat").is_file()
-            || !hot_dirs.log(token).join("info.dat").is_file()
-            || !cold_dirs.index(token).join("info.dat").is_file()
-            || !cold_dirs.log(token).join("info.dat").is_file()
+        if !is_regular_file(&hot_dirs.index(token).join("info.dat"))?
+            || !is_regular_file(&hot_dirs.log(token).join("info.dat"))?
+            || !is_regular_file(&cold_dirs.index(token).join("info.dat"))?
+            || !is_regular_file(&cold_dirs.log(token).join("info.dat"))?
         {
             continue;
         }
         let override_path = cold_dirs.index(token).join("cold-index-token");
-        let paired_idx = if override_path.is_file() {
+        let paired_idx = if is_regular_file(&override_path)? {
             match read_cold_index_token(&override_path) {
                 Ok(tok) => tok,
-                Err(_) => continue,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::InvalidData
+                            | io::ErrorKind::UnexpectedEof
+                            | io::ErrorKind::NotFound
+                    ) =>
+                {
+                    continue;
+                }
+                Err(err) => return Err(err),
             }
         } else {
             token
         };
-        if index_dirs.index(paired_idx).join("info.dat").is_file()
-            && index_dirs.log(paired_idx).join("info.dat").is_file()
+        if is_regular_file(&index_dirs.index(paired_idx).join("info.dat"))?
+            && is_regular_file(&index_dirs.log(paired_idx).join("info.dat"))?
         {
             tokens.push(token);
         }

@@ -37,18 +37,29 @@ impl<K: Key, V: Value> ColdStore<K, V> {
             .checkpoint_dirs()
             .expect("cold data checkpoint directories");
         let override_path = dirs.index(data_token).join("cold-index-token");
-        if override_path.exists() {
-            return read_cold_index_token(&override_path).map_err(|err| {
-                if err.kind() == io::ErrorKind::InvalidData {
-                    Status::Corruption
-                } else {
-                    Status::IoError
-                }
-            });
+        match std::fs::metadata(&override_path) {
+            Ok(_) => {
+                return read_cold_index_token(&override_path).map_err(|err| match err.kind() {
+                    std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof => {
+                        Status::Corruption
+                    }
+                    std::io::ErrorKind::NotFound => Status::NotFound,
+                    _ => Status::IoError,
+                });
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(Status::IoError),
         }
         let ci_dirs = self.index.checkpoint_dirs();
-        if !ci_dirs.index(data_token).is_dir() || !ci_dirs.log(data_token).is_dir() {
-            return Err(Status::Corruption);
+        for dir in [ci_dirs.index(data_token), ci_dirs.log(data_token)] {
+            match std::fs::metadata(&dir) {
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) => return Err(Status::Corruption),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(Status::Corruption);
+                }
+                Err(_) => return Err(Status::IoError),
+            }
         }
         Ok(data_token)
     }

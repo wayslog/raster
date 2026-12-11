@@ -1413,6 +1413,57 @@ fn catalog_less_latest_checkpoint_skips_corrupt_or_truncated_tokens() {
 
     let mut reopened = F2Kv::<u64, u64>::open(make_catalog_less_cfg()).unwrap();
     assert_eq!(reopened.latest_checkpoint(), Ok(tok_valid));
+
+    // Real I/O failures (e.g. `EACCES` permission error on a newer checkpoint's
+    // `info.dat` or checkpoint directory) must propagate `Err(Status::IoError)`
+    // rather than silently falling back to an older checkpoint (`tok_valid`).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Skip permission assertion only when running as root (UID 0 bypasses `0o000`).
+        let probe = root.join("perm-probe");
+        fs::write(&probe, b"x").unwrap();
+        fs::set_permissions(&probe, fs::Permissions::from_mode(0o000)).unwrap();
+        let root_bypasses_dac = fs::read(&probe).is_ok();
+        fs::set_permissions(&probe, fs::Permissions::from_mode(0o600)).unwrap();
+        let _ = fs::remove_file(&probe);
+
+        if !root_bypasses_dac {
+            let tok_newer_io_err = Guid::new();
+            for base in [&hot_dir, &cold_dir, &cold_dir.join("cold-index")] {
+                for sub in ["index-checkpoints", "cpr-checkpoints"] {
+                    let src = base.join(sub).join(tok_valid.to_string()).join("info.dat");
+                    let dst_dir = base.join(sub).join(tok_newer_io_err.to_string());
+                    fs::create_dir_all(&dst_dir).unwrap();
+                    fs::copy(src, dst_dir.join("info.dat")).unwrap();
+                }
+            }
+            let unreadable_info = hot_dir
+                .join("cpr-checkpoints")
+                .join(tok_newer_io_err.to_string())
+                .join("info.dat");
+            fs::set_permissions(&unreadable_info, fs::Permissions::from_mode(0o000)).unwrap();
+            assert_eq!(reopened.latest_checkpoint(), Err(Status::IoError));
+
+            // Also verify directory-level `EACCES` inside `shared_disk_tokens`.
+            fs::set_permissions(&unreadable_info, fs::Permissions::from_mode(0o644)).unwrap();
+            let unreadable_dir = cold_dir
+                .join("index-checkpoints")
+                .join(tok_newer_io_err.to_string());
+            fs::set_permissions(&unreadable_dir, fs::Permissions::from_mode(0o000)).unwrap();
+            assert_eq!(reopened.latest_checkpoint(), Err(Status::IoError));
+
+            // Clean up `tok_newer_io_err` so recovery of `tok_valid` proceeds.
+            fs::set_permissions(&unreadable_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            for base in [&hot_dir, &cold_dir, &cold_dir.join("cold-index")] {
+                for sub in ["index-checkpoints", "cpr-checkpoints"] {
+                    let _ = fs::remove_dir_all(base.join(sub).join(tok_newer_io_err.to_string()));
+                }
+            }
+            assert_eq!(reopened.latest_checkpoint(), Ok(tok_valid));
+        }
+    }
+
     reopened.recover(tok_valid).unwrap();
     {
         let mut s = reopened.start_session();
