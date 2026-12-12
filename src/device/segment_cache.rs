@@ -636,6 +636,32 @@ mod tests {
     }
 
     #[test]
+    fn clearing_a_poisoned_cache_keeps_checked_out_files_readable() {
+        let dir = temp_dir("cache-clear");
+        let cache = SegmentCache::empty_stub(dir.clone(), 1);
+        std::fs::write(dir.join("log.log0"), [7, 8]).unwrap();
+        let first = cache.get_or_open(0, |path| File::open(path)).unwrap();
+        let failed = std::panic::catch_unwind(|| {
+            let _map = cache.segments.write().unwrap();
+            panic!("segment update interrupted");
+        });
+        assert!(failed.is_err());
+        assert!(cache.segments.is_poisoned());
+        assert_eq!(cache.cached_len(), 1);
+        cache.clear();
+        assert_eq!(cache.cached_len(), 0);
+        let current = cache.get_or_open(0, |path| File::open(path)).unwrap();
+        assert!(!Arc::ptr_eq(&first, &current));
+        for segment in [&first, &current] {
+            let mut buf = [0; 2];
+            read_exact_at(&segment.file, &mut buf, 0).unwrap();
+            assert_eq!(buf, [7, 8]);
+        }
+        drop((first, current, cache));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn segment_cache_caps_open_handles_and_syncs_evicted() {
         let dir = temp_dir("lru_cap");
         let cache = SegmentCache::new(dir.clone(), 4);

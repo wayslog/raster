@@ -404,8 +404,36 @@ fn polling_device_scans_and_recovers_every_record_without_a_worker_thread() {
     assert!(dev.pending_writes.lock().unwrap().is_empty());
     drop(session);
     drop(store);
+    let saved = std::mem::take(&mut *dev.storage.lock().unwrap());
+    let dirs = raster::CheckpointDirs {
+        root: dir.0.clone(),
+    };
+    let cpr = dirs.log(token);
+    let snapshot = cpr.join("snapshot.dat");
+    let mut log = raster::LogMetadata::read(&cpr).unwrap();
+    log.use_snapshot_file = true;
+    log.flushed_address = raster::Address::new(0, 64);
+    log.write(&cpr).unwrap();
+    let rejected = |reason| {
+        let mut broken = FasterKv::<u64, AtomicU64>::with_device(cfg.clone(), dev.clone());
+        assert_eq!(broken.recover(token, token).err(), Some(reason));
+        assert!(broken.try_start_session().is_none());
+        assert!(broken.continue_session(guid).is_none());
+    };
+    std::fs::write(&snapshot, &saved[..50]).unwrap();
+    rejected(Status::Corruption);
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(&snapshot).unwrap();
+        std::fs::create_dir(&snapshot).unwrap();
+        rejected(Status::IoError);
+        std::fs::remove_dir(&snapshot).unwrap();
+    }
+    std::fs::write(&snapshot, &saved).unwrap();
     let mut store = FasterKv::<u64, AtomicU64>::with_device(cfg, dev.clone());
     assert_eq!(store.recover(token, token).unwrap().sessions, [guid]);
+    assert_eq!(*dev.storage.lock().unwrap(), saved);
+    assert!(dev.pending_writes.lock().unwrap().is_empty());
     assert_eq!(store.tail_address(), end);
     let begin = store.begin_address();
     assert!(store.head_address() > begin);

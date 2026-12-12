@@ -40,14 +40,24 @@ impl Drop for TempDir {
     }
 }
 
-#[derive(Clone)]
 struct KvOp {
     key: u64,
     value: u64,
     panic_on_put: bool,
     panic_on_rmw: bool,
     panic_on_complete: bool,
+    panic_on_clone: bool,
     out: Rc<Cell<Option<(Status, u64)>>>,
+}
+
+impl Clone for KvOp {
+    fn clone(&self) -> Self {
+        assert!(!self.panic_on_clone, "request clone failed");
+        Self {
+            out: self.out.clone(),
+            ..*self
+        }
+    }
 }
 
 impl KvOp {
@@ -58,6 +68,7 @@ impl KvOp {
             panic_on_put: false,
             panic_on_rmw: false,
             panic_on_complete: false,
+            panic_on_clone: false,
             out: Rc::default(),
         }
     }
@@ -845,6 +856,96 @@ impl Device for PanicOnWriteDevice {
         }
         done(Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof)));
     }
+}
+
+#[test]
+fn prepare_unwind_releases_disk_locks_and_keeps_the_remaining_retries() {
+    use raster::Phase;
+    let dir = TempDir::new("prepare-unwind");
+    let device = Arc::new(PanicOnWriteDevice::default());
+    let store = FasterKv::<u64, AtomicU64>::with_device(
+        StoreConfig {
+            checkpoint_dir: Some(dir.path().join("checkpoints")),
+            index_buckets: 128,
+            log: LogConfig {
+                page_bits: 12,
+                memory_pages: 4,
+                mutable_fraction: 0.5,
+            },
+            ..Default::default()
+        },
+        device.clone(),
+    );
+    let mut old = store.start_session();
+    for key in 1..=900 {
+        assert_eq!(old.upsert(&mut KvOp::new(key, key), key), Status::Ok);
+    }
+    assert!(store.head_address() > store.begin_address());
+    let mut next = store.start_session();
+    store.checkpoint(None, None).unwrap();
+    next.refresh();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while store.system_state().phase != Phase::Prepare {
+        old.refresh();
+        assert!(std::time::Instant::now() < deadline);
+    }
+    old.refresh();
+    let mut update = KvOp::new(1, 10);
+    for (step, expected) in [
+        "request clone failed",
+        "intentional synchronous read_async panic",
+        "intentional ReadContext::on_complete panic",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        update.panic_on_clone = step == 0;
+        device.panic_reads.store(step == 1, Ordering::Release);
+        update.panic_on_complete = step == 2;
+        let failure = catch_unwind(AssertUnwindSafe(|| {
+            if step == 2 {
+                assert_eq!(old.read(&mut update, 903), Status::Pending);
+                old.complete_pending(false);
+            } else {
+                let _ = old.rmw(&mut update, 901 + step as u64);
+            }
+        }))
+        .unwrap_err();
+        assert_eq!(failure.downcast_ref::<&str>().copied(), Some(expected));
+        assert_eq!(old.pending_count(), 0);
+        assert_eq!(store.pending_ios(), 0);
+    }
+    assert_eq!(update.out.take(), Some((Status::Ok, 1)));
+    let mut prior = KvOp::new(2, 20);
+    assert_eq!(old.rmw(&mut prior, 904), Status::Pending);
+    while store.system_state().phase == Phase::Prepare {
+        next.refresh();
+        assert!(std::time::Instant::now() < deadline);
+    }
+    next.refresh();
+    assert_eq!(next.upsert(&mut KvOp::new(1, 77), 1), Status::Ok);
+    let mut interrupted = KvOp::new(2, 101);
+    interrupted.panic_on_put = true;
+    assert_eq!(next.upsert(&mut interrupted, 2), Status::Pending);
+    assert_eq!(next.upsert(&mut KvOp::new(2, 202), 3), Status::Pending);
+    assert!(!old.complete_pending(false));
+    let failure = catch_unwind(AssertUnwindSafe(|| next.complete_pending(false))).unwrap_err();
+    assert_eq!(
+        failure.downcast_ref::<&str>().copied(),
+        Some("intentional UpsertContext::put panic")
+    );
+    assert_eq!(next.pending_count(), 1);
+    loop {
+        let old_done = old.complete_pending(false);
+        let next_done = next.complete_pending(false);
+        if old_done && next_done {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline);
+    }
+    assert_eq!(read_u64(&mut next, 1, 4), Some(77));
+    assert_eq!(read_u64(&mut next, 2, 5), Some(202));
+    assert_eq!(store.system_state().phase, Phase::Rest);
 }
 
 #[test]

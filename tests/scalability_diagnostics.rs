@@ -320,6 +320,10 @@ fn single_store_bounded_wait_admission_pause_resume_and_diagnostics() {
     let paused = s2.pause().ok().expect("idle session pauses cleanly");
     assert_eq!(paused.guid(), g2);
     assert_eq!(paused.serial(), 42);
+    assert_eq!(
+        format!("{paused:?}"),
+        format!("PausedSession {{ guid: {g2:?}, serial: 42 }}")
+    );
 
     // Write keys on s1 and advance read_only (bumping epoch) while s3 sits
     // unrefreshed -> epoch_diagnostics identifies s3!
@@ -408,6 +412,10 @@ fn f2_paused_session_avoids_checkpoint_stall_and_timeout_admission_waits_cleanly
         .expect("idle F2Session pauses cleanly");
     assert_eq!(paused.guid(), g_paused);
     assert_eq!(paused.serial(), 22);
+    assert_eq!(
+        format!("{paused:?}"),
+        format!("PausedF2Session {{ guid: {g_paused:?}, serial: 22 }}")
+    );
 
     // Start concurrent checkpoint with a 150ms lazy window.
     let cb_done = Arc::new(Mutex::new(None));

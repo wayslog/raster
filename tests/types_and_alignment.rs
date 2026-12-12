@@ -633,6 +633,20 @@ fn round_trip_kv<
 }
 
 #[test]
+fn atomic_byte_capacity_accounts_for_the_inline_header_before_allocation() {
+    let max = u32::MAX as usize - AtomicSpanByte::HEADER_SIZE;
+    let upsert = |cap| BytesUpsert::<AtomicSpanByte>::new(b"k", b"v").with_min_capacity(cap);
+    let rmw =
+        |cap| BytesRmw::<AtomicSpanByte>::new(b"k", b"v", <[u8]>::to_vec).with_min_capacity(cap);
+    assert_eq!(upsert(max).value_size(), u32::MAX);
+    assert_eq!(rmw(max).initial_value_size(), u32::MAX);
+    for too_large in [max + 1, usize::MAX] {
+        assert!(std::panic::catch_unwind(|| upsert(too_large)).is_err());
+        assert!(std::panic::catch_unwind(|| rmw(too_large)).is_err());
+    }
+}
+
+#[test]
 fn builtin_scalar_and_byte_array_keys_and_values() {
     round_trip_kv::<u8, u8>(&[(0, 10), (42, 99), (u8::MAX, 7)]);
     round_trip_kv::<u16, u16>(&[(0, 1), (1000, 2000), (u16::MAX, 3)]);
@@ -646,6 +660,8 @@ fn builtin_scalar_and_byte_array_keys_and_values() {
     round_trip_kv::<isize, isize>(&[(isize::MIN, -1), (isize::MAX, 1)]);
     round_trip_kv::<u128, u128>(&[(0, 1), (u128::MAX - 1, 0xDEAD_BEEF_CAFE_BABEu128 << 64)]);
     round_trip_kv::<i128, i128>(&[(i128::MIN, -42), (i128::MAX, 42)]);
+    assert_eq!(i128::MIN.hash(), faster_hash(&i128::MIN.to_le_bytes()));
+    assert_eq!(u128::MAX.hash(), faster_hash(&u128::MAX.to_le_bytes()));
     round_trip_kv::<[u8; 0], [u8; 0]>(&[([], [])]);
     round_trip_kv::<[u8; 16], [u8; 16]>(&[([1; 16], [9; 16]), ([2; 16], [8; 16])]);
 

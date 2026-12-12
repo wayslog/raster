@@ -349,11 +349,18 @@ mod tests {
 
     #[test]
     fn growth_sets_replaced_and_subsequent_updates_fail_cleanly() {
+        use crate::types::bytes::BytesRmw;
+        use crate::types::kv::RmwContext;
         let buf = alloc_atomic_span(b"ab", 4);
         let ptr = buf.as_ptr().cast::<AtomicSpanByte>();
+        let mut target = alloc_atomic_span(b"", 4);
+        let dst = target.as_mut_ptr().cast::<AtomicSpanByte>();
+        let mut append = BytesRmw::<AtomicSpanByte>::new(b"k", b"", |old| [old, b"!"].concat())
+            .with_min_capacity(4);
         // SAFETY: `buf` holds a live `AtomicSpanByte`.
         unsafe {
             assert_eq!((*ptr).capacity(), 4);
+            assert_eq!((*ptr).size() as usize, AtomicSpanByte::HEADER_SIZE + 4);
             assert_eq!((*ptr).len(), 2);
             assert!(!(*ptr).is_empty());
             assert!(format!("{:?}", *ptr).contains("AtomicSpanByte"));
@@ -364,6 +371,13 @@ mod tests {
             assert!(!AtomicSpanByte::try_update_ptr(ptr, b"x"));
             assert!(!AtomicSpanByte::try_rmw_ptr(ptr, |_| b"y".to_vec()));
             assert_eq!(AtomicSpanByte::snapshot_ptr(ptr), b"ab");
+            append.rmw_copy_ptr(ptr, ValueSlot::new(dst, (*ptr).size()));
+            assert_eq!(AtomicSpanByte::snapshot_ptr(dst), b"ab!");
+            AtomicSpanByte::initialize_empty(ValueSlot::new(dst, (*ptr).size()));
+            assert!((*dst).is_empty());
+            assert_eq!((*dst).capacity(), 4);
+            assert!(AtomicSpanByte::try_update_ptr(dst, b"next"));
+            assert_eq!(AtomicSpanByte::snapshot_ptr(dst), b"next");
         }
     }
 

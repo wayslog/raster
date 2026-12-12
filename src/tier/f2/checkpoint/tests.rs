@@ -685,6 +685,7 @@ struct AddRmw {
     key: u64,
     delta: u64,
     done: Rc<Cell<Option<Status>>>,
+    interrupt: bool,
 }
 
 impl AddRmw {
@@ -693,6 +694,7 @@ impl AddRmw {
             key,
             delta,
             done: Rc::new(Cell::new(None)),
+            interrupt: false,
         }
     }
 }
@@ -708,10 +710,12 @@ unsafe impl KeyContext<u64> for AddRmw {
 // in-place updates are declined so disk reads follow the copy path.
 unsafe impl RmwContext<u64, u64> for AddRmw {
     fn rmw_initial(&mut self, slot: ValueSlot<'_, u64>) {
+        assert!(!self.interrupt, "interrupted initial update");
         slot.write(self.delta);
     }
 
     fn rmw_copy(&mut self, old: &u64, slot: ValueSlot<'_, u64>) {
+        assert!(!self.interrupt, "interrupted copy");
         slot.write(old + self.delta);
     }
 
@@ -1376,6 +1380,98 @@ fn read_and_routed_rmw_report_each_tier_failure_without_promoting_a_value() {
     assert!(session.complete_pending(true));
     assert_eq!(retry.done.take(), Some(Status::Ok));
     assert_eq!(read_key(&mut session, 1, 2), 11);
+}
+
+#[test]
+fn interrupted_promotion_during_prepare_releases_the_old_lock() {
+    use crate::store::state::Phase;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    let mut fixture = Fixture::new();
+    fixture.config.cold_index_log.memory_pages = 256;
+    let store = fixture.open();
+    seed_hot_log(&store);
+    let until = store.hot_compaction_limit();
+    assert_eq!(store.compact_hot(until, 1).unwrap().begin_address, until);
+    let mut old = store.start_session();
+    let mut next = store.start_session();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    store.inner.hot.checkpoint(None, None).unwrap();
+    next.refresh();
+    while store.inner.hot.system_state().phase != Phase::Prepare {
+        old.refresh();
+        assert!(Instant::now() < deadline);
+    }
+    old.refresh();
+    assert_eq!(old.hot().phase(), Phase::Prepare);
+    for (key, serial) in [(10_000, 1), (1, 2)] {
+        let mut op = AddRmw::new(key, 1);
+        op.interrupt = true;
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            if old.rmw(&mut op, serial) == Status::Pending {
+                while old.hot().pending_count() != 0 {
+                    old.complete_pending(false);
+                    assert!(Instant::now() < deadline);
+                }
+            }
+        }));
+        let reason = result.unwrap_err();
+        assert_eq!(
+            reason.downcast_ref::<&str>().copied(),
+            Some(if key == 1 {
+                "interrupted copy"
+            } else {
+                "interrupted initial update"
+            })
+        );
+        assert_eq!(old.hot().pending_count(), 0);
+        assert!(op.done.get().is_none());
+        old.with_hot(|hot| assert!(!hot.store().locks().unwrap().old_locked(key.hash())));
+    }
+    let mut retry = AddRmw::new(1, 9);
+    assert_eq!(old.rmw(&mut retry, 3), Status::Pending);
+    while store.inner.hot.system_state().phase == Phase::Prepare {
+        next.refresh();
+        assert!(Instant::now() < deadline);
+    }
+    next.refresh();
+    let mut update = AddRmw::new(1, 100);
+    assert_eq!(next.rmw(&mut update, 1), Status::Pending);
+    assert!(!next.complete_pending(false));
+    while !old.complete_pending(false) | !next.complete_pending(false) {
+        assert!(Instant::now() < deadline);
+    }
+    assert_eq!(retry.done.take(), Some(Status::Ok));
+    assert_eq!(update.done.take(), Some(Status::Ok));
+    assert_eq!(read_key(&mut next, 1, 2), 110);
+}
+
+#[test]
+fn cold_promotion_restarts_through_an_evicted_hot_collision() {
+    let mut fixture = Fixture::new();
+    fixture.config.hot_index_buckets = 16;
+    let store = fixture.open();
+    seed_hot_log(&store);
+    let until = store.hot_compaction_limit();
+    assert_eq!(store.compact_hot(until, 1).unwrap().begin_address, until);
+    let mut reader = store.start_session();
+    let mut op = AddRmw::new(1, 33);
+    assert_eq!(reader.rmw(&mut op, 1), Status::Pending);
+    let mask = (0x3fff << 48) | 15;
+    let collision = (3000u64..)
+        .find(|key| key.hash() & mask == 1u64.hash() & mask)
+        .unwrap();
+    let mut writer = store.start_session();
+    assert_eq!(writer.upsert(&mut Put(collision), 1), Status::Ok);
+    let inserted = store.inner.hot.tail_address();
+    for key in 5000..6200 {
+        assert_eq!(writer.upsert(&mut Put(key), key), Status::Ok);
+    }
+    assert!(store.inner.hot.head_address() > inserted);
+    assert!(reader.complete_pending(true));
+    assert_eq!(op.done.take(), Some(Status::Ok));
+    assert_eq!(read_key(&mut reader, 1, 2), 34);
+    assert_eq!(read_key(&mut reader, collision, 3), collision);
+    assert_eq!(store.pending_ios(), 0);
 }
 
 #[test]
