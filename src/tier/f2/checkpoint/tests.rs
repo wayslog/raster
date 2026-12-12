@@ -1,8 +1,8 @@
 use super::super::F2Session;
 use super::*;
 use crate::codec::{
-    Encoder, F2_CATALOG_FORMAT as FORMAT, F2_CATALOG_MAGIC as MAGIC, write_cold_index_token,
-    write_durable,
+    Encoder, F2_CATALOG_FORMAT as FORMAT, F2_CATALOG_MAGIC as MAGIC, SessionRecord,
+    write_cold_index_token, write_durable,
 };
 use crate::device::DeviceOptions;
 use crate::log::read_cache::ReadCacheConfig;
@@ -63,6 +63,28 @@ impl Fixture {
 
     fn open(&self) -> Store {
         Store::open(self.config.clone()).unwrap()
+    }
+
+    fn catalog_less_config(&self) -> F2Config {
+        F2Config {
+            root: PathBuf::new(),
+            hot_dir: self.config.root.join("cpp-hot"),
+            cold_dir: self.config.root.join("cpp-cold"),
+            ..self.config.clone()
+        }
+    }
+
+    fn two_catalog_less_checkpoints(&self) -> (F2Config, Guid, Guid, Guid) {
+        let config = self.catalog_less_config();
+        let mut store = Store::open(config.clone()).unwrap();
+        let first = store.checkpoint().unwrap();
+        let guid = {
+            let mut session = store.start_session();
+            assert_eq!(session.upsert(&mut Put(7), 1), Status::Ok);
+            session.guid()
+        };
+        let second = store.checkpoint().unwrap();
+        (config, first, second, guid)
     }
 
     fn open_with_short_segments(&self) -> Store {
@@ -1204,4 +1226,422 @@ fn f2_compact_hot_and_checkpoint_async_rollback_cleanly_on_cold_index_fault() {
 
     drop(store);
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn f2_config_rejects_excess_max_completed_sessions_and_cpr_caps_extra_sessions() {
+    use crate::common::epoch::MAX_CONFIGURABLE_SLOTS;
+
+    let fixture = Fixture::new();
+    let root = fixture.config.root.clone();
+    let mut bad_cfg = fixture.config.clone();
+    bad_cfg.max_completed_sessions = MAX_CONFIGURABLE_SLOTS + 1;
+    let err = match F2Kv::<u64, u64>::open(bad_cfg) {
+        Ok(_) => {
+            panic!("expected InvalidInput for max_completed_sessions > MAX_CONFIGURABLE_SLOTS")
+        }
+        Err(err) => err,
+    };
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+    // Priority order in `SessionSnapshot::merge`: active participating -> newest completed -> resumable.
+    let mut history = SessionHistory::with_max_completed(4);
+    let g_resumable = Guid::new();
+    let g_old_done = Guid::new();
+    let g_new_done = Guid::new();
+    let g_active = Guid::new();
+    history.resumable.insert(g_resumable, 10);
+    history.record(g_old_done, 20);
+    history.record(g_new_done, 30);
+    let snap = history.snapshot_for_checkpoint();
+    let merged = snap.merge([(g_active, 40)]);
+    assert_eq!(
+        merged.priority_ordered,
+        vec![
+            (g_active, 40),
+            (g_new_done, 30),
+            (g_old_done, 20),
+            (g_resumable, 10),
+        ]
+    );
+
+    // 1. Verify exact MAX_CONFIGURABLE_SLOTS (4096) boundary truncation in priority order.
+    let active_guid = Guid::new();
+    let extra_4104: Vec<(Guid, u64)> = (0..MAX_CONFIGURABLE_SLOTS + 8)
+        .map(|i| (Guid::new(), (i + 1) as u64))
+        .collect();
+    let mut meta = LogMetadata {
+        use_snapshot_file: false,
+        version: 3,
+        flushed_address: Address::INVALID,
+        final_address: Address::new(0, 128),
+        sessions: vec![active_guid],
+    };
+    let mut persisted_count = 0usize;
+    let extra_sessions = ExtraSessions {
+        entries: extra_4104.clone(),
+        max_total: MAX_CONFIGURABLE_SLOTS,
+    };
+    assert!(extra_sessions.append_to(&mut meta, |_rec| {
+        persisted_count += 1;
+        Ok(())
+    }));
+    assert_eq!(persisted_count, MAX_CONFIGURABLE_SLOTS - 1);
+    assert_eq!(meta.sessions.len(), MAX_CONFIGURABLE_SLOTS);
+    assert_eq!(meta.sessions[0], active_guid);
+    assert_eq!(meta.sessions[1], extra_4104[0].0);
+    assert_eq!(
+        meta.sessions[MAX_CONFIGURABLE_SLOTS - 1],
+        extra_4104[MAX_CONFIGURABLE_SLOTS - 2].0
+    );
+    assert!(
+        !meta
+            .sessions
+            .contains(&extra_4104[MAX_CONFIGURABLE_SLOTS - 1].0)
+    );
+
+    // 2. End-to-end FasterKv CPR checkpoint + recovery with extra_sessions persisted to disk.
+    let store_dir = root.join("single-cap");
+    fs::create_dir_all(&store_dir).unwrap();
+    let store_cfg = || StoreConfig {
+        filepath: Some(store_dir.clone()),
+        checkpoint_dir: Some(store_dir.clone()),
+        index_buckets: 64,
+        log: LogConfig {
+            page_bits: 12,
+            memory_pages: 4,
+            mutable_fraction: 0.5,
+        },
+        ..StoreConfig::default()
+    };
+    let extra_disk: Vec<(Guid, u64)> = (0..16).map(|i| (Guid::new(), 500 + i as u64)).collect();
+    let (tok, disk_active_guid) = {
+        let store = FasterKv::<u64, u64>::open(store_cfg()).unwrap();
+        let mut session = store.start_session();
+        let active_guid = session.guid();
+        assert_eq!(session.upsert(&mut Put(777), 99), Status::Ok);
+        let tok = store
+            .start_checkpoint_with_token(Some(Guid::new()), None, extra_disk.clone(), None, None)
+            .unwrap();
+        assert!(session.complete_pending(true));
+        (tok, active_guid)
+    };
+
+    let mut recovered = FasterKv::<u64, u64>::open(store_cfg()).unwrap();
+    let info = recovered.recover(tok, tok).unwrap();
+    assert_eq!(info.sessions.len(), 1 + extra_disk.len());
+    assert!(info.sessions.contains(&disk_active_guid));
+    for &(g, expected_serial) in &extra_disk {
+        let (_s, serial) = recovered.continue_session(g).unwrap();
+        assert_eq!(serial, expected_serial);
+    }
+}
+
+#[test]
+fn catalog_less_checkpoint_reserves_history_space_for_participants() {
+    for (limit, active_count) in [(3, 1), (1, 2)] {
+        let fixture = Fixture::new();
+        let mut config = fixture.catalog_less_config();
+        config.max_completed_sessions = limit;
+        let store = Store::open(config.clone()).unwrap();
+        let mut expected = Vec::new();
+        let mut active = Vec::new();
+        for i in 0..limit + active_count {
+            let mut session = store.start_session();
+            let serial = (i + 1) as u64;
+            assert_eq!(session.upsert(&mut Put(serial), serial), Status::Ok);
+            expected.push((session.guid(), serial));
+            if i >= limit {
+                active.push(session);
+            }
+        }
+        let token = store.checkpoint_async(false, None).unwrap();
+        while store.checkpoint_phase() != F2CheckpointPhase::Rest {
+            for session in &mut active {
+                session.complete_pending(false);
+            }
+            std::thread::yield_now();
+        }
+        assert_eq!(store.session_history_evictions(), 1);
+        drop(active);
+        store.wait_for_checkpoint().unwrap();
+        drop(store);
+
+        let mut reopened = Store::open(config.clone()).unwrap();
+        let recovered = reopened.recover(token).unwrap();
+        let (oldest, retained) = expected.split_first().unwrap();
+        assert_eq!(recovered.len(), retained.len());
+        assert!(reopened.continue_session(oldest.0).is_none());
+        for &(guid, serial) in retained {
+            assert_eq!(reopened.continue_session(guid).unwrap().1, serial);
+        }
+        for layer in [&config.hot_dir, &config.cold_dir] {
+            let dir = layer.join("cpr-checkpoints").join(token.to_string());
+            let mut persisted = LogMetadata::read(&dir).unwrap().sessions;
+            persisted.sort_unstable();
+            assert_eq!(persisted, recovered);
+        }
+    }
+}
+
+#[test]
+fn catalog_less_open_rejects_a_file_at_the_checkpoint_root() {
+    let fixture = Fixture::new();
+    let config = fixture.catalog_less_config();
+    let mut store = Store::open(config.clone()).unwrap();
+    assert_eq!(store.start_session().upsert(&mut Put(7), 1), Status::Ok);
+    let token = store.checkpoint().unwrap();
+    drop(store);
+
+    let root = config.hot_dir.join("cpr-checkpoints");
+    let saved = root.with_extension("saved");
+    fs::rename(&root, &saved).unwrap();
+    fs::write(&root, []).unwrap();
+    assert!(Store::open(config.clone()).is_err());
+
+    fs::remove_file(&root).unwrap();
+    fs::rename(saved, root).unwrap();
+    let mut reopened = Store::open(config).unwrap();
+    reopened.recover(token).unwrap();
+    assert_eq!(read_key(&mut reopened.start_session(), 7, 1), 7);
+}
+
+#[test]
+fn catalog_less_discovery_distinguishes_an_empty_store_from_a_corrupt_checkpoint() {
+    let fixture = Fixture::new();
+    let config = fixture.catalog_less_config();
+    let mut store = Store::open(config.clone()).unwrap();
+    assert_eq!(store.latest_checkpoint(), Err(Status::NotFound));
+    assert_eq!(store.start_session().upsert(&mut Put(42), 1), Status::Ok);
+    let token = store.checkpoint().unwrap();
+    drop(store);
+
+    let info = config
+        .hot_dir
+        .join("cpr-checkpoints")
+        .join(token.to_string())
+        .join("info.dat");
+    fs::write(&info, b"truncated").unwrap();
+    let check_corrupt = || {
+        let reopened = Store::open(config.clone()).unwrap();
+        assert_eq!(reopened.latest_checkpoint(), Err(Status::Corruption));
+        assert!(reopened.try_start_session().is_none());
+    };
+    check_corrupt();
+    fs::remove_file(info).unwrap();
+    check_corrupt();
+}
+
+#[test]
+fn catalog_less_discovery_checks_component_boundaries_and_snapshot_mode() {
+    let fixture = Fixture::new();
+    let (config, first, second, _) = fixture.two_catalog_less_checkpoints();
+    let dir = config
+        .cold_dir
+        .join("cold-index/cpr-checkpoints")
+        .join(second.to_string());
+    let mut log = LogMetadata::read(&dir).unwrap();
+    let mut reopened = Store::open(config).unwrap();
+    assert_eq!(reopened.latest_checkpoint(), Ok(second));
+    for (end, snapshot) in [
+        (Address::new(0, FIRST_VALID_OFFSET + 1), false),
+        (log.final_address, true),
+    ] {
+        log.final_address = end;
+        log.use_snapshot_file = snapshot;
+        log.write(&dir).unwrap();
+        assert_eq!(reopened.latest_checkpoint(), Ok(first));
+        assert_eq!(reopened.recover(second), Err(Status::Corruption));
+    }
+    reopened.recover(first).unwrap();
+}
+
+#[test]
+fn catalog_less_discovery_requires_complete_session_files() {
+    let fixture = Fixture::new();
+    let (config, first, second, guid) = fixture.two_catalog_less_checkpoints();
+    let dir = config
+        .cold_dir
+        .join("cpr-checkpoints")
+        .join(second.to_string());
+    let path = dir.join(format!("{guid}.dat"));
+    let record = SessionRecord::read(&dir, guid).unwrap();
+    let mut reopened = Store::open(config).unwrap();
+
+    fs::remove_file(&path).unwrap();
+    assert_eq!(reopened.latest_checkpoint(), Ok(first));
+    SessionRecord {
+        version: record.version + 1,
+        ..record
+    }
+    .write(&dir)
+    .unwrap();
+    assert_eq!(reopened.latest_checkpoint(), Ok(first));
+    fs::write(
+        &path,
+        SessionRecord {
+            guid: Guid::new(),
+            ..record
+        }
+        .encode_bytes(),
+    )
+    .unwrap();
+    assert_eq!(reopened.latest_checkpoint(), Ok(first));
+
+    record.write(&dir).unwrap();
+    assert_eq!(reopened.latest_checkpoint(), Ok(second));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let original = fs::metadata(&path).unwrap().permissions();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(&path).is_err() {
+            assert_eq!(reopened.latest_checkpoint(), Err(Status::IoError));
+        }
+        fs::set_permissions(&path, original).unwrap();
+    }
+    reopened.recover(second).unwrap();
+    assert_eq!(reopened.continue_session(guid).unwrap().1, 1);
+}
+
+#[test]
+fn catalog_less_latest_checkpoint_skips_corrupt_or_truncated_tokens() {
+    let fixture = Fixture::new();
+    let root = fixture.config.root.clone();
+    let config = fixture.catalog_less_config();
+    let hot_dir = config.hot_dir.clone();
+    let cold_dir = config.cold_dir.clone();
+
+    let tok_valid = {
+        let mut f2 = Store::open(config.clone()).unwrap();
+        {
+            let mut s = f2.start_session();
+            for k in 0..20u64 {
+                assert_eq!(s.upsert(&mut Put(k), k + 1), Status::Ok);
+            }
+        }
+        let tok = f2.checkpoint().unwrap();
+        assert!(!root.join("f2-checkpoints").exists());
+        tok
+    };
+
+    // Simulate two half-written C++ crash tokens:
+    // 1. `tok_half_hot`: truncated `hot/cpr-checkpoints/<tok>/info.dat`.
+    let tok_half_hot = Guid::new();
+    for base in [&hot_dir, &cold_dir, &cold_dir.join("cold-index")] {
+        for sub in ["index-checkpoints", "cpr-checkpoints"] {
+            let d = base.join(sub).join(tok_half_hot.to_string());
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join("info.dat"), b"truncated").unwrap();
+        }
+    }
+
+    // 2. `tok_half_cold_idx`: valid `hot` and `cold` metadata with a HIGHER `final_address`,
+    //    but truncated `cold/cold-index/cpr-checkpoints/<tok>/info.dat`.
+    let tok_half_cold_idx = Guid::new();
+    for base in [&hot_dir, &cold_dir] {
+        for sub in ["index-checkpoints", "cpr-checkpoints"] {
+            let src = base.join(sub).join(tok_valid.to_string()).join("info.dat");
+            let dst_dir = base.join(sub).join(tok_half_cold_idx.to_string());
+            fs::create_dir_all(&dst_dir).unwrap();
+            fs::copy(src, dst_dir.join("info.dat")).unwrap();
+        }
+    }
+    {
+        let p = hot_dir
+            .join("cpr-checkpoints")
+            .join(tok_half_cold_idx.to_string())
+            .join("info.dat");
+        let mut meta = LogMetadata::read(p.parent().unwrap()).unwrap();
+        meta.final_address = Address::new(9, 128);
+        meta.write(p.parent().unwrap()).unwrap();
+    }
+    {
+        let ci_idx = cold_dir
+            .join("cold-index/index-checkpoints")
+            .join(tok_half_cold_idx.to_string());
+        let ci_cpr = cold_dir
+            .join("cold-index/cpr-checkpoints")
+            .join(tok_half_cold_idx.to_string());
+        fs::create_dir_all(&ci_idx).unwrap();
+        fs::create_dir_all(&ci_cpr).unwrap();
+        fs::copy(
+            cold_dir
+                .join("cold-index/index-checkpoints")
+                .join(tok_valid.to_string())
+                .join("info.dat"),
+            ci_idx.join("info.dat"),
+        )
+        .unwrap();
+        fs::write(ci_cpr.join("info.dat"), [0u8; 17]).unwrap();
+    }
+
+    let mut reopened = Store::open(config).unwrap();
+    assert_eq!(reopened.latest_checkpoint(), Ok(tok_valid));
+
+    // Real I/O failures (e.g. `EACCES` permission error on a newer checkpoint's
+    // `info.dat` or checkpoint directory) must propagate `Err(Status::IoError)`
+    // rather than silently falling back to an older checkpoint (`tok_valid`).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Skip permission assertion only when running as root (UID 0 bypasses `0o000`).
+        let probe = root.join("perm-probe");
+        fs::write(&probe, b"x").unwrap();
+        fs::set_permissions(&probe, fs::Permissions::from_mode(0o000)).unwrap();
+        let root_bypasses_dac = fs::read(&probe).is_ok();
+        fs::set_permissions(&probe, fs::Permissions::from_mode(0o600)).unwrap();
+        let _ = fs::remove_file(&probe);
+
+        if !root_bypasses_dac {
+            let tok_newer_io_err = Guid::new();
+            for base in [&hot_dir, &cold_dir, &cold_dir.join("cold-index")] {
+                for sub in ["index-checkpoints", "cpr-checkpoints"] {
+                    let src = base.join(sub).join(tok_valid.to_string()).join("info.dat");
+                    let dst_dir = base.join(sub).join(tok_newer_io_err.to_string());
+                    fs::create_dir_all(&dst_dir).unwrap();
+                    fs::copy(src, dst_dir.join("info.dat")).unwrap();
+                }
+            }
+            let unreadable_info = hot_dir
+                .join("cpr-checkpoints")
+                .join(tok_newer_io_err.to_string())
+                .join("info.dat");
+            fs::set_permissions(&unreadable_info, fs::Permissions::from_mode(0o000)).unwrap();
+            assert_eq!(reopened.latest_checkpoint(), Err(Status::IoError));
+
+            fs::set_permissions(&unreadable_info, fs::Permissions::from_mode(0o644)).unwrap();
+            let unreadable_dir = cold_dir
+                .join("index-checkpoints")
+                .join(tok_newer_io_err.to_string());
+            fs::set_permissions(&unreadable_dir, fs::Permissions::from_mode(0o000)).unwrap();
+            assert_eq!(reopened.latest_checkpoint(), Err(Status::IoError));
+
+            // Clean up `tok_newer_io_err` so recovery of `tok_valid` proceeds.
+            fs::set_permissions(&unreadable_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            for base in [&hot_dir, &cold_dir, &cold_dir.join("cold-index")] {
+                for sub in ["index-checkpoints", "cpr-checkpoints"] {
+                    let _ = fs::remove_dir_all(base.join(sub).join(tok_newer_io_err.to_string()));
+                }
+            }
+            assert_eq!(reopened.latest_checkpoint(), Ok(tok_valid));
+        }
+    }
+
+    reopened.recover(tok_valid).unwrap();
+    {
+        let mut s = reopened.start_session();
+        for k in 0..20u64 {
+            let mut get = Get::new(k);
+            let st = s.read(&mut get, 1);
+            let val = if st == Status::Pending {
+                assert!(s.complete_pending(true));
+                get.done.get().unwrap().1
+            } else {
+                assert_eq!(st, Status::Ok);
+                get.value
+            };
+            assert_eq!(val, k);
+        }
+    }
 }

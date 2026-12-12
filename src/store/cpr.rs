@@ -7,6 +7,7 @@ use super::checkpoint_locks::CheckpointLocks;
 use super::state::{Action, Phase, SystemState};
 use super::{FasterKv, FasterKvCore};
 use crate::codec::{IndexMetadata, LogMetadata, SessionRecord};
+use crate::common::epoch::MAX_CONFIGURABLE_SLOTS;
 use crate::common::observe::{trace_debug, trace_info, trace_warn};
 #[cfg(all(target_os = "linux", feature = "io_uring", not(miri)))]
 use crate::index::AsyncDirectIndexCheckpoint;
@@ -19,6 +20,45 @@ use std::io;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
+
+#[derive(Default)]
+pub(crate) struct ExtraSessions {
+    pub(crate) entries: Vec<(Guid, u64)>,
+    pub(crate) max_total: usize,
+}
+
+impl ExtraSessions {
+    /// Appends priority-ordered `(guid, serial)` entries not already present in
+    /// `meta.sessions` up to `max_total`, persisting each newly added [`SessionRecord`].
+    pub(crate) fn append_to(
+        self,
+        meta: &mut LogMetadata,
+        mut write_record: impl FnMut(SessionRecord) -> io::Result<()>,
+    ) -> bool {
+        if meta.sessions.len() > MAX_CONFIGURABLE_SLOTS {
+            return false;
+        }
+        let limit = self.max_total.min(MAX_CONFIGURABLE_SLOTS);
+        for (guid, serial) in self.entries {
+            if meta.sessions.len() >= limit {
+                break;
+            }
+            if meta.sessions.contains(&guid) {
+                continue;
+            }
+            let rec = SessionRecord {
+                guid,
+                serial,
+                version: meta.version,
+            };
+            if write_record(rec).is_err() {
+                return false;
+            }
+            meta.sessions.push(guid);
+        }
+        true
+    }
+}
 
 pub type IndexCallback = Box<dyn FnOnce(Status) + Send>;
 /// Called once per participating session with its persisted serial number.
@@ -41,7 +81,7 @@ pub(super) struct CprRun {
     /// Internal helper driver session excluded from persisted `LogMetadata` and `<guid>.dat`.
     pub excluded_driver_guid: Option<Guid>,
     /// Additional completed/paused user sessions persisted into `LogMetadata` and `<guid>.dat`.
-    pub extra_sessions: Vec<(Guid, u64)>,
+    pub extra_sessions: ExtraSessions,
     /// Outcome of the fuzzy index write (byte sizes and overflow bucket count).
     pub index_result: Option<io::Result<IndexCheckpointSummary>>,
     /// In-flight cooperative async `O_DIRECT` + `io_uring` index checkpoint.
@@ -106,7 +146,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             Action::CheckpointFull,
             None,
             None,
-            Vec::new(),
+            ExtraSessions::default(),
             index,
             log,
             None,
@@ -129,7 +169,10 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             Action::CheckpointFull,
             explicit_token,
             excluded_driver_guid,
-            extra_sessions,
+            ExtraSessions {
+                entries: extra_sessions,
+                max_total: MAX_CONFIGURABLE_SLOTS,
+            },
             index,
             log,
             session_log,
@@ -146,7 +189,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     pub(crate) fn run_cpr_checkpoint_blocking_with_token(
         &self,
         explicit_token: Option<Guid>,
-        extra_sessions: Vec<(Guid, u64)>,
+        extra_sessions: ExtraSessions,
         make_session_log: impl FnOnce(Option<Guid>) -> Option<SessionLogCallback>,
         start_hook: impl FnOnce(Option<Guid>, &mut dyn FnMut() -> Option<Guid>) -> Option<Guid>,
     ) -> Result<Guid, Status> {
@@ -222,7 +265,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             Action::CheckpointIndex,
             None,
             None,
-            Vec::new(),
+            ExtraSessions::default(),
             index,
             None,
             None,
@@ -235,7 +278,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             Action::CheckpointHybridLog,
             None,
             None,
-            Vec::new(),
+            ExtraSessions::default(),
             None,
             log,
             None,
@@ -253,7 +296,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         action: Action,
         explicit_token: Option<Guid>,
         excluded_driver_guid: Option<Guid>,
-        extra_sessions: Vec<(Guid, u64)>,
+        extra_sessions: ExtraSessions,
         index_callback: Option<IndexCallback>,
         log_callback: Option<LogCallback>,
         session_log_callback: Option<SessionLogCallback>,
@@ -611,7 +654,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         if !self.state.compare_exchange(current, next) {
             return false;
         }
-        let run = self.cpr.lock().unwrap_or_else(|e| e.into_inner());
+        let mut run = self.cpr.lock().unwrap_or_else(|e| e.into_inner());
         trace_debug!(
             from = ?current.phase,
             to = ?next.phase,
@@ -716,11 +759,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             let token = run.token;
             let failed = run.failed || self.hlog.flush_failed();
             let log_meta = (!failed).then(|| run.log_meta.clone());
-            let extra_sessions = if !failed {
-                run.extra_sessions.clone()
-            } else {
-                Vec::new()
-            };
+            let extra_sessions = std::mem::take(&mut run.extra_sessions);
             drop(run);
             // Ensure a panic during `sync_device()` / metadata write still
             // marks the checkpoint failed and unblocks waiting sessions.
@@ -746,21 +785,8 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             };
             let commit_ok = if let Some(mut meta) = log_meta {
                 let log_dir = dirs.log(token);
-                let mut extra_ok = true;
-                for (guid, serial) in extra_sessions {
-                    if !meta.sessions.contains(&guid) {
-                        let rec = SessionRecord {
-                            guid,
-                            serial,
-                            version: meta.version,
-                        };
-                        if rec.write(&log_dir).is_err() {
-                            extra_ok = false;
-                            break;
-                        }
-                        meta.sessions.push(guid);
-                    }
-                }
+                let extra_ok =
+                    extra_sessions.append_to(&mut meta, |rec| rec.write_file_synced(&log_dir));
                 extra_ok
                     && self.hlog.sync_device().is_ok()
                     && dirs.sync_parents().is_ok()

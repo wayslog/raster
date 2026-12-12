@@ -3,7 +3,7 @@
 use super::session::Session;
 use super::state::{Action, Phase, SystemState, is_next_record_version};
 use super::{FasterKv, FasterKvCore};
-use crate::codec::{IndexMetadata, LogMetadata, SessionRecord};
+use crate::codec::{IndexMetadata, LogMetadata};
 use crate::device::SECTOR;
 use crate::device::aligned_buf::AlignedBuf;
 use crate::index::CheckpointVerify;
@@ -165,17 +165,10 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         } else {
             None
         };
-        let mut tokens = std::collections::HashMap::new();
-        for &guid in &log_meta.sessions {
-            let record = SessionRecord::read(&log_dir, guid).map_err(artifact_err)?;
-            if record.version != log_meta.version {
-                return Err(Status::Corruption);
-            }
-            tokens.insert(guid, record.serial);
-        }
-        if tokens.len() != log_meta.sessions.len() {
-            return Err(Status::Corruption);
-        }
+        let tokens = log_meta
+            .session_serials(&log_dir)
+            .collect::<std::io::Result<_>>()
+            .map_err(artifact_err)?;
         *index_load_started = true;
         if replay.is_none() {
             if index_meta.num_ht_bytes == 0
@@ -200,30 +193,48 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 )
                 .map_err(artifact_err)?;
         }
-        // An empty replay interval has no records to read, even when its
-        // address has a nonzero offset in a page that was never written.
-        if start < end {
-            let mut page = start.page();
-            let mut invalidated = false;
-            while page <= end.page() && Address::new(page, 0) < end {
-                invalidated |= self.recover_page_from(
-                    page,
-                    start,
-                    end,
-                    log_meta.version,
-                    snapshot_source.as_ref(),
-                    replay,
-                )?;
-                if page == Address::MAX_PAGE {
-                    break;
+        // Replay fuzzy-window records `[start, end)`, persist `v+1` invalidations,
+        // and (when `use_snapshot_file` is true) materialize every active page
+        // from `snapshot.dat` onto the main HLog device before `restore_hybrid_log`
+        // reloads the in-memory tail window from the HLog device (matching C++
+        // `RecoverHybridLog` / `RecoverHybridLogFromSnapshotFile` + `RestoreHybridLog`).
+        let mut wrote_to_hlog = false;
+        if let Some((ref snap_file, snap_start_page)) = snapshot_source {
+            if begin < end {
+                let end_page = end.page() + u64::from(end.offset() > 0);
+                if start < end && start.page() < snap_start_page {
+                    let hlog_replay_end = snap_start_page.min(end_page);
+                    for page in start.page()..hlog_replay_end {
+                        wrote_to_hlog |=
+                            self.recover_hlog_page(page, start, end, log_meta.version, replay)?;
+                    }
                 }
-                page += 1;
+                let first_snap_page = snap_start_page.max(begin.page());
+                for page in first_snap_page..end_page {
+                    self.recover_and_persist_snapshot_page(
+                        snap_file,
+                        snap_start_page,
+                        page,
+                        begin,
+                        start,
+                        end,
+                        log_meta.version,
+                        replay,
+                    )?;
+                    wrote_to_hlog = true;
+                }
             }
-            if invalidated && snapshot_source.is_none() {
-                self.hlog.sync_device().map_err(|_| Status::IoError)?;
+        } else if start < end {
+            let end_page = end.page() + u64::from(end.offset() > 0);
+            for page in start.page()..end_page {
+                wrote_to_hlog |=
+                    self.recover_hlog_page(page, start, end, log_meta.version, replay)?;
             }
         }
-        self.restore_hybrid_log_from(index_meta.log_begin_address, end, snapshot_source.as_ref())?;
+        if wrote_to_hlog {
+            self.hlog.sync_device().map_err(|_| Status::IoError)?;
+        }
+        self.restore_hybrid_log(index_meta.log_begin_address, end)?;
         self.cpr_start_tail.store(end);
         *self
             .continue_tokens
@@ -235,75 +246,133 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         })
     }
 
-    /// Reads `[page start, min(page end, end))` from `snapshot.dat` (when
-    /// `snapshot` covers `page >= start_page`) or from the backing HLog device.
-    fn read_page_prefix_from(
-        &self,
-        page: u64,
-        end: Address,
-        snapshot: Option<&(std::fs::File, u64)>,
-    ) -> Result<Vec<u8>, Status> {
-        let page_start = Address::new(page, 0);
-        let limit = if end.page() == page {
-            end.offset()
+    #[inline]
+    fn page_limit_until(&self, page: u64, end: Address) -> usize {
+        if end.page() == page {
+            end.offset() as usize
         } else {
-            self.hlog.page_size()
-        };
-        if let Some((file, snap_start_page)) = snapshot
-            && page >= *snap_start_page
-        {
-            let file_offset = (page - *snap_start_page) * self.hlog.page_size();
-            let mut buf = vec![0u8; limit as usize];
-            crate::device::segment_cache::read_exact_at(file, &mut buf, file_offset).map_err(
-                |err| {
-                    if err.kind() == std::io::ErrorKind::UnexpectedEof {
-                        Status::Corruption
-                    } else {
-                        Status::IoError
-                    }
-                },
-            )?;
-            return Ok(buf);
+            self.hlog.page_size() as usize
         }
+    }
+
+    #[inline]
+    fn page_valid_start_offset(page: u64, begin: Address) -> usize {
+        let page_floor = if page == 0 { FIRST_VALID_OFFSET } else { 0 };
+        if page == begin.page() {
+            begin.offset().max(page_floor) as usize
+        } else {
+            page_floor as usize
+        }
+    }
+
+    /// Reads `[0, min(page_size, end))` of `page` from the backing HLog device
+    /// into a `DIRECT_IO_ALIGN`-aligned buffer (`>= RECORD_ALIGN`).
+    fn read_page_prefix_from_hlog(&self, page: u64, end: Address) -> Result<AlignedBuf, Status> {
+        let limit = self.page_limit_until(page, end);
         let (tx, rx) = mpsc::channel();
         self.hlog.read_async(
-            page_start,
-            limit as usize,
+            Address::new(page, 0),
+            limit,
             Box::new(move |r| drop(tx.send(r))),
         );
         let bytes = rx
             .recv()
             .map_err(|_| Status::IoError)?
             .map_err(|_| Status::IoError)?;
-        if bytes.len() != limit as usize {
+        if bytes.len() != limit {
             return Err(Status::IoError);
         }
-        Ok(bytes)
+        let mut aligned = AlignedBuf::new_direct(limit.next_multiple_of(SECTOR as usize));
+        aligned.as_mut_slice()[..limit].copy_from_slice(&bytes);
+        Ok(aligned)
     }
 
-    /// Replays the records of `page` within `[start, end)` into the index and
-    /// invalidates records newer than `version` (FASTER `RecoverFromPage`).
-    fn recover_page_from(
+    /// Reads `[0, min(page_size, end))` of `page` (`>= snap_start_page`) from
+    /// `snapshot.dat` into a `DIRECT_IO_ALIGN`-aligned buffer (`>= RECORD_ALIGN`).
+    fn read_page_prefix_from_snapshot(
+        &self,
+        snap_file: &std::fs::File,
+        snap_start_page: u64,
+        page: u64,
+        end: Address,
+    ) -> Result<AlignedBuf, Status> {
+        let limit = self.page_limit_until(page, end);
+        let file_offset = (page - snap_start_page) * self.hlog.page_size();
+        let mut aligned = AlignedBuf::new_direct(limit.next_multiple_of(SECTOR as usize));
+        crate::device::segment_cache::read_exact_at(
+            snap_file,
+            &mut aligned.as_mut_slice()[..limit],
+            file_offset,
+        )
+        .map_err(|err| {
+            if err.kind() == std::io::ErrorKind::UnexpectedEof {
+                Status::Corruption
+            } else {
+                Status::IoError
+            }
+        })?;
+        Ok(aligned)
+    }
+
+    /// Replays records on a single main-HLog page within `[start, end)` and
+    /// writes back the page prefix whenever any `v+1` record is invalidated.
+    fn recover_hlog_page(
         &self,
         page: u64,
         start: Address,
         end: Address,
         version: u32,
-        snapshot: Option<&(std::fs::File, u64)>,
         replay: &mut Option<&mut ReplayUpdate<'_>>,
     ) -> Result<bool, Status> {
-        let mut input = self.read_page_prefix_from(page, end, snapshot)?;
+        let limit = self.page_limit_until(page, end);
+        let mut buf = self.read_page_prefix_from_hlog(page, end)?;
+        let bytes = &mut buf.as_mut_slice()[..limit];
+        let changed = self.recover_page_buffer(page, start, version, bytes, replay)?;
+        if changed {
+            self.write_page_prefix(page, bytes)?;
+        }
+        Ok(changed)
+    }
+
+    /// Reads one active snapshot page from `snapshot.dat`, replays and
+    /// invalidates any fuzzy-window records (`>= start`) in place, validates
+    /// framing, and persists the page onto the main HLog device.
+    #[allow(clippy::too_many_arguments)]
+    fn recover_and_persist_snapshot_page(
+        &self,
+        snap_file: &std::fs::File,
+        snap_start_page: u64,
+        page: u64,
+        begin: Address,
+        start: Address,
+        end: Address,
+        version: u32,
+        replay: &mut Option<&mut ReplayUpdate<'_>>,
+    ) -> Result<(), Status> {
+        let limit = self.page_limit_until(page, end);
+        let mut buf = self.read_page_prefix_from_snapshot(snap_file, snap_start_page, page, end)?;
+        let bytes = &mut buf.as_mut_slice()[..limit];
+        if start < end && page >= start.page() {
+            let _ = self.recover_page_buffer(page, start, version, bytes, replay)?;
+        }
+        let validate_start = Self::page_valid_start_offset(page, begin);
+        self.validate_page_bytes(page, validate_start, bytes)?;
+        self.write_page_prefix(page, bytes)
+    }
+
+    /// Replays the records in `bytes` (aligned to `>= RECORD_ALIGN`) for `page`
+    /// starting at `max(start, page_start)` into the index and marks records
+    /// newer than `version` invalid in place (FASTER `RecoverFromPage`).
+    fn recover_page_buffer(
+        &self,
+        page: u64,
+        start: Address,
+        version: u32,
+        bytes: &mut [u8],
+        replay: &mut Option<&mut ReplayUpdate<'_>>,
+    ) -> Result<bool, Status> {
         let align = Layout::<K, V>::RECORD_ALIGN;
-        let mut aligned = None;
-        let bytes = if input.as_ptr().align_offset(align) == 0 {
-            input.as_mut_slice()
-        } else {
-            let buffer = aligned.insert(AlignedBuf::new_direct(
-                input.len().next_multiple_of(SECTOR as usize),
-            ));
-            buffer.as_mut_slice()[..input.len()].copy_from_slice(&input);
-            &mut buffer.as_mut_slice()[..input.len()]
-        };
+        debug_assert_eq!(bytes.as_ptr().align_offset(align), 0);
         let mut offset = if start.page() == page {
             start.offset() as usize
         } else {
@@ -331,45 +400,45 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                     if !self.valid_previous(info.previous(), address) {
                         return Err(Status::Corruption);
                     }
-                    if !info.invalid() {
-                        if !is_next_record_version(info.version(), version)
-                            && !info.tombstone()
+                    let next_version = is_next_record_version(info.version(), version);
+                    if info.invalid() && (!next_version || replay.is_some()) {
+                        continue;
+                    }
+                    let target = if next_version {
+                        if !info.invalid() {
+                            record.set_invalid();
+                            changed = true;
+                        }
+                        if info.previous() >= start {
+                            continue;
+                        }
+                        info.previous()
+                    } else {
+                        if !info.tombstone()
                             // SAFETY: complete aligned value lies within `bytes`.
                             && !unsafe { V::validate_persisted_ptr(record.value_ptr()) }
                         {
                             return Err(Status::Corruption);
                         }
-                        // SAFETY: the complete inline key is available in aligned memory.
-                        let hash = unsafe { K::hash_ptr(record.key_ptr()) };
-                        if !is_next_record_version(info.version(), version) {
-                            if let Some(replay) = replay.as_deref_mut() {
-                                replay(hash, address)?;
-                            } else {
-                                self.index.find_or_create(hash).store(address);
-                            }
+                        address
+                    };
+                    // SAFETY: the complete inline key is available in aligned memory.
+                    let hash = unsafe { K::hash_ptr(record.key_ptr()) };
+                    if let Some(replay) = replay.as_deref_mut() {
+                        replay(hash, target)?;
+                    } else if !info.invalid() && target != Address::INVALID {
+                        self.index.find_or_create(hash).store(target);
+                    } else if let Some(slot) = self.index.find(hash)
+                        && (!info.invalid() || slot.entry.address() >= address)
+                    {
+                        if target == Address::INVALID {
+                            let _ = slot.try_clear();
                         } else {
-                            record.set_invalid();
-                            changed = true;
-                            if info.previous() < start {
-                                if let Some(replay) = replay.as_deref_mut() {
-                                    replay(hash, info.previous())?;
-                                } else if info.previous() == Address::INVALID {
-                                    // Clear any existing entry pointing into the invalidated
-                                    // v+1 chain without creating a zombie `Address::INVALID` slot.
-                                    if let Some(slot) = self.index.find(hash) {
-                                        let _ = slot.try_clear();
-                                    }
-                                } else {
-                                    self.index.find_or_create(hash).store(info.previous());
-                                }
-                            }
+                            slot.store(target);
                         }
                     }
                 }
             }
-        }
-        if changed && snapshot.is_none() {
-            self.write_page_prefix(page, bytes)?;
         }
         Ok(changed)
     }
@@ -413,18 +482,9 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         })
     }
 
-    #[cfg(test)]
+    /// Loads the last pages from the main HLog device into memory and resets
+    /// the log boundaries (FASTER `RestoreHybridLog`).
     fn restore_hybrid_log(&mut self, begin: Address, tail: Address) -> Result<(), Status> {
-        self.restore_hybrid_log_from(begin, tail, None)
-    }
-
-    /// Loads the last pages into memory and resets the log boundaries.
-    fn restore_hybrid_log_from(
-        &mut self,
-        begin: Address,
-        tail: Address,
-        snapshot: Option<&(std::fs::File, u64)>,
-    ) -> Result<(), Status> {
         if begin > tail || !self.hlog.valid_address(begin) || !self.hlog.valid_address(tail) {
             return Err(Status::Corruption);
         }
@@ -439,15 +499,12 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             .saturating_sub(self.hlog.frames().saturating_sub(4).max(1))
             .max(begin.page());
         for page in start_page..end_page {
-            let mut bytes = self.read_page_prefix_from(page, tail, snapshot)?;
-            let page_floor = if page == 0 { FIRST_VALID_OFFSET } else { 0 };
-            let start_offset = if page == begin.page() {
-                begin.offset().max(page_floor) as usize
-            } else {
-                page_floor as usize
-            };
-            self.validate_page_bytes(page, start_offset, &mut bytes)?;
-            self.hlog.load_page(page, &bytes);
+            let limit = self.page_limit_until(page, tail);
+            let mut buf = self.read_page_prefix_from_hlog(page, tail)?;
+            let bytes = &mut buf.as_mut_slice()[..limit];
+            let start_offset = Self::page_valid_start_offset(page, begin);
+            self.validate_page_bytes(page, start_offset, bytes)?;
+            self.hlog.load_page(page, bytes);
         }
         let head = if start_page == 0 {
             Address::new(0, FIRST_VALID_OFFSET)
@@ -1236,6 +1293,417 @@ mod tests {
 
         drop(session);
         drop(recovered);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn snapshot_recovery_exceeding_memory_frames_persists_pages_and_v_plus_1_invalidations() {
+        use crate::types::record::{Layout, Record, RecordInfo};
+        use std::cell::Cell;
+        use std::io::Write;
+        use std::rc::Rc;
+
+        #[derive(Clone)]
+        struct KvReadUpsert {
+            key: u64,
+            value: u64,
+            out: Rc<Cell<Option<(Status, u64)>>>,
+        }
+        // SAFETY: fixed-size u64 key.
+        unsafe impl KeyContext<u64> for KvReadUpsert {
+            fn key(&self) -> &u64 {
+                &self.key
+            }
+        }
+        impl ReadContext<u64, AtomicU64> for KvReadUpsert {
+            fn get(&mut self, value: &AtomicU64) {
+                self.value = value.load(Ordering::Relaxed);
+            }
+            fn on_complete(&mut self, status: Status) {
+                self.out.set(Some((status, self.value)));
+            }
+        }
+        // SAFETY: fixed-size AtomicU64 value.
+        unsafe impl UpsertContext<u64, AtomicU64> for KvReadUpsert {
+            fn put(&mut self, slot: ValueSlot<'_, AtomicU64>) {
+                slot.write(AtomicU64::new(self.value));
+            }
+            fn put_atomic(&mut self, value: &AtomicU64) -> bool {
+                value.store(self.value, Ordering::Relaxed);
+                true
+            }
+        }
+
+        // Write one aligned `<u64, AtomicU64>` record into `page_buf` at `offset`
+        // and return `(record_address, next_offset)`.
+        fn write_rec(
+            page: u64,
+            page_buf: &mut [u8],
+            offset: usize,
+            version: u32,
+            previous: Address,
+            key: u64,
+            val: u64,
+        ) -> (Address, usize) {
+            let rec_size = Layout::<u64, AtomicU64>::size(8, 8) as usize;
+            assert!(offset + rec_size <= page_buf.len());
+            let ptr = page_buf.as_mut_ptr().wrapping_add(offset);
+            let info = RecordInfo::new(previous, version, false);
+            // SAFETY: `page_buf` is 4096-byte aligned via `AlignedBuf` and `offset..offset+rec_size` is in bounds.
+            unsafe {
+                ptr.cast::<RecordInfo>().write(info);
+                let rec = Record::<u64, AtomicU64>::from_ptr(ptr);
+                rec.key_ptr().cast_mut().write(key);
+                rec.value_ptr().cast_mut().write(AtomicU64::new(val));
+            }
+            (Address::new(page, offset as u64), offset + rec_size)
+        }
+
+        let root = std::env::temp_dir().join(format!("raster-snap-overflow-{}", Guid::new()));
+        let log_dir = root.join("log");
+        let ckpt_dir = root.join("checkpoints");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        let dirs = CheckpointDirs {
+            root: ckpt_dir.clone(),
+        };
+        let token = Guid::new();
+        dirs.create(token).unwrap();
+
+        let page_size = 4096usize;
+        let ckpt_version = 5u32;
+        let next_version = ckpt_version + 1;
+        let begin = Address::new(0, FIRST_VALID_OFFSET);
+        // Fuzzy index checkpoint starts at page 1 (< flushed_address at page 2),
+        // exercising both main-HLog (< page 2) and snapshot.dat (pages 2..=7) paths.
+        let start = Address::new(1, 0);
+        let flushed = Address::new(2, 0);
+
+        // Build 8 pages (0..=7):
+        // - Page 0 (< start, on log.log0): pre-checkpoint keys 0, 1, 2 (to be overwritten at v+1) + keys 100..110.
+        // - Page 1 (>= start, < flushed, on log.log0): fuzzy v keys 1000..1010 + v+1 overwrite of key 0 + v+1 fresh key 9001.
+        // - Pages 2..=7 (6 pages ONLY in snapshot.dat; recovery uses memory_pages=4 => 1 resident page 7!):
+        //   - Each page p in 2..=7 has fuzzy v keys (p*1000 .. p*1000 + 10).
+        //   - Non-resident snapshot page 3 ALSO has v+1 overwrite of key 1 + v+1 fresh key 9003.
+        //   - Resident snapshot page 7 ALSO has v+1 overwrite of key 2 + v+1 fresh key 9007.
+        let mut pages: Vec<crate::device::aligned_buf::AlignedBuf> = (0..8)
+            .map(|_| crate::device::aligned_buf::AlignedBuf::new_direct(page_size))
+            .collect();
+
+        let index = HashIndex::new(64);
+        let mut off0 = FIRST_VALID_OFFSET as usize;
+        let mut pre_addrs = [Address::INVALID; 3];
+        for (k, slot) in pre_addrs.iter_mut().enumerate() {
+            let key = k as u64;
+            let (addr, next) = write_rec(
+                0,
+                pages[0].as_mut_slice(),
+                off0,
+                ckpt_version,
+                Address::INVALID,
+                key,
+                10_000 + key,
+            );
+            off0 = next;
+            *slot = addr;
+            assert!(
+                index
+                    .find_or_create(<u64 as crate::types::kv::Key>::hash(&key))
+                    .try_update(addr)
+            );
+        }
+        for k in 100..110u64 {
+            let (addr, next) = write_rec(
+                0,
+                pages[0].as_mut_slice(),
+                off0,
+                ckpt_version,
+                Address::INVALID,
+                k,
+                k * 10,
+            );
+            off0 = next;
+            assert!(
+                index
+                    .find_or_create(<u64 as crate::types::kv::Key>::hash(&k))
+                    .try_update(addr)
+            );
+        }
+
+        // Simulate fuzzy index checkpoint containing the v+1 pointer for key 0 (as if updated
+        // before bucket 0 was written during fuzzy index checkpointing) so rollback must restore `pre_addrs[0]`.
+        let mut last_offset_p7 = 0usize;
+        for p in 1..8u64 {
+            let buf = pages[p as usize].as_mut_slice();
+            let mut off = 0usize;
+            for i in 0..10u64 {
+                let k = p * 1000 + i;
+                let (_addr, next) =
+                    write_rec(p, buf, off, ckpt_version, Address::INVALID, k, k * 10 + 7);
+                off = next;
+            }
+            if p == 1 {
+                let (v1_over0, next) =
+                    write_rec(1, buf, off, next_version, pre_addrs[0], 0, 999_000);
+                off = next;
+                index
+                    .find_or_create(<u64 as crate::types::kv::Key>::hash(&0u64))
+                    .store(v1_over0);
+                let (v1_new1, next) =
+                    write_rec(1, buf, off, next_version, Address::INVALID, 9001, 999_001);
+                let (v1_head, next) = write_rec(1, buf, next, next_version, v1_new1, 9001, 999_002);
+                index
+                    .find_or_create(<u64 as crate::types::kv::Key>::hash(&9001u64))
+                    .store(v1_head);
+                let failed_offset = next;
+                write_rec(
+                    1,
+                    buf,
+                    failed_offset,
+                    next_version,
+                    Address::INVALID,
+                    1000,
+                    999_003,
+                );
+                let failed = RecordInfo::new(Address::INVALID, next_version, false).with_invalid();
+                buf[failed_offset..failed_offset + 8]
+                    .copy_from_slice(&failed.to_word().to_ne_bytes());
+            } else if p == 3 {
+                let (v1_over1, next) =
+                    write_rec(3, buf, off, next_version, pre_addrs[1], 1, 999_111);
+                off = next;
+                index
+                    .find_or_create(<u64 as crate::types::kv::Key>::hash(&1u64))
+                    .store(v1_over1);
+                let (_v1_new3, _next) =
+                    write_rec(3, buf, off, next_version, Address::INVALID, 9003, 999_003);
+            } else if p == 7 {
+                let (v1_over2, next) =
+                    write_rec(7, buf, off, next_version, pre_addrs[2], 2, 999_222);
+                off = next;
+                index
+                    .find_or_create(<u64 as crate::types::kv::Key>::hash(&2u64))
+                    .store(v1_over2);
+                let (v1_new7, next) =
+                    write_rec(7, buf, off, next_version, Address::INVALID, 9007, 999_007);
+                index
+                    .find_or_create(<u64 as crate::types::kv::Key>::hash(&9007u64))
+                    .store(v1_new7);
+                last_offset_p7 = next;
+            }
+        }
+        let end = Address::new(7, last_offset_p7 as u64);
+
+        // Write ONLY pages 0 and 1 (`< flushed`) to `log.log0`; pages 2..=7 live ONLY in `snapshot.dat`!
+        {
+            let mut seg0 = std::fs::File::create(log_dir.join("log.log0")).unwrap();
+            seg0.write_all(pages[0].as_slice()).unwrap();
+            seg0.write_all(pages[1].as_slice()).unwrap();
+            seg0.sync_all().unwrap();
+        }
+        {
+            let mut snap = std::fs::File::create(dirs.log(token).join("snapshot.dat")).unwrap();
+            for page in &pages[2..8] {
+                snap.write_all(page.as_slice()).unwrap();
+            }
+            snap.sync_all().unwrap();
+        }
+
+        let summary = index
+            .write_checkpoint_with_direct(
+                &dirs.index(token).join("ht.dat"),
+                &dirs.index(token).join("ofb.dat"),
+                Some(&|a| a),
+                false,
+            )
+            .unwrap();
+        IndexMetadata {
+            version: ckpt_version,
+            table_size: 64,
+            num_ht_bytes: summary.num_ht_bytes,
+            num_ofb_bytes: summary.num_ofb_bytes,
+            ofb_count: summary.ofb_count,
+            log_begin_address: begin,
+            checkpoint_start_address: start,
+        }
+        .write(&dirs.index(token))
+        .unwrap();
+        LogMetadata {
+            use_snapshot_file: true,
+            version: ckpt_version,
+            flushed_address: flushed,
+            final_address: end,
+            sessions: Vec::new(),
+        }
+        .write(&dirs.log(token))
+        .unwrap();
+
+        // Recover with `memory_pages = 4` (only page 7 fits in memory; pages 2..=6 MUST be on log.log0!).
+        let recover_cfg = || StoreConfig {
+            index_buckets: 64,
+            filepath: Some(log_dir.clone()),
+            checkpoint_dir: Some(ckpt_dir.clone()),
+            log: LogConfig {
+                page_bits: 12,
+                memory_pages: 4,
+                mutable_fraction: 0.5,
+            },
+            ..Default::default()
+        };
+        let mut recovered = FasterKv::<u64, AtomicU64>::open(recover_cfg()).unwrap();
+        let info = recovered.recover(token, token).unwrap();
+        assert_eq!(info.version, ckpt_version);
+        assert_eq!(recovered.inner.hlog.head.load(), Address::new(7, 0));
+        assert_eq!(recovered.tail_address(), end);
+
+        let read_key = |session: &mut crate::store::Session<'_, u64, AtomicU64>,
+                        k: u64,
+                        serial: u64|
+         -> (Status, u64) {
+            let out = Rc::new(Cell::new(None));
+            let mut op = KvReadUpsert {
+                key: k,
+                value: 0,
+                out: out.clone(),
+            };
+            let st = session.read(&mut op, serial);
+            if st == Status::Pending {
+                assert!(session.complete_pending(true));
+                out.get().unwrap()
+            } else {
+                (st, op.value)
+            }
+        };
+
+        {
+            let mut session = recovered.start_session();
+            let mut serial = 1u64;
+            // Pre-checkpoint keys 0, 1, 2 rolled back from v+1 overwrites.
+            for k in 0..3u64 {
+                assert_eq!(
+                    read_key(&mut session, k, serial),
+                    (Status::Ok, 10_000 + k),
+                    "rolled-back pre-checkpoint key {k}"
+                );
+                serial += 1;
+            }
+            for k in 100..110u64 {
+                assert_eq!(read_key(&mut session, k, serial), (Status::Ok, k * 10));
+                serial += 1;
+            }
+            // All fuzzy keys across page 1 (device) and pages 2..=7 (non-resident + resident snapshot)!
+            for p in 1..8u64 {
+                for i in 0..10u64 {
+                    let k = p * 1000 + i;
+                    assert_eq!(
+                        read_key(&mut session, k, serial),
+                        (Status::Ok, k * 10 + 7),
+                        "snapshot/fuzzy key {k} on page {p}"
+                    );
+                    serial += 1;
+                }
+            }
+            // Fresh v+1 keys on page 1, page 3, and page 7 must not exist.
+            for fresh_v1 in [9001u64, 9003, 9007] {
+                assert_eq!(
+                    read_key(&mut session, fresh_v1, serial).0,
+                    Status::NotFound,
+                    "v+1 key {fresh_v1} must be rolled back"
+                );
+                serial += 1;
+            }
+        }
+
+        // Full scan across disk pages 0..=6 and resident page 7 must observe every
+        // v+1 record marked `invalid == true` and every <= v record marked `invalid == false`!
+        {
+            let mut scanner = recovered.scan(recovered.begin_address(), recovered.tail_address());
+            let mut valid_keys = Vec::new();
+            let mut invalidated_v1 = Vec::new();
+            while let Some(mut page) = scanner.next_page().unwrap() {
+                for rec in page.records() {
+                    if rec.info.invalid() {
+                        assert_eq!(rec.info.version(), next_version);
+                        invalidated_v1.push((rec.address.page(), *rec.key));
+                    } else {
+                        assert_ne!(
+                            rec.info.version(),
+                            next_version,
+                            "rolled-back v+1 record at {:?} leaked as valid into scan",
+                            rec.address
+                        );
+                        let val = rec.value.unwrap().load(Ordering::Relaxed);
+                        valid_keys.push((*rec.key, val));
+                    }
+                }
+                assert_eq!(page.error(), None);
+            }
+            // 3 (keys 0..3) + 10 (keys 100..110) + 7 * 10 (pages 1..=7) = 83 valid records!
+            assert_eq!(valid_keys.len(), 83);
+            for &(k, v) in &valid_keys {
+                assert!(!matches!(k, 9001 | 9003 | 9007));
+                assert!(v < 999_000);
+            }
+            assert_eq!(
+                invalidated_v1,
+                vec![
+                    (1, 0),
+                    (1, 9001),
+                    (1, 9001),
+                    (1, 1000),
+                    (3, 1),
+                    (3, 9003),
+                    (7, 2),
+                    (7, 9007)
+                ]
+            );
+        }
+
+        drop(recovered);
+        let mut recovered = FasterKv::<u64, AtomicU64>::open(recover_cfg()).unwrap();
+        recovered.recover(token, token).unwrap();
+        {
+            let mut session = recovered.start_session();
+            assert_eq!(read_key(&mut session, 0, 1), (Status::Ok, 10_000));
+            assert_eq!(read_key(&mut session, 9001, 2).0, Status::NotFound);
+            assert_eq!(read_key(&mut session, 1000, 3), (Status::Ok, 10_007));
+        }
+
+        let tok2 = {
+            let mut session = recovered.start_session();
+            for (serial, k) in (10_000u64..).zip(20_000..21_000u64) {
+                let mut op = KvReadUpsert {
+                    key: k,
+                    value: k + 42,
+                    out: Rc::new(Cell::new(None)),
+                };
+                assert_eq!(session.upsert(&mut op, serial), Status::Ok);
+            }
+            session.refresh();
+            recovered.wait_for_flushes().unwrap();
+            session.refresh();
+            assert!(recovered.inner.hlog.head.load().page() > 7);
+            let tok2 = recovered.checkpoint(None, None).unwrap();
+            assert!(session.complete_pending(true));
+            tok2
+        };
+        drop(recovered);
+
+        let mut third = FasterKv::<u64, AtomicU64>::open(recover_cfg()).unwrap();
+        third.recover(tok2, tok2).unwrap();
+        {
+            let mut session = third.start_session();
+            let mut serial = 1u64;
+            for p in 2..8u64 {
+                let k = p * 1000 + 5;
+                assert_eq!(read_key(&mut session, k, serial), (Status::Ok, k * 10 + 7));
+                serial += 1;
+            }
+            for fresh_v1 in [9001u64, 9003, 9007] {
+                assert_eq!(read_key(&mut session, fresh_v1, serial).0, Status::NotFound);
+                serial += 1;
+            }
+        }
+        drop(third);
         std::fs::remove_dir_all(root).unwrap();
     }
 }

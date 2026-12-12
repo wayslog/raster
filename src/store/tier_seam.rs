@@ -2,7 +2,7 @@
 //! [`FasterKv`] and [`FasterKvCore`] to `tier::*` without
 //! leaking internal fields.
 use super::checkpoint_dirs::CheckpointDirs;
-use super::cpr::SessionLogCallback;
+use super::cpr::{ExtraSessions, SessionLogCallback};
 use super::session::Session;
 use super::session::admit::AdmitErr;
 use super::{FasterKv, FasterKvCore, MAX_CONFIGURABLE_SLOTS, StoreConfig};
@@ -206,7 +206,7 @@ impl<K: Key, V: Value> FasterKv<K, V> {
     ) -> Result<Guid, Status> {
         self.inner.run_cpr_checkpoint_blocking_with_token(
             None,
-            Vec::new(),
+            ExtraSessions::default(),
             make_session_log,
             start_hook,
         )
@@ -215,7 +215,7 @@ impl<K: Key, V: Value> FasterKv<K, V> {
     pub(crate) fn run_cpr_checkpoint_blocking_with_token(
         &self,
         explicit_token: Option<Guid>,
-        extra_sessions: Vec<(Guid, u64)>,
+        extra_sessions: ExtraSessions,
         make_session_log: impl FnOnce(Option<Guid>) -> Option<SessionLogCallback>,
         start_hook: impl FnOnce(Option<Guid>, &mut dyn FnMut() -> Option<Guid>) -> Option<Guid>,
     ) -> Result<Guid, Status> {

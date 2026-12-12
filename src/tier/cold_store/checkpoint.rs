@@ -7,6 +7,7 @@ use super::ColdStore;
 use crate::codec::read_cold_index_token;
 use crate::store::Status;
 use crate::store::checkpoint_dirs::CheckpointDirs;
+use crate::store::cpr::ExtraSessions;
 use crate::store::recovery::RecoveryInfo;
 use crate::types::guid::Guid;
 use crate::types::kv::{Key, Value};
@@ -37,18 +38,39 @@ impl<K: Key, V: Value> ColdStore<K, V> {
             .checkpoint_dirs()
             .expect("cold data checkpoint directories");
         let override_path = dirs.index(data_token).join("cold-index-token");
-        if override_path.exists() {
-            return read_cold_index_token(&override_path).map_err(|err| {
-                if err.kind() == io::ErrorKind::InvalidData {
-                    Status::Corruption
-                } else {
-                    Status::IoError
-                }
-            });
+        match std::fs::metadata(&override_path) {
+            Ok(_) => {
+                return read_cold_index_token(&override_path).map_err(|err| match err.kind() {
+                    std::io::ErrorKind::InvalidData
+                    | std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::IsADirectory
+                    | std::io::ErrorKind::NotADirectory => Status::Corruption,
+                    std::io::ErrorKind::NotFound => Status::NotFound,
+                    _ => Status::IoError,
+                });
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) => {}
+            Err(_) => return Err(Status::IoError),
         }
         let ci_dirs = self.index.checkpoint_dirs();
-        if !ci_dirs.index(data_token).is_dir() || !ci_dirs.log(data_token).is_dir() {
-            return Err(Status::Corruption);
+        for dir in [ci_dirs.index(data_token), ci_dirs.log(data_token)] {
+            match std::fs::metadata(&dir) {
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) => return Err(Status::Corruption),
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    return Err(Status::Corruption);
+                }
+                Err(_) => return Err(Status::IoError),
+            }
         }
         Ok(data_token)
     }
@@ -225,7 +247,10 @@ impl<K: Key, V: Value> ColdStore<K, V> {
         // Phase 2: Cold data hybrid log concurrent CPR checkpoint under the SAME `shared_token`.
         let data_token = match self.data.run_cpr_checkpoint_blocking_with_token(
             Some(shared_token),
-            extra_sessions,
+            ExtraSessions {
+                entries: extra_sessions,
+                max_total: crate::MAX_CONFIGURABLE_SLOTS,
+            },
             |_| None,
             |driver_guid, start| {
                 let mut in_flight = self

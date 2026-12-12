@@ -292,12 +292,28 @@ impl LogMetadata {
     }
 
     pub fn write(&self, dir: &Path) -> io::Result<()> {
+        if self.sessions.len() > MAX_CONFIGURABLE_SLOTS {
+            return Err(invalid("session count exceeds MAX_CONFIGURABLE_SLOTS"));
+        }
         write_durable(&dir.join("info.dat"), &self.encode_bytes())
     }
 
     pub fn read(dir: &Path) -> io::Result<Self> {
         let bytes = read_bounded_metadata(&dir.join("info.dat"))?;
         Self::decode_bytes(&bytes)
+    }
+
+    pub(crate) fn session_serials(
+        &self,
+        dir: &Path,
+    ) -> impl Iterator<Item = io::Result<(Guid, u64)>> {
+        self.sessions.iter().map(move |&guid| {
+            let record = SessionRecord::read(dir, guid)?;
+            if record.version != self.version {
+                return Err(invalid("session version does not match log metadata"));
+            }
+            Ok((guid, record.serial))
+        })
     }
 }
 
@@ -357,6 +373,17 @@ impl SessionRecord {
         write_durable(&Self::path(dir, self.guid), &self.encode_bytes())
     }
 
+    /// Writes and `fsync`s `<guid>.dat` without syncing `dir` (used when batching
+    /// `extra_sessions` into a newly created checkpoint directory whose parent
+    /// entry table is synced immediately afterwards by `LogMetadata::write`).
+    pub(crate) fn write_file_synced(&self, dir: &Path) -> io::Result<()> {
+        use std::io::Write;
+        let path = Self::path(dir, self.guid);
+        let mut file = std::fs::File::create(path)?;
+        file.write_all(&self.encode_bytes())?;
+        file.sync_all()
+    }
+
     pub fn read(dir: &Path, guid: Guid) -> io::Result<Self> {
         let bytes = Self::read_file_bytes(dir, guid)?;
         let record = Self::decode_bytes(&bytes)?;
@@ -364,5 +391,36 @@ impl SessionRecord {
             return Err(invalid("session file belongs to another session"));
         }
         Ok(record)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_metadata_enforces_symmetric_max_configurable_slots_cap() {
+        let dir = std::env::temp_dir().join(format!("raster-logmeta-cap-{}", Guid::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let at_cap = LogMetadata {
+            use_snapshot_file: false,
+            version: 7,
+            flushed_address: Address::INVALID,
+            final_address: Address::new(0, 128),
+            sessions: (0..MAX_CONFIGURABLE_SLOTS).map(|_| Guid::new()).collect(),
+        };
+        at_cap.write(&dir).unwrap();
+        let decoded = LogMetadata::read(&dir).unwrap();
+        assert_eq!(decoded, at_cap);
+
+        let over_cap = LogMetadata {
+            sessions: (0..=MAX_CONFIGURABLE_SLOTS).map(|_| Guid::new()).collect(),
+            ..at_cap
+        };
+        let err = over_cap.write(&dir).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

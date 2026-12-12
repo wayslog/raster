@@ -42,7 +42,7 @@ pub struct F2Config {
     /// overridden per layer by `hot_pre_allocate`, `cold_pre_allocate`, and
     /// `cold_index_pre_allocate`).
     pub device: DeviceOptions,
-    /// Maximum number of completed/un-resumed session serials retained per checkpoint epoch (`0` uses `DEFAULT_MAX_COMPLETED_SESSIONS.max(max_sessions)`).
+    /// Maximum number of completed/un-resumed session serials retained per checkpoint epoch (`0` uses `DEFAULT_MAX_COMPLETED_SESSIONS.max(max_sessions)`, max [`crate::MAX_CONFIGURABLE_SLOTS`]).
     pub max_completed_sessions: usize,
     /// Maximum concurrent user session slots (`0` uses [`crate::MAX_SESSIONS`], max [`crate::MAX_CONFIGURABLE_SLOTS`]).
     pub max_sessions: usize,
@@ -147,6 +147,12 @@ impl F2Config {
                 "max_sessions exceeds MAX_CONFIGURABLE_SLOTS",
             ));
         }
+        if self.max_completed_sessions > MAX_CONFIGURABLE_SLOTS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "max_completed_sessions exceeds MAX_CONFIGURABLE_SLOTS",
+            ));
+        }
         self.hot_log.validate()?;
         self.cold_log.validate()?;
         self.cold_index_log.validate()?;
@@ -202,6 +208,11 @@ impl F2Config {
         validate_device(segment_bits, io_threads)?;
         if max_sessions > MAX_CONFIGURABLE_SLOTS {
             return Err(invalid("max_sessions exceeds MAX_CONFIGURABLE_SLOTS"));
+        }
+        if max_completed_sessions > MAX_CONFIGURABLE_SLOTS {
+            return Err(invalid(
+                "max_completed_sessions exceeds MAX_CONFIGURABLE_SLOTS",
+            ));
         }
         if hot.checkpoint_dir.is_some() {
             return Err(invalid(
@@ -365,6 +376,24 @@ mutable_fraction = 0.0
 table_size = 1024
 in_mem_size_mb = 128
 "#;
+
+    #[test]
+    fn toml_accepts_the_completed_session_limit_and_rejects_larger_values() {
+        let parse = |limit: usize| {
+            let text = F2_BASE.replace("[f2]", &format!("[f2]\nmax_completed_sessions = {limit}"));
+            F2Config::from_toml_str(&text)
+        };
+        assert_eq!(
+            parse(MAX_CONFIGURABLE_SLOTS)
+                .unwrap()
+                .max_completed_sessions,
+            MAX_CONFIGURABLE_SLOTS
+        );
+        assert!(matches!(
+            parse(MAX_CONFIGURABLE_SLOTS + 1),
+            Err(ConfigError::Invalid(message)) if message.contains("max_completed_sessions")
+        ));
+    }
 
     #[test]
     fn from_toml_file_and_hot_read_cache_and_validation_errors() {

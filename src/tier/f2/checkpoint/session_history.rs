@@ -1,5 +1,6 @@
 //! Bounded session-serial history persisted across F2 checkpoint generations.
 
+use crate::common::epoch::MAX_CONFIGURABLE_SLOTS;
 use crate::types::guid::Guid;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 
@@ -27,11 +28,16 @@ pub(crate) struct SessionSnapshot {
     /// Un-resumed recovered sessions carried forward from prior recovery.
     resumable: BTreeMap<Guid, u64>,
     pub(crate) snapshot_seq: u64,
-    max_completed: usize,
+    pub(super) max_completed: usize,
 }
 
 pub(crate) struct MergedSessions {
     pub(crate) sessions: BTreeMap<Guid, u64>,
+    /// Same session pairs ordered by retention priority (active participating
+    /// first, then newest completed, then carried-forward resumable), so CPR
+    /// `extra_sessions` truncation at `MAX_CONFIGURABLE_SLOTS` drops oldest
+    /// historical entries first rather than random GUIDs.
+    pub(crate) priority_ordered: Vec<(Guid, u64)>,
     remove_from_resumable: Vec<Guid>,
     pub(crate) evicted: u64,
 }
@@ -42,14 +48,19 @@ impl SessionSnapshot {
         participating: impl IntoIterator<Item = (Guid, u64)>,
     ) -> MergedSessions {
         let mut sessions = BTreeMap::new();
+        let mut priority_ordered = Vec::new();
         let mut superseded = HashSet::new();
         let mut remove_from_resumable = Vec::new();
         let mut evicted = 0u64;
 
         // Priority 1: Active participating sessions are always persisted.
         for (guid, serial) in participating {
+            if superseded.insert(guid) {
+                priority_ordered.push((guid, serial));
+            } else if let Some(slot) = priority_ordered.iter_mut().find(|(g, _)| *g == guid) {
+                slot.1 = serial;
+            }
             sessions.insert(guid, serial);
-            superseded.insert(guid);
             if self.resumable.contains_key(&guid) {
                 remove_from_resumable.push(guid);
             }
@@ -65,6 +76,7 @@ impl SessionSnapshot {
             }
             if sessions.len() < self.max_completed {
                 sessions.insert(guid, serial);
+                priority_ordered.push((guid, serial));
             } else {
                 evicted = evicted.saturating_add(1);
             }
@@ -77,6 +89,7 @@ impl SessionSnapshot {
             }
             if sessions.len() < self.max_completed {
                 sessions.insert(guid, serial);
+                priority_ordered.push((guid, serial));
             } else {
                 evicted = evicted.saturating_add(1);
                 remove_from_resumable.push(guid);
@@ -85,6 +98,7 @@ impl SessionSnapshot {
 
         MergedSessions {
             sessions,
+            priority_ordered,
             remove_from_resumable,
             evicted,
         }
@@ -96,7 +110,7 @@ impl SessionHistory {
         let limit = if max_completed == 0 {
             DEFAULT_MAX_COMPLETED_SESSIONS
         } else {
-            max_completed
+            max_completed.min(MAX_CONFIGURABLE_SLOTS)
         };
         Self {
             completed: BTreeMap::new(),

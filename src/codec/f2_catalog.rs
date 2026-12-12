@@ -3,6 +3,7 @@
 //! and fuzz targets.
 
 use super::wire::{Decoder, Encoder, invalid, read_bounded_metadata, write_durable};
+use crate::common::epoch::MAX_CONFIGURABLE_SLOTS;
 use crate::types::address::Address;
 use crate::types::guid::Guid;
 use std::collections::BTreeMap;
@@ -75,8 +76,10 @@ impl F2Generation {
         let cold = F2Component::decode(input)?;
         let index = F2Component::decode(input)?;
         let count = input.u64()?;
-        if count > (input.remaining() / 24) as u64 {
-            return Err(invalid("F2 generation session count exceeds file length"));
+        if count > MAX_CONFIGURABLE_SLOTS as u64 || count > (input.remaining() / 24) as u64 {
+            return Err(invalid(
+                "F2 generation session count exceeds bounds or file length",
+            ));
         }
         let mut sessions = BTreeMap::new();
         for _ in 0..count {

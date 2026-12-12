@@ -236,7 +236,7 @@ impl ColdIndex {
     ) -> Result<Guid, Status> {
         self.store.run_cpr_checkpoint_blocking_with_token(
             explicit_token,
-            Vec::new(),
+            Default::default(),
             |_| None,
             start_hook,
         )
