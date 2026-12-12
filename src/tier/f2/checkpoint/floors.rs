@@ -1,6 +1,6 @@
 //! Retained and in-flight checkpoint log-truncation floors across the three F2 logs.
 
-use crate::codec::F2Catalog as Catalog;
+use crate::codec::{F2Catalog as Catalog, F2Generation};
 use crate::types::address::Address;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -12,12 +12,23 @@ pub(crate) struct RetainedFloor {
 
 impl RetainedFloor {
     pub(crate) fn from_catalog(catalog: &Catalog) -> Self {
-        let current = &catalog.current;
-        let previous = catalog.previous.as_ref().unwrap_or(current);
+        let begin = |generation: &F2Generation| Self {
+            hot: generation.hot.begin,
+            cold: generation.cold.begin,
+            index: generation.index.begin,
+        };
+        let current = begin(&catalog.current);
+        catalog
+            .previous
+            .as_ref()
+            .map_or(current, |prev| current.min(begin(prev)))
+    }
+
+    pub(super) fn min(self, other: Self) -> Self {
         Self {
-            hot: current.hot.begin.min(previous.hot.begin),
-            cold: current.cold.begin.min(previous.cold.begin),
-            index: current.index.begin.min(previous.index.begin),
+            hot: self.hot.min(other.hot),
+            cold: self.cold.min(other.cold),
+            index: self.index.min(other.index),
         }
     }
 
@@ -57,7 +68,7 @@ impl FloorState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codec::{F2Component, F2Generation};
+    use crate::codec::F2Component;
     use crate::types::guid::Guid;
     use std::collections::BTreeMap;
 

@@ -157,6 +157,112 @@ fn retains_the_previous_generation_until_the_next_publication() {
     assert_eq!(reopened.latest_checkpoint(), Ok(second));
 }
 
+fn fail_catalog_sync(store: &mut Store) {
+    let persistence = store.core_mut().persistent.as_mut().unwrap();
+    persistence.sync_catalog_dir = |_| Err(io::Error::other("catalog directory sync failed"));
+}
+
+#[test]
+fn catalog_sync_failure_keeps_the_first_checkpoint_recoverable_after_compaction() {
+    for concurrent in [false, true] {
+        let fixture = Fixture::new();
+        let mut store = fixture.open_with_short_segments();
+        fail_catalog_sync(&mut store);
+        let mut session = store.start_session();
+        let guid = session.guid();
+        for key in 1..=1024 {
+            assert_eq!(session.upsert(&mut Put(key), key), Status::Ok);
+        }
+        let token = if concurrent {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let token = store
+                .checkpoint_async(
+                    false,
+                    Some(Arc::new(move |status, serial| {
+                        tx.send((status, serial)).unwrap();
+                    })),
+                )
+                .unwrap();
+            assert!(session.complete_pending_wait(Some(Duration::from_secs(10))));
+            drop(session);
+            assert_eq!(store.wait_for_checkpoint(), Err(Status::IoError));
+            assert_eq!(rx.try_iter().collect::<Vec<_>>(), [(Status::IoError, 1024)]);
+            token
+        } else {
+            drop(session);
+            assert_eq!(store.checkpoint(), Err(Status::IoError));
+            store.latest_checkpoint().unwrap()
+        };
+        assert_eq!(store.checkpoint_phase(), F2CheckpointPhase::Rest);
+        assert_eq!(store.latest_checkpoint(), Ok(token));
+        for component in ["hot", "cold", "cold/cold-index"] {
+            let root = fixture.config.root.join(component);
+            for kind in ["index-checkpoints", "cpr-checkpoints"] {
+                let dir = root.join(kind).join(token.to_string());
+                assert!(dir.is_dir(), "{dir:?}");
+            }
+        }
+        let cutoff = store.hot_compaction_limit();
+        assert!(cutoff.page() > 0);
+        assert_eq!(store.compact_hot(cutoff, 1).unwrap().begin_address, cutoff);
+        assert!(fixture.config.root.join("hot/log.log0").is_file());
+        drop(store);
+
+        let mut blocked = fixture.open_with_short_segments();
+        fail_catalog_sync(&mut blocked);
+        assert_eq!(blocked.recover(token), Err(Status::IoError));
+        assert!(blocked.try_start_session().is_none());
+        drop(blocked);
+
+        let mut reopened = fixture.open_with_short_segments();
+        assert_eq!(reopened.latest_checkpoint(), Ok(token));
+        assert_eq!(reopened.recover(token).unwrap(), [guid]);
+        let (mut session, serial) = reopened.continue_session(guid).unwrap();
+        assert_eq!(serial, 1024);
+        assert_eq!(read_key(&mut session, 1, 1025), 1);
+    }
+}
+
+#[test]
+fn catalog_sync_failure_delays_retirement_until_a_durable_retry() {
+    let fixture = Fixture::new();
+    let mut store = fixture.open_with_short_segments();
+    seed_hot_log(&store);
+    let first = store.checkpoint().unwrap();
+    let cutoff = store.hot_compaction_limit();
+    assert!(cutoff.page() > 0);
+    let compacted = store.compact_hot_with_checkpoint(cutoff, 2).unwrap();
+    let second = compacted.checkpoint.unwrap().unwrap();
+    let first_dir = fixture
+        .config
+        .root
+        .join("hot/cpr-checkpoints")
+        .join(first.to_string());
+    let segment = fixture.config.root.join("hot/log.log0");
+    let floors = store.inner.checkpoint_floor();
+    fail_catalog_sync(&mut store);
+    let visible = store.checkpoint_async(false, None).unwrap();
+    assert_eq!(store.wait_for_checkpoint(), Err(Status::IoError));
+    let persistence = store.inner.persistent.as_ref().unwrap();
+    let catalog = persistence.read_catalog().unwrap().unwrap();
+    assert_eq!(catalog.current.token, visible);
+    assert_eq!(catalog.previous.unwrap().token, second);
+    assert_eq!(store.inner.checkpoint_floor(), floors);
+    assert!(first_dir.is_dir());
+    assert!(segment.is_file());
+
+    let persistence = store.core_mut().persistent.as_mut().unwrap();
+    persistence.sync_catalog_dir = segment_cache::sync_dir;
+    let retry = store.checkpoint().unwrap();
+    assert!(!first_dir.exists());
+    assert!(!segment.exists());
+    drop(store);
+    let mut reopened = fixture.open_with_short_segments();
+    assert_eq!(reopened.latest_checkpoint(), Ok(retry));
+    reopened.recover(visible).unwrap();
+    assert_eq!(read_key(&mut reopened.start_session(), 1, 1), 1);
+}
+
 #[test]
 fn component_checkpoint_failures_leave_the_catalog_visible() {
     let fixture = Fixture::new();

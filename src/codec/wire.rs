@@ -96,14 +96,18 @@ pub(crate) fn invalid(message: &str) -> io::Error {
 /// Writes `bytes` to `path` atomically (write `.tmp`, `sync_all`, `rename`,
 /// `sync_dir`) so a crash never leaves a torn metadata file.
 pub(crate) fn write_durable(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    replace_file(path, bytes)?;
+    sync_dir(parent_dir(path))
+}
+
+/// Replaces the file atomically. The caller must sync the parent directory.
+pub(super) fn replace_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let temporary = path.with_extension("tmp");
     let mut file = fs::File::create(&temporary)?;
     file.write_all(bytes)?;
     file.sync_all()?;
     drop(file);
-    fs::rename(&temporary, path)?;
-    sync_dir(parent_dir(path))?;
-    Ok(())
+    fs::rename(&temporary, path)
 }
 
 /// Reads the first 8 bytes of `path` as a little-endian magic word without

@@ -38,6 +38,8 @@ use std::time::{Duration, Instant};
 
 pub(super) struct Persistence {
     catalog_root: Option<PathBuf>,
+    #[cfg(test)]
+    sync_catalog_dir: fn(&Path) -> io::Result<()>,
     in_mem_catalog: Mutex<Option<Catalog>>,
     pub(super) sessions: Mutex<SessionHistory>,
     floors: RwLock<FloorState>,
@@ -48,6 +50,8 @@ impl Persistence {
     fn new(catalog_root: Option<PathBuf>, max_completed: usize) -> Self {
         Self {
             catalog_root,
+            #[cfg(test)]
+            sync_catalog_dir: segment_cache::sync_dir,
             in_mem_catalog: Mutex::new(None),
             sessions: Mutex::new(SessionHistory::with_max_completed(max_completed)),
             floors: RwLock::default(),
@@ -80,9 +84,9 @@ impl Persistence {
         }
     }
 
-    fn write_catalog(&self, catalog: &Catalog) -> Result<(), Status> {
+    fn replace_catalog(&self, catalog: &Catalog) -> Result<(), Status> {
         if let Some(path) = self.catalog_opt() {
-            catalog.write_status(&path)?;
+            catalog.replace(&path).map_err(|_| Status::IoError)?;
         } else {
             *self
                 .in_mem_catalog
@@ -90,6 +94,39 @@ impl Persistence {
                 .unwrap_or_else(PoisonError::into_inner) = Some(catalog.clone());
         }
         Ok(())
+    }
+
+    fn sync_catalog(&self) -> Result<(), Status> {
+        if let Some(root) = &self.catalog_root {
+            #[cfg(test)]
+            let sync_dir = self.sync_catalog_dir;
+            #[cfg(not(test))]
+            let sync_dir = segment_cache::sync_dir;
+            sync_dir(root).map_err(|_| Status::IoError)?;
+        }
+        Ok(())
+    }
+
+    fn publish_checkpoint(
+        &self,
+        catalog: &Catalog,
+        mut rollback: CheckpointRollback<'_>,
+    ) -> Result<(), Status> {
+        self.replace_catalog(catalog)?;
+        rollback.published = true;
+
+        // After rename, either catalog may survive a crash until the directory is synced.
+        let sync = self.sync_catalog();
+        let mut floors = self.floors.write().unwrap_or_else(PoisonError::into_inner);
+        let mut retained = RetainedFloor::from_catalog(catalog);
+        if sync.is_err()
+            && let Some(old) = floors.retained
+        {
+            retained = retained.min(old);
+        }
+        floors.retained = Some(retained);
+        floors.in_flight = [Address::MAX; 3];
+        sync
     }
 }
 
@@ -684,7 +721,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             .expect("persistent cold directories");
         let cold_index = self.cold.cold_index();
         let index_dirs = cold_index.checkpoint_dirs();
-        let mut rollback = CheckpointRollback {
+        let rollback = CheckpointRollback {
             token,
             dirs: [hot_dirs, cold_dirs, index_dirs],
             published: false,
@@ -723,17 +760,11 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             },
             previous: old.map(|catalog| catalog.current),
         };
-        p.write_catalog(&catalog)?;
-        rollback.published = true;
+        p.publish_checkpoint(&catalog, rollback)?;
         p.sessions
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner)
             .commit_checkpoint(snapshot.snapshot_seq, &merged, true);
-        {
-            let floors = p.floors.get_mut().unwrap_or_else(PoisonError::into_inner);
-            floors.retained = Some(RetainedFloor::from_catalog(&catalog));
-            floors.in_flight = [Address::MAX; 3];
-        }
         self.reclaim_retired_checkpoints(&catalog);
         self.try_truncate_logs();
         Ok(token)
@@ -894,7 +925,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             .expect("persistent cold directories");
         let index_dirs = self.cold.cold_index().checkpoint_dirs();
 
-        let mut rollback = CheckpointRollback {
+        let rollback = CheckpointRollback {
             token: joint_token,
             dirs: [hot_dirs, cold_dirs, index_dirs],
             published: false,
@@ -1070,17 +1101,11 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             },
             previous: old.map(|catalog| catalog.current),
         };
-        p.write_catalog(&catalog)?;
-        rollback.published = true;
+        p.publish_checkpoint(&catalog, rollback)?;
         p.sessions
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .commit_checkpoint(session_snapshot.snapshot_seq, &merged, false);
-        {
-            let mut floors = p.floors.write().unwrap_or_else(PoisonError::into_inner);
-            floors.retained = Some(RetainedFloor::from_catalog(&catalog));
-            floors.in_flight = [Address::MAX; 3];
-        }
         self.reclaim_retired_checkpoints(&catalog);
         self.try_truncate_logs();
         Ok(())
@@ -1194,12 +1219,11 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
         let _recover_guard = RecoverPhaseGuard(&self.checkpoint);
 
         p.recovering = true;
-        // When rolling back to `catalog.previous` (or adopting a C++ checkpoint),
-        // atomically persist the target catalog BEFORE `hot.recover`/`cold.recover`
-        // mutate on-disk log segments.
         if persist_before_recover {
-            p.write_catalog(&active_catalog)?;
+            p.replace_catalog(&active_catalog)?;
         }
+        // A previous writer may have failed to sync the visible catalog before reopening.
+        p.sync_catalog()?;
         self.hot
             .recover(generation.hot.token, generation.hot.token)?;
         self.cold.recover(generation.cold.token)?;
@@ -1541,16 +1565,11 @@ impl ComponentExt for Component {
 
 trait CatalogExt: Sized {
     fn read(path: &Path) -> Result<Option<Self>, Status>;
-    fn write_status(&self, path: &Path) -> Result<(), Status>;
 }
 
 impl CatalogExt for Catalog {
     fn read(path: &Path) -> Result<Option<Self>, Status> {
         Self::read_optional(path).map_err(read_error)
-    }
-
-    fn write_status(&self, path: &Path) -> Result<(), Status> {
-        self.write(path).map_err(|_| Status::IoError)
     }
 }
 
