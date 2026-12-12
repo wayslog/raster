@@ -176,35 +176,72 @@ fn prepare_copy_transfers_old_lock_to_pending() {
         types: std::marker::PhantomData,
         search_min: source,
     };
-    let result = store.inner.conditional_insert(
-        &slot,
-        &request,
-        OpMode {
-            phase: Phase::Prepare,
-            version: state.version,
-            plain: false,
-            holds_old: false,
-        },
-    );
+    assert_eq!(*request.key(), key);
+    assert_eq!(request.key_size(), 8);
+    let mut copied_key = 0u64;
+    // SAFETY: The destination is a separate, aligned u64 matching the scanned key.
+    unsafe { request.write_key(&mut copied_key) };
+    assert_eq!(copied_key, key);
+    let prepare = OpMode {
+        phase: Phase::Prepare,
+        version: state.version,
+        plain: false,
+        holds_old: false,
+    };
+    let next = OpMode {
+        phase: Phase::InProgress,
+        version: state.version.wrapping_add(1),
+        ..prepare
+    };
+    let result = store.inner.conditional_insert(&slot, &request, prepare);
     let marked = matches!(result, Outcome::Disk { marked: true, .. });
     let locks = store.inner.locks().unwrap();
-    let old_locked = locks.old_locked(key.hash());
-    let new_allowed = locks.try_lock_new(key.hash());
-    if new_allowed {
-        locks.unlock_new(key.hash());
-    }
-    if old_locked {
-        locks.unlock_old(key.hash());
-    }
+    assert!(marked && locks.old_locked(key.hash()));
+    assert!(!locks.try_lock_new(key.hash()));
+    let batch = std::rc::Rc::new(CopyBatch::default());
+    batch.pending.set(1);
+    let mut pending = PendingCopy {
+        words: AlignedWords::from_words(&words),
+        search_min: source,
+        observed: Address::INVALID,
+        batch: batch.clone(),
+        types: std::marker::PhantomData,
+        #[cfg(feature = "stats")]
+        track_stats: false,
+    };
+    let mut retry = |mode| {
+        pending.retry(
+            &store.inner,
+            &slot,
+            mode,
+            None,
+            #[cfg(feature = "stats")]
+            &mut 0,
+        )
+    };
+    assert!(matches!(retry(next), Step::RetryLater { marked: false }));
+    locks.unlock_old(key.hash());
+    assert!(locks.try_lock_new(key.hash()));
+    assert!(matches!(retry(prepare), Step::RetryLater { marked: false }));
+    locks.unlock_new(key.hash());
+    assert!(matches!(retry(next), Step::Read { address, marked: false, .. } if address == newer));
+    assert_eq!(pending.observed, newer);
+    assert!(matches!(
+        pending.resume(
+            &store.inner,
+            &slot,
+            next,
+            None,
+            None,
+            #[cfg(feature = "stats")]
+            &mut 0,
+        ),
+        Step::Done
+    ));
+    drop(pending);
+    assert_eq!(batch.failure.get(), Some(Status::IoError));
+    assert_eq!(batch.pending.get(), 0);
     store.inner.epoch.release(slot);
-    assert!(
-        marked,
-        "a PREPARE copy must keep its old-side lock while pending"
-    );
-    assert!(
-        old_locked && !new_allowed,
-        "v+1 must wait for the pending copy"
-    );
 }
 
 #[test]
