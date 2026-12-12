@@ -166,6 +166,79 @@ fn cold_promotion_restarts_from_the_evicted_hot_winner() {
 }
 
 #[test]
+fn synchronous_promotion_recomputes_a_variable_value_after_a_hot_write() {
+    use raster::{BytesRead, BytesRmw, BytesUpsert, SpanByte, SpanByteKey};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let dir = TestDirectory::new("f2-sync-promotion");
+    let log = LogConfig {
+        page_bits: 12,
+        memory_pages: 4,
+        mutable_fraction: 0.5,
+    };
+    let cold = ColdStore::<SpanByteKey, SpanByte>::open(
+        &dir.0,
+        ColdStoreConfig {
+            index_buckets: 64,
+            index_log: log,
+            data_log: log,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut seed = BytesUpsert::<SpanByte>::new(b"key", b"cold");
+    assert_eq!(cold.start_session().upsert(&mut seed, 1), Status::Ok);
+    let hot = FasterKv::new(StoreConfig {
+        index_buckets: 64,
+        log,
+        ..Default::default()
+    });
+    let store = F2Kv::new(hot, cold);
+    let mut session = store.start_session();
+    let mut read = BytesRead::new(b"key");
+    assert_eq!(session.read(&mut read, 17), Status::Ok);
+    assert_eq!(read.bytes().unwrap(), b"cold");
+    let (start, ready) = mpsc::channel();
+    let (published, wait) = mpsc::channel();
+    let timeout = Duration::from_secs(5);
+    let inputs = Rc::new(RefCell::new(Vec::new()));
+    let seen = inputs.clone();
+    let mut update = BytesRmw::<SpanByte>::new(b"key", b"initial", move |value| {
+        seen.borrow_mut().push(value.to_vec());
+        if seen.borrow().len() == 1 {
+            start.send(()).unwrap();
+            wait.recv_timeout(timeout).unwrap();
+        }
+        [value, b"!"].concat()
+    });
+    std::thread::scope(|scope| {
+        let store = &store;
+        scope.spawn(move || {
+            ready.recv_timeout(timeout).unwrap();
+            let mut write = BytesUpsert::<SpanByte>::new(b"key", b"hot winner");
+            assert_eq!(store.start_session().upsert(&mut write, 1), Status::Ok);
+            published.send(()).unwrap();
+        });
+        assert_eq!(session.rmw(&mut update, 18), Status::Ok);
+    });
+    assert_eq!(*inputs.borrow(), [b"cold".to_vec(), b"hot winner".to_vec()]);
+    assert_eq!(session.serial(), 18);
+    assert_eq!(update.status(), None);
+    assert_eq!(session.read(&mut read, 19), Status::Ok);
+    assert_eq!(read.bytes().unwrap(), b"hot winner!");
+    assert_eq!(store.pending_ios(), 0);
+    #[cfg(feature = "stats")]
+    {
+        let rmws = store.stats().hot.rmws;
+        assert_eq!((rmws.total, rmws.sync, rmws.pending), (1, 1, 0));
+        assert_eq!(rmws.per_req_record_invalidations[1], 1);
+    }
+}
+
+#[test]
 fn competing_rmw_operations_retry_against_the_hot_winner() {
     let dir = TestDirectory::new("f2-rmw-race");
     let store = seeded_store(&dir, false);
