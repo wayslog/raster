@@ -705,7 +705,9 @@ fn failed_layer_admission_releases_the_f2_pin_and_preceding_session_slots() {
     let guid = Guid::new();
     let blocked = || {
         assert_eq!(
-            store.try_start_session_with_guid_timeout(guid, Duration::ZERO).err(),
+            store
+                .try_start_session_with_guid_timeout(guid, Duration::ZERO)
+                .err(),
             Some(Status::OutOfMemory)
         );
         assert!(store.try_start_session().is_none());
@@ -724,12 +726,17 @@ fn failed_layer_admission_releases_the_f2_pin_and_preceding_session_slots() {
     drop(data);
     let session = store.try_start_session_with_guid(guid).unwrap();
     assert_eq!(
-        store.try_start_session_with_guid_timeout(guid, Duration::MAX).err(),
+        store
+            .try_start_session_with_guid_timeout(guid, Duration::MAX)
+            .err(),
         Some(Status::Aborted)
     );
     assert_eq!(store.num_active_sessions(), 1);
     drop(session);
-    assert_eq!(store.try_start_session_with_guid(guid).unwrap().guid(), guid);
+    assert_eq!(
+        store.try_start_session_with_guid(guid).unwrap().guid(),
+        guid
+    );
 }
 
 #[test]
@@ -2240,7 +2247,11 @@ fn catalog_less_discovery_distinguishes_an_empty_store_from_a_corrupt_checkpoint
     let mut store = Store::open(config.clone()).unwrap();
     let parent = config.hot_dir.join("cpr-checkpoints");
     fs::create_dir_all(parent.join("notes")).unwrap();
-    fs::write(parent.join(Guid::new().to_string()), b"not a checkpoint directory").unwrap();
+    fs::write(
+        parent.join(Guid::new().to_string()),
+        b"not a checkpoint directory",
+    )
+    .unwrap();
     assert_eq!(store.latest_checkpoint(), Err(Status::NotFound));
     assert_eq!(store.start_session().upsert(&mut Put(42), 1), Status::Ok);
     let token = store.checkpoint().unwrap();

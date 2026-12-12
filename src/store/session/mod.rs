@@ -15,9 +15,7 @@ pub(crate) mod tier_ext;
 
 pub use admit::PausedSession;
 
-use self::pending::{
-    PendingDelete, PendingRead, PendingRmw, PendingUpsert, unlock_discarded_old_lock,
-};
+use self::pending::{PendingDelete, PendingRead, PendingRmw, PendingUpsert};
 use super::FasterKvCore;
 use super::compact::{CopyBatch, CopyRequest, PendingCopy};
 use super::cpr_gate::OpMode;
@@ -278,20 +276,10 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         C: ReadContext<K, V> + Clone + 'static,
         F: FnMut(&mut C, Status) + 'static,
     {
-        let observed = match outcome {
-            Outcome::Disk {
-                address,
-                observed,
-                marked,
-            } => {
-                if !self.pin_for_disk(address) {
-                    unlock_discarded_old_lock(self.store, ctx.key_hash(), marked, self.mode());
-                    return ControlFlow::Continue(complete);
-                }
-                observed
-            }
-            _ => Address::default(),
-        };
+        if !outcome.pin_disk(self.store, self.disk_pin, self.mode(), ctx) {
+            return ControlFlow::Continue(complete);
+        }
+        let observed = outcome.observed_address();
         let truncations = if CHECK_TRUNCATIONS {
             truncations
         } else {
@@ -477,20 +465,10 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         C: RmwContext<K, V> + Clone + 'static,
         F: FnMut(&mut C, Status) + 'static,
     {
-        let observed = match outcome {
-            Outcome::Disk {
-                address,
-                observed,
-                marked,
-            } => {
-                if !self.pin_for_disk(address) {
-                    unlock_discarded_old_lock(self.store, ctx.key_hash(), marked, self.mode());
-                    return ControlFlow::Continue(complete);
-                }
-                observed
-            }
-            _ => Address::default(),
-        };
+        if !outcome.pin_disk(self.store, self.disk_pin, self.mode(), ctx) {
+            return ControlFlow::Continue(complete);
+        }
+        let observed = outcome.observed_address();
         let lock_guard = MarkedLockGuard::new(self.store, ctx.key_hash(), &outcome);
         let op = PendingRmw::<C, F, CREATE, ABORT> {
             ctx: ctx.clone(),
@@ -641,10 +619,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                 outcome => {
                     let lock_guard =
                         MarkedLockGuard::new(self.store, KeyContext::key_hash(&request), &outcome);
-                    let observed = match outcome {
-                        Outcome::Disk { observed, .. } => observed,
-                        _ => Address::default(),
-                    };
+                    let observed = outcome.observed_address();
                     let op = PendingCopy {
                         words: AlignedWords::from_words(request.words),
                         types: std::marker::PhantomData,

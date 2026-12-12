@@ -887,14 +887,30 @@ fn timeouts_and_dropped_futures_preserve_cold_index_and_data_continuations() {
     assert_eq!(op.completion.take(), Some((Status::Ok, 1)));
     assert_eq!(store.pending_ios(), 0);
 
+    let delayed = data.clone();
+    let refreshes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let polls = refreshes.clone();
+    data.defer_read();
+    assert_eq!(session.read(&mut op, 2050), Status::Pending);
+    store.data.set_refresh_callback(Some(Arc::new(move || {
+        if polls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 63 {
+            delayed.resume_read();
+        }
+    })));
+    assert!(session.complete_pending(true));
+    store.data.set_refresh_callback(None);
+    assert!(refreshes.load(std::sync::atomic::Ordering::Relaxed) >= 64);
+    assert_eq!(op.completion.take(), Some((Status::Ok, 1)));
+    assert_eq!(store.pending_ios(), 0);
+
     let mut writer = store.start_session();
     for (key, delete) in [(2, false), (3, true)] {
         let mut op = request(key, 9);
         data.defer_read();
         let status = if delete {
-            session.delete(&op, 2048 + key, DeleteOptions::default())
+            session.delete(&op, 2050 + key, DeleteOptions::default())
         } else {
-            session.rmw(&mut op, 2048 + key)
+            session.rmw(&mut op, 2050 + key)
         };
         assert_eq!(status, Status::Pending);
         assert!(!session.complete_pending_wait(wait));

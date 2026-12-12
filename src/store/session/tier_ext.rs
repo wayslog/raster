@@ -8,13 +8,12 @@ use super::pending::{
 use super::{Entry, MarkedLockGuard, Session};
 use crate::common::epoch::{EpochGuard, SlotId};
 use crate::common::notify::PendingNotifier;
-use crate::common::reclaim::{DiskPin, pin_for_disk, pin_log};
+use crate::common::reclaim::{DiskPin, pin_log};
 use crate::store::cpr_gate::OpMode;
 use crate::store::ops::Outcome;
 use crate::store::state::{Action, Phase};
 use crate::types::address::Address;
 use crate::types::kv::{Key, ReadContext, RmwContext, UpsertContext, Value};
-use crate::types::record::Layout;
 use crate::types::status::Status;
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -41,11 +40,6 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
 
     pub(crate) fn is_epoch_protected(&self) -> bool {
         self.store.epoch.is_protected(self.slot())
-    }
-
-    #[inline]
-    pub(super) fn pin_for_disk(&self, address: Address) -> bool {
-        pin_for_disk(self.disk_pin, &self.store.hlog.begin, address)
     }
 
     #[inline(always)]
@@ -298,68 +292,26 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                 Outcome::Done(status) => return (begin, head, status),
                 Outcome::Shift => self.shift(previous, serial),
                 outcome => {
-                    let observed = match outcome {
-                        Outcome::Disk {
-                            address,
-                            observed,
-                            marked,
-                        } => {
-                            if !self.pin_for_disk(address) {
-                                unlock_discarded_old_lock(self.store, hash, marked, self.mode());
-                                continue;
-                            }
-                            observed
-                        }
-                        _ => Address::default(),
-                    };
-                    let id = self.next_id;
-                    self.next_id += 1;
-                    let step = match outcome {
-                        Outcome::Disk {
-                            address, marked, ..
-                        } => Step::Read {
-                            address,
-                            len: Layout::<K, V>::min_io_size(),
-                            marked,
-                        },
-                        Outcome::RetryLater { marked } => Step::RetryLater { marked },
-                        Outcome::Done(_) | Outcome::Shift => unreachable!("not pending"),
-                    };
+                    if !outcome.pin_disk(self.store, self.disk_pin, self.mode(), ctx) {
+                        continue;
+                    }
                     let lock_guard = MarkedLockGuard::new(self.store, hash, &outcome);
-                    let marked = lock_guard.armed;
                     let op = PendingRoutedHotRmw {
-                        id,
+                        id: self.next_id,
                         ctx: ctx.clone(),
                         on_fallback,
-                        observed,
+                        observed: outcome.observed_address(),
                         begin,
                         head,
                     };
-                    #[cfg(feature = "stats")]
-                    let tracked = collect.then(|| {
-                        self.store
-                            .stats
-                            .record_pending_start(crate::stats::StatsOpKind::Rmw);
-                        EntryStats::Local {
-                            kind: crate::stats::StatsOpKind::Rmw,
-                            iops: 0,
-                            invalidations: *invalidations,
-                            started: Instant::now(),
-                        }
-                    });
-                    let entry = Entry {
-                        op: Box::new(op),
-                        version: self.version,
-                        marked,
-                        address: Address::INVALID,
-                        awaiting_io: false,
+                    let status = self.suspend_tracked(
+                        outcome,
+                        op,
+                        lock_guard,
                         #[cfg(feature = "stats")]
-                        tracked,
-                    };
-                    self.pending.insert(id, entry);
-                    lock_guard.disarm();
-                    self.advance(id, step);
-                    return (begin, head, Status::Pending);
+                        collect.then_some((crate::stats::StatsOpKind::Rmw, *invalidations)),
+                    );
+                    return (begin, head, status);
                 }
             }
         }
@@ -395,50 +347,23 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
             if invalidations != 0 {
                 self.add_entry_invalidations(id, invalidations);
             }
-            match outcome {
-                Outcome::Done(_) | Outcome::Shift => return (begin, head, outcome),
-                Outcome::Disk {
-                    address,
-                    observed,
-                    marked,
-                } => {
-                    if !self.pin_for_disk(address) {
-                        unlock_discarded_old_lock(self.store, hash, marked, mode);
-                        continue;
-                    }
-                    let op = PendingRoutedHotRmw {
-                        id,
-                        ctx: ctx.clone(),
-                        on_fallback,
-                        observed,
-                        begin,
-                        head,
-                    };
-                    self.pending.get_mut(&id).expect("pending entry").op = Box::new(op);
-                    self.advance(
-                        id,
-                        Step::Read {
-                            address,
-                            len: Layout::<K, V>::min_io_size(),
-                            marked,
-                        },
-                    );
-                    return (begin, head, Outcome::Done(Status::Pending));
-                }
-                Outcome::RetryLater { marked } => {
-                    let op = PendingRoutedHotRmw {
-                        id,
-                        ctx: ctx.clone(),
-                        on_fallback,
-                        observed: Address::default(),
-                        begin,
-                        head,
-                    };
-                    self.pending.get_mut(&id).expect("pending entry").op = Box::new(op);
-                    self.advance(id, Step::RetryLater { marked });
-                    return (begin, head, Outcome::Done(Status::Pending));
-                }
+            if matches!(outcome, Outcome::Done(_) | Outcome::Shift) {
+                return (begin, head, outcome);
             }
+            if !outcome.pin_disk(self.store, self.disk_pin, mode, ctx) {
+                continue;
+            }
+            let op = PendingRoutedHotRmw {
+                id,
+                ctx: ctx.clone(),
+                on_fallback,
+                observed: outcome.observed_address(),
+                begin,
+                head,
+            };
+            self.pending.get_mut(&id).expect("pending entry").op = Box::new(op);
+            self.advance(id, Step::from_pending::<K, V>(outcome));
+            return (begin, head, Outcome::Done(Status::Pending));
         }
     }
 
