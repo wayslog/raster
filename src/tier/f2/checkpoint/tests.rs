@@ -698,6 +698,41 @@ fn retired_and_abandoned_checkpoint_directories_are_removed() {
 }
 
 #[test]
+fn failed_layer_admission_releases_the_f2_pin_and_preceding_session_slots() {
+    let mut fixture = Fixture::new();
+    fixture.config.max_sessions = 1;
+    let store = fixture.open();
+    let guid = Guid::new();
+    let blocked = || {
+        assert_eq!(
+            store.try_start_session_with_guid_timeout(guid, Duration::ZERO).err(),
+            Some(Status::OutOfMemory)
+        );
+        assert!(store.try_start_session().is_none());
+    };
+    let hot = store.hot_store().start_session();
+    blocked();
+    assert_eq!(store.cold_store().num_active_sessions(), 0);
+    drop(hot);
+    let cold = store.cold_store().start_session();
+    blocked();
+    assert_eq!(store.hot_store().num_active_sessions(), 0);
+    drop(cold);
+    let data = store.inner.cold.data_store().start_session();
+    blocked();
+    assert_eq!(store.hot_store().num_active_sessions(), 0);
+    drop(data);
+    let session = store.try_start_session_with_guid(guid).unwrap();
+    assert_eq!(
+        store.try_start_session_with_guid_timeout(guid, Duration::MAX).err(),
+        Some(Status::Aborted)
+    );
+    assert_eq!(store.num_active_sessions(), 1);
+    drop(session);
+    assert_eq!(store.try_start_session_with_guid(guid).unwrap().guid(), guid);
+}
+
+#[test]
 fn pin_slot_exhaustion_returns_none_and_recovers_after_drop() {
     let fixture = Fixture::new();
     let store = fixture.open();
@@ -2203,6 +2238,9 @@ fn catalog_less_discovery_distinguishes_an_empty_store_from_a_corrupt_checkpoint
     let fixture = Fixture::new();
     let config = fixture.catalog_less_config();
     let mut store = Store::open(config.clone()).unwrap();
+    let parent = config.hot_dir.join("cpr-checkpoints");
+    fs::create_dir_all(parent.join("notes")).unwrap();
+    fs::write(parent.join(Guid::new().to_string()), b"not a checkpoint directory").unwrap();
     assert_eq!(store.latest_checkpoint(), Err(Status::NotFound));
     assert_eq!(store.start_session().upsert(&mut Put(42), 1), Status::Ok);
     let token = store.checkpoint().unwrap();
