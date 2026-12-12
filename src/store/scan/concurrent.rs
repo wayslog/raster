@@ -425,16 +425,10 @@ impl<'i, 'a, K: Key, V: Value> ConcurrentLogWorker<'i, 'a, K, V> {
                 .notify_mutex
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let cur_head = Address::from_control(state.head_address.load(Ordering::SeqCst));
-            let cur_slot_state = if cur_head < state.until {
-                state.slots[(cur_head.page() as usize) % state.num_pages]
-                    .state
-                    .load(Ordering::Acquire)
-            } else {
-                SLOT_EMPTY
-            };
+            let cur_head = state.head_address.load(Ordering::SeqCst);
+            let cur_slot_state = slot.state.load(Ordering::Acquire);
             if *notify_guard == observed_seq
-                && cur_head == head
+                && cur_head == head.control()
                 && cur_slot_state != encode_slot_state(TAG_READY, head_page)
                 && cur_slot_state != encode_slot_state(TAG_FAILED, head_page)
             {
