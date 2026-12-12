@@ -267,6 +267,10 @@ fn incomplete_catalog_fields_block_discovery_and_recovery_until_repaired() {
     );
     fs::remove_file(&path).unwrap();
     fs::create_dir(&path).unwrap();
+    assert_eq!(
+        Catalog::read_optional(&path).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
     assert_eq!(store.latest_checkpoint(), Err(Status::Corruption));
     assert_eq!(store.recover(latest), Err(Status::Corruption));
     fs::remove_dir(&path).unwrap();

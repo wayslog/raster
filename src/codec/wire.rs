@@ -118,8 +118,11 @@ pub(crate) fn peek_magic(path: &Path) -> io::Result<u64> {
 /// Reads a metadata/catalog file up to [`MAX_METADATA_FILE_BYTES`], rejecting
 /// oversized inputs before allocating unbounded memory.
 pub(crate) fn read_bounded_metadata(path: &Path) -> io::Result<Vec<u8>> {
-    let file = fs::File::open(path)?;
-    let len = file.metadata()?.len();
+    let metadata = fs::metadata(path)?;
+    if !metadata.is_file() {
+        return Err(invalid("checkpoint metadata must be a regular file"));
+    }
+    let len = metadata.len();
     if len > MAX_METADATA_FILE_BYTES {
         return Err(invalid(&format!(
             "metadata file exceeds {} byte limit ({} bytes)",
@@ -127,7 +130,8 @@ pub(crate) fn read_bounded_metadata(path: &Path) -> io::Result<Vec<u8>> {
         )));
     }
     let mut buf = Vec::with_capacity(len as usize);
-    file.take(MAX_METADATA_FILE_BYTES + 1)
+    fs::File::open(path)?
+        .take(MAX_METADATA_FILE_BYTES + 1)
         .read_to_end(&mut buf)?;
     if buf.len() as u64 > MAX_METADATA_FILE_BYTES {
         return Err(invalid("metadata file grew past safety limit during read"));
