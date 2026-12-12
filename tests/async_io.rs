@@ -123,6 +123,10 @@ impl QueuedMemoryDevice {
     }
 
     fn complete_one_read(&self) -> bool {
+        self.complete_read_with(Ok)
+    }
+
+    fn complete_read_with(&self, respond: impl FnOnce(Vec<u8>) -> io::Result<Vec<u8>>) -> bool {
         let next = self.pending_reads.lock().unwrap().pop_front();
         let Some((offset, len, done)) = next else {
             return false;
@@ -138,7 +142,7 @@ impl QueuedMemoryDevice {
             }
         };
         self.in_flight_reads.fetch_sub(1, Ordering::AcqRel);
-        done(result);
+        done(result.and_then(respond));
         true
     }
 
@@ -228,7 +232,97 @@ impl Device for QueuedMemoryDevice {
 }
 
 #[test]
-fn pending_io_throttling_single_writer_exact_cap_and_disable() {
+fn staged_reads_and_rmw_propagate_device_failures_without_publishing() {
+    use raster::{AtomicSpanByte, BytesRead, BytesRmw, BytesUpsert, FasterKv, SpanByteKey};
+    use std::time::Duration;
+
+    let device = QueuedMemoryDevice::new();
+    let store = FasterKv::<SpanByteKey, AtomicSpanByte>::with_device(
+        StoreConfig {
+            index_buckets: 128,
+            log: LogConfig {
+                page_bits: 12,
+                memory_pages: 4,
+                mutable_fraction: 0.5,
+            },
+            ..Default::default()
+        },
+        device.clone(),
+    );
+    let mut session = store.start_session();
+    let key = [7; 96];
+    let payload = vec![42; 1100];
+    for i in 0..24u8 {
+        let mut put = BytesUpsert::<AtomicSpanByte>::new([i; 96], payload.clone());
+        assert_eq!(session.upsert(&mut put, u64::from(i)), Status::Ok);
+        session.refresh();
+    }
+    let tail = store.tail_address();
+    let mut serial = 24;
+    type Response = fn(Vec<u8>) -> io::Result<Vec<u8>>;
+    let faults: [(Status, Response); 3] = [
+        (Status::IoError, |_| Err(io::Error::other("read failed"))),
+        (Status::IoError, |mut bytes| {
+            bytes.pop();
+            Ok(bytes)
+        }),
+        (Status::Corruption, |mut bytes| {
+            bytes[..8].fill(0);
+            Ok(bytes)
+        }),
+    ];
+    for stage in 0..3 {
+        for (expected, respond) in faults {
+            for update in [false, true] {
+                let mut read = BytesRead::new(key);
+                let mut rmw =
+                    BytesRmw::<AtomicSpanByte>::new(key, b"new", |_| panic!("unexpected update"));
+                let status = if update {
+                    session.rmw(&mut rmw, serial)
+                } else {
+                    session.read(&mut read, serial)
+                };
+                serial += 1;
+                assert_eq!(status, Status::Pending);
+                device
+                    .auto_complete_in_try_complete
+                    .store(false, Ordering::Release);
+                for _ in 0..stage {
+                    assert!(device.complete_one_read());
+                    assert!(!session.complete_pending_wait(Some(Duration::ZERO)));
+                }
+                device
+                    .auto_complete_in_try_complete
+                    .store(true, Ordering::Release);
+                assert_eq!(store.pending_ios(), 1);
+                assert!(device.complete_read_with(respond));
+                assert_eq!(store.pending_ios(), 0);
+                assert_eq!(session.pending_count(), 1);
+                assert_eq!(read.result(), None);
+                assert_eq!(rmw.status(), None);
+                assert!(session.complete_pending(false));
+                if update {
+                    assert_eq!(rmw.status(), Some(expected));
+                } else {
+                    assert_eq!(read.take_result(), Some((expected, None)));
+                }
+                assert_eq!(session.pending_count(), 0);
+                assert_eq!(store.tail_address(), tail);
+            }
+        }
+    }
+    let mut retry = BytesRmw::<AtomicSpanByte>::new(key, b"missing", |old| [old, b"!"].concat());
+    assert_eq!(session.rmw(&mut retry, serial), Status::Pending);
+    assert!(session.complete_pending(true));
+    assert_eq!(retry.status(), Some(Status::Ok));
+    let mut read = BytesRead::new(key);
+    assert_eq!(session.read(&mut read, serial + 1), Status::Ok);
+    assert_eq!(read.bytes().unwrap(), [payload.as_slice(), b"!"].concat());
+}
+
+const PAGED_KEYS: u64 = 900;
+
+fn paged_store() -> (raster::FasterKv<u64, AtomicU64>, Arc<QueuedMemoryDevice>) {
     use raster::FasterKv;
 
     let device = QueuedMemoryDevice::new();
@@ -251,10 +345,9 @@ fn pending_io_throttling_single_writer_exact_cap_and_disable() {
 
     // Populate enough records (each 24 B, ~170/page across 4x4 KiB frames) to
     // push the earliest pages onto the in-memory device.
-    let total_keys: u64 = 900;
     {
         let mut session = store.start_session_with_guid(Guid(1));
-        for k in 0..total_keys {
+        for k in 0..PAGED_KEYS {
             let mut op = KvOp::new(k, k * 10 + 7);
             assert_eq!(session.upsert(&mut op, k + 1), Status::Ok);
             if k % 32 == 0 {
@@ -266,6 +359,130 @@ fn pending_io_throttling_single_writer_exact_cap_and_disable() {
 
     let head_page = store.head_address().page();
     assert!(head_page > 0, "expected keys to be evicted to device");
+    (store, device)
+}
+
+#[test]
+fn growth_yields_to_other_sessions_and_drains_already_delivered_reads() {
+    use std::task::{Context, Waker};
+    use std::time::Duration;
+
+    let (store, device) = paged_store();
+    let mut reader = store.start_session();
+    let mut blocker = store.start_session();
+    device
+        .auto_complete_in_try_complete
+        .store(false, Ordering::Release);
+    let mut read = KvOp::new(1, 0);
+    assert_eq!(reader.read(&mut read, 1), Status::Pending);
+    assert!(store.grow_index(None));
+    assert!(!reader.complete_pending(false));
+    assert!(!reader.complete_pending_wait(Some(Duration::from_millis(5))));
+    assert!(device.complete_one_read());
+    device
+        .auto_complete_in_try_complete
+        .store(true, Ordering::Release);
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(
+        std::pin::pin!(reader.complete_pending_future())
+            .poll(&mut cx)
+            .is_pending()
+    );
+    assert!(read.out.get().is_none());
+
+    blocker.refresh();
+    assert!(!reader.complete_pending(false));
+    blocker.refresh();
+    assert!(reader.complete_pending_wait(Some(Duration::from_secs(1))));
+    assert_eq!(read.out.take(), Some((Status::Ok, 17)));
+    assert_eq!(store.pending_ios(), 0);
+    assert_eq!(reader.pending_count(), 0);
+}
+
+#[test]
+fn f2_timed_out_read_keeps_its_callback_until_the_future_completes() {
+    use raster::{ColdStore, ColdStoreConfig, F2Kv};
+    use std::task::{Context, Poll, Waker};
+    use std::time::Duration;
+
+    let (hot, device) = paged_store();
+    let dir = common::varlen::TestDirectory::new("f2-read-timeout");
+    let log = LogConfig {
+        page_bits: 12,
+        memory_pages: 4,
+        mutable_fraction: 0.5,
+    };
+    let cold = ColdStore::open(
+        &dir.0,
+        ColdStoreConfig {
+            index_buckets: 64,
+            index_log: log,
+            data_log: log,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let store = F2Kv::new(hot, cold);
+    let mut session = store.start_session();
+    let mut read = KvOp::new(1, 0);
+    device
+        .auto_complete_in_try_complete
+        .store(false, Ordering::Release);
+    assert_eq!(session.read(&mut read, 1), Status::Pending);
+    assert!(!session.complete_pending_wait(Some(Duration::from_millis(5))));
+    assert_eq!(store.pending_ios(), 1);
+    let mut cx = Context::from_waker(Waker::noop());
+    {
+        let mut future = std::pin::pin!(session.complete_pending_future());
+        assert_eq!(future.as_mut().poll(&mut cx), Poll::Pending);
+        assert!(device.complete_read_with(|_| Err(io::Error::other("read failed"))));
+        assert!(read.out.get().is_none());
+        assert_eq!(future.as_mut().poll(&mut cx), Poll::Ready(()));
+    }
+    assert_eq!(read.out.take(), Some((Status::IoError, 0)));
+    assert_eq!(store.pending_ios(), 0);
+    device
+        .auto_complete_in_try_complete
+        .store(true, Ordering::Release);
+    assert_eq!(session.read(&mut read, 2), Status::Pending);
+    assert!(session.complete_pending(true));
+    assert_eq!(read.out.take(), Some((Status::Ok, 17)));
+}
+
+#[test]
+fn pending_reads_retry_from_the_current_index_after_a_begin_shift() {
+    let (store, device) = paged_store();
+    let mut session = store.start_session();
+    let mut removed = KvOp::new(1, 0);
+    let mut replaced = KvOp::new(2, 0);
+    let mut retained = KvOp::new(200, 0);
+    for (serial, op) in [(1, &mut removed), (2, &mut replaced), (3, &mut retained)] {
+        assert_eq!(
+            session.read_with_options(op, serial, Default::default()),
+            Status::Pending
+        );
+        assert!(device.complete_read_with(|_| Err(io::Error::other("read failed"))));
+    }
+    assert_eq!(session.pending_count(), 3);
+    let (mut session, status) = session.pause().unwrap_err();
+    assert_eq!(status, Status::Pending);
+    assert_eq!(session.serial(), 3);
+    assert_eq!(session.upsert(&mut KvOp::new(2, 123), 4), Status::Ok);
+    assert!(store.shift_begin_address(raster::Address::new(1, 0), None, None));
+    assert!(session.complete_pending(true));
+    assert_eq!(removed.out.take(), Some((Status::NotFound, 0)));
+    assert_eq!(replaced.out.take(), Some((Status::Ok, 123)));
+    assert_eq!(retained.out.take(), Some((Status::Ok, 2007)));
+    assert_eq!(session.pending_count(), 0);
+    assert_eq!(store.pending_ios(), 0);
+}
+
+#[test]
+fn pending_io_throttling_single_writer_exact_cap_and_disable() {
+    use raster::FasterKv;
+
+    let total_keys = PAGED_KEYS;
+    let (store, device) = paged_store();
 
     // Issue reads for the earliest (on-disk) keys without calling `complete_pending`
     // in between: throttling must cap in-flight reads strictly at `max_pending_ios = 4`.

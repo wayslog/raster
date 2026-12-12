@@ -1130,7 +1130,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
     /// `self.pending`.
     pub(crate) fn drain_responses(&mut self) -> bool {
         if self.growing() {
-            self.heavy_enter();
+            return false;
         }
         struct RemainingResponses<'a> {
             responses: &'a Mutex<Vec<Response>>,
@@ -1178,9 +1178,13 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
     /// Refreshes the epoch/state machine and runs any queued `RetryLater` entries.
     /// Returns true if no pending entries remain and the store is cleanly at REST.
     pub(crate) fn refresh_and_retry(&mut self) -> bool {
+        let was_growing = self.growing();
         self.refresh();
         if self.growing() {
             return false;
+        }
+        if was_growing && !self.pending.is_empty() {
+            self.drain_responses();
         }
         let mut remaining = std::mem::take(&mut self.retry).into_iter();
         while let Some(id) = remaining.next() {

@@ -325,6 +325,9 @@ fn single_store_bounded_wait_admission_pause_resume_and_diagnostics() {
     // unrefreshed -> epoch_diagnostics identifies s3!
     let g3 = Guid::new();
     let s3 = store.start_session_with_guid(g3);
+    let (paused, status) = paused.resume_timeout(Duration::ZERO).err().unwrap();
+    assert_eq!(status, Status::OutOfMemory);
+    assert_eq!((paused.guid(), paused.serial()), (g2, 42));
     for k in 1..=50u64 {
         let mut op = KvOp::new(1000 + k, k);
         assert_eq!(s1.upsert(&mut op, k), Status::Ok);
@@ -358,6 +361,8 @@ fn single_store_bounded_wait_admission_pause_resume_and_diagnostics() {
         pending.contains(&g1),
         "expected g1 in pending_phase_sessions: {pending:?}"
     );
+    let (paused, status) = paused.resume_timeout(Duration::ZERO).err().unwrap();
+    assert_eq!(status, Status::Aborted);
 
     let store_bg = store.clone();
     let waiter = std::thread::spawn(move || {

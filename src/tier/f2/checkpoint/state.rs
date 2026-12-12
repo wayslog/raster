@@ -148,14 +148,16 @@ impl F2CheckpointState {
     }
 
     pub(crate) fn is_pending_for(&self, guid: Guid) -> bool {
-        if self.phase() == F2CheckpointPhase::Rest {
-            return false;
+        match self.phase() {
+            F2CheckpointPhase::HotStoreCheckpoint => true,
+            F2CheckpointPhase::ColdStoreCheckpoint => self
+                .runtime
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pending_callbacks
+                .contains_key(&guid),
+            F2CheckpointPhase::Rest | F2CheckpointPhase::Recover => false,
         }
-        self.runtime
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pending_callbacks
-            .contains_key(&guid)
     }
 
     pub(crate) fn hot_compaction_ceiling(&self) -> Option<Address> {

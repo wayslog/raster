@@ -510,13 +510,7 @@ fn cold_index_cold_store_and_f2_async_wait_and_future() {
             })),
         )
         .unwrap();
-        while !ckpt_cb_hit.load(Ordering::Acquire)
-            || f2.checkpoint_phase() != F2CheckpointPhase::Rest
-        {
-            block_on_counting(s.complete_pending_future(), Duration::from_secs(5));
-            s.refresh();
-            std::thread::yield_now();
-        }
+        block_on_counting(s.complete_pending_future(), Duration::from_secs(5));
         assert!(ckpt_cb_hit.load(Ordering::Acquire));
         assert_eq!(f2.checkpoint_phase(), F2CheckpointPhase::Rest);
     }

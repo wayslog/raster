@@ -1,7 +1,6 @@
 //! User and internal sessions routing across the hot and cold F2 stores.
 
 use super::F2KvCore;
-use super::checkpoint::F2CheckpointPhase;
 use super::checkpoint::session_history::SessionHistory;
 use crate::common::notify::{
     __sealed::PendingDriver, CompletePendingFuture, ContinuationQueue, PendingNotifier,
@@ -539,11 +538,9 @@ impl<K: Key, V: Value> Drop for F2Session<'_, K, V> {
                 .session_gate
                 .read()
                 .unwrap_or_else(|e| e.into_inner());
-            let phase = guard.session.store.checkpoint.phase();
             let ready_to_exit = !guard.session.has_pending()
                 && !guard.session.hot().in_checkpoint()
                 && !guard.session.cold().in_checkpoint()
-                && phase != F2CheckpointPhase::HotStoreCheckpoint
                 && !guard
                     .session
                     .store
