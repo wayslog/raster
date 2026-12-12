@@ -275,8 +275,10 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             limit,
             Box::new(move |r| drop(tx.send(r))),
         );
-        let bytes = rx
-            .recv()
+        let bytes = self
+            .hlog
+            .device
+            .wait_for_completion(rx)
             .map_err(|_| Status::IoError)?
             .map_err(|_| Status::IoError)?;
         if bytes.len() != limit {
@@ -462,7 +464,9 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 }),
             )
         };
-        rx.recv()
+        self.hlog
+            .device
+            .wait_for_completion(rx)
             .map_err(|_| Status::IoError)?
             .map_err(|_| Status::IoError)
     }

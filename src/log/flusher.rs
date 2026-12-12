@@ -155,7 +155,7 @@ impl HybridLogStorage {
         // `buffer`. The callback owns the storage and buffer until completion.
         unsafe { device.write_async(offset, data, len, done) };
         if wait {
-            let _ = finished.recv();
+            let _ = device.wait_for_completion(finished);
         }
     }
 

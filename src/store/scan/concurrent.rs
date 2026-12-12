@@ -411,6 +411,9 @@ impl<'i, 'a, K: Key, V: Value> ConcurrentLogWorker<'i, 'a, K, V> {
 
             // Unprotect before sleeping so we never pin `scan_epoch` reclamation.
             drop(guard);
+            if self.iter.store.hlog().try_complete_device() {
+                continue;
+            }
 
             let notify_guard = state.notify_mutex.lock().unwrap_or_else(|e| e.into_inner());
             let cur_head = Address::from_control(state.head_address.load(Ordering::SeqCst));
@@ -657,6 +660,41 @@ mod tests {
             .hlog_mut()
             .recovery_reset(begin, begin, end);
         (store, begin, end)
+    }
+
+    #[test]
+    fn scanners_retry_the_same_page_when_a_helper_becomes_available() {
+        let (store, begin, end) = single_atomic_record_store();
+        let mut slots = Vec::new();
+        while let Some(slot) = store.epoch().reserve_helper() {
+            slots.push(slot);
+        }
+        let mut scanner = store.scan(begin, end);
+        let mut records = store.scan_records(begin, end, LogBuffering::DoublePage);
+        let pages = store.scan_concurrent(begin, end);
+        let mut worker = pages.worker().unwrap();
+        assert_eq!(scanner.next_page().err(), Some(Status::OutOfMemory));
+        assert_eq!(records.next_record().err(), Some(Status::OutOfMemory));
+        assert_eq!(worker.next_page().err(), Some(Status::OutOfMemory));
+        assert_eq!(store.index_distribution().err(), Some(Status::OutOfMemory));
+        assert_eq!(
+            store.index_overflow_buckets().err(),
+            Some(Status::OutOfMemory)
+        );
+        assert_eq!(store.index_stats().err(), Some(Status::OutOfMemory));
+        store.epoch().release(slots.pop().unwrap());
+        {
+            let page = worker.next_page().unwrap().unwrap();
+            assert_eq!(page.next_record().unwrap().address, begin);
+        }
+        assert_eq!(scanner.next_page().unwrap().unwrap().base(), begin);
+        drop(scanner);
+        assert_eq!(records.next_record().unwrap().unwrap().address, begin);
+        drop(records);
+        assert!(store.index_stats().is_ok());
+        for slot in slots {
+            store.epoch().release(slot);
+        }
     }
 
     #[test]

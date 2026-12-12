@@ -244,7 +244,7 @@ impl<'a, K: Key, V: Value> LogRecordIterator<'a, K, V> {
             self.frames[self.active].state = state;
             return Ok(());
         };
-        let bytes = match rx.recv() {
+        let bytes = match self.store.hlog().device.wait_for_completion(rx) {
             Ok(Ok(bytes)) => bytes,
             _ => {
                 self.frames[self.active].state = FrameState::Error(Status::IoError);

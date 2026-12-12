@@ -102,6 +102,7 @@ struct QueuedMemoryDevice {
     pending_reads: Mutex<VecDeque<(u64, usize, ReadCallback)>>,
     pending_writes: Mutex<VecDeque<Box<dyn FnOnce() + Send>>>,
     defer_writes: AtomicBool,
+    delay_polls: AtomicUsize,
     in_flight_reads: AtomicUsize,
     peak_reads: AtomicUsize,
     try_complete_calls: AtomicUsize,
@@ -115,6 +116,7 @@ impl QueuedMemoryDevice {
             pending_reads: Mutex::new(VecDeque::new()),
             pending_writes: Mutex::new(VecDeque::new()),
             defer_writes: AtomicBool::new(false),
+            delay_polls: AtomicUsize::new(0),
             in_flight_reads: AtomicUsize::new(0),
             peak_reads: AtomicUsize::new(0),
             try_complete_calls: AtomicUsize::new(0),
@@ -144,13 +146,6 @@ impl QueuedMemoryDevice {
         self.in_flight_reads.fetch_sub(1, Ordering::AcqRel);
         done(result.and_then(respond));
         true
-    }
-
-    #[allow(dead_code)]
-    fn complete_all_writes(&self) {
-        while let Some(job) = self.pending_writes.lock().unwrap().pop_front() {
-            job();
-        }
     }
 }
 
@@ -224,6 +219,20 @@ impl Device for QueuedMemoryDevice {
     fn try_complete(&self) -> bool {
         self.try_complete_calls.fetch_add(1, Ordering::AcqRel);
         if self.auto_complete_in_try_complete.load(Ordering::Acquire) {
+            if self
+                .delay_polls
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |polls| {
+                    polls.checked_sub(1)
+                })
+                .is_ok()
+            {
+                return false;
+            }
+            let write = self.pending_writes.lock().unwrap().pop_front();
+            if let Some(job) = write {
+                job();
+                return true;
+            }
             self.complete_one_read()
         } else {
             false
@@ -360,6 +369,187 @@ fn paged_store() -> (raster::FasterKv<u64, AtomicU64>, Arc<QueuedMemoryDevice>) 
     let head_page = store.head_address().page();
     assert!(head_page > 0, "expected keys to be evicted to device");
     (store, device)
+}
+
+#[test]
+fn polling_device_scans_and_recovers_every_record_without_a_worker_thread() {
+    use raster::{FasterKv, LogBuffering};
+    let dir = common::varlen::TestDirectory::new("polling-recovery");
+    let cfg = StoreConfig {
+        index_buckets: 128,
+        log: LogConfig {
+            page_bits: 12,
+            memory_pages: 4,
+            mutable_fraction: 0.5,
+        },
+        checkpoint_dir: Some(dir.0.clone()),
+        ..Default::default()
+    };
+    let dev = QueuedMemoryDevice::new();
+    let store = FasterKv::<u64, AtomicU64>::with_device(cfg.clone(), dev.clone());
+    let mut session = store.start_session();
+    let guid = session.guid();
+    for key in 0..PAGED_KEYS {
+        assert_eq!(
+            session.upsert(&mut KvOp::new(key, key + 17), key + 1),
+            Status::Ok
+        );
+    }
+    assert!(store.head_address() > store.begin_address());
+    let end = store.tail_address();
+    assert!(!end.offset().is_multiple_of(SECTOR));
+    dev.defer_writes.store(true, Ordering::Release);
+    let token = store.checkpoint(None, None).unwrap();
+    assert!(session.complete_pending(true));
+    assert!(dev.pending_writes.lock().unwrap().is_empty());
+    drop(session);
+    drop(store);
+    let mut store = FasterKv::<u64, AtomicU64>::with_device(cfg, dev.clone());
+    assert_eq!(store.recover(token, token).unwrap().sessions, [guid]);
+    assert_eq!(store.tail_address(), end);
+    let begin = store.begin_address();
+    assert!(store.head_address() > begin);
+    let expected: Vec<_> = (0..PAGED_KEYS).map(|key| (key, key + 17)).collect();
+    let mut records = Vec::new();
+    let mut scan = store.scan(begin, end);
+    while let Some(mut page) = scan.next_page().unwrap() {
+        for rec in page.records() {
+            records.push((*rec.key, rec.value.unwrap().load(Ordering::Relaxed)));
+        }
+        assert_eq!(page.error(), None);
+    }
+    assert_eq!(records, expected);
+    for buffering in [
+        LogBuffering::UnBuffered,
+        LogBuffering::SinglePage,
+        LogBuffering::DoublePage,
+    ] {
+        let mut iter = store.scan_records(begin, end, buffering);
+        records.clear();
+        while let Some(rec) = iter.next_record().unwrap() {
+            records.push((*rec.key, rec.value.unwrap().load(Ordering::Relaxed)));
+        }
+        assert_eq!(records, expected);
+    }
+    let pages = store.scan_concurrent_with_buffers(begin, end, 2);
+    let mut worker = pages.worker().unwrap();
+    records.clear();
+    while let Some(page) = worker.next_page().unwrap() {
+        for rec in page.records() {
+            records.push((*rec.key, rec.value.unwrap().load(Ordering::Relaxed)));
+        }
+        assert_eq!(page.error(), None);
+    }
+    assert_eq!(records, expected);
+    assert_eq!(dev.in_flight_reads.load(Ordering::Acquire), 0);
+    let (session, serial) = store.continue_session(guid).unwrap();
+    assert_eq!(serial, PAGED_KEYS);
+    assert_eq!(session.serial(), PAGED_KEYS);
+}
+
+#[test]
+fn failed_prefetch_surfaces_once_per_attempt_without_reissuing_the_read() {
+    let (store, dev) = paged_store();
+    let begin = store.begin_address();
+    let end = raster::Address::new(1, 0);
+    let pages = store.scan_concurrent_with_buffers(begin, end, 1);
+    let mut worker = pages.worker().unwrap();
+    assert!(dev.complete_read_with(|mut bytes| {
+        bytes.pop();
+        Ok(bytes)
+    }));
+    for _ in 0..2 {
+        assert_eq!(worker.next_page().err(), Some(Status::IoError));
+    }
+    let saved = std::mem::take(&mut *dev.storage.lock().unwrap());
+    assert_eq!(
+        store.scan(begin, end).next_page().err(),
+        Some(Status::IoError)
+    );
+    let mut iter = store.scan_records(begin, end, raster::LogBuffering::DoublePage);
+    for _ in 0..2 {
+        assert_eq!(iter.next_record().err(), Some(Status::IoError));
+    }
+    assert_eq!(dev.in_flight_reads.load(Ordering::Acquire), 0);
+    *dev.storage.lock().unwrap() = saved;
+    let pages = store.scan_concurrent(begin, end);
+    let mut worker = pages.worker().unwrap();
+    let page = worker.next_page().unwrap().unwrap();
+    assert_eq!(*page.next_record().unwrap().key, 0);
+}
+
+#[test]
+fn last_session_unwind_finishes_maintenance_and_deferred_flushes() {
+    use raster::FasterKv;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    let dir = common::varlen::TestDirectory::new("abandoned-phases");
+    let dev = QueuedMemoryDevice::new();
+    let dirs = raster::CheckpointDirs {
+        root: dir.0.join("checkpoints"),
+    };
+    let store = FasterKv::<u64, AtomicU64>::with_device(
+        StoreConfig {
+            index_buckets: 64,
+            checkpoint_dir: Some(dirs.root.clone()),
+            log: LogConfig {
+                page_bits: 12,
+                memory_pages: 4,
+                mutable_fraction: 0.5,
+            },
+            ..StoreConfig::default()
+        },
+        dev.clone(),
+    );
+    let mut session = store.start_session();
+    for key in 1..=40 {
+        assert_eq!(session.upsert(&mut KvOp::new(key, key), key), Status::Ok);
+    }
+    let abandon = |session: raster::Session<'_, u64, AtomicU64>| {
+        let result = catch_unwind(AssertUnwindSafe(move || {
+            let _session = session;
+            panic!("session interrupted");
+        }));
+        assert!(result.is_err());
+        assert_eq!(store.num_active_sessions(), 0);
+        assert_eq!(store.system_state().phase, raster::Phase::Rest);
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    assert!(store.grow_index(Some(Box::new(move |n| tx.send(n).unwrap()))));
+    abandon(session);
+    assert_eq!(rx.try_recv().unwrap(), 128);
+    let session = store.start_session();
+    dev.defer_writes.store(true, Ordering::Release);
+    dev.delay_polls.store(64, Ordering::Release);
+    let token = store.checkpoint(None, None).unwrap();
+    abandon(session);
+    assert_eq!(dev.delay_polls.load(Ordering::Acquire), 0);
+    assert!(dev.pending_writes.lock().unwrap().is_empty());
+    let end = store.tail_address();
+    assert_eq!(
+        raster::LogMetadata::read(&dirs.log(token))
+            .unwrap()
+            .final_address,
+        end
+    );
+    let session = store.start_session();
+    let (tx, rx) = std::sync::mpsc::channel();
+    assert!(store.shift_begin_address(end, None, Some(Box::new(move || tx.send(()).unwrap()))));
+    abandon(session);
+    rx.try_recv().unwrap();
+    let mut session = store.start_session();
+    assert_eq!(session.read(&mut KvOp::new(1, 0), 1), Status::NotFound);
+    for key in 1..=64 {
+        assert_eq!(
+            session.upsert(&mut KvOp::new(key, key), key + 1),
+            Status::Ok
+        );
+    }
+    drop(session);
+    dev.delay_polls.store(8, Ordering::Release);
+    store.shift_read_only_to(store.tail_address());
+    store.wait_for_flushes().unwrap();
+    assert_eq!(dev.delay_polls.load(Ordering::Acquire), 0);
+    assert!(dev.pending_writes.lock().unwrap().is_empty());
 }
 
 #[test]
