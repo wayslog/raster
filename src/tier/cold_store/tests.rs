@@ -735,6 +735,96 @@ impl Device for InMemFaultDevice {
 }
 
 #[test]
+fn cold_read_releases_prepare_lock_on_stale_head_and_shifts_for_new_version() {
+    use crate::common::reclaim::ReclaimTracker;
+    use crate::store::{FasterKv, StoreConfig, state::Phase};
+    use std::ops::ControlFlow;
+    let root = std::env::temp_dir().join(format!("raster-cold-pin-{}", Guid::new()));
+    let device = Arc::new(InMemFaultDevice::new());
+    let data = FasterKv::with_device(
+        StoreConfig {
+            checkpoint_dir: Some(root.clone()),
+            index_buckets: 128,
+            log: SMALL_LOG,
+            ..Default::default()
+        },
+        device.clone(),
+    );
+    let tracker = ReclaimTracker::new(1);
+    let slot = tracker.reserve().unwrap();
+    let mut old = data.start_session();
+    old.set_disk_pin(tracker.slot(slot).cold_data_pin());
+    let begin = data.begin_address();
+    let original = data.tail_address();
+    assert_eq!(old.upsert(&mut request(1, 7), 1), Status::Ok);
+    let until = data.tail_address();
+    for k in 2..=1200 {
+        assert_eq!(old.upsert(&mut request(k, k), k), Status::Ok);
+    }
+    assert_eq!(old.upsert(&mut request(1, 9), 1201), Status::Ok);
+    assert!(original < data.head_address());
+    let mut new = data.start_session();
+    data.checkpoint_hybrid_log(None).unwrap();
+    old.refresh();
+    assert_eq!(old.phase(), Phase::Prepare);
+    assert!(data.advance_begin_monotonic(until));
+    let mut read = request(1, 0);
+    assert_eq!(
+        old.read_cold(
+            &mut read,
+            original,
+            begin,
+            #[cfg(feature = "stats")]
+            None
+        ),
+        ControlFlow::Continue(())
+    );
+    assert!(tracker.is_pinned(slot));
+    assert_eq!(old.pending_count(), 0);
+    assert_eq!(data.pending_ios(), 0);
+    assert!(!old.store().locks().unwrap().old_locked(1u64.hash()));
+    assert_eq!(
+        old.read_cold(
+            &mut read,
+            data.tail_address(),
+            until,
+            #[cfg(feature = "stats")]
+            None
+        ),
+        ControlFlow::Break(Status::Corruption)
+    );
+    new.refresh();
+    new.refresh();
+    assert_eq!(new.phase(), Phase::InProgress);
+    assert_eq!(new.upsert(&mut request(1, 42), 1), Status::Ok);
+    let latest = data.find_index_address(1u64.hash()).unwrap();
+    assert_eq!(
+        old.read_cold(
+            &mut read,
+            latest,
+            until,
+            #[cfg(feature = "stats")]
+            None
+        ),
+        ControlFlow::Break(Status::Ok)
+    );
+    assert_eq!(read.value, 42);
+    assert_eq!(old.serial(), 1201);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let a = old.complete_pending(false);
+        let b = new.complete_pending(false);
+        if a && b {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline);
+    }
+    drop((old, new));
+    tracker.release(slot);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn timeouts_and_dropped_futures_preserve_cold_index_and_data_continuations() {
     use std::task::{Context, Waker};
     use std::time::Duration;
@@ -939,6 +1029,76 @@ fn pure_in_memory_cold_store_evicted_ops_without_tempdir() {
     let mut r_del = request(1, 0);
     let st = session.read(&mut r_del, count + 5);
     assert_eq!(finish(&mut session, &r_del, st), Status::NotFound);
+}
+
+#[test]
+fn prune_protects_both_in_flight_tokens_until_extra_sessions_are_durable() {
+    use crate::codec::SessionRecord;
+    use crate::store::state::Phase;
+    let root = std::env::temp_dir().join(format!("raster-cold-prune-{}", Guid::new()));
+    let store = ColdStore::<u64, u64>::with_devices(
+        test_config(64),
+        Some(root.clone()),
+        Arc::new(InMemFaultDevice::new()),
+        Arc::new(InMemFaultDevice::new()),
+    )
+    .unwrap();
+    let data = store.data.checkpoint_dirs().unwrap();
+    let index = store.index.checkpoint_dirs();
+    let user = Guid::new();
+    for fail in [true, false] {
+        let token = Guid::new();
+        let (result, active) = std::thread::scope(|scope| {
+            let mut holder = store.data.start_session();
+            let active = holder.guid();
+            let shared = &store;
+            let worker = scope.spawn(move || {
+                shared.checkpoint_concurrent_with_token(
+                    Some(token),
+                    vec![(active, 123), (user, 77), (user, 76)],
+                )
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while store.data.system_state().phase != Phase::PrepIndexCheckpoint {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            assert_eq!(store.prune_checkpoints_except(&[]).unwrap(), 0);
+            assert_eq!(store.prune_checkpoints_except(&[token]).unwrap(), 0);
+            assert!(index.index(token).join("info.dat").is_file());
+            assert!(index.log(token).join("info.dat").is_file());
+            if fail {
+                std::fs::create_dir(data.log(token).join(format!("{user}.dat"))).unwrap();
+            }
+            assert!(holder.complete_pending(true));
+            (worker.join().unwrap(), active)
+        });
+        if fail {
+            assert_eq!(result, Err(Status::IoError));
+            for dirs in [data, index] {
+                assert!(!dirs.index(token).exists());
+                assert!(!dirs.log(token).exists());
+            }
+        } else {
+            assert_eq!(result, Ok((token, token)));
+            assert_eq!(
+                SessionRecord::read(&data.log(token), user).unwrap().serial,
+                77
+            );
+            assert_eq!(
+                SessionRecord::read(&data.log(token), active)
+                    .unwrap()
+                    .serial,
+                0
+            );
+            assert_eq!(
+                LogMetadata::read(&data.log(token)).unwrap().sessions.len(),
+                2
+            );
+        }
+    }
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

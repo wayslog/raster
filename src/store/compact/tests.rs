@@ -87,6 +87,71 @@ impl Device for BytesDevice {
 }
 
 #[test]
+fn failed_disk_liveness_check_blocks_compaction_until_the_chain_is_readable() {
+    let device = Arc::new(BytesDevice::default());
+    let store = store_with_device("copy-chain", device.clone());
+    let mut session = store.start_session();
+    let mask = (0x3fff << 48) | 15;
+    let bucket = 1u64.hash() & mask;
+    let other = (3000u64..).find(|key| key.hash() & mask == bucket).unwrap();
+    let begin = store.begin_address();
+    assert_eq!(session.upsert(&mut Put(1), 1), Status::Ok);
+    let until = store.tail_address();
+    assert_eq!(session.upsert(&mut Put(other), 2), Status::Ok);
+    for key in 3u64..2000 {
+        if key.hash() & mask != bucket {
+            assert_eq!(session.upsert(&mut Put(key), key), Status::Ok);
+        }
+    }
+    assert!(store.head_address() > until);
+    let tail = store.tail_address();
+    let saved = device.0.lock().unwrap().clone();
+    let offset = until.offset() as usize;
+    let mut rejected = |expected| {
+        assert_eq!(session.compact(until, true, 1, false), Err(expected));
+        assert_eq!(store.begin_address(), begin);
+        assert_eq!(store.tail_address(), tail);
+        assert_eq!(store.pending_ios(), 0);
+        assert_eq!(session.pending_count(), 0);
+    };
+    device.0.lock().unwrap().truncate(offset);
+    rejected(Status::IoError);
+    *device.0.lock().unwrap() = saved.clone();
+    device.0.lock().unwrap()[offset..offset + 8].fill(0);
+    rejected(Status::Corruption);
+    let mut header = [0; 8];
+    header.copy_from_slice(&saved[offset..offset + 8]);
+    header[..6].copy_from_slice(&until.control().to_le_bytes()[..6]);
+    device.0.lock().unwrap()[offset..offset + 8].copy_from_slice(&header);
+    rejected(Status::Corruption);
+    *device.0.lock().unwrap() = saved;
+    assert_eq!(
+        session
+            .compact(until, true, 1, false)
+            .unwrap()
+            .begin_address,
+        until
+    );
+    assert_eq!(
+        session.read(
+            &mut Read {
+                key: 1,
+                ..Default::default()
+            },
+            2000
+        ),
+        Status::Ok
+    );
+    let mut collision = Read {
+        key: other,
+        ..Default::default()
+    };
+    assert_eq!(session.read(&mut collision, 2001), Status::Pending);
+    assert!(session.complete_pending(true));
+    assert_eq!(collision.status.get(), Some(Status::Ok));
+}
+
+#[test]
 fn prepare_copy_transfers_old_lock_to_pending() {
     let store = store("prepare-copy");
     let slot = store.inner.epoch.reserve_helper().unwrap();
