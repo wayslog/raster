@@ -1,5 +1,5 @@
 //! Direct-engine resident benchmark paired line by line with tools/performance/memory.cc.
-use raster::*;
+use rasterkv::*;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -92,7 +92,7 @@ fn main() {
     let store = FasterKv::<u64, AtomicU64>::new(StoreConfig {
         index_buckets: 1024,
         filepath: None,
-        device: raster::DeviceOptions {
+        device: rasterkv::DeviceOptions {
             pre_allocate: true,
             ..Default::default()
         },

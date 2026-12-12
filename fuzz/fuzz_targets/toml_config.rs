@@ -4,6 +4,6 @@ use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
     if let Ok(text) = std::str::from_utf8(data) {
-        raster::fuzz_support::fuzz_toml_config(text);
+        rasterkv::fuzz_support::fuzz_toml_config(text);
     }
 });

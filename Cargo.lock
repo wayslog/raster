@@ -55,7 +55,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "raster"
+name = "rasterkv"
 version = "0.1.0"
 dependencies = [
  "serde",

@@ -4,8 +4,8 @@
 //!   or double-invoke `LogCallback` (`SIGABRT`).
 //! - Panicking `Device::write_async` / `Device::read_async` / worker jobs do not hang teardown.
 
-use raster::device::{Device, FileDevice, ReadCallback, WriteCallback};
-use raster::{
+use rasterkv::device::{Device, FileDevice, ReadCallback, WriteCallback};
+use rasterkv::{
     Address, ColdStore, ColdStoreConfig, DeleteContext, F2Config, F2Kv, FasterKv, Guid, Key,
     KeyContext, LogBuffering, LogConfig, ReadCacheConfig, ReadContext, RmwContext, Status,
     StoreConfig, UpsertContext, ValueSlot,
@@ -243,7 +243,7 @@ unsafe impl UpsertContext<VarKey, u64> for VarOp {
 }
 
 fn read_u64(
-    session: &mut raster::Session<'_, u64, AtomicU64>,
+    session: &mut rasterkv::Session<'_, u64, AtomicU64>,
     key: u64,
     serial: u64,
 ) -> Option<u64> {
@@ -860,7 +860,7 @@ impl Device for PanicOnWriteDevice {
 
 #[test]
 fn prepare_unwind_releases_disk_locks_and_keeps_the_remaining_retries() {
-    use raster::Phase;
+    use rasterkv::Phase;
     let dir = TempDir::new("prepare-unwind");
     let device = Arc::new(PanicOnWriteDevice::default());
     let store = FasterKv::<u64, AtomicU64>::with_device(
@@ -950,7 +950,7 @@ fn prepare_unwind_releases_disk_locks_and_keeps_the_remaining_retries() {
 
 #[test]
 fn registered_session_unwind_preserves_only_the_completed_checkpoint_prefix() {
-    use raster::Phase;
+    use rasterkv::Phase;
     for (shift, pending_serial) in [
         (false, None),
         (false, Some(902)),
@@ -1022,7 +1022,7 @@ fn registered_session_unwind_preserves_only_the_completed_checkpoint_prefix() {
         assert_eq!(store.num_active_sessions(), 1);
         if pending_serial == Some(902) {
             assert_eq!(rx.try_iter().collect::<Vec<_>>(), [Status::IoError]);
-            let dirs = raster::CheckpointDirs {
+            let dirs = rasterkv::CheckpointDirs {
                 root: dir.path().join("ckpt"),
             };
             assert!(!dirs.index(token).exists() && !dirs.log(token).exists());
@@ -1049,7 +1049,7 @@ fn registered_session_unwind_preserves_only_the_completed_checkpoint_prefix() {
 fn sync_panic_releases_the_checkpoint_and_preserves_the_next_commit() {
     let dir = TempDir::new("sync-panic");
     let device = Arc::new(PanicOnWriteDevice::default());
-    let dirs = raster::CheckpointDirs {
+    let dirs = rasterkv::CheckpointDirs {
         root: dir.path().join("ckpt"),
     };
     let store = FasterKv::<u64, AtomicU64>::with_device(
@@ -1080,7 +1080,7 @@ fn sync_panic_releases_the_checkpoint_and_preserves_the_next_commit() {
     let result = catch_unwind(AssertUnwindSafe(|| session.complete_pending(true)));
     assert!(result.is_err());
     assert!(session.complete_pending(true));
-    assert_eq!(store.system_state().phase, raster::Phase::Rest);
+    assert_eq!(store.system_state().phase, rasterkv::Phase::Rest);
     assert!(!dirs.index(token).exists());
     assert!(!dirs.log(token).exists());
     assert_eq!(rx.try_iter().collect::<Vec<_>>(), [(Status::IoError, 1)]);

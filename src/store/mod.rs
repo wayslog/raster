@@ -135,31 +135,31 @@ pub(crate) struct FasterKvCore<K: Key, V: Value> {
 /// primitives are sealed from external safe code:
 ///
 /// ```compile_fail
-/// use raster::{Address, FasterKv, StoreConfig};
+/// use rasterkv::{Address, FasterKv, StoreConfig};
 /// let store = FasterKv::<u64, u64>::new(StoreConfig::default());
 /// store.hlog.head.store(Address::new(0, 0));
 /// ```
 ///
 /// ```compile_fail
-/// use raster::{Address, FasterKv, StoreConfig};
+/// use rasterkv::{Address, FasterKv, StoreConfig};
 /// let store = FasterKv::<u64, u64>::new(StoreConfig::default());
 /// store.hlog.safe_head.store(Address::MAX);
 /// ```
 ///
 /// ```compile_fail
-/// use raster::{Address, FasterKv, StoreConfig};
+/// use rasterkv::{Address, FasterKv, StoreConfig};
 /// let store = FasterKv::<u64, u64>::new(StoreConfig::default());
 /// store.hlog.read_only.store(Address::new(0, 64));
 /// ```
 ///
 /// ```compile_fail
-/// use raster::{Address, FasterKv, StoreConfig};
+/// use rasterkv::{Address, FasterKv, StoreConfig};
 /// let store = FasterKv::<u64, u64>::new(StoreConfig::default());
 /// store.hlog.flushed_until.store(Address::MAX);
 /// ```
 ///
 /// ```compile_fail
-/// use raster::{Address, FasterKv, StoreConfig};
+/// use rasterkv::{Address, FasterKv, StoreConfig};
 /// let store = FasterKv::<u64, u64>::new(StoreConfig::default());
 /// store.hlog.truncate(Address::new(1, 0), Box::new(|_| {}));
 /// ```

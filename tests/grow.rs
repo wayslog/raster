@@ -1,5 +1,5 @@
 //! Hash index growth, after FASTER's GrowIndex tests.
-use raster::*;
+use rasterkv::*;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -57,7 +57,7 @@ fn store(dir: &std::path::Path, buckets: u64) -> FasterKv<u64, AtomicU64> {
         StoreConfig {
             index_buckets: buckets,
             filepath: None,
-            device: raster::DeviceOptions {
+            device: rasterkv::DeviceOptions {
                 pre_allocate: true,
                 ..Default::default()
             },

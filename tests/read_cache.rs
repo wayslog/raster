@@ -1,5 +1,5 @@
 //! Read cache, after FASTER's read-cache tests.
-use raster::*;
+use rasterkv::*;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -77,7 +77,7 @@ fn store(dir: &std::path::Path, buckets: u64) -> Store {
         StoreConfig {
             index_buckets: buckets,
             filepath: None,
-            device: raster::DeviceOptions {
+            device: rasterkv::DeviceOptions {
                 pre_allocate: true,
                 ..Default::default()
             },

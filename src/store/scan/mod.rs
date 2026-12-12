@@ -31,7 +31,7 @@ use crate::types::status::Status;
 /// allow a non-atomic read while another thread updates that value.
 ///
 /// ```compile_fail
-/// use raster::scan::ScannedRecord;
+/// use rasterkv::scan::ScannedRecord;
 /// use std::sync::atomic::AtomicU64;
 /// fn raw_value(record: &ScannedRecord<'_, u64, AtomicU64>) -> u64 {
 ///     record.words[2]

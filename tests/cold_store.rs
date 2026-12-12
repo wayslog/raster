@@ -1,7 +1,7 @@
 mod common;
 
 use common::varlen::{TestDirectory, VarKey, VarRequest, VarValue};
-use raster::{
+use rasterkv::{
     ColdIndexEntry, ColdStore, ColdStoreConfig, DeleteContext, DeleteOptions, KeyContext,
     LogConfig, ReadContext, RmwContext, RmwOptions, Status, UpsertContext, ValueSlot,
 };
@@ -86,7 +86,7 @@ unsafe impl DeleteContext<u64> for U64Op {
 }
 
 fn finish(
-    session: &mut raster::ColdStoreSession<'_, u64, u64>,
+    session: &mut rasterkv::ColdStoreSession<'_, u64, u64>,
     op: &U64Op,
     status: Status,
 ) -> (Status, u64) {
@@ -135,7 +135,7 @@ fn cold_index_path_conflict_preserves_the_file_and_allows_reopening() {
 
 #[test]
 fn byte_operations_agree_with_resident_and_evicted_index_and_data() {
-    use raster::{AtomicSpanByte, BytesDelete, BytesRead, BytesRmw, BytesUpsert, SpanByteKey};
+    use rasterkv::{AtomicSpanByte, BytesDelete, BytesRead, BytesRmw, BytesUpsert, SpanByteKey};
 
     for (index_disk, data_disk) in [(false, false), (true, false), (false, true), (true, true)] {
         let dir = TestDirectory::new("cold-byte-operations");
@@ -299,7 +299,7 @@ fn evicted_variable_length_keys_with_one_slot_follow_the_data_chain() {
 
 #[test]
 fn rejected_conditional_inserts_leave_a_recoverable_cold_log() {
-    use raster::{Address, ColdIndexOutcome};
+    use rasterkv::{Address, ColdIndexOutcome};
 
     let dir = TestDirectory::new("cold-rejected-insert");
     let open = || ColdStore::<u64, u64>::open(&dir.0, small_config(64)).unwrap();
@@ -435,7 +435,7 @@ fn cold_store_rmw_options_delete_conditional_insert_and_multi_gen_recovery() {
 
 #[test]
 fn cold_recovery_can_retry_missing_directories_but_not_partial_index_loads() {
-    use raster::{CheckpointDirs, inspect_path};
+    use rasterkv::{CheckpointDirs, inspect_path};
     use std::fs;
 
     let dir = TestDirectory::new("cold-store-index-repair");

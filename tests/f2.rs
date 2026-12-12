@@ -1,7 +1,7 @@
 mod common;
 
 use common::varlen::{TestDirectory, VarKey, VarRequest, VarValue};
-use raster::{
+use rasterkv::{
     ColdStore, ColdStoreConfig, DeleteOptions, F2Kv, F2Session, FasterKv, LogConfig,
     ReadCacheConfig, ReadContext, Status, StoreConfig,
 };
@@ -167,7 +167,7 @@ fn cold_promotion_restarts_from_the_evicted_hot_winner() {
 
 #[test]
 fn synchronous_promotion_recomputes_a_variable_value_after_a_hot_write() {
-    use raster::{BytesRead, BytesRmw, BytesUpsert, SpanByte, SpanByteKey};
+    use rasterkv::{BytesRead, BytesRmw, BytesUpsert, SpanByte, SpanByteKey};
     use std::cell::RefCell;
     use std::rc::Rc;
     use std::sync::mpsc;
@@ -315,7 +315,7 @@ fn disk_hot_tombstones_stop_reads_and_seed_rmw_from_absence() {
 
 mod inline_value {
     use super::TestDirectory;
-    use raster::{
+    use rasterkv::{
         ColdStore, ColdStoreConfig, F2Kv, FasterKv, KeyContext, LogConfig, RmwContext, Status,
         StoreConfig, UpsertContext, Value, ValueSlot,
     };
@@ -493,8 +493,8 @@ fn pending_rmw_restarts_when_migration_clears_its_hot_index_slot() {
 
 #[test]
 fn failed_migration_keeps_the_source_boundary_and_can_retry() {
-    use raster::Address;
-    use raster::device::{Device, FileDevice, ReadCallback, WriteCallback};
+    use rasterkv::Address;
+    use rasterkv::device::{Device, FileDevice, ReadCallback, WriteCallback};
     use std::io;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -583,8 +583,8 @@ fn failed_migration_keeps_the_source_boundary_and_can_retry() {
 
 #[test]
 fn background_compaction_advances_both_configured_layers() {
-    use raster::Address;
-    use raster::AutoCompactionConfig;
+    use rasterkv::Address;
+    use rasterkv::AutoCompactionConfig;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
@@ -1073,7 +1073,7 @@ fn f2_read_cache_async_hot_disk_miss_caches_cold_read() {
 
 #[test]
 fn f2_read_cache_survives_compact_hot_and_recovers_from_checkpoint() {
-    use raster::F2Config;
+    use rasterkv::F2Config;
 
     let dir = TestDirectory::new("f2-rc-compact-ckpt");
     let log = LogConfig {
@@ -1265,7 +1265,7 @@ fn f2_read_cache_concurrent_reads_writes_and_compaction_remain_monotonic() {
 }
 
 fn run_multi_worker_routing(workers: usize, hot_read_cache: bool, auto_compaction: bool) {
-    use raster::AutoCompactionConfig;
+    use rasterkv::AutoCompactionConfig;
     use std::sync::{Arc, Barrier};
     use std::time::Duration;
 
@@ -1571,11 +1571,11 @@ fn multi_worker_concurrent_ops_with_explicit_hot_and_cold_compaction() {
 
 mod atomic_migration {
     use super::TestDirectory;
-    use raster::LogConfig;
-    use raster::{
+    use rasterkv::LogConfig;
+    use rasterkv::{
         DeleteContext, Key, KeyContext, ReadContext, Status, UpsertContext, Value, ValueSlot,
     };
-    use raster::{F2Config, F2Kv, F2Session};
+    use rasterkv::{F2Config, F2Kv, F2Session};
     use std::cell::Cell;
     use std::rc::Rc;
     use std::sync::Barrier;

@@ -1,16 +1,21 @@
 [package]
-name = "raster"
+name = "rasterkv"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.98.1"
-publish = false
+publish = ["crates-io"]
+include = ["/src/", "/examples/", "/tests/", "/README.md", "/LICENSE"]
 license = "MIT"
 repository = "https://github.com/wayslog/raster"
 homepage = "https://github.com/wayslog/raster"
+documentation = "https://docs.rs/rasterkv"
 readme = "README.md"
 description = "RasterKV: a Rust implementation of the FASTER key-value store following the FASTER C++ contract"
 keywords = ["faster", "kv", "storage", "hybrid-log", "database"]
 categories = ["database-implementations", "data-structures", "caching"]
+
+[package.metadata.docs.rs]
+all-features = true
 
 [lib]
 path = "src/lib.rs"

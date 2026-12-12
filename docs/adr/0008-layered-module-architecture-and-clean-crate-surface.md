@@ -30,7 +30,7 @@
 
 ### 2.2 收敛后的公共 Crate 表面
 
-- 公共子模块收敛为 `raster::{types, device, scan, store, tier, inspect}` 及可选 `#[cfg(feature = "stats")] raster::stats`（`fuzz_support` 为 `#[doc(hidden)]`）；常用类型统一在 crate 根 `raster::*` 重新导出。
+- 公共子模块收敛为 `rasterkv::{types, device, scan, store, tier, inspect}` 及可选 `#[cfg(feature = "stats")] rasterkv::stats`（`fuzz_support` 为 `#[doc(hidden)]`）；常用类型统一在 crate 根 `rasterkv::*` 重新导出。
 - `StoreConfig` 与 `F2Config` 组合 `pub device: DeviceOptions`（`F2Config` 保留三层独立的 `hot_pre_allocate` / `cold_pre_allocate` / `cold_index_pre_allocate`；TOML 语法完全不变）。
 - `ColdIndex::open(root, ColdIndexConfig)` 与 `ColdStore::open(root, ColdStoreConfig)` 取代多参数伸缩构造函数。
 

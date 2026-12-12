@@ -4,8 +4,8 @@
 
 #![cfg(unix)]
 
-use raster::inspect::inspect_path;
-use raster::{
+use rasterkv::inspect::inspect_path;
+use rasterkv::{
     BytesDelete, BytesRead, BytesUpsert, DeleteContext, F2Config, F2Kv, FasterKv, Guid, KeyContext,
     LogConfig, ReadContext, RmwContext, SpanByte, SpanByteKey, Status, StoreConfig, UpsertContext,
     ValueSlot, faster_hash_u64,
@@ -360,7 +360,7 @@ fn cpp_to_rust_to_cpp_to_rust_single_tier_fixed_u64_with_overflow_and_sessions()
         }
 
         let tok2 = store.checkpoint(None, None).unwrap();
-        while store.system_state().phase != raster::Phase::Rest {
+        while store.system_state().phase != rasterkv::Phase::Rest {
             session.complete_pending(false);
         }
         (tok2, serial)
@@ -466,7 +466,7 @@ fn rust_to_cpp_to_rust_single_tier_varlen_span_byte_roundtrip() {
         }
 
         let tok1 = store.checkpoint(None, None).unwrap();
-        while store.system_state().phase != raster::Phase::Rest {
+        while store.system_state().phase != rasterkv::Phase::Rest {
             session.complete_pending(false);
         }
         (tok1, guid, serial)
@@ -571,7 +571,7 @@ fn cpp_to_rust_to_cpp_f2_multitier_hot_cold_compaction_and_sessions() {
         assert_eq!(cont_serial, serial1);
         let mut serial = cont_serial;
 
-        let read_f2 = |s: &mut raster::F2Session<'_, u64, AtomicU64>, k: u64, ser: &mut u64| {
+        let read_f2 = |s: &mut rasterkv::F2Session<'_, u64, AtomicU64>, k: u64, ser: &mut u64| {
             *ser += 1;
             let mut op = U64Op::new(k, 0);
             let st = s.read(&mut op, *ser);
@@ -738,7 +738,7 @@ mutable_fraction = 0.5
             assert_eq!(s.upsert(&mut op, serial), Status::Ok);
         }
         let tok1 = f2.checkpoint_async_with_wait(Duration::ZERO, None).unwrap();
-        while f2.checkpoint_phase() != raster::F2CheckpointPhase::Rest {
+        while f2.checkpoint_phase() != rasterkv::F2CheckpointPhase::Rest {
             s.refresh();
             s.complete_pending(false);
             std::thread::yield_now();

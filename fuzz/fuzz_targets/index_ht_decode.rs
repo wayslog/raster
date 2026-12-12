@@ -9,5 +9,5 @@ fuzz_target!(|data: &[u8]| {
     let payload = &data[1..];
     let split = payload.len() * usize::from(data[0]) / 255;
     let (ht, ofb) = payload.split_at(split);
-    raster::fuzz_support::fuzz_index_ht(ht, ofb);
+    rasterkv::fuzz_support::fuzz_index_ht(ht, ofb);
 });

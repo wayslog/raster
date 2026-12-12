@@ -1,5 +1,5 @@
 //! Resident-store behavior, ported from FASTER `cc/test/in_memory_test.cc`.
-use raster::*;
+use rasterkv::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 type Store = FasterKv<u64, AtomicU64>;
@@ -64,7 +64,7 @@ fn small_store(index_buckets: u64) -> Store {
         index_buckets,
         log_size_budget: 0,
         filepath: None,
-        device: raster::DeviceOptions {
+        device: rasterkv::DeviceOptions {
             pre_allocate: true,
             ..Default::default()
         },
@@ -271,7 +271,7 @@ fn rmw_in_fuzzy_region_retries_after_every_session_refreshes() {
     let store = Store::new(StoreConfig {
         index_buckets: 1 << 10,
         filepath: None,
-        device: raster::DeviceOptions {
+        device: rasterkv::DeviceOptions {
             pre_allocate: true,
             ..Default::default()
         },
@@ -310,7 +310,7 @@ fn variable_store<const C: bool>() -> FasterKv<VarKey<C>, VarValue> {
     FasterKv::new(StoreConfig {
         index_buckets: 256,
         filepath: None,
-        device: raster::DeviceOptions {
+        device: rasterkv::DeviceOptions {
             pre_allocate: true,
             ..Default::default()
         },

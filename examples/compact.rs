@@ -1,7 +1,7 @@
 //! Compaction benchmark paired with tools/performance/compact.cc.
 //! Usage: compact THREADS KEYS DIR
 mod bench_support;
-use raster::*;
+use rasterkv::*;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -55,7 +55,7 @@ fn main() {
         StoreConfig {
             index_buckets: 1 << 22,
             filepath: None,
-            device: raster::DeviceOptions {
+            device: rasterkv::DeviceOptions {
                 pre_allocate: true,
                 ..Default::default()
             },

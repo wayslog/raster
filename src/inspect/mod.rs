@@ -1,13 +1,13 @@
-//! Offline checkpoint inspection and CRC32C verification (FASTER
+//! Offline checkpoint inspection for RasterKV (FASTER
 //! `checkpoint_state.h`, `file_system_disk.h`):
 //!
 //! ```text
-//! <root>/index-checkpoints/<token>/{info.dat, ht.dat, ofb.<part>.dat ...}
+//! <root>/index-checkpoints/<token>/{info.dat, ht.dat, ofb.dat}
 //! <root>/cpr-checkpoints/<token>/{info.dat, <session-guid>.dat ...}
 //! ```
 //!
-//! Files are little-endian fixed fields after a magic word, written to a
-//! temporary name, synced and renamed so a crash never leaves a torn file.
+//! The inspector checks the structure of C++ FASTER checkpoint files and
+//! verifies CRC32C checksums on RasterKV F2 catalogs and cold index tokens.
 
 pub mod cli;
 pub mod format;
@@ -1081,7 +1081,7 @@ fn inspect_f2_root(root: &Path, artifacts: &mut Vec<ArtifactReport>) {
     }
 }
 
-/// Inspects and CRC32C-verifies a Raster checkpoint file, checkpoint token
+/// Inspects a RasterKV checkpoint file, checkpoint token
 /// directory, store checkpoint root, or F2 root directory.
 pub fn inspect_path(path: &Path) -> io::Result<InspectReport> {
     let metadata = fs::metadata(path)?;
@@ -1121,7 +1121,7 @@ pub fn inspect_path(path: &Path) -> io::Result<InspectReport> {
                 path: path.to_path_buf(),
                 kind: ArtifactKind::Unknown,
                 valid: false,
-                summary: "no Raster checkpoint artifacts found in directory".into(),
+                summary: "no RasterKV checkpoint artifacts found in directory".into(),
                 error: Some(
                     "expected f2-checkpoints, index-checkpoints, cpr-checkpoints, or info.dat"
                         .into(),

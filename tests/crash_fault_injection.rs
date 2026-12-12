@@ -1,12 +1,12 @@
 //! Crash, power-loss, torn-write, subprocess SIGKILL, and decoder fuzz-smoke
 //! fault-injection tests (Issue #46).
 
-use raster::device::{Device, ReadCallback, WriteCallback};
-use raster::fuzz_support::{
+use rasterkv::device::{Device, ReadCallback, WriteCallback};
+use rasterkv::fuzz_support::{
     fuzz_checkpoint_metadata, fuzz_index_ht, fuzz_record_page, fuzz_toml_config,
 };
-use raster::inspect::inspect_path;
-use raster::{
+use rasterkv::inspect::inspect_path;
+use rasterkv::{
     BytesRead, BytesUpsert, ColdStore, ColdStoreConfig, F2CheckpointPhase, F2Config, F2Kv,
     FasterKv, Guid, KeyContext, LogConfig, ReadContext, SpanByte, SpanByteKey, Status, StoreConfig,
     UpsertContext, ValueSlot,
@@ -355,9 +355,9 @@ impl Device for PowerLossDevice {
     }
 }
 
-fn run_checkpoint_sync<K: raster::Key, V: raster::Value>(
+fn run_checkpoint_sync<K: rasterkv::Key, V: rasterkv::Value>(
     store: &FasterKv<K, V>,
-    session: &mut raster::Session<'_, K, V>,
+    session: &mut rasterkv::Session<'_, K, V>,
 ) -> Result<Guid, Status> {
     let result = Arc::new(Mutex::new(None));
     let out = result.clone();
@@ -376,7 +376,7 @@ fn run_checkpoint_sync<K: raster::Key, V: raster::Value>(
     }
 }
 
-fn read_u64(session: &mut raster::Session<'_, u64, u64>, key: u64, serial: u64) -> (Status, u64) {
+fn read_u64(session: &mut rasterkv::Session<'_, u64, u64>, key: u64, serial: u64) -> (Status, u64) {
     let mut op = U64Op::new(key, 0);
     let out = op.out.clone();
     let st = session.read(&mut op, serial);

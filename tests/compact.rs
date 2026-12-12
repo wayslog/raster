@@ -1,5 +1,5 @@
 //! Log compaction, after FASTER's CompactWithLookup tests.
-use raster::*;
+use rasterkv::*;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -70,7 +70,7 @@ fn store(dir: &std::path::Path) -> FasterKv<u64, AtomicU64> {
         StoreConfig {
             index_buckets: 1 << 12,
             filepath: None,
-            device: raster::DeviceOptions {
+            device: rasterkv::DeviceOptions {
                 pre_allocate: true,
                 ..Default::default()
             },
@@ -197,7 +197,7 @@ fn compaction_under_concurrent_rmw_loses_no_update() {
 
 #[test]
 fn auto_compaction_keeps_the_log_near_its_budget() {
-    use raster::AutoCompactionConfig;
+    use rasterkv::AutoCompactionConfig;
     let dir = std::env::temp_dir().join(format!("raster-autocompact-{}", std::process::id()));
     let store = Arc::new(store(&dir));
     const KEYS: u64 = 2_000;

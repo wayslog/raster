@@ -1,7 +1,7 @@
 //! Zero-overhead compile-time optional structured tracing helpers.
 //!
 //! When the `tracing` Cargo feature is enabled, these macros forward to
-//! `tracing::{warn!, info!, debug!}` with `target: "raster"`. When disabled
+//! `tracing::{warn!, info!, debug!}` with `target: "rasterkv"`. When disabled
 //! (the default), they compile to zero instructions while consuming field
 //! expressions cleanly so `-D warnings` never reports unused bindings.
 
@@ -28,7 +28,7 @@ macro_rules! trace_consume {
 #[cfg(feature = "tracing")]
 macro_rules! trace_warn {
     ($($tt:tt)*) => {{
-        ::tracing::warn!(target: "raster", $($tt)*);
+        ::tracing::warn!(target: "rasterkv", $($tt)*);
     }};
 }
 
@@ -42,7 +42,7 @@ macro_rules! trace_warn {
 #[cfg(feature = "tracing")]
 macro_rules! trace_info {
     ($($tt:tt)*) => {{
-        ::tracing::info!(target: "raster", $($tt)*);
+        ::tracing::info!(target: "rasterkv", $($tt)*);
     }};
 }
 
@@ -56,7 +56,7 @@ macro_rules! trace_info {
 #[cfg(feature = "tracing")]
 macro_rules! trace_debug {
     ($($tt:tt)*) => {{
-        ::tracing::debug!(target: "raster", $($tt)*);
+        ::tracing::debug!(target: "rasterkv", $($tt)*);
     }};
 }
 
@@ -115,7 +115,7 @@ mod tests {
 
         impl Subscriber for CaptureSubscriber {
             fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-                metadata.target() == "raster"
+                metadata.target() == "rasterkv"
             }
             fn new_span(&self, _span: &Attributes<'_>) -> Id {
                 Id::from_u64(1)
@@ -147,7 +147,7 @@ mod tests {
         let events = captured.lock().unwrap();
         assert_eq!(events.len(), 3);
         assert_eq!(events[0].0, Level::WARN);
-        assert_eq!(events[0].1, "raster");
+        assert_eq!(events[0].1, "rasterkv");
         assert_eq!(events[0].2.get("code").map(String::as_str), Some("42"));
         assert_eq!(
             events[0].2.get("phase").map(String::as_str),
