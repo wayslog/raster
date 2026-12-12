@@ -4,6 +4,81 @@ use crate::types::guid::Guid;
 use std::fs;
 
 #[test]
+#[cfg(all(target_os = "linux", feature = "io_uring", not(miri)))]
+fn direct_write_completion_resumes_only_the_missing_suffix() {
+    use super::async_uring::finish_write;
+    let dir = std::env::temp_dir().join(format!("raster-short-index-{}", Guid::new()));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("ht.dat");
+    let ht = File::create(&path).unwrap();
+    write_all_at(&ht, b"before block after", 0).unwrap();
+    finish_write(&ht, 7, b"other", 5).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"before block after");
+    finish_write(&ht, 7, b"XXink", 2).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"before blink after");
+    assert_eq!(
+        finish_write(&ht, 7, b"block", 0).unwrap_err().kind(),
+        io::ErrorKind::WriteZero
+    );
+    assert_eq!(
+        finish_write(&ht, 7, b"block", 6).unwrap_err().kind(),
+        io::ErrorKind::Other
+    );
+    assert_eq!(fs::read(&path).unwrap(), b"before blink after");
+    let read_only = File::open(&path).unwrap();
+    assert!(finish_write(&read_only, 7, b"block", 1).is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"before blink after");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[cfg(not(miri))]
+fn checkpoint_resolves_cached_heads_and_discards_cold_only_entries() {
+    let dir = std::env::temp_dir().join(format!("raster-cache-index-{}", Guid::new()));
+    let overflow = dir.join("overflow");
+    fs::create_dir_all(&overflow).unwrap();
+    let ht = dir.join("ht.dat");
+    let ofb = overflow.join("ofb.dat");
+    let index = HashIndex::new(64);
+    for tag in 1..=9u64 {
+        let address = Address::new(0, tag * 64).to_read_cache();
+        assert!(index.find_or_create(tag << TAG_SHIFT).try_update(address));
+    }
+    let resolve = |address: Address| {
+        assert!(address.in_read_cache());
+        let offset = address.offset();
+        if offset == 64 || offset == 512 {
+            Address::INVALID
+        } else {
+            Address::new(2, offset)
+        }
+    };
+    let expected = index
+        .write_checkpoint_with_direct(&ht, &ofb, Some(&resolve), false)
+        .unwrap();
+    let buffered = fs::read(&ht).unwrap();
+    let file = open_direct_ht(&ht)
+        .unwrap()
+        .unwrap_or_else(|| File::create(&ht).unwrap());
+    let summary = index
+        .table()
+        .write_checkpoint_direct(&file, &ofb, Some(&resolve))
+        .unwrap();
+    assert_eq!(summary, expected);
+    assert_eq!(fs::read(&ht).unwrap(), buffered);
+    let restored = HashIndex::new(1);
+    restored.read_checkpoint(&ht, &ofb).unwrap();
+    for tag in 1..=9 {
+        let address = restored.find(tag << TAG_SHIFT).map(|s| s.entry.address());
+        assert_eq!(
+            address,
+            (!matches!(tag, 1 | 8)).then_some(Address::new(2, tag * 64))
+        );
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 #[cfg(not(miri))]
 fn aligned_and_buffered_checkpoints_agree_across_chunk_boundaries() {
     const CHUNK: u64 = 1 << 16;

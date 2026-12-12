@@ -360,70 +360,45 @@ impl Table {
             let offset = index as u64 * 64;
 
             #[cfg(all(target_os = "linux", feature = "io_uring", not(miri)))]
-            if let Some(writer) = async_writer.as_mut() {
-                let slot = next_slot;
-                while pending[slot].is_some() {
-                    let (done_id, written) = writer.wait_one()?;
-                    if written == 0 {
-                        return Err(io::Error::from(io::ErrorKind::WriteZero));
-                    }
-                    let done_slot = done_id as usize;
-                    if let Some((done_off, done_len)) = pending[done_slot].take() {
-                        if written > done_len {
-                            return Err(io::Error::other(
-                                "io_uring direct index write exceeded requested length",
-                            ));
-                        }
-                        if written < done_len {
-                            // SAFETY: `encode_chunk_direct` initialized `0..done_len`.
-                            let slice = unsafe { bufs[done_slot].as_slice_init(done_len) };
-                            write_all_at(ht, &slice[written..], done_off + written as u64)?;
-                        }
+            let slot = if let Some(writer) = async_writer.as_mut() {
+                while pending[next_slot].is_some() {
+                    let (id, written) = writer.wait_one()?;
+                    let done_slot = id as usize;
+                    if let Some((offset, len)) = pending[done_slot].take() {
+                        // SAFETY: `encode_chunk_direct` initialized `0..len`.
+                        let bytes = unsafe { bufs[done_slot].as_slice_init(len) };
+                        async_uring::finish_write(ht, offset, bytes, written)?;
                     }
                 }
-                Self::encode_chunk_direct(
-                    chunk,
-                    &mut bufs[slot],
-                    resolve,
-                    &mut allocated,
-                    &mut overflow,
-                );
-                // SAFETY: `encode_chunk_direct` initialized `0..byte_len`.
-                let slice = unsafe { bufs[slot].as_slice_init(byte_len) };
-                let ptr = slice.as_ptr();
+                next_slot
+            } else {
+                0
+            };
+            #[cfg(not(all(target_os = "linux", feature = "io_uring", not(miri))))]
+            let slot = 0;
+            Self::encode_chunk_direct(
+                chunk,
+                &mut bufs[slot],
+                resolve,
+                &mut allocated,
+                &mut overflow,
+            );
+            // SAFETY: `encode_chunk_direct` initialized `0..byte_len`.
+            let slice = unsafe { bufs[slot].as_slice_init(byte_len) };
+            #[cfg(all(target_os = "linux", feature = "io_uring", not(miri)))]
+            if let Some(writer) = async_writer.as_mut() {
                 // SAFETY: `bufs` outlives `async_writer`, and we wait for `slot` before
                 // mutating `bufs[slot]` again; `DirectWriter::drop` drains on early error.
                 unsafe {
-                    writer.submit_write(offset, ptr, byte_len, slot as u64)?;
+                    writer.submit_write(offset, slice.as_ptr(), byte_len, slot as u64)?;
                 }
                 pending[slot] = Some((offset, byte_len));
                 next_slot ^= 1;
             } else {
-                Self::encode_chunk_direct(
-                    chunk,
-                    &mut bufs[0],
-                    resolve,
-                    &mut allocated,
-                    &mut overflow,
-                );
-                // SAFETY: `encode_chunk_direct` initialized `0..byte_len`.
-                let slice = unsafe { bufs[0].as_slice_init(byte_len) };
                 write_all_at(ht, slice, offset)?;
             }
-
             #[cfg(not(all(target_os = "linux", feature = "io_uring", not(miri))))]
-            {
-                Self::encode_chunk_direct(
-                    chunk,
-                    &mut bufs[0],
-                    resolve,
-                    &mut allocated,
-                    &mut overflow,
-                );
-                // SAFETY: `encode_chunk_direct` initialized `0..byte_len`.
-                let slice = unsafe { bufs[0].as_slice_init(byte_len) };
-                write_all_at(ht, slice, offset)?;
-            }
+            write_all_at(ht, slice, offset)?;
 
             index += chunk.len();
             if overflow.len() >= OFB_FLUSH_WORDS {
@@ -439,22 +414,12 @@ impl Table {
         #[cfg(all(target_os = "linux", feature = "io_uring", not(miri)))]
         if let Some(writer) = async_writer.as_mut() {
             while writer.in_flight() > 0 {
-                let (done_id, written) = writer.wait_one()?;
-                if written == 0 {
-                    return Err(io::Error::from(io::ErrorKind::WriteZero));
-                }
-                let done_slot = done_id as usize;
-                if let Some((done_off, done_len)) = pending[done_slot].take() {
-                    if written > done_len {
-                        return Err(io::Error::other(
-                            "io_uring direct index write exceeded requested length",
-                        ));
-                    }
-                    if written < done_len {
-                        // SAFETY: `encode_chunk_direct` initialized `0..done_len`.
-                        let slice = unsafe { bufs[done_slot].as_slice_init(done_len) };
-                        write_all_at(ht, &slice[written..], done_off + written as u64)?;
-                    }
+                let (id, written) = writer.wait_one()?;
+                let done_slot = id as usize;
+                if let Some((offset, len)) = pending[done_slot].take() {
+                    // SAFETY: `encode_chunk_direct` initialized `0..len`.
+                    let bytes = unsafe { bufs[done_slot].as_slice_init(len) };
+                    async_uring::finish_write(ht, offset, bytes, written)?;
                 }
             }
         }

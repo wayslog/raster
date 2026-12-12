@@ -13,6 +13,17 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::path::Path;
 
+pub(super) fn finish_write(ht: &File, offset: u64, bytes: &[u8], written: usize) -> io::Result<()> {
+    match written {
+        0 => Err(io::ErrorKind::WriteZero.into()),
+        n if n == bytes.len() => Ok(()),
+        n if n < bytes.len() => super::write_all_at(ht, &bytes[n..], offset + n as u64),
+        _ => Err(io::Error::other(
+            "io_uring direct index write exceeded requested length",
+        )),
+    }
+}
+
 /// Incremental, zero-thread asynchronous `O_DIRECT` + `io_uring` index
 /// checkpoint state polled cooperatively from `FasterKvCore::index_checkpoint_complete`.
 #[cfg(all(target_os = "linux", feature = "io_uring", not(miri)))]
@@ -89,7 +100,6 @@ impl AsyncDirectIndexCheckpoint {
         table: &Table,
         resolve: Option<Resolve<'_>>,
     ) -> io::Result<Option<IndexCheckpointSummary>> {
-        use std::os::unix::fs::FileExt;
         while let Some((done_id, res)) = self.writer.try_complete_one()? {
             if done_id == Self::FSYNC_SLOT_ID {
                 sync_parent_dirs(&self.ht_path, &self.ofb_path)?;
@@ -99,22 +109,11 @@ impl AsyncDirectIndexCheckpoint {
                     ofb_count: self.ofb_slots,
                 }));
             }
-            if res == 0 {
-                return Err(io::Error::from(io::ErrorKind::WriteZero));
-            }
             let done_slot = done_id as usize;
-            if let Some((done_off, done_len)) = self.pending[done_slot].take() {
-                if res > done_len {
-                    return Err(io::Error::other(
-                        "io_uring direct index write exceeded requested length",
-                    ));
-                }
-                if res < done_len {
-                    // SAFETY: `encode_chunk_direct` initialized `0..done_len` before submission.
-                    let slice = unsafe { self.bufs[done_slot].as_slice_init(done_len) };
-                    self.ht_file
-                        .write_all_at(&slice[res..], done_off + res as u64)?;
-                }
+            if let Some((offset, len)) = self.pending[done_slot].take() {
+                // SAFETY: `encode_chunk_direct` initialized `0..len` before submission.
+                let bytes = unsafe { self.bufs[done_slot].as_slice_init(len) };
+                finish_write(&self.ht_file, offset, bytes, res)?;
             }
         }
         if !self.fsync_submitted {
