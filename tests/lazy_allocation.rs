@@ -390,9 +390,8 @@ fn current_rss_bytes() -> Option<u64> {
     }
 }
 
-#[test]
 #[cfg(all(not(miri), any(target_os = "linux", target_os = "macos")))]
-fn rss_drops_proportionally_when_pre_allocate_is_false() {
+fn store_rss_delta(pre_allocate: bool) -> u64 {
     // Use 32 MiB pages (page_bits = 25), 8 frames = 256 MiB window, and a tiny
     // hash index (1024 buckets = 64 KiB) so RSS delta reflects frame allocation.
     let log_cfg = LogConfig {
@@ -401,11 +400,11 @@ fn rss_drops_proportionally_when_pre_allocate_is_false() {
         mutable_fraction: 0.75,
     };
 
-    let rss_before_lazy = current_rss_bytes().expect("query process RSS");
-    let lazy_store = FasterKv::<u64, AtomicU64>::new(StoreConfig {
+    let before = current_rss_bytes().expect("query process RSS");
+    let store = FasterKv::<u64, AtomicU64>::new(StoreConfig {
         index_buckets: 1024,
         device: raster::DeviceOptions {
-            pre_allocate: false,
+            pre_allocate,
             ..Default::default()
         },
         log: log_cfg,
@@ -413,7 +412,7 @@ fn rss_drops_proportionally_when_pre_allocate_is_false() {
     });
     // Populate a small resident working set on page 0.
     {
-        let mut session = lazy_store.start_session();
+        let mut session = store.start_session();
         for key in 0..1024u64 {
             let mut op = KvOp {
                 key,
@@ -425,25 +424,43 @@ fn rss_drops_proportionally_when_pre_allocate_is_false() {
         assert_eq!(session.read(&mut check, 2000), Status::Ok);
         assert_eq!(check.value, 512 * 7);
     }
-    assert_eq!(lazy_store.log_allocated_frames(), 2);
-    let rss_after_lazy = current_rss_bytes().expect("query process RSS");
+    assert_eq!(
+        store.log_allocated_frames(),
+        if pre_allocate { 8 } else { 2 }
+    );
+    current_rss_bytes()
+        .expect("query process RSS")
+        .saturating_sub(before)
+}
 
-    // Keep `lazy_store` alive while constructing `eager_store` so the allocator
-    // cannot recycle `lazy_store`'s frames when measuring eager RSS delta.
-    let eager_store = FasterKv::<u64, AtomicU64>::new(StoreConfig {
-        index_buckets: 1024,
-        device: raster::DeviceOptions {
-            pre_allocate: true,
-            ..Default::default()
-        },
-        log: log_cfg,
-        ..Default::default()
-    });
-    assert_eq!(eager_store.log_allocated_frames(), 8);
-    let rss_after_eager = current_rss_bytes().expect("query process RSS");
+#[test]
+#[cfg(all(not(miri), any(target_os = "linux", target_os = "macos")))]
+fn rss_drops_proportionally_when_pre_allocate_is_false() {
+    const MODE: &str = "RASTER_RSS_PRE_ALLOCATE";
+    if let Ok(mode) = std::env::var(MODE) {
+        eprintln!("{}", store_rss_delta(mode.parse().unwrap()));
+        return;
+    }
 
-    let lazy_delta = rss_after_lazy.saturating_sub(rss_before_lazy);
-    let eager_delta = rss_after_eager.saturating_sub(rss_after_lazy);
+    let measure = |pre_allocate: bool| {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "rss_drops_proportionally_when_pre_allocate_is_false",
+                "--nocapture",
+            ])
+            .env(MODE, pre_allocate.to_string())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        std::str::from_utf8(&output.stderr)
+            .unwrap()
+            .trim()
+            .parse::<u64>()
+            .unwrap()
+    };
+    let lazy_delta = measure(false);
+    let eager_delta = measure(true);
     const MIB: u64 = 1 << 20;
 
     // Lazy allocates 2 x 32 MiB = 64 MiB; eager allocates 8 x 32 MiB = 256 MiB.
@@ -458,7 +475,4 @@ fn rss_drops_proportionally_when_pre_allocate_is_false() {
         eager_delta / MIB,
         lazy_delta / MIB
     );
-
-    drop(eager_store);
-    drop(lazy_store);
 }
