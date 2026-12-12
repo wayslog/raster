@@ -900,7 +900,7 @@ mod tests {
     #[test]
     fn io_uring_rejects_invalid_segment_bits() {
         let dir = std::env::temp_dir().join(format!("raster-uring-bad-{}", std::process::id()));
-        let err = IoUringDevice::open_with(&dir, 8, false).unwrap_err();
+        let err = IoUringDevice::open(&dir, 8).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         let err = IoUringDevice::open_with(&dir, 63, false).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
@@ -913,7 +913,7 @@ mod tests {
         }
         let dir = std::env::temp_dir().join(format!("raster-uring-rt-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let device = IoUringDevice::open_with(&dir, 13, false).unwrap();
+        let device = IoUringDevice::open(&dir, 13).unwrap();
 
         let mut data = AlignedBuf::new_direct(12_288);
         for (i, byte) in data.as_mut_slice().iter_mut().enumerate() {
@@ -947,6 +947,15 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         device.read_async(0, 0, Box::new(move |r| tx.send(r).unwrap()));
         assert!(rx.recv().unwrap().unwrap().is_empty());
+
+        #[cfg(feature = "stats")]
+        {
+            let stats = device.io_stats();
+            assert_eq!((stats.write_count, stats.bytes_written), (1, 12_288));
+            assert_eq!((stats.read_count, stats.bytes_read), (1, 300));
+            device.reset_io_stats();
+            assert_eq!(device.io_stats(), crate::stats::IoStats::default());
+        }
 
         drop(device);
         let _ = std::fs::remove_dir_all(&dir);

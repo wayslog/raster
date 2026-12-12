@@ -5,9 +5,9 @@ use raster::device::{
     DEFAULT_MAX_OPEN_SEGMENTS, Device, DeviceOptions, FileDevice, ReadCallback, WriteCallback,
 };
 use raster::{
-    Address, ColdStore, ColdStoreConfig, DeleteContext, F2Config, F2Kv, FasterKv, KeyContext,
-    LogConfig, ReadCacheConfig, ReadContext, RmwContext, Status, StoreConfig, UpsertContext,
-    ValueSlot,
+    Address, ColdIndex, ColdIndexConfig, ColdStore, ColdStoreConfig, DeleteContext, F2Config, F2Kv,
+    FasterKv, KeyContext, LogConfig, MAX_CONFIGURABLE_SLOTS, ReadCacheConfig, ReadContext,
+    RmwContext, Status, StoreConfig, UpsertContext, ValueSlot,
 };
 use std::io;
 use std::path::PathBuf;
@@ -376,6 +376,7 @@ fn file_device_direct_caps_open_segments_and_truncates() {
 
         // Verify all 16 segments survived LRU eviction + sync.
         for seg in 0..total_segments {
+            assert!(dir.join(format!("log.log{seg}")).is_file());
             let (tx, rx) = std::sync::mpsc::channel();
             dev.read_async(
                 seg * seg_size,
@@ -405,7 +406,7 @@ fn file_device_direct_caps_open_segments_and_truncates() {
         assert_eq!(rx.recv().unwrap(), 1_000_000 * seg_size);
         assert!(start.elapsed() < Duration::from_secs(2));
         for seg in 0..total_segments {
-            assert!(!dir.join(format!("log.{seg}")).exists());
+            assert!(!dir.join(format!("log.log{seg}")).exists());
         }
     }
 
@@ -510,6 +511,40 @@ in_mem_size_mb = 128
     drop(f2_session);
     drop(f2);
     let _ = std::fs::remove_dir_all(&f2_dir);
+}
+
+#[test]
+fn invalid_session_limits_and_cold_buckets_leave_no_store_on_disk() {
+    let root = temp_dir("invalid_limits");
+    let limit = MAX_CONFIGURABLE_SLOTS + 1;
+    let store = FasterKv::<u64, AtomicU64>::open(StoreConfig {
+        filepath: Some(root.clone()),
+        max_sessions: limit,
+        ..Default::default()
+    });
+    assert_eq!(store.err().unwrap().kind(), io::ErrorKind::InvalidInput);
+
+    for (index_buckets, max_sessions) in [(3, 1), (64, limit)] {
+        let index = ColdIndex::open(
+            &root,
+            ColdIndexConfig {
+                index_buckets,
+                max_sessions,
+                ..Default::default()
+            },
+        );
+        let cold = ColdStore::<u64, AtomicU64>::open(
+            &root,
+            ColdStoreConfig {
+                index_buckets,
+                max_sessions,
+                ..Default::default()
+            },
+        );
+        assert_eq!(index.err().unwrap().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(cold.err().unwrap().kind(), io::ErrorKind::InvalidInput);
+    }
+    assert!(!root.exists());
 }
 
 #[test]

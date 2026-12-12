@@ -30,7 +30,15 @@ impl std::fmt::Display for ConfigError {
     }
 }
 
-impl std::error::Error for ConfigError {}
+impl std::error::Error for ConfigError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            Self::Toml(error) => Some(error),
+            Self::Invalid(_) => None,
+        }
+    }
+}
 
 pub(crate) fn invalid(message: &str) -> ConfigError {
     ConfigError::Invalid(message.into())
