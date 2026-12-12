@@ -157,10 +157,73 @@ fn damaged_artifacts_report_their_cause_through_the_cli() {
 }
 
 #[test]
+fn checkpoint_directories_preserve_foreign_files_and_report_unusable_parents() {
+    let dir = TestDirectory::new("partial-checkpoint");
+    let dirs = CheckpointDirs {
+        root: dir.0.join("checkpoints"),
+    };
+    assert_eq!(dirs.prune_except(&[]).unwrap(), 0);
+    fs::create_dir_all(&dirs.root).unwrap();
+    let index_parent = dirs.root.join("index-checkpoints");
+    let log_parent = dirs.root.join("cpr-checkpoints");
+    let token = Guid::new();
+    fs::write(&log_parent, b"preserve").unwrap();
+    assert!(dirs.create(token).is_err());
+    assert_eq!(
+        dirs.prune_except(&[token]).unwrap_err().kind(),
+        std::io::ErrorKind::NotADirectory
+    );
+    assert_eq!(fs::read(&log_parent).unwrap(), b"preserve");
+    fs::remove_file(&log_parent).unwrap();
+    let upper = token.to_string().to_ascii_uppercase();
+    fs::rename(dirs.index(token), index_parent.join(&upper)).unwrap();
+    fs::create_dir_all(log_parent.join(&upper)).unwrap();
+    fs::write(dirs.index(token).join("info.dat"), b"index").unwrap();
+    fs::write(dirs.log(token).join("info.dat"), b"log").unwrap();
+    let foreign = log_parent.join("notes");
+    fs::create_dir(&foreign).unwrap();
+    fs::write(foreign.join("info.dat"), b"notes").unwrap();
+    let file = index_parent.join(Guid::new().to_string());
+    fs::write(&file, b"file").unwrap();
+    assert_eq!(dirs.prune_except(&[token]).unwrap(), 0);
+    assert_eq!(
+        fs::read(index_parent.join(&upper).join("info.dat")).unwrap(),
+        b"index"
+    );
+    assert_eq!(
+        fs::read(log_parent.join(&upper).join("info.dat")).unwrap(),
+        b"log"
+    );
+    assert_eq!(dirs.prune_except(&[]).unwrap(), 1);
+    assert!(!dirs.index(token).exists());
+    assert!(!dirs.log(token).exists());
+    assert_eq!(fs::read(foreign.join("info.dat")).unwrap(), b"notes");
+    assert_eq!(fs::read(file).unwrap(), b"file");
+}
+
+#[test]
+#[cfg(unix)]
+fn inspection_rejects_a_socket_before_opening_it() {
+    let dir = TestDirectory::new("inspect-socket");
+    let path = dir.0.join("ipc");
+    let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let err = inspect_path(&path).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert!(
+        err.to_string()
+            .contains("neither a regular file nor a directory")
+    );
+}
+
+#[test]
 fn inspection_distinguishes_incomplete_roots_from_bad_files() {
     let dir = TestDirectory::new("inspect-roots");
     let (dirs, token) = empty_checkpoint(&dir);
     let index = dirs.index(token);
+    fs::remove_file(index.join("ht.dat")).unwrap();
+    let report = inspect_path(&index).unwrap();
+    assert!(!report.valid);
+    assert_eq!(report.artifacts[0].kind, ArtifactKind::IndexCheckpointDir);
     fs::write(index.join("ht.dat"), [0; 128]).unwrap();
     check_failure(&index, ArtifactKind::IndexCheckpointDir, "bucket count 2");
     fs::remove_dir_all(dirs.root.join("index-checkpoints")).unwrap();

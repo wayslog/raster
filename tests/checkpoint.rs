@@ -765,6 +765,63 @@ fn direct_rc_store(dir: &std::path::Path) -> Store {
 }
 
 #[test]
+#[cfg(not(miri))]
+fn direct_checkpoint_reports_index_creation_and_publication_failures() {
+    use std::fs;
+    use std::sync::mpsc;
+    let dir = temp_dir("direct-checkpoint-errors");
+    let dirs = CheckpointDirs {
+        root: dir.join("checkpoints"),
+    };
+    let store = direct_rc_store(&dir);
+    let mut session = store.start_session();
+    assert_eq!(session.rmw(&mut Incr { key: 7 }, 17), Status::Ok);
+    let prior = store.checkpoint(None, None).unwrap();
+    assert!(session.complete_pending(true));
+    for blocked in [Some("ht.dat"), Some("ofb.dat"), None] {
+        let (tx, rx) = mpsc::channel();
+        let index = tx.clone();
+        let token = store
+            .checkpoint(
+                Some(Box::new(move |status| index.send((status, None)).unwrap())),
+                Some(Arc::new(move |status, serial| {
+                    tx.send((status, Some(serial))).unwrap()
+                })),
+            )
+            .unwrap();
+        let path = dirs.index(token);
+        if let Some(file) = blocked {
+            fs::create_dir(path.join(file)).unwrap();
+        } else {
+            session.refresh();
+            assert_eq!(store.system_state().phase, Phase::IndexCheckpoint);
+            assert!(path.join("ht.dat").is_file());
+            fs::rename(path, dir.join("unpublished")).unwrap();
+        }
+        assert!(session.complete_pending(true));
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            [(Status::IoError, None), (Status::IoError, Some(17))]
+        );
+        assert!(!dirs.index(token).exists() && !dirs.log(token).exists());
+        assert!(dirs.index(prior).join("info.dat").is_file());
+        assert!(dirs.log(prior).join("info.dat").is_file());
+    }
+    let retry = store.checkpoint(None, None).unwrap();
+    assert!(session.complete_pending(true));
+    let guid = session.guid();
+    drop(session);
+    drop(store);
+    let mut restored = direct_rc_store(&dir);
+    restored.recover(retry, retry).unwrap();
+    let (session, serial) = restored.continue_session(guid).unwrap();
+    assert_eq!(serial, 17);
+    drop(session);
+    drop(restored);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn direct_checkpoint_round_trip_with_overflow_and_read_cache() {
     let dir = temp_dir("ckpt-direct-rc");
     const KEYS: u64 = 600;

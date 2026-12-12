@@ -181,6 +181,111 @@ fn component_checkpoint_failures_leave_the_catalog_visible() {
 }
 
 #[test]
+fn incomplete_catalog_fields_block_discovery_and_recovery_until_repaired() {
+    let fixture = Fixture::new();
+    let mut writer = fixture.open();
+    let path = writer.inner.persistent.as_ref().unwrap().catalog();
+    let first = writer.checkpoint().unwrap();
+    let guid = {
+        let mut session = writer.start_session();
+        assert_eq!(session.upsert(&mut Put(5), 73), Status::Ok);
+        session.guid()
+    };
+    let latest = writer.checkpoint().unwrap();
+    drop(writer);
+    let original = fs::read(&path).unwrap();
+    let catalog = Catalog::decode_bytes(&original).unwrap();
+    assert_eq!(catalog.previous.as_ref().unwrap().token, first);
+    let mut store = fixture.open();
+    let mut reject = |encoded: Encoder, expected: &[&str]| {
+        let bytes = encoded.into_checked_bytes();
+        fs::write(&path, &bytes).unwrap();
+        let report = crate::inspect_path(&fixture.config.root).unwrap();
+        assert!(!report.valid);
+        let error = report.artifacts[0].error.as_deref().unwrap();
+        assert!(
+            expected.iter().any(|&message| error.contains(message)),
+            "{error}"
+        );
+        assert_eq!(store.latest_checkpoint(), Err(Status::Corruption));
+        assert_eq!(store.recover(latest), Err(Status::Corruption));
+        assert!(store.try_start_session().is_none());
+    };
+    let words = original[8..original.len() - 8].as_chunks::<8>().0;
+    for len in 0..words.len() {
+        let prefix = words[..len].iter().fold(Encoder::new(MAGIC), |output, w| {
+            output.u64(u64::from_le_bytes(*w))
+        });
+        reject(prefix, &["truncated checkpoint", "session count"]);
+    }
+    for count in [0, 3] {
+        reject(
+            Encoder::new(MAGIC).u64(FORMAT).u64(count),
+            &["generation count"],
+        );
+    }
+    let current = &catalog.current;
+    let start = || Encoder::new(MAGIC).u64(FORMAT).u64(1);
+    reject(current.encode(start()).u64(1), &["trailing bytes"]);
+    let out = current.hot.encode(start().u128(latest.0));
+    let out = current.cold.encode(out);
+    let out = current.index.encode(out).u64(2);
+    reject(
+        out.u128(guid.0).u64(73).u128(guid.0).u64(74),
+        &["duplicate session GUID"],
+    );
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert_eq!(store.latest_checkpoint(), Err(Status::Corruption));
+    assert_eq!(store.recover(latest), Err(Status::Corruption));
+    fs::remove_dir(&path).unwrap();
+    fs::write(&path, original).unwrap();
+    assert_eq!(store.latest_checkpoint(), Ok(latest));
+    assert_eq!(store.recover(latest).unwrap(), [guid]);
+    let (mut session, serial) = store.continue_session(guid).unwrap();
+    assert_eq!(serial, 73);
+    assert_eq!(read_key(&mut session, 5, 74), 5);
+}
+
+#[test]
+fn retained_generations_validate_each_layer_before_resuming_sessions() {
+    let fixture = Fixture::new();
+    let mut store = fixture.open();
+    let previous = store.checkpoint().unwrap();
+    let latest = store.checkpoint().unwrap();
+    let hot = store.inner.hot.checkpoint_dirs().unwrap().clone();
+    let cold = store
+        .inner
+        .cold
+        .data_store()
+        .checkpoint_dirs()
+        .unwrap()
+        .clone();
+    let index = store.inner.cold.cold_index().checkpoint_dirs().clone();
+    drop(store);
+    let mut restored = fixture.open();
+    for (token, other) in [(previous, latest), (latest, previous)] {
+        for dirs in [&hot, &cold, &index] {
+            let path = dirs.log(token).join("info.dat");
+            let original = fs::read(&path).unwrap();
+            fs::write(&path, &original[..8]).unwrap();
+            assert!(!crate::inspect_path(&fixture.config.root).unwrap().valid);
+            assert_eq!(restored.recover(token), Err(Status::Corruption));
+            assert!(restored.try_start_session().is_none());
+            fs::write(&path, original).unwrap();
+        }
+        let pair = cold.index(token).join("cold-index-token");
+        write_cold_index_token(&pair, other).unwrap();
+        assert_eq!(restored.recover(token), Err(Status::Corruption));
+        write_cold_index_token(&pair, token).unwrap();
+    }
+    assert!(crate::inspect_path(&fixture.config.root).unwrap().valid);
+    assert_eq!(restored.latest_checkpoint(), Ok(latest));
+    assert!(restored.recover(previous).unwrap().is_empty());
+    assert_eq!(restored.latest_checkpoint(), Ok(previous));
+}
+
+#[test]
 fn mixed_cold_index_token_rejects_the_generation() {
     let fixture = Fixture::new();
     let mut store = fixture.open();
