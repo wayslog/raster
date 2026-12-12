@@ -423,12 +423,12 @@ mod tests {
         assert_eq!(session.upsert(&mut Put(0), 1), Status::Ok);
         let replacement = store.inner.index.find(0u64.hash()).unwrap().entry.address();
         assert!(replacement > address);
-        let mut value = LargeValue([9; 1024]);
+        let value = LargeValue([9; 1024]);
         // SAFETY: the initialized array and the protecting session outlive insertion.
         assert!(!unsafe {
             store.inner.insert_cold_cached(
                 &Put(0),
-                &mut value,
+                &value,
                 replacement,
                 store.safe_read_only_address(),
             )
@@ -670,12 +670,12 @@ mod tests {
             if truncate_first {
                 assert!(store.advance_begin_monotonic(tail));
             }
-            let mut value = 11;
+            let value = 11u64;
             // SAFETY: the session protects the hot chain and value is a live u64.
             assert!(unsafe {
                 store
                     .inner
-                    .insert_cold_cached(&cold, &mut value, previous, tail)
+                    .insert_cold_cached(&cold, &value, previous, tail)
             });
             let first = head();
             assert!(first.in_read_cache());
