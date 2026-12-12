@@ -309,38 +309,21 @@ impl SegmentCache {
 
         for idx in pending_retries {
             let lowest = self.lowest_segment.load(Ordering::Acquire);
-            if lowest != u64::MAX && idx < lowest {
-                self.evict_sync
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .failed_segments
-                    .remove(&idx);
-                continue;
-            }
-            let path = self.directory.join(segment_file_name(idx));
-            match open_for_retry(&path) {
-                Ok(file) => {
-                    file.sync_all()?;
-                    self.evict_sync
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .failed_segments
-                        .remove(&idx);
+            if lowest == u64::MAX || idx >= lowest {
+                let path = self.directory.join(segment_file_name(idx));
+                if let Err(error) = open_for_retry(&path).and_then(|file| file.sync_all()) {
+                    let state = self.evict_sync.lock().unwrap_or_else(|e| e.into_inner());
+                    if state.failed_segments.contains(&idx) {
+                        return Err(error);
+                    }
+                    continue;
                 }
-                Err(err)
-                    if err.kind() == io::ErrorKind::NotFound || {
-                        let latest_lowest = self.lowest_segment.load(Ordering::Acquire);
-                        latest_lowest != u64::MAX && idx < latest_lowest
-                    } =>
-                {
-                    self.evict_sync
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .failed_segments
-                        .remove(&idx);
-                }
-                Err(err) => return Err(err),
             }
+            self.evict_sync
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .failed_segments
+                .remove(&idx);
         }
 
         for seg in files {
@@ -563,6 +546,93 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    #[cfg(all(unix, not(miri)))]
+    fn failed_eviction_sync_requires_a_durable_retry_for_live_files() {
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+
+        let dir = temp_dir("eviction_sync_retry");
+        let cache = SegmentCache::new(dir.clone(), 1);
+        let (stream, _peer) = UnixStream::pair().unwrap();
+        let victim = cache
+            .get_or_open(0, |_| Ok(File::from(OwnedFd::from(stream.try_clone()?))))
+            .unwrap();
+        victim.finish_write().unwrap();
+        let current = cache.get_or_open(1, |path| File::create(path)).unwrap();
+        assert!(victim.finish_write().is_err());
+        assert_eq!(
+            cache.sync(|p| File::open(p)).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        let denied = cache.sync(|_| Err(io::ErrorKind::PermissionDenied.into()));
+        assert_eq!(denied.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        let segment = dir.join("log.log0");
+        std::fs::write(&segment, [42]).unwrap();
+        cache
+            .sync(|path| {
+                assert_eq!(path, segment);
+                File::options().write(true).open(path)
+            })
+            .unwrap();
+        cache.sync(|_| unreachable!()).unwrap();
+        assert_eq!(std::fs::read(segment).unwrap(), [42]);
+        drop(current);
+        drop(cache);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sync_forgets_failed_segments_after_truncation() {
+        let dir = temp_dir("truncated_retries");
+        let cache = SegmentCache::new(dir.clone(), 0);
+        assert_eq!(cache.max_open, DEFAULT_MAX_OPEN_SEGMENTS);
+        assert_eq!(cache.directory(), dir);
+        for index in 0..3 {
+            cache.get_or_open(index, |path| File::create(path)).unwrap();
+        }
+        cache
+            .evict_sync
+            .lock()
+            .unwrap()
+            .failed_segments
+            .extend([0, 1, 2]);
+        cache
+            .sync(|path| {
+                assert_eq!(path, dir.join("log.log0"));
+                cache.truncate(3);
+                File::open(path)
+            })
+            .unwrap();
+        assert_eq!(cache.cached_len(), 0);
+        cache.sync(|_| unreachable!()).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_unlinks_remain_eligible_for_sparse_and_short_truncation() {
+        for limit in [5, 10_000] {
+            let dir = temp_dir("retry_truncate");
+            for index in [1, 3] {
+                std::fs::create_dir(dir.join(segment_file_name(index))).unwrap();
+            }
+            let cache = SegmentCache::new(dir.clone(), 2);
+            std::fs::write(dir.join("log.log4"), [4]).unwrap();
+            cache.truncate(limit);
+            assert_eq!(cache.lowest_segment.load(Ordering::Acquire), 1);
+            assert!(!dir.join("log.log4").exists());
+            for index in [1, 3] {
+                let path = dir.join(segment_file_name(index));
+                std::fs::remove_dir(&path).unwrap();
+                std::fs::write(path, [7]).unwrap();
+            }
+            cache.truncate(limit);
+            assert_eq!(cache.lowest_segment.load(Ordering::Acquire), limit);
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]

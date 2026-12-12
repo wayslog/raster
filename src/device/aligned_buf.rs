@@ -257,10 +257,12 @@ mod tests {
         assert_eq!(buf.as_ptr() as usize % DIRECT_IO_ALIGN, 0);
         assert!(buf.as_slice().iter().all(|&b| b == 0));
 
-        let padded = AlignedBuf::from_bytes_padded(&[1, 2, 3, 4, 5], 64);
+        let mut padded = AlignedBuf::from_bytes_padded(&[1, 2, 3, 4, 5], 64);
         assert_eq!(padded.len(), 64);
         assert_eq!(padded.as_ptr() as usize % 64, 0);
         assert_eq!(&padded.as_slice()[..5], &[1, 2, 3, 4, 5]);
+        padded.as_mut_prefix(2).fill(9);
+        assert_eq!(&padded.as_slice()[..5], &[9, 9, 3, 4, 5]);
         assert!(padded.as_slice()[5..].iter().all(|&b| b == 0));
     }
 

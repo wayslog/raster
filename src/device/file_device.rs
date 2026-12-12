@@ -429,8 +429,11 @@ impl Drop for FileDevice {
     fn drop(&mut self) {
         self.queue.jobs.lock().unwrap_or_else(|e| e.into_inner()).1 = true;
         self.queue.ready.notify_all();
+        let current = std::thread::current().id();
         for worker in self.workers.drain(..) {
-            let _ = worker.join();
+            if worker.thread().id() != current {
+                let _ = worker.join();
+            }
         }
     }
 }
@@ -455,6 +458,14 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         // SAFETY: `data` outlives the wait below.
         unsafe {
+            let empty = tx.clone();
+            device.write_async(
+                0,
+                data.as_ptr(),
+                0,
+                Box::new(move |r| empty.send(r).unwrap()),
+            );
+            rx.recv().unwrap().unwrap();
             device.write_async(
                 4096,
                 data.as_ptr(),
@@ -467,6 +478,10 @@ mod tests {
         // Unaligned read spanning a segment boundary.
         device.read_async(8000, 300, Box::new(move |r| tx.send(r).unwrap()));
         assert_eq!(rx.recv().unwrap().unwrap(), &data.as_slice()[3904..4204]);
+        let (tx, rx) = mpsc::channel();
+        device.read_async(16_384, 0, Box::new(move |r| tx.send(r).unwrap()));
+        assert!(rx.recv().unwrap().unwrap().is_empty());
+        assert!(!dir.join("log.log2").exists());
         drop(device);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -750,6 +765,40 @@ mod tests {
         drop(device);
         go_tx.send(()).unwrap();
         assert_eq!(rx.recv().unwrap().unwrap().len(), 4096);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn final_owner_can_release_the_device_on_its_worker() {
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!("raster-worker-owner-{}", crate::Guid::new()));
+        let device = Arc::new(FileDevice::open_with(&dir, 12, 1, true).unwrap());
+        let owner = device.clone();
+        let (go, start) = mpsc::channel();
+        let (sent, finished) = mpsc::channel();
+        let release = move || {
+            start.recv().unwrap();
+            drop(owner);
+            sent.send(()).unwrap();
+        };
+        if device.is_direct() {
+            std::fs::write(dir.join("log.log0"), [7; 4096]).unwrap();
+            device.read_async(
+                0,
+                1,
+                Box::new(move |result| {
+                    assert_eq!(result.unwrap(), [7]);
+                    release();
+                }),
+            );
+        } else {
+            device.submit(Box::new(release));
+        }
+        drop(device);
+        go.send(()).unwrap();
+        finished.recv_timeout(Duration::from_secs(5)).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
 

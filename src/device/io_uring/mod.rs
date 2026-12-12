@@ -914,23 +914,43 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("raster-uring-rt-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let device = IoUringDevice::open(&dir, 13).unwrap();
+        let debug = format!("{device:?}");
+        assert!(debug.contains("direct: false") && debug.contains("segment_bits: 13"));
 
         let mut data = AlignedBuf::new_direct(12_288);
         for (i, byte) in data.as_mut_slice().iter_mut().enumerate() {
             *byte = (i.wrapping_mul(31) ^ 0x5A) as u8;
         }
 
+        let write = |offset| {
+            let (tx, rx) = mpsc::channel();
+            // SAFETY: `data` outlives the wait below.
+            unsafe {
+                device.write_async(
+                    offset,
+                    data.as_ptr(),
+                    data.len(),
+                    Box::new(move |r| tx.send(r).unwrap()),
+                );
+            }
+            rx.recv().unwrap()
+        };
         let (tx, rx) = mpsc::channel();
-        // SAFETY: `data` outlives the wait below.
-        unsafe {
-            device.write_async(
-                4096,
-                data.as_ptr(),
-                data.len(),
-                Box::new(move |r| tx.send(r).unwrap()),
-            );
-        }
-        rx.recv().unwrap().unwrap();
+        device.read_async(0, 512, Box::new(move |r| tx.send(r).unwrap()));
+        assert_eq!(
+            rx.recv().unwrap().unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        let unavailable = dir.join("log.log0");
+        std::fs::create_dir(&unavailable).unwrap();
+        assert_eq!(write(4096).unwrap_err().kind(), io::ErrorKind::IsADirectory);
+        assert_eq!(
+            write(u64::MAX).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(device.inner.in_flight.load(Ordering::Acquire), 0);
+        std::fs::remove_dir(unavailable).unwrap();
+        write(4096).unwrap();
 
         let (tx, rx) = mpsc::channel();
         device.read_async(8000, 300, Box::new(move |r| tx.send(r).unwrap()));
@@ -959,6 +979,25 @@ mod tests {
 
         drop(device);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checkpoint_writer_reaps_failed_completions_before_drop() {
+        if !io_uring_available() {
+            return;
+        }
+        let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut writer = DirectWriter::new(socket.as_raw_fd()).unwrap();
+        for slot in 0..3 {
+            writer.submit_fsync(slot).unwrap();
+        }
+        assert_eq!(writer.in_flight(), 3);
+        assert_eq!(
+            writer.wait_one().unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(writer.in_flight(), 2);
+        drop(writer);
     }
 
     #[test]
