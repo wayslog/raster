@@ -13,7 +13,7 @@ cargo add rasterkv
 Write and read a byte string in an in-memory store.
 
 ```rust
-use rasterkv::{BytesRead, BytesUpsert, FasterKv, SpanByte, SpanByteKey, Status, StoreConfig};
+use rasterkv::prelude::*;
 
 fn main() {
     let store = FasterKv::<SpanByteKey, SpanByte>::new(StoreConfig::default());
@@ -26,7 +26,7 @@ fn main() {
 }
 ```
 
-See the [API documentation](https://docs.rs/rasterkv) for storage configuration and session management.
+The [prelude](https://docs.rs/rasterkv/latest/rasterkv/prelude/) includes single-store types and operation traits. For F2, add `use rasterkv::{F2Config, F2Kv};`.
 Install the optional checkpoint inspector with `cargo install rasterkv --locked --bin raster-inspect`.
 
 ## Building from source
@@ -48,7 +48,7 @@ cargo run --locked --bin raster-inspect -- --help
 The smallest operation context implements `KeyContext` plus the operation traits it needs.
 
 ```rust
-use rasterkv::*;
+use rasterkv::prelude::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone)]
