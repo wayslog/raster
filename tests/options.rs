@@ -3,6 +3,56 @@ use common::varlen::{self as variable, TestDirectory};
 use raster::*;
 
 #[test]
+fn forced_tombstones_preserve_boundaries_for_fixed_byte_arrays() {
+    fn verify<const N: usize>() {
+        let store = FasterKv::<SpanByteKey, [u8; N]>::new(StoreConfig {
+            index_buckets: 16,
+            log: LogConfig {
+                page_bits: 12,
+                memory_pages: 4,
+                mutable_fraction: 0.5,
+            },
+            ..Default::default()
+        });
+        let mut session = store.start_session();
+        let mut addresses = Vec::new();
+        for key in [b"a".as_slice(), b"longer key", b""] {
+            let delete = BytesDelete::new(key);
+            addresses.push(store.tail_address());
+            assert_eq!(
+                session.delete_with_options(
+                    &delete,
+                    addresses.len() as u64,
+                    DeleteOptions {
+                        force_tombstone: true
+                    }
+                ),
+                Status::Ok
+            );
+            assert_eq!(delete.status(), None);
+        }
+        let end = store.tail_address();
+        store.shift_read_only_to(end);
+        session.refresh();
+        let mut records = store.scan_records(store.begin_address(), end, LogBuffering::SinglePage);
+        for (expected, address) in [b"a".as_slice(), b"longer key", b""]
+            .into_iter()
+            .zip(addresses)
+        {
+            let record = records.next_record().unwrap().unwrap();
+            assert_eq!(record.address, address);
+            assert!(record.info.tombstone() && record.value.is_none());
+            assert_eq!(record.key_bytes(), expected);
+        }
+        assert!(records.next_record().unwrap().is_none());
+        assert_eq!(store.prune_checkpoints_except(&[]).unwrap(), 0);
+    }
+    verify::<0>();
+    verify::<13>();
+    verify::<64>();
+}
+
+#[test]
 fn operation_options_preserve_default_behavior_and_control_missing_keys() {
     let dir = TestDirectory::new("options");
     let store = variable::store(&dir, false, false);

@@ -942,7 +942,6 @@ mod tests {
         let disk = Arc::new(MemDisk::default());
         // Populate 4 disk pages (pages 0..4), 3 records per page (12 records total).
         {
-            let mut map = disk.0.lock().unwrap();
             for page in 0..4u64 {
                 let mut buf = vec![0u8; 4096];
                 let start = if page == 0 { 64usize } else { 0usize };
@@ -954,7 +953,15 @@ mod tests {
                     buf[off + 8..off + 16].copy_from_slice(&key.to_ne_bytes());
                     buf[off + 16..off + 24].copy_from_slice(&val.to_ne_bytes());
                 }
-                map.insert(page, buf);
+                // SAFETY: MemDisk copies the page synchronously before invoking the callback.
+                unsafe {
+                    disk.write_async(
+                        (page << 12) + start as u64,
+                        buf[start..].as_ptr(),
+                        3 * 24,
+                        Box::new(|result| result.unwrap()),
+                    );
+                }
             }
         }
 
