@@ -634,6 +634,65 @@ fn checkpoint_start_failure_reports_completed_compaction() {
 }
 
 #[test]
+fn compaction_finishes_index_growth_before_truncating_the_copied_page() {
+    let store = Arc::new(store("compaction-growth"));
+    let mut session = store.start_session();
+    assert_eq!(session.upsert(&mut Put(0), 1), Status::Ok);
+    let until = store.tail_address();
+    store.shift_read_only_to(until);
+    session.refresh();
+    assert_eq!(store.safe_read_only_address(), until);
+    let buckets = store.inner.index.buckets();
+    let weak = Arc::downgrade(&store);
+    store.set_refresh_callback(Some(Arc::new(move || {
+        let store = weak.upgrade().unwrap();
+        store.set_refresh_callback(None);
+        assert!(store.grow_index(None));
+    })));
+    let result = session.compact(until, true, 1, false).unwrap();
+    assert_eq!(result.begin_address, until);
+    assert_eq!(store.inner.index.buckets(), buckets * 2);
+    assert_eq!(store.system_state().phase, Phase::Rest);
+    assert_eq!(session.read(&mut Read::default(), 2), Status::Ok);
+}
+
+#[test]
+fn failed_index_metadata_write_preserves_the_compacted_copy_for_retry() {
+    let store = store_with_device("compact-index-error", Arc::new(BytesDevice::default()));
+    let mut blocker = store.start_session();
+    assert_eq!(blocker.upsert(&mut Put(0), 1), Status::Ok);
+    let until = store.tail_address();
+    store.shift_read_only_to(until);
+    blocker.refresh();
+    let begin = store.begin_address();
+    let dirs = store.inner.dirs.as_ref().unwrap();
+    let progress = std::thread::scope(|scope| {
+        let blocker = blocker;
+        let worker = scope.spawn(|| store.start_session().compact(until, false, 1, true));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while store.system_state().phase != Phase::PrepIndexCheckpoint {
+            assert!(!worker.is_finished() && Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let token = store.inner.cpr.lock().unwrap().token;
+        std::fs::create_dir(dirs.index(token).join("info.dat")).unwrap();
+        drop(blocker);
+        worker.join().unwrap().unwrap()
+    });
+    assert_eq!(progress.begin_address, begin);
+    assert_eq!(progress.until, until);
+    assert_eq!(progress.checkpoint, Some(Err(Status::IoError)));
+    assert!(store.find_index_address(0u64.hash()).unwrap() >= until);
+    let mut retry = store.start_session();
+    let result = retry.compact(until, true, 1, true).unwrap();
+    assert_eq!(result.begin_address, until);
+    assert!(matches!(result.checkpoint, Some(Ok(_))));
+    assert_eq!(retry.read(&mut Read::default(), 1), Status::Ok);
+    drop(retry);
+    std::fs::remove_dir_all(&dirs.root).unwrap();
+}
+
+#[test]
 fn checkpoint_callback_failure_preserves_compaction_progress() {
     let store = store_with_device(
         "checkpoint-callback-failure",
