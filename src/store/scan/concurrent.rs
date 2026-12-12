@@ -15,7 +15,7 @@ use std::cell::{Cell, UnsafeCell};
 use std::io;
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
 const SLOT_EMPTY: u64 = 0;
@@ -98,7 +98,10 @@ unsafe impl<K: Key, V: Value> Sync for ConcurrentScanState<K, V> {}
 
 impl<K: Key, V: Value> ConcurrentScanState<K, V> {
     fn notify_waiters(&self) {
-        let mut seq = self.notify_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        let mut seq = self
+            .notify_mutex
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         *seq = seq.wrapping_add(1);
         self.notify_condvar.notify_all();
     }
@@ -336,7 +339,10 @@ impl<'i, 'a, K: Key, V: Value> ConcurrentLogWorker<'i, 'a, K, V> {
             return Err(err);
         }
         loop {
-            let observed_seq = *state.notify_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let observed_seq = *state
+                .notify_mutex
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             let guard = ProtectGuard::protect(&self.iter.scan_epoch, self.slot());
             let head = Address::from_control(state.head_address.load(Ordering::SeqCst));
             if head >= state.until {
@@ -415,7 +421,10 @@ impl<'i, 'a, K: Key, V: Value> ConcurrentLogWorker<'i, 'a, K, V> {
                 continue;
             }
 
-            let notify_guard = state.notify_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let notify_guard = state
+                .notify_mutex
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             let cur_head = Address::from_control(state.head_address.load(Ordering::SeqCst));
             let cur_slot_state = if cur_head < state.until {
                 state.slots[(cur_head.page() as usize) % state.num_pages]
@@ -563,7 +572,7 @@ fn prefetch_next_pages<K: Key, V: Value>(
         let _guard = state
             .prefetch_lock
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(PoisonError::into_inner);
         loop {
             let tail = Address::from_control(state.tail_address.load(Ordering::Acquire));
             if tail >= state.until {

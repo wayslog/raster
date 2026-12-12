@@ -2,7 +2,7 @@
 use crate::types::address::Address;
 use crate::types::status::Status;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 pub(crate) struct Maintenance {
     pub budget: u64,
@@ -70,7 +70,7 @@ impl CompactionWork {
     pub fn fail(&self, status: Status) {
         self.failure
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .get_or_insert(status);
     }
 }

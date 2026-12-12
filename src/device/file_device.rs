@@ -9,7 +9,7 @@ use super::{Device, ReadCallback, SECTOR, WriteCallback, validate_device_params}
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 
 type Job = Box<dyn FnOnce() + Send>;
@@ -218,7 +218,7 @@ impl FileDevice {
                         loop {
                             let job = {
                                 let mut guard =
-                                    queue.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                                    queue.jobs.lock().unwrap_or_else(PoisonError::into_inner);
                                 loop {
                                     if let Some(job) = guard.0.pop() {
                                         break job;
@@ -226,8 +226,10 @@ impl FileDevice {
                                     if guard.1 {
                                         return;
                                     }
-                                    guard =
-                                        queue.ready.wait(guard).unwrap_or_else(|e| e.into_inner());
+                                    guard = queue
+                                        .ready
+                                        .wait(guard)
+                                        .unwrap_or_else(PoisonError::into_inner);
                                 }
                             };
                             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
@@ -288,7 +290,7 @@ impl FileDevice {
         self.queue
             .jobs
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .0
             .push(job);
         self.queue.ready.notify_one();
@@ -427,7 +429,11 @@ impl Device for FileDevice {
 
 impl Drop for FileDevice {
     fn drop(&mut self) {
-        self.queue.jobs.lock().unwrap_or_else(|e| e.into_inner()).1 = true;
+        self.queue
+            .jobs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .1 = true;
         self.queue.ready.notify_all();
         let current = std::thread::current().id();
         for worker in self.workers.drain(..) {

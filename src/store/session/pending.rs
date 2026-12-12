@@ -21,8 +21,8 @@ use crate::types::kv::{
 use crate::types::record::{Layout, Record};
 use crate::types::status::Status;
 use std::io;
-use std::sync::Mutex;
 use std::sync::atomic::Ordering;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 #[cfg(feature = "stats")]
 use std::time::Instant;
@@ -916,7 +916,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                 {
                     responses
                         .lock()
-                        .unwrap_or_else(|e| e.into_inner())
+                        .unwrap_or_else(PoisonError::into_inner)
                         .push((id, result));
                 }
                 notifier.notify();
@@ -1141,7 +1141,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                 if self.remaining.len() > 0 {
                     self.responses
                         .lock()
-                        .unwrap_or_else(|e| e.into_inner())
+                        .unwrap_or_else(PoisonError::into_inner)
                         .extend(&mut self.remaining);
                 }
             }
@@ -1149,8 +1149,12 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         let mut progressed = false;
         loop {
             self.store.hlog.try_complete_device();
-            let batch =
-                std::mem::take(&mut *self.responses.lock().unwrap_or_else(|e| e.into_inner()));
+            let batch = std::mem::take(
+                &mut *self
+                    .responses
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner),
+            );
             if batch.is_empty() {
                 break;
             }

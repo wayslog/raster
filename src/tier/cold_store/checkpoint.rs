@@ -14,7 +14,7 @@ use crate::types::kv::{Key, Value};
 use std::cell::Cell;
 use std::io;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 #[derive(Default)]
 pub(super) struct InFlightColdCheckpoint {
@@ -103,12 +103,12 @@ impl<K: Key, V: Value> ColdStore<K, V> {
                 Vec::new(),
                 None,
                 Some(Arc::new(move |status, _| {
-                    *completion.lock().unwrap_or_else(|e| e.into_inner()) = status;
+                    *completion.lock().unwrap_or_else(PoisonError::into_inner) = status;
                 })),
             )
             .ok_or(Status::IoError)?;
         session.complete_pending(true);
-        let status = *index_status.lock().unwrap_or_else(|e| e.into_inner());
+        let status = *index_status.lock().unwrap_or_else(PoisonError::into_inner);
         if status != Status::Ok {
             self.index.checkpoint_dirs().remove(index_token);
             return Err(status);
@@ -122,14 +122,14 @@ impl<K: Key, V: Value> ColdStore<K, V> {
             extra_sessions,
             None,
             Some(Arc::new(move |status, _| {
-                *completion.lock().unwrap_or_else(|e| e.into_inner()) = status;
+                *completion.lock().unwrap_or_else(PoisonError::into_inner) = status;
             })),
         ) else {
             self.index.checkpoint_dirs().remove(index_token);
             return Err(Status::IoError);
         };
         session.complete_pending(true);
-        let status = *data_status.lock().unwrap_or_else(|e| e.into_inner());
+        let status = *data_status.lock().unwrap_or_else(PoisonError::into_inner);
         if status != Status::Ok {
             if let Some(dirs) = self.data.checkpoint_dirs() {
                 dirs.remove(data_token);
@@ -154,7 +154,7 @@ impl<K: Key, V: Value> ColdStore<K, V> {
         let in_flight = self
             .in_flight_ckpt
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(PoisonError::into_inner);
         let mut keep_data = Vec::with_capacity(keep_data_tokens.len() + 1);
         keep_data.extend_from_slice(keep_data_tokens);
         if let Some(tok) = in_flight.data_token {
@@ -211,7 +211,7 @@ impl<K: Key, V: Value> ColdStore<K, V> {
         struct InFlightGuard<'a>(&'a Mutex<InFlightColdCheckpoint>);
         impl Drop for InFlightGuard<'_> {
             fn drop(&mut self) {
-                let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+                let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
                 guard.index_token = None;
                 guard.data_token = None;
                 guard.index_driver_guid = None;
@@ -236,7 +236,7 @@ impl<K: Key, V: Value> ColdStore<K, V> {
                 let mut in_flight = self
                     .in_flight_ckpt
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                    .unwrap_or_else(PoisonError::into_inner);
                 let token = start()?;
                 in_flight.index_token = Some(token);
                 in_flight.index_driver_guid = driver_guid;
@@ -256,7 +256,7 @@ impl<K: Key, V: Value> ColdStore<K, V> {
                 let mut in_flight = self
                     .in_flight_ckpt
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                    .unwrap_or_else(PoisonError::into_inner);
                 let token = start()?;
                 in_flight.data_token = Some(token);
                 in_flight.data_driver_guid = driver_guid;
@@ -268,7 +268,7 @@ impl<K: Key, V: Value> ColdStore<K, V> {
                 let mut in_flight = self
                     .in_flight_ckpt
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                    .unwrap_or_else(PoisonError::into_inner);
                 cleanup(self.index.checkpoint_dirs(), index_token);
                 in_flight.index_token = None;
                 in_flight.data_token = None;
@@ -279,7 +279,7 @@ impl<K: Key, V: Value> ColdStore<K, V> {
         let mut in_flight = self
             .in_flight_ckpt
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(PoisonError::into_inner);
         if self.data.checkpoint_dirs().is_none() {
             cleanup(self.index.checkpoint_dirs(), index_token);
             in_flight.index_token = None;

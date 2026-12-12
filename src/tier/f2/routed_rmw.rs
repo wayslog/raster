@@ -11,6 +11,7 @@ use crate::types::record::AlignedUninitBlock;
 use std::cell::{Cell, RefCell};
 use std::ops::ControlFlow;
 use std::rc::Rc;
+use std::sync::PoisonError;
 
 #[derive(Clone, Copy)]
 struct HotSnapshot {
@@ -340,7 +341,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
             ..self.hot().mode()
         };
         let outcome = {
-            let _cut = self.hot_cut.read().unwrap_or_else(|e| e.into_inner());
+            let _cut = self.hot_cut.read().unwrap_or_else(PoisonError::into_inner);
             self.with_hot(|hot| {
                 if hot.store().hlog().begin.load() != expected.begin {
                     return Outcome::Done(Status::Aborted);
@@ -570,7 +571,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
                             .session
                             .hot_cut
                             .read()
-                            .unwrap_or_else(|e| e.into_inner());
+                            .unwrap_or_else(PoisonError::into_inner);
                         let outcome = guard.session.with_hot(|hot| {
                             if hot.store().hlog().begin.load() != expected.begin {
                                 return Outcome::Done(Status::Aborted);

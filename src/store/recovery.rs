@@ -14,6 +14,7 @@ use crate::types::kv::{Key, Value};
 use crate::types::record::Layout;
 use crate::types::record::page_frame::{RawFrameStep, decode_raw_frame};
 use crate::types::status::Status;
+use std::sync::PoisonError;
 use std::sync::mpsc;
 
 /// What a successful recovery restored.
@@ -239,7 +240,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         *self
             .continue_tokens
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = tokens;
+            .unwrap_or_else(PoisonError::into_inner) = tokens;
         Ok(RecoveryInfo {
             version: log_meta.version,
             sessions: log_meta.sessions,
@@ -525,7 +526,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         let mut tokens = self
             .continue_tokens
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(PoisonError::into_inner);
         let serial = *tokens.get(&guid)?;
         let session = Session::try_new(self, guid, serial)?;
         tokens.remove(&guid);

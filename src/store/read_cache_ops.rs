@@ -20,6 +20,7 @@ use crate::types::kv::{Key, KeyContext, ReadContext, Value};
 use crate::types::record::page_frame::{RawFrameStep, decode_raw_frame};
 use crate::types::record::{Layout, Record, RecordInfo, ReservationGuard};
 use crate::types::status::Status;
+use std::sync::PoisonError;
 
 impl<K: Key, V: Value> FasterKvCore<K, V> {
     #[inline(always)]
@@ -289,7 +290,10 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     #[cold]
     fn evict_cached(&self, from: Address, to: Address) {
         let cache = self.cache();
-        let mut evicted = cache.evicted_to.lock().unwrap_or_else(|e| e.into_inner());
+        let mut evicted = cache
+            .evicted_to
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         debug_assert!(*evicted >= from);
         let page_size = cache.log.page_size() as usize;
         let mut address = *evicted;

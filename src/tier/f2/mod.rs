@@ -27,7 +27,7 @@ use crate::types::guid::Guid;
 use crate::types::kv::{Key, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -83,7 +83,7 @@ impl<K: Key, V: Value> Drop for F2Kv<K, V> {
         if let Some(handle) = self
             .checkpoint_worker
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .take()
         {
             let _ = handle.join();
@@ -135,7 +135,10 @@ impl<K: Key, V: Value> F2Kv<K, V> {
         if hot.is_none() && cold.is_none() {
             return;
         }
-        let mut guard = self.background.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self
+            .background
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if guard.is_some() {
             return;
         }
@@ -175,7 +178,7 @@ impl<K: Key, V: Value> F2Kv<K, V> {
         let worker = self
             .background
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .take();
         let was_running = worker.is_some();
         drop(worker);
@@ -190,7 +193,7 @@ impl<K: Key, V: Value> F2Kv<K, V> {
         if let Some(handle) = self
             .checkpoint_worker
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .take()
         {
             let _ = handle.join();
@@ -267,7 +270,7 @@ impl<K: Key, V: Value> F2Kv<K, V> {
         self.inner.persistent.as_ref().map_or(0, |p| {
             p.sessions
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(PoisonError::into_inner)
                 .evicted_count()
         })
     }
@@ -514,7 +517,10 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
         user: bool,
     ) -> Result<F2Session<'_, K, V>, AdmitErr> {
         if user {
-            let _gate = self.session_gate.read().unwrap_or_else(|e| e.into_inner());
+            let _gate = self
+                .session_gate
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
             if !self.ready {
                 return Err(AdmitErr::Permanent(Status::Aborted));
             }
@@ -524,7 +530,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             if self
                 .active_user_guids
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(PoisonError::into_inner)
                 .contains(&guid)
             {
                 return Err(AdmitErr::Permanent(Status::Aborted));
@@ -594,7 +600,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
         if user {
             self.active_user_guids
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(PoisonError::into_inner)
                 .insert(guid);
         }
         Ok(F2Session {
@@ -621,7 +627,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             .reclaim
             .truncate_state
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(PoisonError::into_inner);
         self.reclaim
             .deferred_truncate
             .store(true, Ordering::Release);
@@ -654,7 +660,10 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
     }
 
     pub(super) fn continue_session(&self, guid: Guid) -> Option<(F2Session<'_, K, V>, u64)> {
-        let _gate = self.session_gate.read().unwrap_or_else(|e| e.into_inner());
+        let _gate = self
+            .session_gate
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
         if !self.ready || self.checkpoint.phase() != F2CheckpointPhase::Rest {
             return None;
         }
@@ -663,7 +672,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             .as_ref()?
             .sessions
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(PoisonError::into_inner);
         let serial = *history.resumable.get(&guid)?;
         let session = self.start_session_unlocked(guid, serial, true)?;
         history.resumable.remove(&guid);

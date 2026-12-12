@@ -20,8 +20,8 @@ use crate::device::buffer_pool::AlignedBufferPool;
 use crate::types::address::{Address, AtomicAddress};
 use std::alloc::Layout;
 use std::ptr::NonNull;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+use std::sync::{Arc, PoisonError};
 
 const TAIL_OFFSET_BITS: u32 = 41;
 pub use crate::types::record::FIRST_VALID_OFFSET;
@@ -531,7 +531,10 @@ impl HybridLog {
             self.epoch.bump_with_action(move || {
                 // Clear the frames before publishing safe_head: `new_page`
                 // reuses a frame as soon as safe_head passes its old page.
-                let _order = log.head_order.lock().unwrap_or_else(|e| e.into_inner());
+                let _order = log
+                    .head_order
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
                 let previous = log.safe_head.load();
                 for page in previous.page()..head.page() {
                     let frame = log.frame_slot(page).load(Ordering::Acquire);

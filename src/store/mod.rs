@@ -55,8 +55,8 @@ use crate::types::kv::{Key, Value};
 use crate::types::record::Layout;
 pub use crate::types::status::Status;
 use std::marker::PhantomData;
-use std::sync::Arc;
 use std::sync::atomic::AtomicPtr;
+use std::sync::{Arc, PoisonError};
 
 /// Callback invoked at the end of [`Session::refresh`] (FASTER `SetRefreshCallback`).
 ///
@@ -191,7 +191,7 @@ impl<K: Key, V: Value> FasterKv<K, V> {
                 .inner
                 .refresh_callback
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .unwrap_or_else(PoisonError::into_inner);
             let is_some = callback.is_some();
             let prev = std::mem::replace(&mut *guard, callback);
             self.inner
@@ -575,7 +575,10 @@ impl<K: Key, V: Value> FasterKv<K, V> {
         let Some(policy) = self.auto_compaction_config else {
             return;
         };
-        let mut guard = self.background.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self
+            .background
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if guard.is_some() {
             return;
         }
@@ -593,7 +596,7 @@ impl<K: Key, V: Value> FasterKv<K, V> {
         let worker = self
             .background
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .take();
         let was_running = worker.is_some();
         drop(worker);
@@ -749,7 +752,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             let guard = self
                 .refresh_callback
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .unwrap_or_else(PoisonError::into_inner);
             guard.clone()
         };
         if let Some(cb) = cb {
@@ -764,7 +767,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             .admission_wait
             .0
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(PoisonError::into_inner);
         *seq = seq.wrapping_add(1);
         self.admission_wait.1.notify_all();
     }

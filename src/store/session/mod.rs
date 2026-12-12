@@ -38,7 +38,7 @@ use std::collections::HashMap;
 use std::io;
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::Waker;
 use std::time::Duration;
 #[cfg(feature = "stats")]
@@ -734,7 +734,7 @@ impl<K: Key, V: Value> Drop for Session<'_, K, V> {
                     store
                         .active_guids
                         .lock()
-                        .unwrap_or_else(|e| e.into_inner())
+                        .unwrap_or_else(PoisonError::into_inner)
                         .remove(&self.0.guid);
                     if store.state.load().phase != Phase::Rest {
                         store.advance_abandoned_barriers(slot_ref);
@@ -745,7 +745,7 @@ impl<K: Key, V: Value> Drop for Session<'_, K, V> {
                     store
                         .active_guids
                         .lock()
-                        .unwrap_or_else(|e| e.into_inner())
+                        .unwrap_or_else(PoisonError::into_inner)
                         .remove(&self.0.guid);
                     store.notify_admission_waiters();
                 }

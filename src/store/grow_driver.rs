@@ -11,8 +11,8 @@ use crate::index::{Growth, Route, Table};
 use crate::types::address::Address;
 use crate::types::kv::{Key, Value};
 use crate::types::record::Record;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, PoisonError};
 
 /// Receives the new number of buckets.
 pub type GrowCallback = Box<dyn FnOnce(u64) + Send>;
@@ -76,7 +76,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             }
         };
         self.epoch.reset_phase_finished();
-        *self.grow.lock().unwrap_or_else(|e| e.into_inner()) = GrowRun {
+        *self.grow.lock().unwrap_or_else(PoisonError::into_inner) = GrowRun {
             growth: Some(growth),
             task: Some(Arc::new(GrowTask {
                 next_chunk: AtomicU64::new(0),
@@ -99,7 +99,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     /// race with `Rest` or steal chunks from a subsequent growth generation.
     pub(super) fn grow_split_all_for(&self, expected: Option<SystemState>) {
         let (task, old, new) = {
-            let run = self.grow.lock().unwrap_or_else(|e| e.into_inner());
+            let run = self.grow.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(exp) = expected
                 && self.state.load() != exp
             {
@@ -178,7 +178,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         let task = self
             .grow
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .task
             .take();
         if let Some(task) = task {
@@ -187,7 +187,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             }
         }
         let (growth, callback) = {
-            let mut run = self.grow.lock().unwrap_or_else(|e| e.into_inner());
+            let mut run = self.grow.lock().unwrap_or_else(PoisonError::into_inner);
             (run.growth.take(), run.callback.take())
         };
         let buckets = self.index.buckets();

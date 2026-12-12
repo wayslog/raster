@@ -7,7 +7,7 @@ use std::alloc::{alloc_zeroed, dealloc};
 use std::collections::BTreeMap;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// Page ownership and completion state shared with deferred work.
 ///
@@ -78,7 +78,10 @@ impl HybridLogStorage {
     #[cold]
     #[inline(never)]
     fn allocate_frame_slow(&self, slot: &AtomicPtr<u8>) -> *mut u8 {
-        let _guard = self.alloc_order.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = self
+            .alloc_order
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let existing = slot.load(Ordering::Acquire);
         if !existing.is_null() {
             return existing;

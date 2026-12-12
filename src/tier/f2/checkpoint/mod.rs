@@ -33,7 +33,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 pub(super) struct Persistence {
@@ -75,7 +75,7 @@ impl Persistence {
             None => Ok(self
                 .in_mem_catalog
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(PoisonError::into_inner)
                 .clone()),
         }
     }
@@ -87,7 +87,7 @@ impl Persistence {
             *self
                 .in_mem_catalog
                 .lock()
-                .unwrap_or_else(|e| e.into_inner()) = Some(catalog.clone());
+                .unwrap_or_else(PoisonError::into_inner) = Some(catalog.clone());
         }
         Ok(())
     }
@@ -334,13 +334,13 @@ impl<K: Key, V: Value> F2Kv<K, V> {
         let mut worker_guard = self
             .checkpoint_worker
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(PoisonError::into_inner);
         let (joint_token, session_snapshot) = {
             let _gate = self
                 .inner
                 .session_gate
                 .write()
-                .unwrap_or_else(|e| e.into_inner());
+                .unwrap_or_else(PoisonError::into_inner);
             let p = self
                 .inner
                 .persistent
@@ -352,7 +352,7 @@ impl<K: Key, V: Value> F2Kv<K, V> {
             let session_snapshot = p
                 .sessions
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(PoisonError::into_inner)
                 .snapshot_for_checkpoint();
             let joint_token = Guid::new();
             {
@@ -361,7 +361,7 @@ impl<K: Key, V: Value> F2Kv<K, V> {
                     .checkpoint
                     .runtime
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                    .unwrap_or_else(PoisonError::into_inner);
                 rt.joint_token = joint_token;
                 rt.callback = callback;
                 rt.hot_driver_guid = None;
@@ -387,7 +387,7 @@ impl<K: Key, V: Value> F2Kv<K, V> {
                     .checkpoint
                     .lazy_lock
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                    .unwrap_or_else(PoisonError::into_inner);
                 lazy.compaction_completed = false;
                 lazy.skip_wait = false;
                 lazy.abort_wait = false;
@@ -444,14 +444,14 @@ impl<K: Key, V: Value> F2Kv<K, V> {
             .checkpoint
             .runtime
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(PoisonError::into_inner);
         while self.inner.checkpoint.phase() != F2CheckpointPhase::Rest {
             rt = self
                 .inner
                 .checkpoint
                 .done_cv
                 .wait(rt)
-                .unwrap_or_else(|e| e.into_inner());
+                .unwrap_or_else(PoisonError::into_inner);
         }
         match rt.last_result {
             Status::Ok => Ok(()),
@@ -539,7 +539,7 @@ impl<K: Key, V: Value> F2Kv<K, V> {
                 .checkpoint
                 .runtime
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(PoisonError::into_inner)
                 .joint_token;
             disk_tokens.retain(|&token| token != pending);
         }
@@ -667,7 +667,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
         let snapshot = p
             .sessions
             .get_mut()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .snapshot_for_checkpoint();
         let merged = snapshot.merge(std::iter::empty());
         let extra_sessions = merged.priority_ordered.clone();
@@ -727,10 +727,10 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
         rollback.published = true;
         p.sessions
             .get_mut()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .commit_checkpoint(snapshot.snapshot_seq, &merged, true);
         {
-            let floors = p.floors.get_mut().unwrap_or_else(|e| e.into_inner());
+            let floors = p.floors.get_mut().unwrap_or_else(PoisonError::into_inner);
             floors.retained = Some(RetainedFloor::from_catalog(&catalog));
             floors.in_flight = [Address::MAX; 3];
         }
@@ -742,7 +742,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
     fn clear_in_flight_floors(&self, p: &Persistence) {
         p.floors
             .write()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .in_flight = [Address::MAX; 3];
         self.try_truncate_logs();
     }
@@ -752,7 +752,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             .checkpoint
             .runtime
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(PoisonError::into_inner);
         if let Some(guids) = fallback_guids {
             for guid in guids {
                 if !rt.abandoned_guids.contains(&guid) {
@@ -836,7 +836,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
                         .core
                         .active_user_guids
                         .lock()
-                        .unwrap_or_else(|e| e.into_inner())
+                        .unwrap_or_else(PoisonError::into_inner)
                         .iter()
                         .copied()
                         .collect();
@@ -863,7 +863,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
         let fallback_guids = (!hot_started).then(|| {
             self.active_user_guids
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(PoisonError::into_inner)
                 .iter()
                 .copied()
                 .collect()
@@ -903,11 +903,14 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
         // Drain any already-running `compact_hot` and pin `hot.begin` before
         // starting the hot CPR checkpoint.
         let in_flight_hot_begin = {
-            let _maint = self.maintenance.lock().unwrap_or_else(|e| e.into_inner());
+            let _maint = self
+                .maintenance
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             let begin = self.hot.begin_address();
             p.floors
                 .write()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(PoisonError::into_inner)
                 .in_flight[0] = begin;
             begin
         };
@@ -929,7 +932,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
                         .checkpoint
                         .runtime
                         .lock()
-                        .unwrap_or_else(|e| e.into_inner());
+                        .unwrap_or_else(PoisonError::into_inner);
                     if rt.joint_token == joint_token
                         && rt.cold_status == StoreCheckpointStatus::Idle
                         && !rt.abandoned_guids.contains(&guid)
@@ -943,7 +946,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
                 self.checkpoint
                     .runtime
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .unwrap_or_else(PoisonError::into_inner)
                     .hot_driver_guid = driver_guid;
                 let token = start()?;
                 *hot_started = true;
@@ -963,14 +966,14 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
         self.checkpoint
             .lazy_lock
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .compaction_completed = false;
         let participating_sessions: BTreeMap<Guid, u64> = {
             let mut rt = self
                 .checkpoint
                 .runtime
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .unwrap_or_else(PoisonError::into_inner);
             rt.hot_checkpoint_ceiling = Some(hot_start);
             rt.cold_status = StoreCheckpointStatus::Requested;
             self.checkpoint.phase.store(
@@ -986,7 +989,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
                 .checkpoint
                 .lazy_lock
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .unwrap_or_else(PoisonError::into_inner);
             let waiting = |s: &mut state::LazyWaitState| {
                 !s.abort_wait && !s.compaction_completed && !s.skip_wait
             };
@@ -995,13 +998,13 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
                     self.checkpoint
                         .lazy_cv
                         .wait_timeout_while(lazy, lazy_wait, waiting)
-                        .unwrap_or_else(|e| e.into_inner())
+                        .unwrap_or_else(PoisonError::into_inner)
                         .0
                 } else {
                     self.checkpoint
                         .lazy_cv
                         .wait_while(lazy, waiting)
-                        .unwrap_or_else(|e| e.into_inner())
+                        .unwrap_or_else(PoisonError::into_inner)
                 };
             }
             if lazy.abort_wait {
@@ -1009,20 +1012,23 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             }
         }
 
-        let _maint = self.maintenance.lock().unwrap_or_else(|e| e.into_inner());
+        let _maint = self
+            .maintenance
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         {
             let mut rt = self
                 .checkpoint
                 .runtime
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .unwrap_or_else(PoisonError::into_inner);
             rt.cold_status = StoreCheckpointStatus::Active;
             rt.hot_checkpoint_ceiling = None;
         }
         let in_flight_cold_begin = self.cold.data_store().begin_address();
         let in_flight_index_begin = self.cold.cold_index().log().begin.load();
         {
-            let mut floors = p.floors.write().unwrap_or_else(|e| e.into_inner());
+            let mut floors = p.floors.write().unwrap_or_else(PoisonError::into_inner);
             floors.in_flight[1] = in_flight_cold_begin;
             floors.in_flight[2] = in_flight_index_begin;
         }
@@ -1068,10 +1074,10 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
         rollback.published = true;
         p.sessions
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .commit_checkpoint(session_snapshot.snapshot_seq, &merged, false);
         {
-            let mut floors = p.floors.write().unwrap_or_else(|e| e.into_inner());
+            let mut floors = p.floors.write().unwrap_or_else(PoisonError::into_inner);
             floors.retained = Some(RetainedFloor::from_catalog(&catalog));
             floors.in_flight = [Address::MAX; 3];
         }
@@ -1198,19 +1204,19 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             .recover(generation.hot.token, generation.hot.token)?;
         self.cold.recover(generation.cold.token)?;
         {
-            let floors = p.floors.get_mut().unwrap_or_else(|e| e.into_inner());
+            let floors = p.floors.get_mut().unwrap_or_else(PoisonError::into_inner);
             floors.retained = Some(RetainedFloor::from_catalog(&active_catalog));
             floors.in_flight = [Address::MAX; 3];
         }
         let has_catalog_root = p.catalog_root.is_some();
         let sessions = generation.sessions.keys().copied().collect();
-        let history = p.sessions.get_mut().unwrap_or_else(|e| e.into_inner());
+        let history = p.sessions.get_mut().unwrap_or_else(PoisonError::into_inner);
         history.resumable = generation.sessions;
         history.clear_completed();
         self.checkpoint
             .runtime
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .last_result = Status::Ok;
         self.ready = true;
         drop(_recover_guard);
@@ -1231,7 +1237,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
                 .checkpoint
                 .runtime
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .unwrap_or_else(PoisonError::into_inner);
             (
                 rt.hot_driver_guid,
                 rt.cold_status,
@@ -1270,7 +1276,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
         self.persistent.as_ref().map_or([Address::MAX; 3], |p| {
             p.floors
                 .read()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(PoisonError::into_inner)
                 .effective()
         })
     }
@@ -1451,12 +1457,12 @@ fn checkpoint_hot<K: Key, V: Value>(
             extra_sessions,
             None,
             Some(Arc::new(move |status, _| {
-                *completed.lock().unwrap_or_else(|e| e.into_inner()) = status;
+                *completed.lock().unwrap_or_else(PoisonError::into_inner) = status;
             })),
         )
         .ok_or(Status::IoError)?;
     session.complete_pending(true);
-    let status = *result.lock().unwrap_or_else(|e| e.into_inner());
+    let status = *result.lock().unwrap_or_else(PoisonError::into_inner);
     if status == Status::Ok {
         Ok(token)
     } else {

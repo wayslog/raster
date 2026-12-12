@@ -19,7 +19,7 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::{JoinHandle, ThreadId};
 use sys::{
     EAGAIN, EBUSY, EINTR, IORING_ENTER_GETEVENTS, IORING_OP_NOP, IORING_OP_READ, IORING_OP_WRITE,
@@ -254,7 +254,7 @@ impl RingInner {
         user_data: u64,
     ) -> io::Result<()> {
         let my_tail = {
-            let mut sq = self.sq.lock().unwrap_or_else(|e| e.into_inner());
+            let mut sq = self.sq.lock().unwrap_or_else(PoisonError::into_inner);
             loop {
                 // SAFETY: `ptrs.sq_head` and `sq.flags` point into the live SQ ring mapping.
                 let (khead, flags) = unsafe {
@@ -291,11 +291,14 @@ impl RingInner {
                 // callbacks that re-submit retries or continuations cannot deadlock.
                 drop(sq);
                 self.backoff_while_submitting();
-                sq = self.sq.lock().unwrap_or_else(|e| e.into_inner());
+                sq = self.sq.lock().unwrap_or_else(PoisonError::into_inner);
             }
         };
 
-        let mut sq_submit = self.sq_submit.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sq_submit = self
+            .sq_submit
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         loop {
             // SAFETY: `ptrs.sq_head` points into the live SQ ring mapping.
             let khead = unsafe { (*self.ptrs.sq_head).load(Ordering::Acquire) };
@@ -320,7 +323,10 @@ impl RingInner {
                     if submitted == 0 {
                         drop(sq_submit);
                         self.backoff_while_submitting();
-                        sq_submit = self.sq_submit.lock().unwrap_or_else(|e| e.into_inner());
+                        sq_submit = self
+                            .sq_submit
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
                     }
                 }
                 Err(err) => {
@@ -331,11 +337,14 @@ impl RingInner {
                     if raw == Some(EBUSY) || raw == Some(EAGAIN) {
                         drop(sq_submit);
                         self.backoff_while_submitting();
-                        sq_submit = self.sq_submit.lock().unwrap_or_else(|e| e.into_inner());
+                        sq_submit = self
+                            .sq_submit
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
                         continue;
                     }
                     // Strict lock order: `sq_submit` -> `sq`.
-                    let mut sq = self.sq.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut sq = self.sq.lock().unwrap_or_else(PoisonError::into_inner);
                     // SAFETY: `ptrs.sq_head` points into the live SQ ring mapping.
                     let khead_now = unsafe { (*self.ptrs.sq_head).load(Ordering::Acquire) };
                     if (khead_now.wrapping_sub(my_tail) as i32) >= 0 {
@@ -451,7 +460,7 @@ impl RingInner {
             }
             let next = {
                 let mut cq = if drain_all {
-                    self.cq.lock().unwrap_or_else(|e| e.into_inner())
+                    self.cq.lock().unwrap_or_else(PoisonError::into_inner)
                 } else {
                     match self.cq.try_lock() {
                         Ok(guard) => guard,

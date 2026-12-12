@@ -6,8 +6,8 @@ use crate::common::observe;
 use crate::device::buffer_pool::PooledAlignedBuffer;
 use crate::device::{Device, SECTOR};
 use crate::types::address::Address;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, PoisonError};
 
 impl HybridLog {
     /// Makes everything below `address` read-only. Once every session has
@@ -26,7 +26,10 @@ impl HybridLog {
             let log = self.storage.clone();
             let device = self.device.clone();
             self.epoch.bump_with_action(move || {
-                let _order = log.flush_order.lock().unwrap_or_else(|e| e.into_inner());
+                let _order = log
+                    .flush_order
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
                 let previous = log.safe_read_only.fetch_max(address);
                 if previous < address {
                     log.flush_range(device.as_ref(), previous, address);
@@ -165,7 +168,7 @@ impl HybridLogStorage {
         let mut completed = self
             .completed_flushes
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(PoisonError::into_inner);
         completed.insert(start.control(), end.control());
         let mut flushed = self.flushed_until.load();
         while let Some(end) = completed.remove(&flushed.control()) {

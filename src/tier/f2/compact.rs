@@ -12,8 +12,8 @@ use crate::store::maintenance::CompactionWork;
 use crate::types::address::Address;
 use crate::types::guid::Guid;
 use crate::types::kv::{Key, Value};
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, PoisonError};
 
 /// Options for [`F2Kv::compact_hot_with_options`] and [`F2Kv::compact_cold_with_options`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -277,7 +277,9 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
                             }
                         }
                     });
-                    if let Some(status) = *work.failure.lock().unwrap_or_else(|e| e.into_inner()) {
+                    if let Some(status) =
+                        *work.failure.lock().unwrap_or_else(PoisonError::into_inner)
+                    {
                         return Err(status);
                     }
                 }
@@ -288,7 +290,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
 
                 if options.shift_begin {
                     let retired = {
-                        let _cut = self.hot_cut.write().unwrap_or_else(|e| e.into_inner());
+                        let _cut = self.hot_cut.write().unwrap_or_else(PoisonError::into_inner);
                         source.advance_begin_and_collect_index(until, |collect| {
                             session.with_hot(|_| collect());
                         })
@@ -331,7 +333,9 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
                             }
                         }
                     });
-                    if let Some(status) = *work.failure.lock().unwrap_or_else(|e| e.into_inner()) {
+                    if let Some(status) =
+                        *work.failure.lock().unwrap_or_else(PoisonError::into_inner)
+                    {
                         return Err(status);
                     }
                 }

@@ -5,8 +5,8 @@
 //! past the epoch in which they were registered.
 use crate::types::guid::Guid;
 use std::cell::UnsafeCell;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 /// Default number of user session epoch slots (FASTER `kMaxNumThreads` parity).
 pub const MAX_SLOTS: usize = 128;
@@ -385,7 +385,7 @@ impl LightEpoch {
             let mut overflow = self
                 .overflow_drain
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .unwrap_or_else(PoisonError::into_inner);
             overflow.push((prior, overflow_action));
             self.overflow_count.0.fetch_add(1, Ordering::AcqRel);
             self.drain_count.0.fetch_add(1, Ordering::AcqRel);
@@ -421,7 +421,7 @@ impl LightEpoch {
                 let mut overflow = self
                     .overflow_drain
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                    .unwrap_or_else(PoisonError::into_inner);
                 if overflow.is_empty() {
                     Vec::new()
                 } else {
@@ -618,7 +618,7 @@ impl LightEpoch {
                 let mut overflow = self
                     .overflow_drain
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                    .unwrap_or_else(PoisonError::into_inner);
                 let mut ready = Vec::new();
                 let mut i = 0;
                 while i < overflow.len() {
