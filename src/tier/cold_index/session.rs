@@ -195,11 +195,10 @@ impl<'a> ColdIndexSession<'a> {
         let is_cas = matches!(change, Change::CompareExchange { .. });
         #[cfg(feature = "stats")]
         if let Some(ref s) = tracker {
-            match change {
-                Change::Reserve => s.record_find_or_create_unchecked(),
-                Change::CompareExchange { .. } => s.record_try_update_call(),
-                Change::Set(_) => s.record_update_unchecked(),
-                Change::Read => unreachable!(),
+            match update {
+                ColdIndexUpdate::Reserve => s.record_find_or_create_unchecked(),
+                ColdIndexUpdate::CompareExchange { .. } => s.record_try_update_call(),
+                ColdIndexUpdate::Set(_) => s.record_update_unchecked(),
             }
         }
         #[cfg(feature = "stats")]

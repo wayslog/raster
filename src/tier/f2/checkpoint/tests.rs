@@ -1174,6 +1174,7 @@ fn concurrent_f2_routed_rmw_and_checkpoint_across_4096_and_8191() {
 
 struct InMemF2Device {
     data: Mutex<Vec<u8>>,
+    on_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     fail_reads: std::sync::atomic::AtomicBool,
     fail_writes: std::sync::atomic::AtomicBool,
     fail_sync_on: AtomicU64,
@@ -1184,6 +1185,7 @@ impl InMemF2Device {
     fn new() -> Self {
         Self {
             data: Mutex::new(Vec::new()),
+            on_read: Mutex::new(None),
             fail_reads: std::sync::atomic::AtomicBool::new(false),
             fail_writes: std::sync::atomic::AtomicBool::new(false),
             fail_sync_on: AtomicU64::new(0),
@@ -1217,6 +1219,10 @@ impl crate::device::Device for InMemF2Device {
     }
 
     fn read_async(&self, offset: u64, len: usize, done: crate::device::ReadCallback) {
+        let on_read = self.on_read.lock().unwrap().take();
+        if let Some(action) = on_read {
+            action();
+        }
         if self.fail_reads.load(Ordering::Acquire) {
             done(Err(io::Error::other("injected f2 read failure")));
             return;
@@ -1831,6 +1837,54 @@ fn failed_hot_flush_reaches_disk_rmw_and_cold_promotion_callbacks() {
     drop(session);
     assert_eq!(store.checkpoint(), Err(Status::IoError));
     assert_eq!(store.latest_checkpoint(), Ok(previous));
+}
+
+#[test]
+fn waiting_for_background_compaction_drains_the_session_before_truncation() {
+    let fixture = Fixture::new();
+    let hot = Arc::new(InMemF2Device::new());
+    let store = Store::open_with_devices(
+        fixture.config.clone(),
+        hot.clone(),
+        Arc::new(InMemF2Device::new()),
+        Arc::new(InMemF2Device::new()),
+    )
+    .unwrap();
+    seed_hot_log(&store);
+    let begin = store.hot_store().begin_address();
+    let mut session = store.start_session();
+    let mut read = Get::new(1);
+    assert_eq!(session.read(&mut read, 1), Status::Pending);
+    let (entered, ready) = std::sync::mpsc::channel();
+    let (resume, blocked) = std::sync::mpsc::sync_channel(1);
+    let timeout = std::time::Duration::from_secs(5);
+    *hot.on_read.lock().unwrap() = Some(Box::new(move || {
+        entered.send(()).unwrap();
+        blocked.recv_timeout(timeout).unwrap();
+    }));
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let config = crate::AutoCompactionConfig {
+                threads: 1,
+                ..crate::AutoCompactionConfig::with_budget(16 << 10)
+            };
+            store.inner.auto_compact_layer(&config, true);
+        });
+        ready.recv_timeout(timeout).unwrap();
+        assert!(store.auto_compaction_scheduled());
+        assert_eq!(read.done.get(), None);
+        store.set_refresh_callback(Some(Arc::new(move || {
+            let _ = resume.try_send(());
+        })));
+        session.complete_pending_compactions();
+        store.set_refresh_callback(None);
+    });
+    assert_eq!(read.done.take(), Some((Status::Ok, 1)));
+    assert!(!store.auto_compaction_scheduled());
+    assert!(store.hot_store().begin_address() > begin);
+    assert_eq!(read_key(&mut session, 1, 2), 1);
+    assert_eq!(read.done.get(), None);
+    assert_eq!(store.pending_ios(), 0);
 }
 
 #[test]
