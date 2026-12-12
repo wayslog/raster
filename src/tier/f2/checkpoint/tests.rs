@@ -1026,6 +1026,7 @@ struct InMemF2Device {
     fail_reads: std::sync::atomic::AtomicBool,
     fail_writes: std::sync::atomic::AtomicBool,
     fail_sync_on: AtomicU64,
+    on_sync: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl InMemF2Device {
@@ -1035,6 +1036,7 @@ impl InMemF2Device {
             fail_reads: std::sync::atomic::AtomicBool::new(false),
             fail_writes: std::sync::atomic::AtomicBool::new(false),
             fail_sync_on: AtomicU64::new(0),
+            on_sync: Mutex::new(None),
         }
     }
 }
@@ -1081,6 +1083,10 @@ impl crate::device::Device for InMemF2Device {
     }
 
     fn sync(&self) -> io::Result<()> {
+        let on_sync = self.on_sync.lock().unwrap().take();
+        if let Some(action) = on_sync {
+            action();
+        }
         if self
             .fail_sync_on
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
@@ -1091,6 +1097,175 @@ impl crate::device::Device for InMemF2Device {
             Ok(())
         }
     }
+}
+
+#[test]
+fn latest_checkpoint_ignores_complete_components_awaiting_publication() {
+    let fixture = Fixture::new();
+    let hot = Arc::new(InMemF2Device::new());
+    let mut store = Store::open_with_devices(
+        fixture.config.clone(),
+        hot.clone(),
+        Arc::new(InMemF2Device::new()),
+        Arc::new(InMemF2Device::new()),
+    )
+    .unwrap();
+    let previous = store.checkpoint().unwrap();
+    let (entered, wait) = std::sync::mpsc::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    let device = Arc::downgrade(&hot);
+    *hot.on_sync.lock().unwrap() = Some(Box::new(move || {
+        *device.upgrade().unwrap().on_sync.lock().unwrap() = Some(Box::new(move || {
+            entered.send(()).unwrap();
+            resume.recv_timeout(Duration::from_secs(10)).unwrap();
+        }));
+    }));
+    let next = store.checkpoint_async(false, None).unwrap();
+    wait.recv_timeout(Duration::from_secs(10)).unwrap();
+    let visible = store.latest_checkpoint();
+    release.send(()).unwrap();
+    store.wait_for_checkpoint().unwrap();
+    assert_eq!(visible, Ok(previous));
+    assert_eq!(store.latest_checkpoint(), Ok(next));
+}
+
+#[test]
+fn panicking_device_never_leaves_an_unpublished_generation_after_wakeup() {
+    let fixture = Fixture::new();
+    let hot = Arc::new(InMemF2Device::new());
+    let mut store = Store::open_with_devices(
+        fixture.config.clone(),
+        hot.clone(),
+        Arc::new(InMemF2Device::new()),
+        Arc::new(InMemF2Device::new()),
+    )
+    .unwrap();
+    let previous = store.checkpoint().unwrap();
+    for concurrent in [true, false] {
+        let device = Arc::downgrade(&hot);
+        *hot.on_sync.lock().unwrap() = Some(Box::new(move || {
+            *device.upgrade().unwrap().on_sync.lock().unwrap() =
+                Some(Box::new(|| panic!("device sync interrupted")));
+        }));
+        if concurrent {
+            store.checkpoint_async(false, None).unwrap();
+            assert_eq!(store.wait_for_checkpoint(), Err(Status::IoError));
+        } else {
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| store.checkpoint()))
+                    .is_err()
+            );
+        }
+        assert_eq!(store.checkpoint_phase(), F2CheckpointPhase::Rest);
+        assert_eq!(store.latest_checkpoint(), Ok(previous));
+        for component in ["hot", "cold", "cold/cold-index"] {
+            for parent in ["index-checkpoints", "cpr-checkpoints"] {
+                let dir = fixture.config.root.join(component).join(parent);
+                assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "{dir:?}");
+                assert!(dir.join(previous.to_string()).is_dir());
+            }
+        }
+    }
+    let next = store.checkpoint_async(false, None).unwrap();
+    store.wait_for_checkpoint().unwrap();
+    assert_eq!(store.latest_checkpoint(), Ok(next));
+}
+
+#[test]
+fn damaged_component_before_publication_rolls_back_only_the_new_token() {
+    #[derive(Debug, Clone, Copy)]
+    enum Damage {
+        Truncated,
+        WrongBegin,
+        InvalidPair,
+        PreviousPair,
+    }
+    let fixture = Fixture::new();
+    let hot = Arc::new(InMemF2Device::new());
+    let index = Arc::new(InMemF2Device::new());
+    let data = Arc::new(InMemF2Device::new());
+    let open = || {
+        Store::open_with_devices(
+            fixture.config.clone(),
+            hot.clone(),
+            index.clone(),
+            data.clone(),
+        )
+        .unwrap()
+    };
+    let mut store = open();
+    seed_hot_log(&store);
+    let limit = store.hot_compaction_limit();
+    assert_eq!(store.compact_hot(limit, 1).unwrap().begin_address, limit);
+    let previous = store.checkpoint().unwrap();
+    for (component, device) in [("hot", &hot), ("cold/cold-index", &index), ("cold", &data)] {
+        let mut cases = vec![Damage::Truncated, Damage::WrongBegin];
+        if component == "cold" {
+            cases.extend([Damage::InvalidPair, Damage::PreviousPair]);
+        }
+        for damage in cases {
+            for concurrent in [true, false] {
+                let parent = fixture
+                    .config
+                    .root
+                    .join(component)
+                    .join("index-checkpoints");
+                *device.on_sync.lock().unwrap() = Some(Box::new(move || {
+                    let dir = fs::read_dir(parent)
+                        .unwrap()
+                        .map(|e| e.unwrap().path())
+                        .find(|path| !path.ends_with(previous.to_string()))
+                        .unwrap();
+                    match damage {
+                        Damage::Truncated => fs::write(dir.join("info.dat"), [0; 8]).unwrap(),
+                        Damage::WrongBegin => {
+                            let mut meta = IndexMetadata::read(&dir).unwrap();
+                            let first = Address::new(0, FIRST_VALID_OFFSET);
+                            assert!(meta.checkpoint_start_address > first);
+                            meta.log_begin_address = if meta.log_begin_address == first {
+                                meta.checkpoint_start_address
+                            } else {
+                                first
+                            };
+                            meta.write(&dir).unwrap();
+                        }
+                        Damage::InvalidPair => fs::write(dir.join("cold-index-token"), []).unwrap(),
+                        Damage::PreviousPair => {
+                            write_cold_index_token(&dir.join("cold-index-token"), previous).unwrap()
+                        }
+                    }
+                }));
+                let result = if concurrent {
+                    store.checkpoint_async(false, None).unwrap();
+                    store.wait_for_checkpoint()
+                } else {
+                    store.checkpoint().map(drop)
+                };
+                assert_eq!(
+                    result,
+                    Err(Status::Corruption),
+                    "{component} {damage:?} {concurrent}"
+                );
+                assert_eq!(store.latest_checkpoint(), Ok(previous));
+                for layer in ["hot", "cold", "cold/cold-index"] {
+                    for kind in ["index-checkpoints", "cpr-checkpoints"] {
+                        let parent = fixture.config.root.join(layer).join(kind);
+                        assert!(parent.join(previous.to_string()).is_dir());
+                        assert_eq!(
+                            fs::read_dir(&parent).unwrap().count(),
+                            1,
+                            "{parent:?} {damage:?} {concurrent}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    let next = store.checkpoint().unwrap();
+    drop(store);
+    let mut reopened = open();
+    reopened.recover(next).unwrap();
+    assert_eq!(read_key(&mut reopened.start_session(), 1, 1), 1);
 }
 
 #[test]

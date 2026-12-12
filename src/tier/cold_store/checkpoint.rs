@@ -82,7 +82,7 @@ impl<K: Key, V: Value> ColdStore<K, V> {
     }
 
     pub(crate) fn checkpoint_with_token(
-        &mut self,
+        &self,
         explicit_token: Option<Guid>,
         extra_sessions: Vec<(Guid, u64)>,
     ) -> Result<Guid, Status> {

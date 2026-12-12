@@ -420,43 +420,7 @@ impl<K: Key, V: Value> F2Kv<K, V> {
                 if let Some(p) = self.inner.persistent.as_ref() {
                     self.inner.clear_in_flight_floors(p);
                 }
-                let mut rt = self
-                    .inner
-                    .checkpoint
-                    .runtime
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                rt.callback = None;
-                rt.hot_driver_guid = None;
-                rt.hot_checkpoint_ceiling = None;
-                rt.cold_status = StoreCheckpointStatus::Idle;
-                rt.joint_result = Status::IoError;
-                rt.last_result = Status::IoError;
-                rt.pending_callbacks.clear();
-                rt.abandoned_guids.clear();
-                rt.callbacks_remaining = 0;
-                let elapsed_us = rt
-                    .started_at
-                    .take()
-                    .map_or(0, |t| t.elapsed().as_micros().min(u64::MAX as u128) as u64);
-                #[cfg(feature = "stats")]
-                if self.inner.hot.stats_collection_enabled() {
-                    self.inner
-                        .maintenance_stats
-                        .record_checkpoint_finish(false, elapsed_us);
-                }
-                crate::common::observe::trace_warn!(
-                    token = %joint_token,
-                    elapsed_us = elapsed_us,
-                    "f2 concurrent checkpoint failed to spawn worker thread"
-                );
-                self.inner
-                    .checkpoint
-                    .phase
-                    .store(F2CheckpointPhase::Rest as u8, Ordering::Release);
-                self.inner.checkpoint.done_cv.notify_all();
-                drop(rt);
-                self.inner.checkpoint.notify_admission_waiters();
+                self.inner.finish_run(Status::IoError, None);
                 Err(Status::IoError)
             }
         }
@@ -556,7 +520,6 @@ impl<K: Key, V: Value> F2Kv<K, V> {
             .persistent
             .as_ref()
             .ok_or(Status::InvalidArgument)?;
-        let catalog = p.read_catalog()?;
         let hot_dirs = self
             .inner
             .hot
@@ -569,7 +532,18 @@ impl<K: Key, V: Value> F2Kv<K, V> {
             .checkpoint_dirs()
             .ok_or(Status::InvalidArgument)?;
         let index_dirs = self.inner.cold.cold_index().checkpoint_dirs();
-        let disk_tokens = hot_checkpoint_tokens(&hot_dirs.root).map_err(|_| Status::IoError)?;
+        let mut disk_tokens = hot_checkpoint_tokens(&hot_dirs.root).map_err(|_| Status::IoError)?;
+        if self.checkpoint_phase() != F2CheckpointPhase::Rest {
+            let pending = self
+                .inner
+                .checkpoint
+                .runtime
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .joint_token;
+            disk_tokens.retain(|&token| token != pending);
+        }
+        let catalog = p.read_catalog()?;
 
         // Rank checkpoints by monotonic fold-over HLog progress BEFORE `version`
         // because upstream C++ `FasterKv::Recover` (`cc/src/core/faster.h:3483-3485`)
@@ -703,68 +677,39 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             .hot
             .checkpoint_dirs()
             .expect("persistent hot directories");
-        let hot_token = checkpoint_hot(&self.hot, token, extra_sessions.clone())?;
-        let cold_token = match self.cold.checkpoint_with_token(Some(token), extra_sessions) {
-            Ok(tok) => tok,
-            Err(status) => {
-                remove_checkpoint_token(hot_dirs, hot_token);
-                return Err(status);
-            }
-        };
         let cold_dirs = self
             .cold
             .data_store()
             .checkpoint_dirs()
             .expect("persistent cold directories");
-        let cold_index_token = match self.cold.paired_index_token(cold_token) {
-            Ok(tok) => tok,
-            Err(status) => {
-                remove_checkpoint_token(hot_dirs, hot_token);
-                remove_checkpoint_token(cold_dirs, cold_token);
-                return Err(status);
-            }
-        };
         let cold_index = self.cold.cold_index();
         let index_dirs = cold_index.checkpoint_dirs();
-        let cleanup_all = || {
-            remove_checkpoint_token(hot_dirs, hot_token);
-            remove_checkpoint_token(cold_dirs, cold_token);
-            remove_checkpoint_token(index_dirs, cold_index_token);
+        let mut rollback = CheckpointRollback {
+            token,
+            dirs: [hot_dirs, cold_dirs, index_dirs],
+            published: false,
         };
-        let hot = match Component::read(hot_dirs, self.hot.hlog(), hot_token) {
-            Ok(c) => c,
-            Err(status) => {
-                cleanup_all();
-                return Err(status);
-            }
-        };
-        let cold = match Component::read(cold_dirs, self.cold.data_store().hlog(), cold_token) {
-            Ok(c) => c,
-            Err(status) => {
-                cleanup_all();
-                return Err(status);
-            }
-        };
-        let index = match Component::read(index_dirs, cold_index.log(), cold_index_token) {
-            Ok(c) => c,
-            Err(status) => {
-                cleanup_all();
-                return Err(status);
-            }
-        };
+        let hot_token = checkpoint_hot(&self.hot, token, extra_sessions.clone())?;
+        let cold_token = self
+            .cold
+            .checkpoint_with_token(Some(token), extra_sessions)?;
+        if self.cold.paired_index_token(cold_token)? != cold_token {
+            return Err(Status::Corruption);
+        }
+        let hot = Component::read(hot_dirs, self.hot.hlog(), hot_token)?;
+        let cold = Component::read(cold_dirs, self.cold.data_store().hlog(), cold_token)?;
+        let index = Component::read(index_dirs, cold_index.log(), cold_token)?;
         for (component, dirs, log) in [
             (hot, hot_dirs, self.hot.hlog()),
             (cold, cold_dirs, self.cold.data_store().hlog()),
             (index, index_dirs, cold_index.log()),
         ] {
             if component.begin != log.begin.load() || component.end != log.tail() {
-                cleanup_all();
                 return Err(Status::Corruption);
             }
             if log.sync_device().is_err()
                 || sync_checkpoint_dirs(dirs, p.catalog_root.as_deref()).is_err()
             {
-                cleanup_all();
                 return Err(Status::IoError);
             }
         }
@@ -778,10 +723,8 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             },
             previous: old.map(|catalog| catalog.current),
         };
-        if let Err(status) = p.write_catalog(&catalog) {
-            cleanup_all();
-            return Err(status);
-        }
+        p.write_catalog(&catalog)?;
+        rollback.published = true;
         p.sessions
             .get_mut()
             .unwrap_or_else(|e| e.into_inner())
@@ -905,7 +848,27 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             core: &self,
             completed: false,
         };
-        self.run_concurrent_checkpoint_body(joint_token, session_snapshot, lazy_wait);
+        let mut hot_started = false;
+        let result = self.run_concurrent_checkpoint_body(
+            joint_token,
+            session_snapshot,
+            lazy_wait,
+            &mut hot_started,
+        );
+        if result.is_err()
+            && let Some(p) = self.persistent.as_ref()
+        {
+            self.clear_in_flight_floors(p);
+        }
+        let fallback_guids = (!hot_started).then(|| {
+            self.active_user_guids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .copied()
+                .collect()
+        });
+        self.finish_run(result.err().unwrap_or(Status::Ok), fallback_guids);
         panic_guard.completed = true;
     }
 
@@ -914,7 +877,8 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
         joint_token: Guid,
         session_snapshot: SessionSnapshot,
         lazy_wait: Duration,
-    ) {
+        hot_started: &mut bool,
+    ) -> Result<(), Status> {
         let p = self
             .persistent
             .as_ref()
@@ -929,6 +893,12 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             .checkpoint_dirs()
             .expect("persistent cold directories");
         let index_dirs = self.cold.cold_index().checkpoint_dirs();
+
+        let mut rollback = CheckpointRollback {
+            token: joint_token,
+            dirs: [hot_dirs, cold_dirs, index_dirs],
+            published: false,
+        };
 
         // Drain any already-running `compact_hot` and pin `hot.begin` before
         // starting the hot CPR checkpoint.
@@ -947,8 +917,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
             max_total: session_snapshot.max_completed,
         };
         let core_cb = self.clone();
-        let mut hot_started = false;
-        let hot_token = match self.hot.run_cpr_checkpoint_blocking_with_token(
+        let hot_token = self.hot.run_cpr_checkpoint_blocking_with_token(
             Some(joint_token),
             carried_extra,
             |driver_guid| {
@@ -977,48 +946,17 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
                     .unwrap_or_else(|e| e.into_inner())
                     .hot_driver_guid = driver_guid;
                 let token = start()?;
-                hot_started = true;
+                *hot_started = true;
                 Some(token)
             },
-        ) {
-            Ok(token) => token,
-            Err(status) => {
-                self.clear_in_flight_floors(p);
-                let fallback_guids = (!hot_started).then(|| {
-                    self.active_user_guids
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .iter()
-                        .copied()
-                        .collect()
-                });
-                self.finish_run(status, fallback_guids);
-                return;
-            }
-        };
+        )?;
 
-        let (hot_component, hot_start) =
-            match read_component_metadata(hot_dirs, self.hot.hlog(), hot_token) {
-                Ok((comp, start, _))
-                    if comp.begin == in_flight_hot_begin
-                        && comp.begin <= comp.end
-                        && comp.end <= self.hot.tail_address() =>
-                {
-                    (comp, start)
-                }
-                Ok(_) => {
-                    remove_checkpoint_token(hot_dirs, hot_token);
-                    self.clear_in_flight_floors(p);
-                    self.finish_run(Status::Corruption, None);
-                    return;
-                }
-                Err(status) => {
-                    remove_checkpoint_token(hot_dirs, hot_token);
-                    self.clear_in_flight_floors(p);
-                    self.finish_run(status, None);
-                    return;
-                }
-            };
+        let (hot_component, hot_start, _) =
+            read_component_metadata(hot_dirs, self.hot.hlog(), hot_token)?;
+        if hot_component.begin != in_flight_hot_begin || hot_component.end > self.hot.tail_address()
+        {
+            return Err(Status::Corruption);
+        }
 
         // Reset `compaction_completed` before publishing `ColdStoreCheckpoint`
         // so no compaction notification in the lazy window can be missed.
@@ -1049,195 +987,97 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
                 .lazy_lock
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            let waiting = |s: &mut state::LazyWaitState| {
+                !s.abort_wait && !s.compaction_completed && !s.skip_wait
+            };
             if !lazy_wait.is_zero() {
-                let deadline = Instant::now().checked_add(lazy_wait);
-                loop {
-                    if lazy.abort_wait {
-                        drop(lazy);
-                        remove_checkpoint_token(hot_dirs, hot_token);
-                        self.clear_in_flight_floors(p);
-                        self.finish_run(Status::Aborted, None);
-                        return;
-                    }
-                    if lazy.compaction_completed || lazy.skip_wait {
-                        break;
-                    }
-                    let (guard, timed_out) = if let Some(deadline) = deadline {
-                        let now = Instant::now();
-                        if now >= deadline {
-                            break;
-                        }
-                        let (guard, result) = self
-                            .checkpoint
-                            .lazy_cv
-                            .wait_timeout(lazy, deadline - now)
-                            .unwrap_or_else(|e| e.into_inner());
-                        (guard, result.timed_out())
-                    } else {
-                        let guard = self
-                            .checkpoint
-                            .lazy_cv
-                            .wait(lazy)
-                            .unwrap_or_else(|e| e.into_inner());
-                        (guard, false)
-                    };
-                    lazy = guard;
-                    if timed_out {
-                        if lazy.abort_wait {
-                            drop(lazy);
-                            remove_checkpoint_token(hot_dirs, hot_token);
-                            self.clear_in_flight_floors(p);
-                            self.finish_run(Status::Aborted, None);
-                            return;
-                        }
-                        break;
-                    }
-                }
-            } else if lazy.abort_wait {
-                drop(lazy);
-                remove_checkpoint_token(hot_dirs, hot_token);
-                self.clear_in_flight_floors(p);
-                self.finish_run(Status::Aborted, None);
-                return;
+                lazy = if Instant::now().checked_add(lazy_wait).is_some() {
+                    self.checkpoint
+                        .lazy_cv
+                        .wait_timeout_while(lazy, lazy_wait, waiting)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0
+                } else {
+                    self.checkpoint
+                        .lazy_cv
+                        .wait_while(lazy, waiting)
+                        .unwrap_or_else(|e| e.into_inner())
+                };
+            }
+            if lazy.abort_wait {
+                return Err(Status::Aborted);
             }
         }
 
-        let publish_result: Result<(), Status> = (|| {
-            let _maint = self.maintenance.lock().unwrap_or_else(|e| e.into_inner());
-            {
-                let mut rt = self
-                    .checkpoint
-                    .runtime
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                rt.cold_status = StoreCheckpointStatus::Active;
-                rt.hot_checkpoint_ceiling = None;
-            }
-            let in_flight_cold_begin = self.cold.data_store().begin_address();
-            let in_flight_index_begin = self.cold.cold_index().log().begin.load();
-            {
-                let mut floors = p.floors.write().unwrap_or_else(|e| e.into_inner());
-                floors.in_flight[1] = in_flight_cold_begin;
-                floors.in_flight[2] = in_flight_index_begin;
-            }
-            let merged = session_snapshot.merge(participating_sessions);
-            let merged_extra = merged.priority_ordered.clone();
-            let (cold_token, index_token) = match self
-                .cold
-                .checkpoint_concurrent_with_token(Some(joint_token), merged_extra)
-            {
-                Ok(tokens) => tokens,
-                Err(status) => {
-                    remove_checkpoint_token(hot_dirs, hot_token);
-                    return Err(status);
-                }
-            };
-            let cleanup_all = || {
-                remove_checkpoint_token(hot_dirs, hot_token);
-                remove_checkpoint_token(cold_dirs, cold_token);
-                remove_checkpoint_token(index_dirs, index_token);
-            };
-            let cold_component =
-                match Component::read(cold_dirs, self.cold.data_store().hlog(), cold_token) {
-                    Ok(c)
-                        if c.begin == in_flight_cold_begin
-                            && c.begin <= c.end
-                            && c.end <= self.cold.data_store().tail_address() =>
-                    {
-                        c
-                    }
-                    Ok(_) => {
-                        cleanup_all();
-                        return Err(Status::Corruption);
-                    }
-                    Err(status) => {
-                        cleanup_all();
-                        return Err(status);
-                    }
-                };
-            let index_component =
-                match Component::read(index_dirs, self.cold.cold_index().log(), index_token) {
-                    Ok(c)
-                        if c.begin == in_flight_index_begin
-                            && c.begin <= c.end
-                            && c.end <= self.cold.cold_index().log().tail() =>
-                    {
-                        c
-                    }
-                    Ok(_) => {
-                        cleanup_all();
-                        return Err(Status::Corruption);
-                    }
-                    Err(status) => {
-                        cleanup_all();
-                        return Err(status);
-                    }
-                };
-            match self.cold.paired_index_token(cold_token) {
-                Ok(paired) if paired == index_token => {}
-                Ok(_) => {
-                    cleanup_all();
-                    return Err(Status::Corruption);
-                }
-                Err(status) => {
-                    cleanup_all();
-                    return Err(status);
-                }
-            }
-            for (dirs, log) in [
-                (hot_dirs, self.hot.hlog()),
-                (cold_dirs, self.cold.data_store().hlog()),
-                (index_dirs, self.cold.cold_index().log()),
-            ] {
-                if log.sync_device().is_err()
-                    || sync_checkpoint_dirs(dirs, p.catalog_root.as_deref()).is_err()
-                {
-                    cleanup_all();
-                    return Err(Status::IoError);
-                }
-            }
-            let old = match p.read_catalog() {
-                Ok(old) => old,
-                Err(status) => {
-                    cleanup_all();
-                    return Err(status);
-                }
-            };
-            let catalog = Catalog {
-                current: Generation {
-                    token: joint_token,
-                    hot: hot_component,
-                    cold: cold_component,
-                    index: index_component,
-                    sessions: merged.sessions.clone(),
-                },
-                previous: old.map(|catalog| catalog.current),
-            };
-            if let Err(status) = p.write_catalog(&catalog) {
-                cleanup_all();
-                return Err(status);
-            }
-            p.sessions
+        let _maint = self.maintenance.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut rt = self
+                .checkpoint
+                .runtime
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .commit_checkpoint(session_snapshot.snapshot_seq, &merged, false);
+                .unwrap_or_else(|e| e.into_inner());
+            rt.cold_status = StoreCheckpointStatus::Active;
+            rt.hot_checkpoint_ceiling = None;
+        }
+        let in_flight_cold_begin = self.cold.data_store().begin_address();
+        let in_flight_index_begin = self.cold.cold_index().log().begin.load();
+        {
+            let mut floors = p.floors.write().unwrap_or_else(|e| e.into_inner());
+            floors.in_flight[1] = in_flight_cold_begin;
+            floors.in_flight[2] = in_flight_index_begin;
+        }
+        let merged = session_snapshot.merge(participating_sessions);
+        let merged_extra = merged.priority_ordered.clone();
+        let (cold_token, index_token) = self
+            .cold
+            .checkpoint_concurrent_with_token(Some(joint_token), merged_extra)?;
+        let cold_component = Component::read(cold_dirs, self.cold.data_store().hlog(), cold_token)?;
+        let index_component =
+            Component::read(index_dirs, self.cold.cold_index().log(), index_token)?;
+        if cold_component.begin != in_flight_cold_begin
+            || cold_component.end > self.cold.data_store().tail_address()
+            || index_component.begin != in_flight_index_begin
+            || index_component.end > self.cold.cold_index().log().tail()
+            || self.cold.paired_index_token(cold_token)? != index_token
+        {
+            return Err(Status::Corruption);
+        }
+        for (dirs, log) in [
+            (hot_dirs, self.hot.hlog()),
+            (cold_dirs, self.cold.data_store().hlog()),
+            (index_dirs, self.cold.cold_index().log()),
+        ] {
+            if log.sync_device().is_err()
+                || sync_checkpoint_dirs(dirs, p.catalog_root.as_deref()).is_err()
             {
-                let mut floors = p.floors.write().unwrap_or_else(|e| e.into_inner());
-                floors.retained = Some(RetainedFloor::from_catalog(&catalog));
-                floors.in_flight = [Address::MAX; 3];
-            }
-            self.reclaim_retired_checkpoints(&catalog);
-            self.try_truncate_logs();
-            Ok(())
-        })();
-
-        match publish_result {
-            Ok(()) => self.finish_run(Status::Ok, None),
-            Err(status) => {
-                self.clear_in_flight_floors(p);
-                self.finish_run(status, None);
+                return Err(Status::IoError);
             }
         }
+        let old = p.read_catalog()?;
+        let catalog = Catalog {
+            current: Generation {
+                token: joint_token,
+                hot: hot_component,
+                cold: cold_component,
+                index: index_component,
+                sessions: merged.sessions.clone(),
+            },
+            previous: old.map(|catalog| catalog.current),
+        };
+        p.write_catalog(&catalog)?;
+        rollback.published = true;
+        p.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .commit_checkpoint(session_snapshot.snapshot_seq, &merged, false);
+        {
+            let mut floors = p.floors.write().unwrap_or_else(|e| e.into_inner());
+            floors.retained = Some(RetainedFloor::from_catalog(&catalog));
+            floors.in_flight = [Address::MAX; 3];
+        }
+        self.reclaim_retired_checkpoints(&catalog);
+        self.try_truncate_logs();
+        Ok(())
     }
 
     fn recover_inner(&mut self, token: Guid) -> Result<Vec<Guid>, Status> {
@@ -1462,8 +1302,20 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
     }
 }
 
-fn remove_checkpoint_token(dirs: &CheckpointDirs, token: Guid) {
-    dirs.remove(token);
+struct CheckpointRollback<'a> {
+    token: Guid,
+    dirs: [&'a CheckpointDirs; 3],
+    published: bool,
+}
+
+impl Drop for CheckpointRollback<'_> {
+    fn drop(&mut self) {
+        if !self.published {
+            for dirs in self.dirs {
+                dirs.remove(self.token);
+            }
+        }
+    }
 }
 
 fn open_directories(config: &F2Config) -> io::Result<(Option<PathBuf>, Option<PathBuf>, PathBuf)> {

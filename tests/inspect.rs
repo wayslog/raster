@@ -157,6 +157,109 @@ fn damaged_artifacts_report_their_cause_through_the_cli() {
 }
 
 #[test]
+fn inspection_distinguishes_incomplete_roots_from_bad_files() {
+    let dir = TestDirectory::new("inspect-roots");
+    let (dirs, token) = empty_checkpoint(&dir);
+    let index = dirs.index(token);
+    fs::write(index.join("ht.dat"), [0; 128]).unwrap();
+    check_failure(&index, ArtifactKind::IndexCheckpointDir, "bucket count 2");
+    fs::remove_dir_all(dirs.root.join("index-checkpoints")).unwrap();
+    let report = inspect_path(&dir.0).unwrap();
+    assert!(report.valid);
+    assert_eq!(report.artifacts.len(), 1);
+    assert_eq!(report.artifacts[0].kind, ArtifactKind::CprCheckpointDir);
+    fs::write(dirs.root.join("index-checkpoints"), []).unwrap();
+    assert_eq!(
+        inspect_path(&dirs.root).unwrap_err().kind(),
+        std::io::ErrorKind::NotADirectory
+    );
+}
+
+#[test]
+fn catalog_disagreements_block_recovery_until_components_are_repaired() {
+    use raster::{F2Config, F2Kv};
+    let dir = TestDirectory::new("inspect-catalog");
+    let log = LogConfig {
+        page_bits: 12,
+        memory_pages: 4,
+        mutable_fraction: 0.5,
+    };
+    let cfg = F2Config {
+        hot_dir: "primary".into(),
+        cold_dir: "archive".into(),
+        hot_index_buckets: 64,
+        cold_index_buckets: 256,
+        hot_log: log,
+        cold_log: log,
+        cold_index_log: log,
+        ..F2Config::new(&dir.0)
+    };
+    let token = F2Kv::<u64, u64>::open(cfg.clone())
+        .unwrap()
+        .checkpoint()
+        .unwrap();
+    let dirs = CheckpointDirs {
+        root: dir.0.join(&cfg.hot_dir),
+    };
+    let (index, cpr) = (dirs.index(token), dirs.log(token));
+    let mut store = F2Kv::<u64, u64>::open(cfg).unwrap();
+    let original = IndexMetadata::read(&index).unwrap();
+    let log = LogMetadata::read(&cpr).unwrap();
+    let mut rejected = |messages: &[&str]| {
+        let report = inspect_path(&dir.0).unwrap();
+        assert!(!report.valid);
+        for message in messages {
+            assert!(
+                report.artifacts.iter().any(
+                    |a| !a.valid && a.error.as_deref().is_some_and(|err| err.contains(message))
+                ),
+                "{message}: {report:?}"
+            );
+        }
+        assert_eq!(store.recover(token), Err(Status::Corruption));
+    };
+    let next = Address::new(0, 128);
+    IndexMetadata {
+        checkpoint_start_address: next,
+        ..original
+    }
+    .write(&index)
+    .unwrap();
+    rejected(&["exceeds final_address"]);
+    IndexMetadata {
+        log_begin_address: next,
+        checkpoint_start_address: next,
+        ..original
+    }
+    .write(&index)
+    .unwrap();
+    LogMetadata {
+        final_address: next,
+        ..log.clone()
+    }
+    .write(&cpr)
+    .unwrap();
+    rejected(&["!= catalog begin", "!= catalog end"]);
+    IndexMetadata {
+        version: original.version + 1,
+        ..original
+    }
+    .write(&index)
+    .unwrap();
+    LogMetadata {
+        version: log.version + 1,
+        ..log.clone()
+    }
+    .write(&cpr)
+    .unwrap();
+    rejected(&["!= catalog version"]);
+    original.write(&index).unwrap();
+    log.write(&cpr).unwrap();
+    assert!(inspect_path(&dir.0).unwrap().valid);
+    assert_eq!(store.recover(token).unwrap(), []);
+}
+
+#[test]
 fn invalid_metadata_reports_the_field_and_allows_recovery_after_repair() {
     let dir = TestDirectory::new("inspect-metadata");
     let (dirs, token) = empty_checkpoint(&dir);
