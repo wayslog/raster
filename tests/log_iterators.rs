@@ -3,8 +3,8 @@
 mod common;
 
 use common::varlen::{self as variable, TestDirectory};
-use raster::device::{Device, FileDevice, ReadCallback, WriteCallback};
-use raster::*;
+use rasterkv::device::{Device, FileDevice, ReadCallback, WriteCallback};
+use rasterkv::*;
 use std::collections::BTreeMap;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -1086,7 +1086,7 @@ fn concurrent_iterator_no_spurious_oom_when_head_is_ready() {
     while let Some(s) = store.try_start_session() {
         sessions.push(s);
     }
-    assert_eq!(sessions.len(), raster::MAX_SESSIONS);
+    assert_eq!(sessions.len(), rasterkv::MAX_SESSIONS);
 
     // Both prefetched and unprefetched pages must complete cleanly via helper slots.
     let mut remaining_pages = 0usize;

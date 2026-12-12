@@ -1,10 +1,10 @@
 //! Integration tests for I/O error resilience, bounded segment FDs,
 //! O(delta) truncation, buffer-pool memory caps, and config validation (#41).
 
-use raster::device::{
+use rasterkv::device::{
     DEFAULT_MAX_OPEN_SEGMENTS, Device, DeviceOptions, FileDevice, ReadCallback, WriteCallback,
 };
-use raster::{
+use rasterkv::{
     Address, ColdIndex, ColdIndexConfig, ColdStore, ColdStoreConfig, DeleteContext, F2Config, F2Kv,
     FasterKv, KeyContext, LogConfig, MAX_CONFIGURABLE_SLOTS, ReadCacheConfig, ReadContext,
     RmwContext, Status, StoreConfig, UpsertContext, ValueSlot,
@@ -465,7 +465,7 @@ in_mem_size_mb = 128
     let store = FasterKv::<u64, AtomicU64>::open(StoreConfig {
         index_buckets: 1024,
         filepath: Some(dir.join("log")),
-        device: raster::DeviceOptions {
+        device: rasterkv::DeviceOptions {
             segment_bits: 12,
             io_threads: 2,
             max_open_segments: 4,

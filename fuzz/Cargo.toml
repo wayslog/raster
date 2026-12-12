@@ -1,5 +1,5 @@
 [package]
-name = "raster-fuzz"
+name = "rasterkv-fuzz"
 version = "0.0.0"
 publish = false
 edition = "2024"
@@ -11,7 +11,7 @@ cargo-fuzz = true
 arbitrary = { version = "=1.4.2", features = ["derive"] }
 libfuzzer-sys = "0.4"
 
-[dependencies.raster]
+[dependencies.rasterkv]
 path = ".."
 
 [[bin]]

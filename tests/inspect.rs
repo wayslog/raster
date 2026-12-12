@@ -1,8 +1,8 @@
 mod common;
 
 use common::varlen::TestDirectory;
-use raster::inspect::cli::run_with_args;
-use raster::{
+use rasterkv::inspect::cli::run_with_args;
+use rasterkv::{
     Address, ArtifactKind, CheckpointDirs, FasterKv, Guid, IndexMetadata, LogConfig, LogMetadata,
     SessionRecord, Status, StoreConfig, inspect_path,
 };
@@ -240,7 +240,7 @@ fn inspection_distinguishes_incomplete_roots_from_bad_files() {
 
 #[test]
 fn catalog_disagreements_block_recovery_until_components_are_repaired() {
-    use raster::{F2Config, F2Kv};
+    use rasterkv::{F2Config, F2Kv};
     let dir = TestDirectory::new("inspect-catalog");
     let log = LogConfig {
         page_bits: 12,

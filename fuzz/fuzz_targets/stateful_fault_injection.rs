@@ -2,8 +2,8 @@
 
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
-use raster::device::{ReadCallback, WriteCallback};
-use raster::{
+use rasterkv::device::{ReadCallback, WriteCallback};
+use rasterkv::{
     Address, BytesDelete, BytesRead, BytesRmw, BytesUpsert, Device, FasterKv, LogBuffering,
     LogConfig, Phase, ReadCacheConfig, SpanByte, SpanByteKey, Status, StoreConfig,
 };

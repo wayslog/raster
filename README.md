@@ -2,7 +2,36 @@
 
 RasterKV implements the FASTER single-store contract in Rust with inline fixed-size and variable-size records, session-level epoch protection, Pending operations, CPR fold-over checkpoints, recovery, compaction, index growth, and an optional read cache. F2 adds a hot store, a cold data log, and a disk-backed cold index. In-place concurrency belongs to the value type. The C++ reference is commit `321d872eabda6a0345c8bd76419f89723ed864ae`.
 
-Rust **1.98.1** is required (pinned in `rust-toolchain.toml` and CI until a broader MSRV is CI-tested). CI runs across Linux (`ubuntu-24.04`), macOS (`macos-15`), and Windows (`windows-latest`), including native Windows IOCP `FileDevice` (`direct = true`), Linux `--features io_uring` `IoUringDevice`, opt-in `--features stats` telemetry (with `serde::Serialize`, `LatencyHistogram`, and `MaintenanceStats`), opt-in `--features tracing` structured cold-path events, Miri safety verification, and ThreadSanitizer concurrency checks; C++ benchmark comparisons run on Linux. Configuration parsing uses Serde and TOML.
+## Quick start
+
+Add [`rasterkv`](https://crates.io/crates/rasterkv) to a project using Rust **1.98.1** or newer.
+
+```sh
+cargo add rasterkv
+```
+
+Write and read a byte string in an in-memory store.
+
+```rust
+use rasterkv::{BytesRead, BytesUpsert, FasterKv, SpanByte, SpanByteKey, Status, StoreConfig};
+
+fn main() {
+    let store = FasterKv::<SpanByteKey, SpanByte>::new(StoreConfig::default());
+    let mut session = store.start_session();
+    let mut put = BytesUpsert::<SpanByte>::new(b"hello", b"world");
+    assert_eq!(session.upsert(&mut put, 1), Status::Ok);
+    let mut get = BytesRead::<SpanByte>::new(b"hello");
+    assert_eq!(session.read(&mut get, 2), Status::Ok);
+    assert_eq!(get.bytes(), Some(b"world".as_slice()));
+}
+```
+
+See the [API documentation](https://docs.rs/rasterkv) for storage configuration and session management.
+Install the optional checkpoint inspector with `cargo install rasterkv --locked --bin raster-inspect`.
+
+## Building from source
+
+The repository pins Rust **1.98.1** in `rust-toolchain.toml` and CI. CI runs across Linux (`ubuntu-24.04`), macOS (`macos-15`), and Windows (`windows-latest`), including native Windows IOCP `FileDevice` (`direct = true`), Linux `--features io_uring` `IoUringDevice`, opt-in `--features stats` telemetry (with `serde::Serialize`, `LatencyHistogram`, and `MaintenanceStats`), opt-in `--features tracing` structured cold-path events (target `rasterkv`), Miri safety verification, and ThreadSanitizer concurrency checks. C++ benchmark comparisons run on Linux. Configuration parsing uses Serde and TOML.
 
 Zero-`unsafe` inline variable-length records are provided via `SpanByteKey`, `SpanByte`, `AtomicSpanByte`, and `BytesRead`/`BytesUpsert`/`BytesRmw`/`BytesDelete`. Sessions provide runtime-agnostic `complete_pending_wait` and `complete_pending_future` adapters, and offline checkpoint verification is provided via `raster-inspect [--json] <path>`.
 
@@ -14,10 +43,12 @@ cargo run --locked --example variable
 cargo run --locked --bin raster-inspect -- --help
 ```
 
-The smallest operation context implements `KeyContext`, plus the operation traits it needs:
+## Custom operation contexts
+
+The smallest operation context implements `KeyContext` plus the operation traits it needs.
 
 ```rust
-use raster::*;
+use rasterkv::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone)]
@@ -42,15 +73,15 @@ A session protects log memory until its next `refresh`. Call `refresh` periodica
 
 `compact` returns completed progress and a separate optional checkpoint result. Inspect `result.checkpoint` when a checkpoint was requested; a checkpoint failure does not roll back completed copying or truncation.
 
-- [Minimal fixed-size example](examples/basic.rs)
-- [Minimal variable-value example](examples/variable.rs)
-- [API and configuration contract](docs/03-功能与API契约.md)
-- [Architecture and terminology](CONTEXT.md)
-- [Implementation and acceptance plan](docs/06-变长键值与收尾计划.md)
-- [Review fixes and renewed acceptance](docs/07-审查修复与重新验收.md)
-- [Benchmark pairs and results](tools/performance/README.md)
-- [Production operations and troubleshooting runbook](docs/12-生产运维与排障手册.md)
-- [Document index](docs/README.md)
+- [Minimal fixed-size example](https://github.com/wayslog/raster/blob/main/examples/basic.rs)
+- [Minimal variable-value example](https://github.com/wayslog/raster/blob/main/examples/variable.rs)
+- [API and configuration contract](https://github.com/wayslog/raster/blob/main/docs/03-功能与API契约.md)
+- [Architecture and terminology](https://github.com/wayslog/raster/blob/main/CONTEXT.md)
+- [Implementation and acceptance plan](https://github.com/wayslog/raster/blob/main/docs/06-变长键值与收尾计划.md)
+- [Review fixes and renewed acceptance](https://github.com/wayslog/raster/blob/main/docs/07-审查修复与重新验收.md)
+- [Benchmark pairs and results](https://github.com/wayslog/raster/blob/main/tools/performance/README.md)
+- [Production operations and troubleshooting runbook](https://github.com/wayslog/raster/blob/main/docs/12-生产运维与排障手册.md)
+- [Document index](https://github.com/wayslog/raster/blob/main/docs/README.md)
 
 ## F2
 
@@ -62,13 +93,13 @@ cargo run --example f2 -- /tmp/raster-f2-example
 
 `F2Config::from_toml_str` and `from_toml_file` accept `[f2]`, `[f2.hot]`, and `[f2.cold]` tables (while `StoreConfig::from_toml_*` remains single-store only and explicitly rejects `[f2]`). Set the root with `f2.filepath` and choose separate child directories with each layer's `filepath`. Configure the hot log and index under `f2.hot.hlog` and `f2.hot.index`. Configure the cold data log under `f2.cold.hlog` and the disk-backed index under `f2.cold.index`. The cold index uses 32 slots per block. Its `table_size` sizes the in-memory hash table, and its `in_mem_size_mb` sets the memory window for index blocks. Each layer can set an optional `hlog.compaction` budget.
 
-Joint checkpoints support both quiescent (`F2Kv::checkpoint(&mut self)`, requiring drained sessions and stopped background compaction) and concurrent non-blocking (`F2Kv::checkpoint_async` / `checkpoint_async_with_wait`, running alongside active `F2Session`s and background `AutoCompaction` with an optional lazy compaction window) modes. On reopen, obtain the token with `latest_checkpoint`, then call `recover` before starting sessions. `continue_session` returns the serial recorded for a recovered session (`SessionHistory` carries forward un-resumed recovered sessions alongside completed sessions up to the configurable `F2Config::max_completed_sessions` cap, defaulting to 1,024, with eviction telemetry exposed via `F2Kv::session_history_evictions()`). The catalog keeps the current and previous complete generations and cleans up retired or orphan checkpoint directories after commit; uncheckpointed compacted segments and the cold index prefix are reclaimed safely via slow-path session pinning. When `hot_read_cache` is enabled, cold-store read hits are cached in the hot read cache (`in_cold_hlog`). Recovering the previous token makes it current before new writes can reuse log space. See [ADR 0004](docs/adr/0004-f2-quiescent-checkpoints.md) for the joint checkpoint and catalog design.
+Joint checkpoints support both quiescent (`F2Kv::checkpoint(&mut self)`, requiring drained sessions and stopped background compaction) and concurrent non-blocking (`F2Kv::checkpoint_async` / `checkpoint_async_with_wait`, running alongside active `F2Session`s and background `AutoCompaction` with an optional lazy compaction window) modes. On reopen, obtain the token with `latest_checkpoint`, then call `recover` before starting sessions. `continue_session` returns the serial recorded for a recovered session (`SessionHistory` carries forward un-resumed recovered sessions alongside completed sessions up to the configurable `F2Config::max_completed_sessions` cap, defaulting to 1,024, with eviction telemetry exposed via `F2Kv::session_history_evictions()`). The catalog keeps the current and previous complete generations and cleans up retired or orphan checkpoint directories after commit; uncheckpointed compacted segments and the cold index prefix are reclaimed safely via slow-path session pinning. When `hot_read_cache` is enabled, cold-store read hits are cached in the hot read cache (`in_cold_hlog`). Recovering the previous token makes it current before new writes can reuse log space. See [ADR 0004](https://github.com/wayslog/raster/blob/main/docs/adr/0004-f2-quiescent-checkpoints.md) for the joint checkpoint and catalog design.
 
-- [Minimal F2 counter example](examples/f2.rs)
-- [Paired F2 benchmark driver](examples/f2_bench.rs)
+- [Minimal F2 counter example](https://github.com/wayslog/raster/blob/main/examples/f2.rs)
+- [Paired F2 benchmark driver](https://github.com/wayslog/raster/blob/main/examples/f2_bench.rs)
 
 F2 devices are configured through `F2Config` / `DeviceOptions`, supporting buffered `FileDevice` (`direct = false`), `O_DIRECT` (Linux) or Windows IOCP `FILE_FLAG_NO_BUFFERING` (`direct = true`), and Linux `IoBackend::IoUring` (`--features io_uring`).
 
 ## License
 
-Licensed under the [MIT License](LICENSE). Portions of the algorithms, constants, and design contracts are derived from [Microsoft FASTER](https://github.com/microsoft/FASTER) (MIT License).
+Licensed under the [MIT License](https://github.com/wayslog/raster/blob/main/LICENSE). Portions of the algorithms, constants, and design contracts are derived from [Microsoft FASTER](https://github.com/microsoft/FASTER) (MIT License).

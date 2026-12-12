@@ -1,5 +1,5 @@
 //! Log truncation with ShiftBeginAddress, after FASTER's GC tests.
-use raster::*;
+use rasterkv::*;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -187,7 +187,7 @@ fn shift_begin_address_truncates_segments_and_index() {
         StoreConfig {
             index_buckets: 1 << 12,
             filepath: None,
-            device: raster::DeviceOptions {
+            device: rasterkv::DeviceOptions {
                 pre_allocate: true,
                 ..Default::default()
             },
@@ -267,7 +267,7 @@ fn gc_completes_while_sessions_keep_writing() {
         StoreConfig {
             index_buckets: 1 << 12,
             filepath: None,
-            device: raster::DeviceOptions {
+            device: rasterkv::DeviceOptions {
                 pre_allocate: true,
                 ..Default::default()
             },

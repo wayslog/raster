@@ -4,7 +4,7 @@
 mod common;
 
 use common::varlen::{TestDirectory, VarKey, VarRequest, VarValue};
-use raster::{
+use rasterkv::{
     ColdStore, ColdStoreConfig, DeleteContext, DeleteOptions, F2Kv, F2Session, FasterKv,
     FileDevice, Key, KeyContext, LogConfig, ReadCacheConfig, ReadContext, ReadOptions, RmwContext,
     Session, Status, StoreConfig, UpsertContext, ValueSlot,
@@ -93,7 +93,7 @@ fn read_u64(session: &mut Session<'_, u64, AtomicU64>, key: u64, serial: u64) ->
 fn drive_gc_and_drain(
     store: &FasterKv<u64, AtomicU64>,
     session: &mut Session<'_, u64, AtomicU64>,
-    target: raster::Address,
+    target: rasterkv::Address,
 ) {
     let done = Arc::new(AtomicBool::new(false));
     let flag = done.clone();
@@ -272,7 +272,7 @@ fn concurrent_high_churn_reads_writes_deletes_and_gc_reclaims_overflow_buckets()
                 session.refresh();
                 std::thread::yield_now();
             }
-            while store.system_state().phase != raster::Phase::Rest {
+            while store.system_state().phase != rasterkv::Phase::Rest {
                 session.complete_pending(false);
                 session.refresh();
             }

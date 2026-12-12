@@ -4,7 +4,7 @@
 //!
 //! - **Single-tier hybrid-log store** ([`FasterKv`]): concurrent hash index with
 //!   lock-free overflow reclamation, epoch-protected hybrid log, in-place mutable updates,
-//!   async `Pending` disk reads, fold-over CPR checkpoints with CRC32C verification,
+//!   async `Pending` disk reads, C++ FASTER-compatible fold-over CPR checkpoints,
 //!   online compaction, index growth, log scanning, and an optional read cache
 //!   ([`ReadCacheConfig`]).
 //! - **Two-tier hot/cold store** ([`F2Kv`]): pairs a hot [`FasterKv`] with a
@@ -21,13 +21,13 @@
 //! - **Pluggable storage devices & offline tools**: [`FileDevice`] (buffered,
 //!   Linux `O_DIRECT`, and Windows IOCP `FILE_FLAG_NO_BUFFERING`), Linux `IoUringDevice`
 //!   (`--features io_uring`), custom [`Device`] injection via
-//!   [`FasterKv::with_device`], and offline CRC32C verification via
+//!   [`FasterKv::with_device`], and offline checkpoint inspection via
 //!   [`inspect::inspect_path`] and the `raster-inspect` CLI.
 //!
 //! # Quick Start (Zero `unsafe`)
 //!
 //! ```rust
-//! use raster::{
+//! use rasterkv::{
 //!     BytesRead, BytesUpsert, FasterKv, LogConfig, SpanByte, SpanByteKey, Status, StoreConfig,
 //! };
 //!

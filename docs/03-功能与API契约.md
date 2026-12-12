@@ -2,7 +2,7 @@
 
 ## 当前 RasterKV API
 
-Rust 公共入口为 crate 根 `raster::*` 与分层子模块 `raster::{types, device, scan, store, tier, inspect}`（及可选 `raster::stats`；其中 F2 位于 `raster::tier::f2`、`raster::tier::cold_store`、`raster::tier::cold_index`）。这部分描述当前实现：已提供跨平台 `FileDevice`（含 Linux `O_DIRECT` 与 Windows IOCP `FILE_FLAG_NO_BUFFERING`）、Linux 可选 `--features io_uring` `IoUringDevice`、`NullDevice` 与组合化 `DeviceOptions`（嵌入 `StoreConfig::device`、`F2Config::device`、`ColdIndexConfig::device`、`ColdStoreConfig::{index_device,data_device}`），以及可选 `--features stats` / `--features tracing` 可观测接口；分层边界详见 [ADR 0008](adr/0008-layered-module-architecture-and-clean-crate-surface.md)。后面的 C++ API 调查保留历史证据，其中 `StorageDevice`/Azure Blob 与 C++ 二进制检查点互通已由 [ADR 0005](adr/0005-extended-storage-and-checkpoint-format-scope.md) 正式裁决为不支持（`wontfix`）。
+Rust 公共入口为 crate 根 `rasterkv::*` 与分层子模块 `rasterkv::{types, device, scan, store, tier, inspect}`（及可选 `rasterkv::stats`；其中 F2 位于 `rasterkv::tier::f2`、`rasterkv::tier::cold_store`、`rasterkv::tier::cold_index`）。这部分描述当前实现：已提供跨平台 `FileDevice`（含 Linux `O_DIRECT` 与 Windows IOCP `FILE_FLAG_NO_BUFFERING`）、Linux 可选 `--features io_uring` `IoUringDevice`、`NullDevice` 与组合化 `DeviceOptions`（嵌入 `StoreConfig::device`、`F2Config::device`、`ColdIndexConfig::device`、`ColdStoreConfig::{index_device,data_device}`），以及可选 `--features stats` / `--features tracing` 可观测接口；分层边界详见 [ADR 0008](adr/0008-layered-module-architecture-and-clean-crate-surface.md)。C++ FASTER 二进制检查点互通见 [ADR 0009](adr/0009-cpp-faster-binary-compatibility.md)。`StorageDevice`/Azure Blob 仍按 [ADR 0005](adr/0005-extended-storage-and-checkpoint-format-scope.md) 排除在支持范围外。
 
 ### 键、值和上下文
 
@@ -361,6 +361,6 @@ Rust 扫描页拥有记录副本，`ScannedRecord` 借用该页并提供 `addres
 - 新增 `FasterKv::set_refresh_callback` 与 `F2Kv::set_refresh_callback` 生命周期回调。
 - 可选 `--features tracing` 在冷路径输出结构化运维事件，关闭时零开销。
 - `--features stats` 派生 `serde::Serialize`，并新增 `LatencyHistogram` 与 `MaintenanceStats`。
-- 提供 `inspect_path` 与 `raster-inspect [--json] <path>` 离线校验全部 `RASTER*` 检查点。
+- 提供 `inspect_path` 与 `raster-inspect [--json] <path>` 离线检查单层和 F2 检查点。
 - `libaio`、冷层自定义设备与无锁 ReadCache 淘汰已裁决为 `wontfix`。
 - 上述完整裁决与约束详见 [ADR-0007](adr/0007-async-observability-and-edge-parity.md)。

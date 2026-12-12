@@ -1,6 +1,6 @@
 //! Buffered / O_DIRECT F2 benchmark paired with tools/performance/f2.cc.
 mod bench_support;
-use raster::{
+use rasterkv::{
     Address, CheckpointDirs, ColdStore, ColdStoreConfig, DeviceOptions, F2Config, F2Kv, FasterKv,
     Key, KeyContext, LogConfig, LogMetadata, ReadContext, RmwContext, Status, StoreConfig,
     UpsertContext, Value, ValueSlot,
@@ -157,7 +157,7 @@ fn run<const N: usize>(root: &Path, records: u64, requests: u64, rmw: bool, thre
     let hot = FasterKv::open(StoreConfig {
         filepath: Some(root.join("hot")),
         index_buckets: BUCKETS,
-        device: raster::DeviceOptions {
+        device: rasterkv::DeviceOptions {
             direct,
             io_threads,
             io_backend,

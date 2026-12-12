@@ -1,5 +1,5 @@
 //! Shared latency accounting and device setup for the paired benchmark drivers.
-use raster::device::{Device, FileDevice, IoBackend, MAX_IO_THREADS};
+use rasterkv::device::{Device, FileDevice, IoBackend, MAX_IO_THREADS};
 use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
@@ -93,7 +93,7 @@ pub fn open_bench_device(
             {
                 let _ = io_threads;
                 Arc::new(
-                    raster::IoUringDevice::open_with(dir.as_ref(), segment_bits, direct)
+                    rasterkv::IoUringDevice::open_with(dir.as_ref(), segment_bits, direct)
                         .expect("open IoUringDevice"),
                 )
             }

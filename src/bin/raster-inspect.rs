@@ -1,4 +1,4 @@
-//! Offline checkpoint inspection and CRC32C verification CLI for Raster.
+//! Offline checkpoint inspection CLI for RasterKV.
 //!
 //! Usage: `raster-inspect [--json] <path>`
 
@@ -10,6 +10,6 @@ fn main() -> ExitCode {
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
     let code =
-        raster::inspect::cli::run_with_args(env::args_os().skip(1), &mut stdout, &mut stderr);
+        rasterkv::inspect::cli::run_with_args(env::args_os().skip(1), &mut stdout, &mut stderr);
     ExitCode::from(code as u8)
 }
