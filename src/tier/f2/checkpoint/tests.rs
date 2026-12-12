@@ -181,6 +181,37 @@ fn component_checkpoint_failures_leave_the_catalog_visible() {
 }
 
 #[test]
+fn shared_checkpoint_discovery_ranks_uncatalogued_tokens_before_adoption() {
+    let fixture = Fixture::new();
+    let mut writer = fixture.open();
+    let path = writer.inner.persistent.as_ref().unwrap().catalog();
+    let first = writer.checkpoint().unwrap();
+    let catalog = || Catalog::read(&path).unwrap().unwrap();
+    let earlier = catalog();
+    let guid = {
+        let mut session = writer.start_session();
+        assert_eq!(session.upsert(&mut Put(42), 71), Status::Ok);
+        session.guid()
+    };
+    let latest = writer.checkpoint().unwrap();
+    drop(writer);
+    let mut newer = catalog();
+    assert_eq!(newer.previous.take().unwrap().token, first);
+    newer.write(&path).unwrap();
+    assert_eq!(fixture.open().latest_checkpoint(), Ok(latest));
+
+    earlier.write(&path).unwrap();
+    let mut reopened = fixture.open();
+    assert_eq!(reopened.latest_checkpoint(), Ok(latest));
+    assert_eq!(catalog().current.token, first);
+    assert_eq!(reopened.recover(latest).unwrap(), [guid]);
+    assert_eq!(catalog().current.token, latest);
+    let (mut session, serial) = reopened.continue_session(guid).unwrap();
+    assert_eq!(serial, 71);
+    assert_eq!(read_key(&mut session, 42, 72), 42);
+}
+
+#[test]
 fn incomplete_catalog_fields_block_discovery_and_recovery_until_repaired() {
     let fixture = Fixture::new();
     let mut writer = fixture.open();
@@ -1923,6 +1954,14 @@ fn compaction_read_errors_preserve_both_source_boundaries_until_retry() {
         };
         let begin = source.begin_address();
         assert!(until.page() > begin.page());
+        let misaligned = Address::new(begin.page(), begin.offset() + 8);
+        let invalid = if hot_source {
+            store.compact_hot(misaligned, 1)
+        } else {
+            store.compact_cold(misaligned, 1)
+        };
+        assert_eq!(invalid.unwrap_err(), Status::InvalidArgument);
+        assert_eq!(source.begin_address(), begin);
         device.fail_reads.store(true, Ordering::Release);
         for threads in [1, 3] {
             assert_eq!(compact(threads).unwrap_err(), Status::IoError);

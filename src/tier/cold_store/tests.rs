@@ -284,7 +284,7 @@ fn cold_checkpoint_reopens_and_restores_tombstones() {
 }
 
 #[test]
-fn replay_waits_for_a_disk_backed_index_update() {
+fn replay_orders_disk_backed_and_resident_updates_to_the_same_key() {
     let root = std::env::temp_dir().join(format!("raster-cold-replay-{}", Guid::new()));
     let (token, index_token) = {
         let mut store = ColdStore::<u64, u64>::open(&root, test_config(256)).unwrap();
@@ -303,9 +303,11 @@ fn replay_waits_for_a_disk_backed_index_update() {
             .final_address;
 
         let mut session = store.try_start_session().unwrap();
-        let mut op = request(0, 500);
-        let status = session.upsert(&mut op, 1);
-        assert_eq!(finish(&mut session, &op, status), Status::Ok);
+        for serial in 1..=2 {
+            let mut op = request(0, 500 + serial);
+            let status = session.upsert(&mut op, serial);
+            assert_eq!(finish(&mut session, &op, status), Status::Ok);
+        }
         drop(session);
         let token = store.checkpoint().unwrap();
 
@@ -346,7 +348,7 @@ fn replay_waits_for_a_disk_backed_index_update() {
     let mut session = store.try_start_session().unwrap();
     let mut op = request(0, 0);
     assert_eq!(session.read(&mut op, 1), Status::Ok);
-    assert_eq!(op.value, 500);
+    assert_eq!(op.value, 502);
     drop(session);
     drop(store);
     std::fs::remove_dir_all(root).unwrap();
