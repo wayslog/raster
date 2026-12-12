@@ -643,7 +643,7 @@ mod tests {
     fn cold_cache_drops_a_truncated_hot_chain_on_insert_and_copy_to_tail() {
         for truncate_first in [true, false] {
             let store = colliding_store();
-            let mut session = store.start_session();
+            let mut session = store.start_session_with_guid(Guid(1));
             let mut hot = CollidingOp {
                 key: CollidingKey(2),
                 value: 22,

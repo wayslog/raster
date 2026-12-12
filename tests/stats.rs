@@ -958,10 +958,54 @@ fn cold_index_op_stats_tracks_all_operations() {
 
     index.disable_stats_collection();
     assert!(!index.stats_collection_enabled());
-    let _ = session.lookup(1u64.hash(), 201, |_| {});
-    assert_eq!(index.stats().find_entry_calls, 3);
-
+    let published = |address| ColdIndexOutcome::Entry(ColdIndexEntry::Published(address));
+    let replace = ColdIndexUpdate::CompareExchange {
+        expected: ColdIndexEntry::Published(addr2),
+        address: addr,
+    };
+    let callback = done.clone();
+    done.set(None);
+    assert_eq!(
+        session.update(0u64.hash(), replace, 201, move |result| {
+            callback.set(Some(result));
+        }),
+        Err(Status::Pending)
+    );
     index.enable_stats_collection();
+    assert!(session.complete_pending(true));
+    assert_eq!(done.take(), Some(Ok(published(addr))));
+    let resumed = index.stats();
+    assert_eq!(resumed.try_update_entry_calls, s.try_update_entry_calls);
+    assert_eq!(
+        resumed.try_update_entry_success_count,
+        s.try_update_entry_success_count
+    );
+    assert_eq!(resumed.store.rmws, s.store.rmws);
+
+    index.disable_stats_collection();
+    assert_eq!(
+        session.lookup(0u64.hash(), 202, |_| {}),
+        Ok(published(addr))
+    );
+    assert_eq!(
+        session.update(0u64.hash(), ColdIndexUpdate::Set(addr2), 203, |_| {}),
+        Ok(published(addr2))
+    );
+    let muted = index.stats();
+    assert_eq!(muted.find_entry_calls, s.find_entry_calls);
+    assert_eq!(muted.find_entry_success_count, s.find_entry_success_count);
+    assert_eq!(muted.update_entry_calls, s.update_entry_calls);
+    index.enable_stats_collection();
+    assert_eq!(
+        session.update(0u64.hash(), replace, 204, |_| {}),
+        Ok(published(addr))
+    );
+    let resumed = index.stats();
+    assert_eq!(resumed.try_update_entry_calls, s.try_update_entry_calls + 1);
+    assert_eq!(
+        resumed.try_update_entry_success_count,
+        s.try_update_entry_success_count + 1
+    );
     index.reset_stats();
     assert_eq!(index.stats().find_entry_calls, 0);
 }

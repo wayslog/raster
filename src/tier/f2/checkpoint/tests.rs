@@ -1277,7 +1277,7 @@ impl crate::device::Device for InMemF2Device {
         }
         if self
             .fail_sync_on
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
             == Ok(1)
         {
             Err(io::Error::other("injected f2 sync failure"))

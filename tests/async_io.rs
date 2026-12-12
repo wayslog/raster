@@ -225,7 +225,7 @@ impl Device for QueuedMemoryDevice {
         if self.auto_complete_in_try_complete.load(Ordering::Acquire) {
             if self
                 .delay_polls
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |polls| {
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |polls| {
                     polls.checked_sub(1)
                 })
                 .is_ok()
