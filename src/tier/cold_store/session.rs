@@ -99,6 +99,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
     where
         C: ReadContext<K, V> + Clone + 'static,
     {
+        ctx.clear_read_result();
         #[cfg(feature = "stats")]
         let tracker = self.data.store().stats_counters().enabled().then(|| {
             Rc::new(crate::stats::ColdOpTracker::new(
@@ -268,6 +269,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
     where
         C: UpsertContext<K, V> + Clone + 'static,
     {
+        ctx.clear_write_status();
         #[cfg(feature = "stats")]
         let tracker = self.data.store().stats_counters().enabled().then(|| {
             Rc::new(crate::stats::ColdOpTracker::new(
@@ -304,6 +306,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
     where
         C: RmwContext<K, V> + Clone + 'static,
     {
+        ctx.clear_write_status();
         #[cfg(feature = "stats")]
         let tracker = self.data.store().stats_counters().enabled().then(|| {
             Rc::new(crate::stats::ColdOpTracker::new(
@@ -678,6 +681,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
     where
         C: DeleteContext<K> + Clone + 'static,
     {
+        ctx.clear_write_status();
         #[cfg(feature = "stats")]
         let tracker = self.data.store().stats_counters().enabled().then(|| {
             Rc::new(crate::stats::ColdOpTracker::new(
@@ -722,6 +726,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
     where
         C: UpsertContext<K, V> + Clone + 'static,
     {
+        ctx.clear_write_status();
         self.copy_if_head(ctx, expected, false, serial)
     }
 
@@ -848,9 +853,24 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
                 Ok(ColdIndexOutcome::Entry(entry) | ColdIndexOutcome::Conflict(entry)) => entry,
                 Err(status) => return status,
             };
-            if matches!(mutation, Mutation::Conditional { expected: snapshot, .. } if expected != snapshot)
+            if let Mutation::Conditional {
+                expected: snapshot, ..
+            } = mutation
             {
-                return Status::Aborted;
+                if expected != snapshot {
+                    return Status::Aborted;
+                }
+                if let ColdIndexEntry::Published(address) = snapshot {
+                    let log = self.data.store().hlog();
+                    if address < Address::new(0, crate::log::FIRST_VALID_OFFSET)
+                        || !log.valid_record_boundary(address)
+                    {
+                        return Status::InvalidArgument;
+                    }
+                    if address >= log.tail() {
+                        return Status::Aborted;
+                    }
+                }
             }
             if let Mutation::Delete { force: false } = mutation {
                 let status = self.check_delete_target(

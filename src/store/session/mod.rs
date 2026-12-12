@@ -203,6 +203,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         C: ReadContext<K, V> + Clone + 'static,
         F: FnMut(&mut C, Status) + 'static,
     {
+        ctx.clear_read_result();
         #[cfg(feature = "stats")]
         let collect = self.store.stats.enabled();
         #[cfg(feature = "stats")]
@@ -316,6 +317,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
     where
         C: UpsertContext<K, V> + Clone + 'static,
     {
+        ctx.clear_write_status();
         #[cfg(feature = "stats")]
         let collect = self.store.stats.enabled();
         #[cfg(feature = "stats")]
@@ -401,6 +403,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         C: RmwContext<K, V> + Clone + 'static,
         F: FnMut(&mut C, Status) + 'static,
     {
+        ctx.clear_write_status();
         #[cfg(feature = "stats")]
         let collect = self.store.stats.enabled();
         #[cfg(feature = "stats")]
@@ -525,6 +528,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
     where
         C: DeleteContext<K> + Clone + 'static,
     {
+        ctx.clear_write_status();
         #[cfg(feature = "stats")]
         let collect = self.store.stats.enabled();
         #[cfg(feature = "stats")]

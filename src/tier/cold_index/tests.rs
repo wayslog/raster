@@ -110,6 +110,18 @@ fn slots_and_outer_tags_remain_distinct() {
         ),
         Ok(ColdIndexOutcome::Conflict(entry(64)))
     );
+    assert_eq!(
+        session.update(0, ColdIndexUpdate::Set(Address::INVALID), 8, immediate),
+        Ok(ColdIndexOutcome::Entry(ColdIndexEntry::Reserved))
+    );
+    assert_eq!(
+        session.update(0, ColdIndexUpdate::Set(Address::new(0, 65)), 9, immediate),
+        Err(Status::InvalidArgument)
+    );
+    assert_eq!(
+        session.lookup(0, 10, immediate),
+        Ok(ColdIndexOutcome::Entry(ColdIndexEntry::Reserved))
+    );
 }
 
 #[test]

@@ -126,6 +126,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
     where
         C: RmwContext<K, V> + Clone + 'static,
     {
+        ctx.clear_write_status();
         #[cfg(feature = "stats")]
         let collect = self.hot().store().stats_counters().enabled();
         #[cfg(feature = "stats")]

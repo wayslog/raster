@@ -151,21 +151,21 @@ fn span_byte_sync_disk_pending_empty_read_cache_scan_compact_and_recovery() {
         );
 
         // Second read hits ReadCache synchronously.
-        let mut cached_read = BytesRead::<SpanByte>::new(b"k-0000");
-        assert_eq!(s.read(&mut cached_read, serial), Status::Ok);
+        assert_eq!(s.read(&mut pending_read, serial), Status::Ok);
         serial += 1;
-        assert_eq!(cached_read.bytes(), Some(expected_0.as_slice()));
+        assert_eq!(pending_read.bytes(), Some(expected_0.as_slice()));
+        assert_eq!(pending_read.result(), None);
 
         // Pending disk read on empty-value key distinguishes `Some(vec![])` from `None`.
-        let mut pending_empty = BytesRead::<SpanByte>::new(b"empty-val");
-        let st = s.read(&mut pending_empty, serial);
+        let st = s.read(&mut read_empty, serial);
         serial += 1;
         if st == Status::Pending {
+            assert_eq!(read_empty.bytes(), None);
             s.complete_pending(true);
-            assert_eq!(pending_empty.result(), Some((Status::Ok, Some(Vec::new()))));
+            assert_eq!(read_empty.result(), Some((Status::Ok, Some(Vec::new()))));
         } else {
             assert_eq!(st, Status::Ok);
-            assert_eq!(pending_empty.bytes(), Some(b"".as_slice()));
+            assert_eq!(read_empty.bytes(), Some(b"".as_slice()));
         }
 
         // Pending disk RMW on an evicted key.
@@ -202,8 +202,26 @@ fn span_byte_sync_disk_pending_empty_read_cache_scan_compact_and_recovery() {
         let mut scanner = store.scan(store.begin_address(), sro);
         while let Some(mut page) = scanner.next_page().unwrap() {
             for rec in page.records() {
-                let _k: &[u8] = rec.key_bytes();
-                let _v: Option<&[u8]> = rec.value_bytes();
+                let key = rec.key_bytes();
+                assert_eq!(rec.key.len(), key.len());
+                assert_eq!(rec.key.is_empty(), key.is_empty());
+                assert_eq!(
+                    rec.key.size() as usize,
+                    SpanByteKey::HEADER_SIZE + key.len()
+                );
+                if key.is_empty() {
+                    assert_eq!(rec.key.hash(), faster_hash(b""));
+                    assert_eq!(rec.key, empty_key.key());
+                    assert_eq!(rec.value_bytes(), Some(b"empty-key-payload".as_slice()));
+                }
+                if let Some(value) = rec.value {
+                    let bytes = rec.value_bytes().unwrap();
+                    assert_eq!(value.len(), bytes.len());
+                    assert_eq!(value.is_empty(), bytes.is_empty());
+                    assert_eq!(value.size() as usize, SpanByte::HEADER_SIZE + bytes.len());
+                } else {
+                    assert_eq!(rec.value_bytes(), None);
+                }
                 scanned_count += 1;
             }
             assert!(page.error().is_none());
@@ -218,10 +236,15 @@ fn span_byte_sync_disk_pending_empty_read_cache_scan_compact_and_recovery() {
         }
         assert_eq!(iter_count, scanned_count);
 
-        let conc = store.scan_concurrent(store.begin_address(), sro);
+        let conc = store.scan_concurrent(Address::default(), Address::MAX);
+        assert_eq!(conc.until(), sro);
         let mut conc_count = 0usize;
         let mut worker = conc.worker().unwrap();
         while let Some(page) = worker.next_page().unwrap() {
+            assert_eq!(
+                page.base(),
+                Address::new(page.page_id(), 0).max(store.begin_address())
+            );
             for rec in page.records() {
                 let _ = (rec.key_bytes(), rec.value_bytes());
                 conc_count += 1;
@@ -473,9 +496,9 @@ fn f2_span_byte_and_atomic_span_byte_migration_rmw_and_recovery() {
             } else {
                 assert_eq!(r0.bytes(), Some(expected0.as_slice()));
             }
-            let mut r0_cached = BytesRead::<AtomicSpanByte>::new(b"f2-key-000");
-            assert_eq!(s.read(&mut r0_cached, 2), Status::Ok);
-            assert_eq!(r0_cached.bytes(), Some(expected0.as_slice()));
+            assert_eq!(s.read(&mut r0, 2), Status::Ok);
+            assert_eq!(r0.bytes(), Some(expected0.as_slice()));
+            assert_eq!(r0.result(), None);
 
             // Cross-layer RMW promotes cold value into hot.
             let mut rmw1 = BytesRmw::<AtomicSpanByte>::new(b"f2-key-001", b"init", |cur| {
@@ -562,6 +585,8 @@ impl<K: Key, V: Value + Copy> ReadContext<K, V> for SimpleOp<K, V> {
 // SAFETY: `V` is a fixed-size `Copy` value; `put` initializes the full slot.
 unsafe impl<K: Key, V: Value + Copy> UpsertContext<K, V> for SimpleOp<K, V> {
     fn put(&mut self, slot: ValueSlot<'_, V>) {
+        assert_eq!(slot.len() as usize, size_of::<V>());
+        assert_eq!(slot.is_empty(), size_of::<V>() == 0);
         slot.write(self.value);
     }
     fn put_atomic(&mut self, _: &V) -> bool {

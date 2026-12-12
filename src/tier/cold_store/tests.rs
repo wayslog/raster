@@ -717,6 +717,55 @@ impl Device for InMemFaultDevice {
 }
 
 #[test]
+fn failed_index_and_data_reads_leave_cold_mutations_unpublished() {
+    use std::sync::atomic::Ordering;
+
+    let index = Arc::new(InMemFaultDevice::new());
+    let data = Arc::new(InMemFaultDevice::new());
+    let store =
+        ColdStore::with_devices(test_config(2048), None, index.clone(), data.clone()).unwrap();
+    let mut session = store.start_session();
+    for key in 1..=2048 {
+        let mut op = request(key, key);
+        let status = session.upsert(&mut op, key);
+        assert_eq!(finish(&mut session, &op, status), Status::Ok);
+    }
+    let tail = store.log_size();
+    let mut serial = 2048;
+    for (device, upsert_reads_device) in [(&index, true), (&data, false)] {
+        device.fail_reads.store(true, Ordering::Release);
+        let mut update = request(1, 9);
+        let delete = request(1, 0);
+        assert_eq!(session.rmw(&mut update, serial + 1), Status::Pending);
+        assert_eq!(
+            session.delete(&delete, serial + 2, DeleteOptions::default()),
+            Status::Pending
+        );
+        serial += 2;
+        assert!(session.complete_pending(true));
+        for op in [&update, &delete] {
+            assert_eq!(op.completion.take().unwrap().0, Status::IoError);
+        }
+        if upsert_reads_device {
+            serial += 1;
+            assert_eq!(session.upsert(&mut update, serial), Status::Pending);
+            assert!(session.complete_pending(true));
+            assert_eq!(update.completion.take().unwrap().0, Status::IoError);
+        }
+        assert_eq!(store.pending_ios(), 0);
+        assert_eq!(store.log_size(), tail);
+        assert!(device.failed_reads.load(Ordering::Acquire) >= 2);
+        device.fail_reads.store(false, Ordering::Release);
+    }
+    let mut update = request(1, 9);
+    let status = session.rmw(&mut update, serial + 1);
+    assert_eq!(finish(&mut session, &update, status), Status::Ok);
+    let mut read = request(1, 0);
+    assert_eq!(session.read(&mut read, serial + 2), Status::Ok);
+    assert_eq!(read.value, 10);
+}
+
+#[test]
 fn pure_in_memory_cold_store_evicted_ops_without_tempdir() {
     use std::sync::atomic::Ordering;
 
