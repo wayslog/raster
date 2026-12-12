@@ -9,6 +9,8 @@
 pub(crate) mod admit;
 pub(crate) mod pending;
 mod state_machine;
+#[cfg(test)]
+mod tests;
 pub(crate) mod tier_ext;
 
 pub use admit::PausedSession;

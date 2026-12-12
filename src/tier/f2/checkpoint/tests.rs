@@ -1446,6 +1446,69 @@ fn interrupted_promotion_during_prepare_releases_the_old_lock() {
 }
 
 #[test]
+fn cold_checkpoint_reports_blocking_sessions_in_each_log_without_the_driver() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let mut index = store.inner.cold.cold_index().try_start_session().unwrap();
+    let mut data = store.inner.cold.data_store().start_session();
+    let token = store.checkpoint_async(false, None).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    for guid in [index.guid(), data.guid()] {
+        while !store.checkpoint_pending_sessions().contains(&guid) {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            store.checkpoint_phase(),
+            F2CheckpointPhase::ColdStoreCheckpoint
+        );
+        assert_eq!(store.checkpoint_pending_sessions(), vec![guid]);
+        if guid == index.guid() {
+            assert!(index.complete_pending(true));
+        } else {
+            assert!(data.complete_pending(true));
+        }
+    }
+    drop(index);
+    drop(data);
+    assert_eq!(store.wait_for_checkpoint(), Ok(()));
+    assert!(store.checkpoint_pending_sessions().is_empty());
+    assert_eq!(store.latest_checkpoint(), Ok(token));
+}
+
+#[test]
+fn compaction_wakes_an_unbounded_lazy_checkpoint_and_preserves_both_layers() {
+    use super::super::F2CompactionOptions;
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    seed_hot_log(&store);
+    let until = store.hot_compaction_limit();
+    let token = store
+        .checkpoint_async_with_wait(Duration::MAX, None)
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while store.checkpoint_phase() != F2CheckpointPhase::ColdStoreCheckpoint {
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    let result = store
+        .compact_hot_with_options(until, F2CompactionOptions::default())
+        .unwrap();
+    assert_eq!(result.begin_address, until);
+    while store.checkpoint_phase() != F2CheckpointPhase::Rest {
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    assert_eq!(store.wait_for_checkpoint(), Ok(()));
+    drop(store);
+    let mut reopened = fixture.open();
+    reopened.recover(token).unwrap();
+    let mut session = reopened.start_session();
+    assert_eq!(read_key(&mut session, 1, 1), 1);
+    assert_eq!(read_key(&mut session, 2048, 2), 2048);
+}
+
+#[test]
 fn cold_promotion_retries_after_an_old_writer_changes_or_holds_the_hot_head() {
     use crate::store::state::Phase;
     for replace in [false, true] {
