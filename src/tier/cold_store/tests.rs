@@ -643,6 +643,8 @@ fn standalone_checkpoint_failure_cleans_up_orphan_index_checkpoint_dir() {
 
 struct InMemFaultDevice {
     data: Mutex<Vec<u8>>,
+    defer: std::sync::atomic::AtomicBool,
+    queued: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     fail_reads: Arc<std::sync::atomic::AtomicBool>,
     fail_writes: std::sync::atomic::AtomicBool,
     fail_sync: std::sync::atomic::AtomicBool,
@@ -655,6 +657,8 @@ impl InMemFaultDevice {
     fn new() -> Self {
         Self {
             data: Mutex::new(Vec::new()),
+            defer: false.into(),
+            queued: Mutex::new(None),
             fail_reads: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fail_writes: std::sync::atomic::AtomicBool::new(false),
             fail_sync: std::sync::atomic::AtomicBool::new(false),
@@ -662,6 +666,15 @@ impl InMemFaultDevice {
             failed_reads: std::sync::atomic::AtomicUsize::new(0),
             on_read_arm: Mutex::new(None),
         }
+    }
+
+    fn defer_read(&self) {
+        self.defer.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn resume_read(&self) {
+        let complete = self.queued.lock().unwrap().take().expect("queued read");
+        complete();
     }
 }
 
@@ -704,7 +717,12 @@ impl Device for InMemFaultDevice {
             out[..copy_end - start].copy_from_slice(&buf[start..copy_end]);
         }
         drop(buf);
-        done(Ok(out));
+        if self.defer.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            let job = Box::new(move || done(Ok(out)));
+            assert!(self.queued.lock().unwrap().replace(job).is_none());
+        } else {
+            done(Ok(out));
+        }
     }
 
     fn sync(&self) -> io::Result<()> {
@@ -713,6 +731,93 @@ impl Device for InMemFaultDevice {
         } else {
             Ok(())
         }
+    }
+}
+
+#[test]
+fn timeouts_and_dropped_futures_preserve_cold_index_and_data_continuations() {
+    use std::task::{Context, Waker};
+    use std::time::Duration;
+    let index = Arc::new(InMemFaultDevice::new());
+    let data = Arc::new(InMemFaultDevice::new());
+    let store =
+        ColdStore::with_devices(test_config(2048), None, index.clone(), data.clone()).unwrap();
+    let mut session = store.start_session();
+    for key in 1..=2048 {
+        let mut op = request(key, key);
+        let status = session.upsert(&mut op, key);
+        assert_eq!(finish(&mut session, &op, status), Status::Ok);
+    }
+    let wait = Some(Duration::from_millis(5));
+    let mut cx = Context::from_waker(Waker::noop());
+    {
+        let mut lookup = store.index.try_start_session().unwrap();
+        let result = Rc::new(Cell::new(None));
+        let observed = result.clone();
+        index.defer_read();
+        assert_eq!(
+            lookup.lookup(1u64.hash(), 1, move |r| observed.set(Some(r))),
+            Err(Status::Pending)
+        );
+        assert!(!lookup.complete_pending_wait(wait));
+        assert!(
+            std::pin::pin!(lookup.complete_pending_future())
+                .poll(&mut cx)
+                .is_pending()
+        );
+        assert!(result.get().is_none());
+        index.resume_read();
+        assert!(lookup.complete_pending(true));
+        assert!(matches!(
+            result.take(),
+            Some(Ok(ColdIndexOutcome::Entry(ColdIndexEntry::Published(_))))
+        ));
+    }
+    let mut op = request(1, 0);
+    index.defer_read();
+    data.defer_read();
+    assert_eq!(session.read(&mut op, 2049), Status::Pending);
+    assert!(!session.complete_pending_wait(wait));
+    assert!(
+        std::pin::pin!(session.complete_pending_future())
+            .poll(&mut cx)
+            .is_pending()
+    );
+    index.resume_read();
+    assert!(!session.complete_pending_wait(wait));
+    assert!(op.completion.get().is_none());
+    assert!(session.has_in_flight_disk_io());
+    data.resume_read();
+    assert!(session.complete_pending(true));
+    assert_eq!(op.completion.take(), Some((Status::Ok, 1)));
+    assert_eq!(store.pending_ios(), 0);
+
+    let mut writer = store.start_session();
+    for (key, delete) in [(2, false), (3, true)] {
+        let mut op = request(key, 9);
+        data.defer_read();
+        let status = if delete {
+            session.delete(&op, 2048 + key, DeleteOptions::default())
+        } else {
+            session.rmw(&mut op, 2048 + key)
+        };
+        assert_eq!(status, Status::Pending);
+        assert!(!session.complete_pending_wait(wait));
+        let mut update = request(key, 1000);
+        let status = writer.upsert(&mut update, key);
+        assert_eq!(finish(&mut writer, &update, status), Status::Ok);
+        data.resume_read();
+        assert!(session.complete_pending(true));
+        assert_eq!(op.completion.take().unwrap().0, Status::Ok);
+        let mut verify = request(key, 0);
+        let status = writer.read(&mut verify, key + 1);
+        if delete {
+            assert_eq!(finish(&mut writer, &verify, status), Status::NotFound);
+        } else {
+            assert_eq!(status, Status::Ok);
+            assert_eq!(verify.value, 1009);
+        }
+        assert_eq!(store.pending_ios(), 0);
     }
 }
 
