@@ -13,6 +13,7 @@ RasterKV 是 FASTER 的 Rust 实现，按 FASTER C++ 契约重写，性能目标
 | [审查修复与重新验收](07-审查修复与重新验收.md) | 并发与健全性修复、资源边界、检查点结果语义及新测量方案 |
 | [C++ FASTER 完整功能对齐路线图](11-C++FASTER完整功能对齐路线图.md) | 相对 C++ `321d872e` 的完整功能缺口审计、完成目标与 M1–M4 路线图 |
 | [生产运维与排障手册](12-生产运维与排障手册.md) | 容量规划、会话与 Epoch 调度、检查点备份、Linux/io_uring 调优与排障 |
+| [测试覆盖率](13-测试覆盖率.md) | 常用路径、故障传播、恢复边界和覆盖率检查命令 |
 | [ADR 0001](adr/0001-adopt-faster-cpp-contract.md) | 采用 FASTER C++ 契约并重写引擎的决策 |
 | [ADR 0002](adr/0002-variable-length-records.md) | KeyContext、ValueSlot、变长记录与默认操作快路径 |
 | [ADR 0003](adr/0003-deferred-log-ownership.md) | 延迟日志任务的所有权、扫描借用边界与审查修复 |
