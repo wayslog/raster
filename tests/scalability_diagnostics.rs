@@ -4,7 +4,7 @@
 //! - RAII idle session pause/resume (`Session::pause` / `F2Session::pause`)
 //! - Stalled-session & epoch-lag diagnostics (`epoch_diagnostics`, `checkpoint_pending_sessions`)
 
-use raster::{
+use rasterkv::{
     Address, DeleteContext, F2CheckpointPhase, F2Config, F2Kv, FasterKv, Guid, KeyContext,
     LogConfig, MAX_CONFIGURABLE_SLOTS, MAX_SESSIONS, ReadContext, RmwContext, Status, StoreConfig,
     UpsertContext, ValueSlot,

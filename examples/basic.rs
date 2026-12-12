@@ -1,5 +1,5 @@
 //! Minimal fixed-size store usage: cargo run --example basic.
-use raster::*;
+use rasterkv::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone)]
@@ -33,7 +33,7 @@ impl ReadContext<u64, AtomicU64> for Request {
 fn main() {
     let store = FasterKv::<u64, AtomicU64>::new(StoreConfig {
         index_buckets: 64,
-        log: raster::LogConfig {
+        log: rasterkv::LogConfig {
             page_bits: 12,
             memory_pages: 8,
             mutable_fraction: 0.5,

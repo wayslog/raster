@@ -1,5 +1,5 @@
 //! CPR checkpoints and recovery, after FASTER `cc/test/recovery_test.h`.
-use raster::*;
+use rasterkv::*;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -37,7 +37,7 @@ fn store(dir: &std::path::Path) -> Store {
         StoreConfig {
             index_buckets: 1 << 12,
             filepath: None,
-            device: raster::DeviceOptions {
+            device: rasterkv::DeviceOptions {
                 pre_allocate: true,
                 ..Default::default()
             },
@@ -413,19 +413,19 @@ fn recover_prefix(threads: u64, name: &str) {
 /// Diagnostic: prints every log record of `key` from the segment file.
 fn dump_key(
     dir: &std::path::Path,
-    token: raster::Guid,
+    token: rasterkv::Guid,
     key: u64,
-    guids: &[raster::Guid],
+    guids: &[rasterkv::Guid],
     serials: &[u64],
     keys: u64,
 ) {
-    use raster::{CheckpointDirs, IndexMetadata, LogMetadata};
+    use rasterkv::{CheckpointDirs, IndexMetadata, LogMetadata};
     let dirs = CheckpointDirs {
         root: dir.join("checkpoints"),
     };
     let index = IndexMetadata::read(&dirs.index(token)).unwrap();
     let log = LogMetadata::read(&dirs.log(token)).unwrap();
-    let addr = |a: raster::Address| (a.page(), a.offset());
+    let addr = |a: rasterkv::Address| (a.page(), a.offset());
     eprintln!(
         "start={:?} final={:?} serials={serials:?}",
         addr(index.checkpoint_start_address),
@@ -738,7 +738,7 @@ fn direct_rc_store(dir: &std::path::Path) -> Store {
         StoreConfig {
             index_buckets: 64,
             filepath: None,
-            device: raster::DeviceOptions {
+            device: rasterkv::DeviceOptions {
                 pre_allocate: true,
                 ..Default::default()
             },

@@ -1,11 +1,11 @@
 #![cfg(feature = "stats")]
 
-use raster::device::{Device, FileDevice, ReadCallback, WriteCallback};
-use raster::stats::{
+use rasterkv::device::{Device, FileDevice, ReadCallback, WriteCallback};
+use rasterkv::stats::{
     ColdIndexOpStats, ColdStoreStats, F2Stats, HashIndexOpStats, IoStats, OpStats, PER_REQ_BUCKETS,
     ReadCacheStats, StoreStats,
 };
-use raster::{
+use rasterkv::{
     Address, ColdIndex, ColdIndexConfig, ColdIndexEntry, ColdIndexOutcome, ColdIndexUpdate,
     ColdStore, ColdStoreConfig, DeleteContext, DeleteOptions, F2Kv, FasterKv, Guid, Key,
     KeyContext, LogConfig, ReadCacheConfig, ReadContext, RmwContext, Status, StoreConfig,
@@ -610,7 +610,7 @@ fn timers_refresh_special_phases_and_throttling() {
     let slow_store = FasterKv::<u64, u64>::with_device(
         StoreConfig {
             index_buckets: 64,
-            device: raster::DeviceOptions {
+            device: rasterkv::DeviceOptions {
                 max_pending_ios: 1,
                 ..Default::default()
             },
@@ -775,7 +775,7 @@ fn io_stats_tracks_file_device_buffered_and_direct() {
 #[cfg(all(target_os = "linux", feature = "io_uring", not(miri)))]
 #[test]
 fn io_stats_tracks_io_uring_device() {
-    use raster::IoUringDevice;
+    use rasterkv::IoUringDevice;
 
     let probe_dir = temp_dir("io-uring-probe");
     let _probe_guard = TempDirGuard(probe_dir.clone());
@@ -842,7 +842,7 @@ fn io_stats_tracks_io_uring_device() {
         assert!(io.bytes_written >= 4096);
         assert!(io.read_count >= 1);
         if direct {
-            assert!(io.bytes_read >= raster::device::SECTOR);
+            assert!(io.bytes_read >= rasterkv::device::SECTOR);
         } else {
             assert!(io.bytes_read > 0);
         }
@@ -1364,13 +1364,13 @@ fn print_stats_writes_each_store_report_to_stderr() {
         },
     )
     .unwrap();
-    let store = F2Kv::<u64, u64>::open(raster::F2Config {
+    let store = F2Kv::<u64, u64>::open(rasterkv::F2Config {
         hot_index_buckets: 64,
         cold_index_buckets: 64,
         hot_log: SMALL_LOG,
         cold_index_log: SMALL_LOG,
         cold_log: SMALL_LOG,
-        ..raster::F2Config::new(dir.0.join("store"))
+        ..rasterkv::F2Config::new(dir.0.join("store"))
     })
     .unwrap();
     if std::env::var_os("RASTER_STATS_CHILD").is_some() {

@@ -2,7 +2,7 @@
 
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
-use raster::{
+use rasterkv::{
     Address, AtomicSpanByte, BytesDelete, BytesRead, BytesRmw, BytesUpsert, F2CheckpointPhase,
     F2CompactionOptions, F2Config, F2Kv, F2Session, Key, LogConfig, PausedF2Session, Phase,
     ReadCacheConfig, SpanByte, SpanByteKey, Status, Value,

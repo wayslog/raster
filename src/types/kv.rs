@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU32, AtomicU64};
 /// bytes must be restricted to complete keys supplied by the engine.
 ///
 /// ```compile_fail
-/// use raster::Key;
+/// use rasterkv::Key;
 /// #[derive(PartialEq, Eq)]
 /// struct InvalidKey(u64);
 /// impl Key for InvalidKey {
@@ -97,7 +97,7 @@ pub unsafe trait Key: Eq + Sized + Send + Sync + 'static {
 /// must preserve the allocation size and the type's validity invariants.
 ///
 /// ```compile_fail
-/// use raster::{Value, ValueSlot};
+/// use rasterkv::{Value, ValueSlot};
 /// struct InvalidValue(u64);
 /// impl Value for InvalidValue {
 ///     fn size(&self) -> u32 { 4096 }
@@ -193,7 +193,7 @@ impl<V> ValueSlot<'_, V> {
 /// data until completion. Methods must return normally rather than unwind.
 ///
 /// ```compile_fail
-/// use raster::KeyContext;
+/// use rasterkv::KeyContext;
 /// struct InvalidContext(u64);
 /// impl KeyContext<u64> for InvalidContext {
 ///     fn key(&self) -> &u64 { &self.0 }
@@ -312,7 +312,7 @@ pub trait ReadContext<K: Key, V: Value>: KeyContext<K> {
 /// writes. Callbacks return normally, and pending clones uphold the same contract.
 ///
 /// ```compile_fail
-/// use raster::{KeyContext, UpsertContext, ValueSlot};
+/// use rasterkv::{KeyContext, UpsertContext, ValueSlot};
 /// #[derive(Clone)]
 /// struct MissingInitialization(u64);
 /// unsafe impl KeyContext<u64> for MissingInitialization {
@@ -354,7 +354,7 @@ pub unsafe trait UpsertContext<K: Key, V: Value>: KeyContext<K> {
 /// return normally, and pending clones uphold the same contract.
 ///
 /// ```compile_fail
-/// use raster::{KeyContext, RmwContext, ValueSlot};
+/// use rasterkv::{KeyContext, RmwContext, ValueSlot};
 /// #[derive(Clone)]
 /// struct MissingInitialization(u64);
 /// unsafe impl KeyContext<u64> for MissingInitialization {
@@ -423,7 +423,7 @@ pub unsafe trait RmwContext<K: Key, V: Value>: KeyContext<K> {
 /// The size remains stable throughout the operation and its pending clones.
 ///
 /// ```compile_fail
-/// use raster::{DeleteContext, KeyContext};
+/// use rasterkv::{DeleteContext, KeyContext};
 /// struct InvalidDelete(u64);
 /// unsafe impl KeyContext<u64> for InvalidDelete {
 ///     fn key(&self) -> &u64 { &self.0 }

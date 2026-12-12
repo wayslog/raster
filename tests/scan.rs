@@ -1,5 +1,5 @@
 //! Log scans over disk and memory, after FASTER `cc/test/*scan*`.
-use raster::*;
+use rasterkv::*;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -64,7 +64,7 @@ fn log_bytes_physical_records_and_live_keys_follow_different_updates() {
 
 #[test]
 fn scan_rejects_out_of_page_ranges_before_reading_memory_or_disk() {
-    use raster::device::{Device, ReadCallback, WriteCallback};
+    use rasterkv::device::{Device, ReadCallback, WriteCallback};
 
     #[derive(Default)]
     struct ReadCounter(AtomicU64);
@@ -169,7 +169,7 @@ fn scan_returns_every_immutable_record_in_address_order() {
         StoreConfig {
             index_buckets: 1 << 14,
             filepath: None,
-            device: raster::DeviceOptions {
+            device: rasterkv::DeviceOptions {
                 pre_allocate: true,
                 ..Default::default()
             },

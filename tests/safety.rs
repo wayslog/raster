@@ -1,6 +1,6 @@
 //! Safe public `FasterKv` log boundary and scan views, also exercised under Miri.
-use raster::device::{Device, NullDevice, ReadCallback, WriteCallback};
-use raster::{
+use rasterkv::device::{Device, NullDevice, ReadCallback, WriteCallback};
+use rasterkv::{
     Address, AtomicSpanByte, BytesRead, BytesRmw, BytesUpsert, FIRST_VALID_OFFSET, FasterKv, Guid,
     KeyContext, LogConfig, ReadCacheConfig, ReadContext, SpanByte, SpanByteKey, Status,
     StoreConfig, UpsertContext, Value, ValueSlot,

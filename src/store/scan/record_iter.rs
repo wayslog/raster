@@ -47,7 +47,7 @@ impl RecordFrame {
 /// active frame from advancing or being reused while a record reference is live:
 ///
 /// ```compile_fail
-/// use raster::{Address, FasterKv, LogBuffering, StoreConfig};
+/// use rasterkv::{Address, FasterKv, LogBuffering, StoreConfig};
 /// fn hold_across_next(store: &FasterKv<u64, u64>) {
 ///     let mut iter = store.scan_records(Address::new(0, 0), Address::MAX, LogBuffering::DoublePage);
 ///     let r1 = iter.next_record().unwrap().unwrap();

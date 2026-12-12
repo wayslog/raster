@@ -5,8 +5,8 @@
 //! - Linux `io_uring` `Device`, `FasterKv`, and `F2Kv` end-to-end coverage
 mod common;
 
-use raster::device::{ReadCallback, SECTOR, WriteCallback};
-use raster::{
+use rasterkv::device::{ReadCallback, SECTOR, WriteCallback};
+use rasterkv::{
     ConfigError, DEFAULT_MAX_PENDING_IOS, DeleteContext, Device, F2Config, Guid, IoBackend,
     KeyContext, LogConfig, ReadContext, RmwContext, Status, StoreConfig, UpsertContext, ValueSlot,
 };
@@ -246,7 +246,7 @@ impl Device for QueuedMemoryDevice {
 
 #[test]
 fn staged_reads_and_rmw_propagate_device_failures_without_publishing() {
-    use raster::{AtomicSpanByte, BytesRead, BytesRmw, BytesUpsert, FasterKv, SpanByteKey};
+    use rasterkv::{AtomicSpanByte, BytesRead, BytesRmw, BytesUpsert, FasterKv, SpanByteKey};
     use std::time::Duration;
 
     let device = QueuedMemoryDevice::new();
@@ -335,8 +335,8 @@ fn staged_reads_and_rmw_propagate_device_failures_without_publishing() {
 
 const PAGED_KEYS: u64 = 900;
 
-fn paged_store() -> (raster::FasterKv<u64, AtomicU64>, Arc<QueuedMemoryDevice>) {
-    use raster::FasterKv;
+fn paged_store() -> (rasterkv::FasterKv<u64, AtomicU64>, Arc<QueuedMemoryDevice>) {
+    use rasterkv::FasterKv;
 
     let device = QueuedMemoryDevice::new();
     let store = FasterKv::<u64, AtomicU64>::with_device(
@@ -347,7 +347,7 @@ fn paged_store() -> (raster::FasterKv<u64, AtomicU64>, Arc<QueuedMemoryDevice>) 
                 memory_pages: 4,
                 mutable_fraction: 0.5,
             },
-            device: raster::DeviceOptions {
+            device: rasterkv::DeviceOptions {
                 max_pending_ios: 4,
                 ..Default::default()
             },
@@ -377,7 +377,7 @@ fn paged_store() -> (raster::FasterKv<u64, AtomicU64>, Arc<QueuedMemoryDevice>) 
 
 #[test]
 fn polling_device_scans_and_recovers_every_record_without_a_worker_thread() {
-    use raster::{FasterKv, LogBuffering};
+    use rasterkv::{FasterKv, LogBuffering};
     let dir = common::varlen::TestDirectory::new("polling-recovery");
     let cfg = StoreConfig {
         index_buckets: 128,
@@ -409,14 +409,14 @@ fn polling_device_scans_and_recovers_every_record_without_a_worker_thread() {
     drop(session);
     drop(store);
     let saved = std::mem::take(&mut *dev.storage.lock().unwrap());
-    let dirs = raster::CheckpointDirs {
+    let dirs = rasterkv::CheckpointDirs {
         root: dir.0.clone(),
     };
     let cpr = dirs.log(token);
     let snapshot = cpr.join("snapshot.dat");
-    let mut log = raster::LogMetadata::read(&cpr).unwrap();
+    let mut log = rasterkv::LogMetadata::read(&cpr).unwrap();
     log.use_snapshot_file = true;
-    log.flushed_address = raster::Address::new(0, 64);
+    log.flushed_address = rasterkv::Address::new(0, 64);
     log.write(&cpr).unwrap();
     let rejected = |reason| {
         let mut broken = FasterKv::<u64, AtomicU64>::with_device(cfg.clone(), dev.clone());
@@ -481,7 +481,7 @@ fn polling_device_scans_and_recovers_every_record_without_a_worker_thread() {
 
 #[test]
 fn short_second_page_keeps_the_valid_prefix_and_stops_every_buffering_mode() {
-    use raster::{Address, LogBuffering};
+    use rasterkv::{Address, LogBuffering};
     let (store, dev) = paged_store();
     let begin = store.begin_address();
     let second = Address::new(1, 0);
@@ -525,7 +525,7 @@ fn short_second_page_keeps_the_valid_prefix_and_stops_every_buffering_mode() {
 fn failed_prefetch_surfaces_once_per_attempt_without_reissuing_the_read() {
     let (store, dev) = paged_store();
     let begin = store.begin_address();
-    let end = raster::Address::new(1, 0);
+    let end = rasterkv::Address::new(1, 0);
     let pages = store.scan_concurrent_with_buffers(begin, end, 1);
     let mut worker = pages.worker().unwrap();
     assert!(dev.complete_read_with(|mut bytes| {
@@ -540,7 +540,7 @@ fn failed_prefetch_surfaces_once_per_attempt_without_reissuing_the_read() {
         store.scan(begin, end).next_page().err(),
         Some(Status::IoError)
     );
-    let mut iter = store.scan_records(begin, end, raster::LogBuffering::DoublePage);
+    let mut iter = store.scan_records(begin, end, rasterkv::LogBuffering::DoublePage);
     for _ in 0..2 {
         assert_eq!(iter.next_record().err(), Some(Status::IoError));
     }
@@ -554,11 +554,11 @@ fn failed_prefetch_surfaces_once_per_attempt_without_reissuing_the_read() {
 
 #[test]
 fn last_session_unwind_finishes_maintenance_and_deferred_flushes() {
-    use raster::FasterKv;
+    use rasterkv::FasterKv;
     use std::panic::{AssertUnwindSafe, catch_unwind};
     let dir = common::varlen::TestDirectory::new("abandoned-phases");
     let dev = QueuedMemoryDevice::new();
-    let dirs = raster::CheckpointDirs {
+    let dirs = rasterkv::CheckpointDirs {
         root: dir.0.join("checkpoints"),
     };
     let store = FasterKv::<u64, AtomicU64>::with_device(
@@ -578,14 +578,14 @@ fn last_session_unwind_finishes_maintenance_and_deferred_flushes() {
     for key in 1..=40 {
         assert_eq!(session.upsert(&mut KvOp::new(key, key), key), Status::Ok);
     }
-    let abandon = |session: raster::Session<'_, u64, AtomicU64>| {
+    let abandon = |session: rasterkv::Session<'_, u64, AtomicU64>| {
         let result = catch_unwind(AssertUnwindSafe(move || {
             let _session = session;
             panic!("session interrupted");
         }));
         assert!(result.is_err());
         assert_eq!(store.num_active_sessions(), 0);
-        assert_eq!(store.system_state().phase, raster::Phase::Rest);
+        assert_eq!(store.system_state().phase, rasterkv::Phase::Rest);
     };
     let (tx, rx) = std::sync::mpsc::channel();
     assert!(store.grow_index(Some(Box::new(move |n| tx.send(n).unwrap()))));
@@ -600,7 +600,7 @@ fn last_session_unwind_finishes_maintenance_and_deferred_flushes() {
     assert!(dev.pending_writes.lock().unwrap().is_empty());
     let end = store.tail_address();
     assert_eq!(
-        raster::LogMetadata::read(&dirs.log(token))
+        rasterkv::LogMetadata::read(&dirs.log(token))
             .unwrap()
             .final_address,
         end
@@ -665,7 +665,7 @@ fn growth_yields_to_other_sessions_and_drains_already_delivered_reads() {
 
 #[test]
 fn f2_timed_out_read_keeps_its_callback_until_the_future_completes() {
-    use raster::{ColdStore, ColdStoreConfig, F2Kv};
+    use rasterkv::{ColdStore, ColdStoreConfig, F2Kv};
     use std::task::{Context, Poll, Waker};
     use std::time::Duration;
 
@@ -732,7 +732,7 @@ fn pending_reads_retry_from_the_current_index_after_a_begin_shift() {
     assert_eq!(status, Status::Pending);
     assert_eq!(session.serial(), 3);
     assert_eq!(session.upsert(&mut KvOp::new(2, 123), 4), Status::Ok);
-    assert!(store.shift_begin_address(raster::Address::new(1, 0), None, None));
+    assert!(store.shift_begin_address(rasterkv::Address::new(1, 0), None, None));
     assert!(session.complete_pending(true));
     assert_eq!(removed.out.take(), Some((Status::NotFound, 0)));
     assert_eq!(replaced.out.take(), Some((Status::Ok, 123)));
@@ -743,7 +743,7 @@ fn pending_reads_retry_from_the_current_index_after_a_begin_shift() {
 
 #[test]
 fn pending_io_throttling_single_writer_exact_cap_and_disable() {
-    use raster::FasterKv;
+    use rasterkv::FasterKv;
 
     let total_keys = PAGED_KEYS;
     let (store, device) = paged_store();
@@ -799,7 +799,7 @@ fn pending_io_throttling_single_writer_exact_cap_and_disable() {
                 memory_pages: 4,
                 mutable_fraction: 0.5,
             },
-            device: raster::DeviceOptions {
+            device: rasterkv::DeviceOptions {
                 max_pending_ios: 0,
                 ..Default::default()
             },
@@ -836,7 +836,7 @@ fn pending_io_throttling_single_writer_exact_cap_and_disable() {
 
 #[test]
 fn pending_io_throttling_concurrent_readers_bounded_and_epoch_drains() {
-    use raster::FasterKv;
+    use rasterkv::FasterKv;
 
     let device = QueuedMemoryDevice::new();
     let store = Arc::new(FasterKv::<u64, AtomicU64>::with_device(
@@ -847,7 +847,7 @@ fn pending_io_throttling_concurrent_readers_bounded_and_epoch_drains() {
                 memory_pages: 4,
                 mutable_fraction: 0.5,
             },
-            device: raster::DeviceOptions {
+            device: rasterkv::DeviceOptions {
                 max_pending_ios: 4,
                 ..Default::default()
             },
@@ -1051,13 +1051,13 @@ fn toml_parses_io_backend_and_max_pending_ios() {
 
 #[test]
 fn memory_only_store_allows_io_uring_config_with_null_device() {
-    use raster::FasterKv;
+    use rasterkv::FasterKv;
 
     // `filepath: None` must always use `NullDevice` regardless of `io_backend`.
     let store = FasterKv::<u64, AtomicU64>::open(StoreConfig {
         index_buckets: 64,
         filepath: None,
-        device: raster::DeviceOptions {
+        device: rasterkv::DeviceOptions {
             io_backend: IoBackend::IoUring,
             max_pending_ios: 16,
             ..Default::default()
@@ -1082,13 +1082,13 @@ fn memory_only_store_allows_io_uring_config_with_null_device() {
 #[cfg(not(all(target_os = "linux", feature = "io_uring", not(miri))))]
 #[test]
 fn file_backed_io_uring_returns_unsupported_when_unavailable() {
-    use raster::FasterKv;
+    use rasterkv::FasterKv;
 
     let dir = std::env::temp_dir().join(format!("raster-uring-unsupported-{}", std::process::id()));
     let res = FasterKv::<u64, AtomicU64>::open(StoreConfig {
         index_buckets: 64,
         filepath: Some(dir),
-        device: raster::DeviceOptions {
+        device: rasterkv::DeviceOptions {
             io_backend: IoBackend::IoUring,
             ..Default::default()
         },
@@ -1108,7 +1108,7 @@ fn file_backed_io_uring_returns_unsupported_when_unavailable() {
 #[cfg(not(miri))]
 mod disk_tests {
     use super::*;
-    use raster::F2Kv;
+    use rasterkv::F2Kv;
     use std::path::PathBuf;
 
     struct TempDir(PathBuf);
@@ -1133,7 +1133,7 @@ mod disk_tests {
 
     #[test]
     fn file_device_rejects_u64_max_offset_overflow() {
-        use raster::FileDevice;
+        use rasterkv::FileDevice;
         use std::sync::mpsc;
 
         let dir = TempDir::new("file-overflow");
@@ -1177,7 +1177,7 @@ mod disk_tests {
                 hot_log: log,
                 cold_log: log,
                 cold_index_log: log,
-                device: raster::DeviceOptions {
+                device: rasterkv::DeviceOptions {
                     max_pending_ios: 1,
                     ..Default::default()
                 },
@@ -1236,7 +1236,7 @@ mod disk_tests {
     #[test]
     fn direct_device_widens_varlen_read_to_single_sector_io() {
         use crate::common::varlen::{VarKey, VarRequest, VarValue};
-        use raster::{FasterKv, FileDevice, NullDevice};
+        use rasterkv::{FasterKv, FileDevice, NullDevice};
 
         struct DirectCountingDevice {
             file: FileDevice,
@@ -1276,7 +1276,7 @@ mod disk_tests {
         let store = FasterKv::<VarKey, VarValue>::with_device(
             StoreConfig {
                 index_buckets: 1 << 12,
-                device: raster::DeviceOptions {
+                device: rasterkv::DeviceOptions {
                     pre_allocate: true,
                     ..Default::default()
                 },
@@ -1360,7 +1360,7 @@ mod disk_tests {
     #[cfg(all(target_os = "linux", feature = "io_uring"))]
     mod linux_io_uring {
         use super::*;
-        use raster::{FasterKv, IoUringDevice, ReadCacheConfig};
+        use rasterkv::{FasterKv, IoUringDevice, ReadCacheConfig};
         use std::sync::mpsc;
 
         fn io_uring_available() -> bool {
@@ -1760,7 +1760,7 @@ mod disk_tests {
                 index_buckets: 256,
                 filepath: Some(dir.0.join("log")),
                 checkpoint_dir: Some(dir.0.join("checkpoints")),
-                device: raster::DeviceOptions {
+                device: rasterkv::DeviceOptions {
                     io_backend: IoBackend::IoUring,
                     max_pending_ios: 16,
                     segment_bits: 14,
@@ -1866,7 +1866,7 @@ mod disk_tests {
                 hot_log: log,
                 cold_log: log,
                 cold_index_log: log,
-                device: raster::DeviceOptions {
+                device: rasterkv::DeviceOptions {
                     io_backend: IoBackend::IoUring,
                     max_pending_ios: 16,
                     segment_bits: 14,
@@ -1948,7 +1948,7 @@ mod disk_tests {
                 hot_log: mem_hot_log,
                 cold_log: log,
                 cold_index_log: log,
-                device: raster::DeviceOptions {
+                device: rasterkv::DeviceOptions {
                     io_backend: IoBackend::IoUring,
                     max_pending_ios: 8,
                     segment_bits: 14,

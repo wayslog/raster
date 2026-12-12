@@ -1,4 +1,4 @@
-use raster::{ConfigError, F2Config, Guid, StoreConfig};
+use rasterkv::{ConfigError, F2Config, Guid, StoreConfig};
 
 const CONFIG: &str = r#"
 [faster]
@@ -188,7 +188,7 @@ fn toml_and_direct_configuration_share_preallocation_defaults() {
     );
     assert_eq!(
         parsed.read_cache.unwrap().pre_allocate,
-        raster::ReadCacheConfig::default().pre_allocate
+        rasterkv::ReadCacheConfig::default().pre_allocate
     );
 }
 

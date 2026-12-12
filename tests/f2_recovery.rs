@@ -1,7 +1,7 @@
 mod common;
 
 use common::varlen::{TestDirectory, VarKey, VarRequest, VarValue};
-use raster::{F2Config, F2Kv, F2Session, LogConfig, ReadContext, Status};
+use rasterkv::{F2Config, F2Kv, F2Session, LogConfig, ReadContext, Status};
 
 type Store = F2Kv<VarKey, VarValue>;
 
@@ -131,7 +131,7 @@ fn migration_and_failed_checkpoint_report_separate_results() {
 
 #[test]
 fn prepare_cold_rmw_is_recovered_before_a_conflicting_new_version_write() {
-    use raster::{F2CheckpointPhase, Phase};
+    use rasterkv::{F2CheckpointPhase, Phase};
     use std::time::{Duration, Instant};
 
     let dir = TestDirectory::new("f2-prepare-cold-rmw");
@@ -220,7 +220,7 @@ fn prepare_cold_rmw_is_recovered_before_a_conflicting_new_version_write() {
 
 #[test]
 fn failed_async_catalog_publication_removes_every_component_and_allows_retry() {
-    use raster::F2CheckpointPhase;
+    use rasterkv::F2CheckpointPhase;
     use std::fs;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -380,7 +380,7 @@ fn multi_generation_checkpoints_remove_retired_dirs_and_bound_catalog_size() {
 }
 
 fn run_multi_worker_recovery(workers: usize, hot_read_cache: bool, auto_compaction: bool) {
-    use raster::{AutoCompactionConfig, Guid, ReadCacheConfig};
+    use rasterkv::{AutoCompactionConfig, Guid, ReadCacheConfig};
     use std::sync::{Arc, Barrier};
     use std::time::Duration;
 
@@ -551,7 +551,7 @@ fn run_concurrent_f2_recovery(
     auto_compaction: bool,
     lazy: bool,
 ) {
-    use raster::{AutoCompactionConfig, F2CheckpointPhase, Guid, LogCallback, ReadCacheConfig};
+    use rasterkv::{AutoCompactionConfig, F2CheckpointPhase, Guid, LogCallback, ReadCacheConfig};
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Barrier, Mutex};
@@ -801,7 +801,7 @@ fn concurrent_f2_recovery_matrix() {
 
 #[test]
 fn concurrent_f2_zero_sessions_and_reopen() {
-    use raster::F2CheckpointPhase;
+    use rasterkv::F2CheckpointPhase;
 
     let dir = TestDirectory::new("f2-conc-zero-sessions");
     let cfg = config(&dir);
@@ -833,8 +833,8 @@ fn concurrent_f2_zero_sessions_and_reopen() {
 
 #[test]
 fn concurrent_f2_full_128_slots_without_driver_session() {
-    use raster::MAX_SESSIONS;
-    use raster::{F2CheckpointPhase, LogCallback};
+    use rasterkv::MAX_SESSIONS;
+    use rasterkv::{F2CheckpointPhase, LogCallback};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -892,7 +892,7 @@ fn concurrent_f2_full_128_slots_without_driver_session() {
 
 #[test]
 fn concurrent_f2_lazy_window_clamps_mid_page_hot_compaction_and_wakes_early() {
-    use raster::F2CheckpointPhase;
+    use rasterkv::F2CheckpointPhase;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
@@ -965,7 +965,7 @@ fn concurrent_f2_lazy_window_clamps_mid_page_hot_compaction_and_wakes_early() {
         compact_res.until,
         tail_at_ckpt_start
     );
-    assert!(compact_res.until > raster::Address::new(0, 64));
+    assert!(compact_res.until > rasterkv::Address::new(0, 64));
 
     // Drive the cold checkpoint to completion on active_session.
     while store.checkpoint_phase() != F2CheckpointPhase::Rest {
@@ -1004,7 +1004,7 @@ fn concurrent_f2_lazy_window_clamps_mid_page_hot_compaction_and_wakes_early() {
 
 #[test]
 fn concurrent_f2_cold_compaction_runs_during_hot_checkpoint_and_lazy_window() {
-    use raster::F2CheckpointPhase;
+    use rasterkv::F2CheckpointPhase;
     use std::time::Duration;
 
     let dir = TestDirectory::new("f2-conc-cold-compact");
@@ -1098,7 +1098,7 @@ fn concurrent_f2_cold_compaction_runs_during_hot_checkpoint_and_lazy_window() {
 
 #[test]
 fn concurrent_f2_rejection_and_failure_isolation() {
-    use raster::{F2CheckpointPhase, LogCallback};
+    use rasterkv::{F2CheckpointPhase, LogCallback};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
@@ -1236,7 +1236,7 @@ fn concurrent_f2_rejection_and_failure_isolation() {
 
 #[test]
 fn concurrent_f2_mid_checkpoint_session_drop_and_store_drop_during_lazy_wait() {
-    use raster::{F2CheckpointPhase, LogCallback};
+    use rasterkv::{F2CheckpointPhase, LogCallback};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Barrier};
     use std::time::{Duration, Instant};
@@ -1325,7 +1325,7 @@ fn concurrent_f2_mid_checkpoint_session_drop_and_store_drop_during_lazy_wait() {
 
 #[test]
 fn concurrent_f2_callback_panic_resilience() {
-    use raster::{F2CheckpointPhase, LogCallback};
+    use rasterkv::{F2CheckpointPhase, LogCallback};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Barrier};
 
@@ -1396,7 +1396,7 @@ fn concurrent_f2_callback_panic_resilience() {
 
 #[test]
 fn concurrent_f2_routed_rmw_disk_collision_and_shared_key_cpr() {
-    use raster::{F2CheckpointPhase, LogCallback};
+    use rasterkv::{F2CheckpointPhase, LogCallback};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Barrier, Mutex};
 
@@ -1517,7 +1517,7 @@ fn concurrent_f2_routed_rmw_disk_collision_and_shared_key_cpr() {
 
 #[test]
 fn concurrent_f2_simultaneous_checkpoint_starts_and_drop_op_panic() {
-    use raster::{F2CheckpointPhase, KeyContext, LogCallback};
+    use rasterkv::{F2CheckpointPhase, KeyContext, LogCallback};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Barrier};
     use std::time::Duration;

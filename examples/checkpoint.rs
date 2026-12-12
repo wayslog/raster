@@ -4,7 +4,7 @@
 //! Values start at key and every RMW adds 1, so after recovery the sum of all
 //! values must equal sum(keys) + sum(persisted serial numbers).
 mod bench_support;
-use raster::*;
+use rasterkv::*;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -89,7 +89,7 @@ fn main() {
         StoreConfig {
             index_buckets: 1 << 22,
             filepath: None,
-            device: raster::DeviceOptions {
+            device: rasterkv::DeviceOptions {
                 pre_allocate: true,
                 ..Default::default()
             },

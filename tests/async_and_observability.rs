@@ -6,9 +6,9 @@
 //! - `--features tracing` cold-path operational instrumentation.
 //! - Offline checkpoint inspector (`inspect_path` and `raster-inspect [--json]`).
 
-use raster::device::{Device, ReadCallback, WriteCallback};
-use raster::inspect::{ArtifactKind, inspect_path};
-use raster::{
+use rasterkv::device::{Device, ReadCallback, WriteCallback};
+use rasterkv::inspect::{ArtifactKind, inspect_path};
+use rasterkv::{
     Address, ColdIndex, ColdIndexConfig, ColdIndexEntry, ColdIndexUpdate, ColdStore,
     ColdStoreConfig, DeleteContext, F2CheckpointPhase, F2Config, F2Kv, FasterKv, Key, KeyContext,
     LogConfig, ReadContext, RmwContext, Status, StoreConfig, UpsertContext, ValueSlot,
@@ -582,7 +582,7 @@ fn refresh_callback_reentrancy_unwind_and_f2_forwarding() {
 #[cfg(feature = "stats")]
 #[test]
 fn stats_serde_latency_histogram_and_maintenance_stats() {
-    use raster::LatencyHistogram;
+    use rasterkv::LatencyHistogram;
 
     // Empty histogram percentiles return 0.
     let empty = LatencyHistogram::default();

@@ -1,5 +1,5 @@
 //! Opens a persistent F2 store and increments a counter across checkpoints.
-use raster::{F2Config, F2Kv, KeyContext, LogConfig, ReadContext, RmwContext, Status, ValueSlot};
+use rasterkv::{F2Config, F2Kv, KeyContext, LogConfig, ReadContext, RmwContext, Status, ValueSlot};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone)]

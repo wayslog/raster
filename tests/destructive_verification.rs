@@ -2,8 +2,8 @@
 //! tests targeting critical concurrency, durability, recovery, and corruption
 //! invariants across `FasterKv`, `ColdStore`, `F2Kv`, `ReadCache`, and `FileDevice`.
 
-use raster::device::{ReadCallback, WriteCallback};
-use raster::{
+use rasterkv::device::{ReadCallback, WriteCallback};
+use rasterkv::{
     Address, AtomicSpanByte, BytesDelete, BytesRead, BytesRmw, BytesUpsert, DeleteContext, Device,
     F2CheckpointPhase, F2CompactionOptions, F2Config, F2Kv, FasterKv, FileDevice, Key, KeyContext,
     LogBuffering, LogConfig, Phase, ReadCacheConfig, ReadContext, RmwContext, SpanByte,
@@ -129,7 +129,7 @@ unsafe impl RmwContext<CollidingKey, AtomicU64> for CollidingOp {
 unsafe impl DeleteContext<CollidingKey> for CollidingOp {}
 
 fn read_colliding(
-    session: &mut raster::Session<'_, CollidingKey, AtomicU64>,
+    session: &mut rasterkv::Session<'_, CollidingKey, AtomicU64>,
     id: u64,
     forced_hash: u64,
     serial: u64,
@@ -154,12 +154,12 @@ fn read_colliding(
 }
 
 fn read_bytes_sync<V>(
-    session: &mut raster::Session<'_, SpanByteKey, V>,
+    session: &mut rasterkv::Session<'_, SpanByteKey, V>,
     key: &[u8],
     serial: u64,
 ) -> Result<Option<Vec<u8>>, Status>
 where
-    V: raster::Value,
+    V: rasterkv::Value,
     BytesRead<V>: ReadContext<SpanByteKey, V> + Clone + 'static,
 {
     let mut ctx = BytesRead::<V>::new(key.to_vec());
@@ -178,12 +178,12 @@ where
 }
 
 fn read_f2_bytes<V>(
-    session: &mut raster::F2Session<'_, SpanByteKey, V>,
+    session: &mut rasterkv::F2Session<'_, SpanByteKey, V>,
     key: &[u8],
     serial: u64,
 ) -> Result<Option<Vec<u8>>, Status>
 where
-    V: raster::Value,
+    V: rasterkv::Value,
     BytesRead<V>: ReadContext<SpanByteKey, V> + Clone + 'static,
 {
     let mut ctx = BytesRead::<V>::new(key.to_vec());

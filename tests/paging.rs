@@ -1,5 +1,5 @@
 //! Larger-than-memory behavior, after FASTER `cc/test/paging_test.h`.
-use raster::*;
+use rasterkv::*;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -90,7 +90,7 @@ fn store(name: &str) -> (Store, std::path::PathBuf) {
     let config = StoreConfig {
         index_buckets: 1 << 14,
         filepath: None,
-        device: raster::DeviceOptions {
+        device: rasterkv::DeviceOptions {
             pre_allocate: true,
             ..Default::default()
         },

@@ -39,6 +39,8 @@ jobs:
           cargo clippy --locked --all-targets --features tracing -- -D warnings
           cargo clippy --locked --all-targets --all-features -- -D warnings
           RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features --locked
+      - name: Verify crate package
+        run: cargo package --locked
 
   test-debug:
     name: Test Debug (${{ matrix.os }})

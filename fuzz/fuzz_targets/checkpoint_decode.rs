@@ -3,5 +3,5 @@
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
-    raster::fuzz_support::fuzz_checkpoint_metadata(data);
+    rasterkv::fuzz_support::fuzz_checkpoint_metadata(data);
 });

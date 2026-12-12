@@ -1,7 +1,7 @@
 mod common;
 
 use common::varlen::{TestDirectory, VarKey, VarRequest, VarValue};
-use raster::{
+use rasterkv::{
     Action, Address, AutoCompaction, AutoCompactionConfig, ColdIndex, ColdIndexEntry,
     ColdIndexOutcome, ColdIndexResult, ColdIndexSession, ColdIndexUpdate, ColdStore,
     ColdStoreSession, CompactionResult, ConfigError, DeleteContext, DeleteOptions, Device,
@@ -185,7 +185,7 @@ fn faster_hash_matches_cpp_reference_vectors() {
 
 #[test]
 fn top_level_core_reexports_compile_and_work() {
-    // Exercise type-level accessibility of all raster top-level re-exports.
+    // Exercise type-level accessibility of all rasterkv top-level re-exports.
     let _: Option<Address> = None;
     let _: Option<AutoCompaction> = None;
     let _: Option<AutoCompactionConfig> = None;
@@ -308,7 +308,7 @@ fn cold_store_and_f2_custom_guid_sessions_and_recovery() {
     };
     let cold = ColdStore::<u64, AtomicU64>::open(
         &cold_dir.0,
-        raster::ColdStoreConfig {
+        rasterkv::ColdStoreConfig {
             index_buckets: 64,
             index_log: log,
             data_log: log,
@@ -432,7 +432,7 @@ fn store_config_and_f2_config_device_options_and_validation() {
     // Unconditional validation even when filepath is None.
     for (segment_bits, io_threads) in [(8, 2), (63, 2), (12, 0), (12, 257)] {
         let res = FasterKv::<u64, AtomicU64>::open(StoreConfig {
-            device: raster::DeviceOptions {
+            device: rasterkv::DeviceOptions {
                 segment_bits,
                 io_threads,
                 ..Default::default()
@@ -486,7 +486,7 @@ fn store_config_and_f2_config_device_options_and_validation() {
         index_buckets: 256,
         filepath: Some(dir.0.join("log")),
         checkpoint_dir: Some(dir.0.join("checkpoints")),
-        device: raster::DeviceOptions {
+        device: rasterkv::DeviceOptions {
             direct: use_direct,
             segment_bits: 12,
             io_threads: 2,
@@ -1002,7 +1002,7 @@ fn cold_store_rmw_fixed_varlen_options_collisions_and_concurrency() {
     let store = Arc::new(
         ColdStore::<u64, AtomicU64>::open(
             &dir.0,
-            raster::ColdStoreConfig {
+            rasterkv::ColdStoreConfig {
                 index_buckets: 64,
                 index_log: log,
                 data_log: log,
@@ -1161,7 +1161,7 @@ fn cold_store_rmw_fixed_varlen_options_collisions_and_concurrency() {
     let var_dir = TestDirectory::new("api-cold-rmw-varlen");
     let var_store = ColdStore::<VarKey<true>, VarValue>::open(
         &var_dir.0,
-        raster::ColdStoreConfig {
+        rasterkv::ColdStoreConfig {
             index_buckets: 1,
             index_log: log,
             data_log: log,

@@ -1,6 +1,6 @@
 //! Variable records with atomic payload bytes and a generation lock.
 #![allow(dead_code)]
-use raster::*;
+use rasterkv::*;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
@@ -308,14 +308,14 @@ pub fn config(dir: &TestDirectory, resident: bool) -> StoreConfig {
     StoreConfig {
         index_buckets: 256,
         filepath: None,
-        device: raster::DeviceOptions {
+        device: rasterkv::DeviceOptions {
             pre_allocate: true,
             ..Default::default()
         },
         read_cache: None,
         auto_compaction: None,
         log_size_budget: 0,
-        log: raster::LogConfig {
+        log: rasterkv::LogConfig {
             page_bits: 12,
             memory_pages: if resident { 2048 } else { 8 },
             mutable_fraction: 0.5,
@@ -326,14 +326,14 @@ pub fn config(dir: &TestDirectory, resident: bool) -> StoreConfig {
 }
 pub fn store(dir: &TestDirectory, resident: bool, cache: bool) -> VarStore {
     let device =
-        std::sync::Arc::new(raster::device::FileDevice::open(dir.0.join("log"), 16, 2).unwrap());
+        std::sync::Arc::new(rasterkv::device::FileDevice::open(dir.0.join("log"), 16, 2).unwrap());
     if cache {
         FasterKv::with_read_cache(
             config(dir, resident),
             device,
             ReadCacheConfig {
                 pre_allocate: true,
-                log: raster::LogConfig {
+                log: rasterkv::LogConfig {
                     page_bits: 12,
                     memory_pages: 4,
                     mutable_fraction: 0.5,

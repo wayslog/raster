@@ -34,7 +34,7 @@ impl<K: Key, V: Value> FasterKv<K, V> {
     /// Recovery requires exclusive access, including exclusion of scanners.
     ///
     /// ```compile_fail
-    /// use raster::{FasterKv, Guid, StoreConfig};
+    /// use rasterkv::{FasterKv, Guid, StoreConfig};
     /// let mut store = FasterKv::<u64, u64>::new(StoreConfig::default());
     /// let session = store.start_session();
     /// let _ = store.recover(Guid::new(), Guid::new());
@@ -42,7 +42,7 @@ impl<K: Key, V: Value> FasterKv<K, V> {
     /// ```
     ///
     /// ```compile_fail
-    /// use raster::{FasterKv, Guid, StoreConfig};
+    /// use rasterkv::{FasterKv, Guid, StoreConfig};
     /// let mut store = FasterKv::<u64, u64>::new(StoreConfig::default());
     /// let scanner = store.scan(store.begin_address(), store.tail_address());
     /// let _ = store.recover(Guid::new(), Guid::new());

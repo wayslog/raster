@@ -4,7 +4,7 @@
 //! record alignment (`u128`, `i128`, 32-byte and 64-byte aligned structs)
 //! across both `FasterKv` and `F2Kv`.
 
-use raster::*;
+use rasterkv::*;
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};

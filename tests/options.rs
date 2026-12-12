@@ -1,6 +1,6 @@
 mod common;
 use common::varlen::{self as variable, TestDirectory};
-use raster::*;
+use rasterkv::*;
 
 #[test]
 fn forced_tombstones_preserve_boundaries_for_fixed_byte_arrays() {
@@ -337,7 +337,7 @@ fn prepare_reads_hold_new_writes_until_the_checkpoint_prefix_is_fixed() {
 
 #[test]
 fn operation_options_survive_cache_and_checkpoint_transitions() {
-    use raster::Phase;
+    use rasterkv::Phase;
     for cache in [false, true] {
         let dir = TestDirectory::new(if cache {
             "options-cpr-cache"
