@@ -9,13 +9,13 @@
 pub(crate) mod admit;
 pub(crate) mod pending;
 mod state_machine;
+#[cfg(test)]
+mod tests;
 pub(crate) mod tier_ext;
 
 pub use admit::PausedSession;
 
-use self::pending::{
-    PendingDelete, PendingRead, PendingRmw, PendingUpsert, unlock_discarded_old_lock,
-};
+use self::pending::{PendingDelete, PendingRead, PendingRmw, PendingUpsert};
 use super::FasterKvCore;
 use super::compact::{CopyBatch, CopyRequest, PendingCopy};
 use super::cpr_gate::OpMode;
@@ -38,7 +38,7 @@ use std::collections::HashMap;
 use std::io;
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::Waker;
 use std::time::Duration;
 #[cfg(feature = "stats")]
@@ -203,6 +203,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         C: ReadContext<K, V> + Clone + 'static,
         F: FnMut(&mut C, Status) + 'static,
     {
+        ctx.clear_read_result();
         #[cfg(feature = "stats")]
         let collect = self.store.stats.enabled();
         #[cfg(feature = "stats")]
@@ -275,20 +276,10 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         C: ReadContext<K, V> + Clone + 'static,
         F: FnMut(&mut C, Status) + 'static,
     {
-        let observed = match outcome {
-            Outcome::Disk {
-                address,
-                observed,
-                marked,
-            } => {
-                if !self.pin_for_disk(address) {
-                    unlock_discarded_old_lock(self.store, ctx.key_hash(), marked, self.mode());
-                    return ControlFlow::Continue(complete);
-                }
-                observed
-            }
-            _ => Address::default(),
-        };
+        if !outcome.pin_disk(self.store, self.disk_pin, self.mode(), ctx) {
+            return ControlFlow::Continue(complete);
+        }
+        let observed = outcome.observed_address();
         let truncations = if CHECK_TRUNCATIONS {
             truncations
         } else {
@@ -316,6 +307,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
     where
         C: UpsertContext<K, V> + Clone + 'static,
     {
+        ctx.clear_write_status();
         #[cfg(feature = "stats")]
         let collect = self.store.stats.enabled();
         #[cfg(feature = "stats")]
@@ -401,6 +393,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         C: RmwContext<K, V> + Clone + 'static,
         F: FnMut(&mut C, Status) + 'static,
     {
+        ctx.clear_write_status();
         #[cfg(feature = "stats")]
         let collect = self.store.stats.enabled();
         #[cfg(feature = "stats")]
@@ -472,20 +465,10 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         C: RmwContext<K, V> + Clone + 'static,
         F: FnMut(&mut C, Status) + 'static,
     {
-        let observed = match outcome {
-            Outcome::Disk {
-                address,
-                observed,
-                marked,
-            } => {
-                if !self.pin_for_disk(address) {
-                    unlock_discarded_old_lock(self.store, ctx.key_hash(), marked, self.mode());
-                    return ControlFlow::Continue(complete);
-                }
-                observed
-            }
-            _ => Address::default(),
-        };
+        if !outcome.pin_disk(self.store, self.disk_pin, self.mode(), ctx) {
+            return ControlFlow::Continue(complete);
+        }
+        let observed = outcome.observed_address();
         let lock_guard = MarkedLockGuard::new(self.store, ctx.key_hash(), &outcome);
         let op = PendingRmw::<C, F, CREATE, ABORT> {
             ctx: ctx.clone(),
@@ -525,6 +508,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
     where
         C: DeleteContext<K> + Clone + 'static,
     {
+        ctx.clear_write_status();
         #[cfg(feature = "stats")]
         let collect = self.store.stats.enabled();
         #[cfg(feature = "stats")]
@@ -635,10 +619,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                 outcome => {
                     let lock_guard =
                         MarkedLockGuard::new(self.store, KeyContext::key_hash(&request), &outcome);
-                    let observed = match outcome {
-                        Outcome::Disk { observed, .. } => observed,
-                        _ => Address::default(),
-                    };
+                    let observed = outcome.observed_address();
                     let op = PendingCopy {
                         words: AlignedWords::from_words(request.words),
                         types: std::marker::PhantomData,
@@ -688,6 +669,7 @@ impl<K: Key, V: Value> Drop for Session<'_, K, V> {
 
                     // Abandon any remaining pending entries and unlock any old-side
                     // checkpoint locks under epoch protection before demoting the slot.
+                    let mut abandoned_old = false;
                     if !self.0.pending.is_empty() {
                         let _prot = store.epoch.scoped_protection(slot_ref);
                         let locks = store.locks();
@@ -695,6 +677,7 @@ impl<K: Key, V: Value> Drop for Session<'_, K, V> {
                             if entry.marked
                                 && let Some(locks) = locks
                             {
+                                abandoned_old = true;
                                 locks.unlock_old(entry.op.hash());
                             }
                         }
@@ -716,12 +699,20 @@ impl<K: Key, V: Value> Drop for Session<'_, K, V> {
                         )
                         && self.0.session_persisted_generation != Some(generation)
                     {
-                        store.persist_session(SessionRecord {
-                            guid: self.0.guid,
-                            serial: self.0.checkpoint_serial,
-                            version,
-                        });
-                        self.0.session_persisted_generation = Some(generation);
+                        if abandoned_old {
+                            store.fail_checkpoint();
+                        } else {
+                            let serial = if self.0.version == version {
+                                self.0.serial
+                            } else {
+                                self.0.checkpoint_serial
+                            };
+                            store.persist_session(SessionRecord {
+                                guid: self.0.guid,
+                                serial,
+                                version,
+                            });
+                        }
                     }
 
                     // Exclude this dying session from phase barriers immediately,
@@ -730,7 +721,7 @@ impl<K: Key, V: Value> Drop for Session<'_, K, V> {
                     store
                         .active_guids
                         .lock()
-                        .unwrap_or_else(|e| e.into_inner())
+                        .unwrap_or_else(PoisonError::into_inner)
                         .remove(&self.0.guid);
                     if store.state.load().phase != Phase::Rest {
                         store.advance_abandoned_barriers(slot_ref);
@@ -741,7 +732,7 @@ impl<K: Key, V: Value> Drop for Session<'_, K, V> {
                     store
                         .active_guids
                         .lock()
-                        .unwrap_or_else(|e| e.into_inner())
+                        .unwrap_or_else(PoisonError::into_inner)
                         .remove(&self.0.guid);
                     store.notify_admission_waiters();
                 }

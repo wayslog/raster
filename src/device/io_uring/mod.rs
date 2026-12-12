@@ -19,7 +19,7 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::{JoinHandle, ThreadId};
 use sys::{
     EAGAIN, EBUSY, EINTR, IORING_ENTER_GETEVENTS, IORING_OP_NOP, IORING_OP_READ, IORING_OP_WRITE,
@@ -254,7 +254,7 @@ impl RingInner {
         user_data: u64,
     ) -> io::Result<()> {
         let my_tail = {
-            let mut sq = self.sq.lock().unwrap_or_else(|e| e.into_inner());
+            let mut sq = self.sq.lock().unwrap_or_else(PoisonError::into_inner);
             loop {
                 // SAFETY: `ptrs.sq_head` and `sq.flags` point into the live SQ ring mapping.
                 let (khead, flags) = unsafe {
@@ -291,11 +291,14 @@ impl RingInner {
                 // callbacks that re-submit retries or continuations cannot deadlock.
                 drop(sq);
                 self.backoff_while_submitting();
-                sq = self.sq.lock().unwrap_or_else(|e| e.into_inner());
+                sq = self.sq.lock().unwrap_or_else(PoisonError::into_inner);
             }
         };
 
-        let mut sq_submit = self.sq_submit.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sq_submit = self
+            .sq_submit
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         loop {
             // SAFETY: `ptrs.sq_head` points into the live SQ ring mapping.
             let khead = unsafe { (*self.ptrs.sq_head).load(Ordering::Acquire) };
@@ -320,7 +323,10 @@ impl RingInner {
                     if submitted == 0 {
                         drop(sq_submit);
                         self.backoff_while_submitting();
-                        sq_submit = self.sq_submit.lock().unwrap_or_else(|e| e.into_inner());
+                        sq_submit = self
+                            .sq_submit
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
                     }
                 }
                 Err(err) => {
@@ -331,11 +337,14 @@ impl RingInner {
                     if raw == Some(EBUSY) || raw == Some(EAGAIN) {
                         drop(sq_submit);
                         self.backoff_while_submitting();
-                        sq_submit = self.sq_submit.lock().unwrap_or_else(|e| e.into_inner());
+                        sq_submit = self
+                            .sq_submit
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
                         continue;
                     }
                     // Strict lock order: `sq_submit` -> `sq`.
-                    let mut sq = self.sq.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut sq = self.sq.lock().unwrap_or_else(PoisonError::into_inner);
                     // SAFETY: `ptrs.sq_head` points into the live SQ ring mapping.
                     let khead_now = unsafe { (*self.ptrs.sq_head).load(Ordering::Acquire) };
                     if (khead_now.wrapping_sub(my_tail) as i32) >= 0 {
@@ -451,7 +460,7 @@ impl RingInner {
             }
             let next = {
                 let mut cq = if drain_all {
-                    self.cq.lock().unwrap_or_else(|e| e.into_inner())
+                    self.cq.lock().unwrap_or_else(PoisonError::into_inner)
                 } else {
                     match self.cq.try_lock() {
                         Ok(guard) => guard,
@@ -900,7 +909,7 @@ mod tests {
     #[test]
     fn io_uring_rejects_invalid_segment_bits() {
         let dir = std::env::temp_dir().join(format!("raster-uring-bad-{}", std::process::id()));
-        let err = IoUringDevice::open_with(&dir, 8, false).unwrap_err();
+        let err = IoUringDevice::open(&dir, 8).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         let err = IoUringDevice::open_with(&dir, 63, false).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
@@ -913,29 +922,74 @@ mod tests {
         }
         let dir = std::env::temp_dir().join(format!("raster-uring-rt-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let device = IoUringDevice::open_with(&dir, 13, false).unwrap();
+        let device = IoUringDevice::open(&dir, 13).unwrap();
+        let debug = format!("{device:?}");
+        assert!(debug.contains("direct: false") && debug.contains("segment_bits: 13"));
 
         let mut data = AlignedBuf::new_direct(12_288);
         for (i, byte) in data.as_mut_slice().iter_mut().enumerate() {
             *byte = (i.wrapping_mul(31) ^ 0x5A) as u8;
         }
 
+        let write = |offset| {
+            let (tx, rx) = mpsc::channel();
+            // SAFETY: `data` outlives the wait below.
+            unsafe {
+                device.write_async(
+                    offset,
+                    data.as_ptr(),
+                    data.len(),
+                    Box::new(move |r| tx.send(r).unwrap()),
+                );
+            }
+            rx.recv().unwrap()
+        };
         let (tx, rx) = mpsc::channel();
-        // SAFETY: `data` outlives the wait below.
-        unsafe {
-            device.write_async(
-                4096,
-                data.as_ptr(),
-                data.len(),
-                Box::new(move |r| tx.send(r).unwrap()),
-            );
-        }
-        rx.recv().unwrap().unwrap();
+        device.read_async(0, 512, Box::new(move |r| tx.send(r).unwrap()));
+        assert_eq!(
+            rx.recv().unwrap().unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        let unavailable = dir.join("log.log0");
+        std::fs::create_dir(&unavailable).unwrap();
+        assert_eq!(write(4096).unwrap_err().kind(), io::ErrorKind::IsADirectory);
+        assert_eq!(
+            write(u64::MAX).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(device.inner.in_flight.load(Ordering::Acquire), 0);
+        std::fs::remove_dir(unavailable).unwrap();
+        device
+            .inner
+            .segments
+            .get_or_open(1, |_| OpenOptions::new().write(true).open("/dev/full"))
+            .unwrap();
+        assert_eq!(write(4096).unwrap_err().kind(), io::ErrorKind::StorageFull);
+        assert_eq!(device.inner.in_flight.load(Ordering::Acquire), 0);
+        assert_eq!(
+            std::fs::read(dir.join("log.log0")).unwrap()[4096..],
+            data.as_slice()[..4096]
+        );
+        device.inner.segments.clear();
+        write(4096).unwrap();
 
         let (tx, rx) = mpsc::channel();
         device.read_async(8000, 300, Box::new(move |r| tx.send(r).unwrap()));
         let read = rx.recv().unwrap().unwrap();
         assert_eq!(read, &data.as_slice()[3904..4204]);
+        let (tx, rx) = mpsc::channel();
+        device.read_async(16_380, 8, Box::new(move |r| tx.send(r).unwrap()));
+        assert_eq!(
+            rx.recv().unwrap().unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        let (tx, rx) = mpsc::channel();
+        device.read_async(u64::MAX, 8, Box::new(move |r| tx.send(r).unwrap()));
+        assert_eq!(
+            rx.recv().unwrap().unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(device.inner.in_flight.load(Ordering::Acquire), 0);
 
         // Zero-length read and write short-circuit cleanly.
         let (tx, rx) = mpsc::channel();
@@ -948,8 +1002,128 @@ mod tests {
         device.read_async(0, 0, Box::new(move |r| tx.send(r).unwrap()));
         assert!(rx.recv().unwrap().unwrap().is_empty());
 
+        #[cfg(feature = "stats")]
+        {
+            let stats = device.io_stats();
+            assert_eq!((stats.write_count, stats.bytes_written), (1, 12_288));
+            assert_eq!((stats.read_count, stats.bytes_read), (1, 300));
+            device.reset_io_stats();
+            assert_eq!(device.io_stats(), crate::stats::IoStats::default());
+        }
+
         drop(device);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interrupted_and_partial_completions_resume_on_the_original_file() {
+        if !io_uring_available() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("raster-uring-retry-{}", crate::Guid::new()));
+        let device = IoUringDevice::open(&dir, 12).unwrap();
+        let inner = &device.inner;
+        for result in [-EAGAIN, -EINTR, 3, 0] {
+            let path = dir.join("log.log0");
+            std::fs::write(&path, b"raster").unwrap();
+            let segment = inner.segment(0, false).unwrap();
+            inner.segments.clear();
+            std::fs::remove_file(&path).unwrap();
+            let (tx, rx) = mpsc::channel();
+            let mut buffer = inner.pool.acquire(6);
+            if result == 3 {
+                buffer.as_mut_slice()[..3].copy_from_slice(b"win");
+            }
+            let op = Box::new(OpState {
+                cursor: SegmentPieceCursor::new(0, 6, 12, MAX_RW_COUNT).unwrap(),
+                piece_len: 6,
+                current_file: Some(segment),
+                kind: OpKind::Read {
+                    buffer,
+                    skip: 0,
+                    requested_len: 6,
+                    #[cfg(feature = "stats")]
+                    total_len: 6,
+                    done: Some(Box::new(move |r| tx.send(r).unwrap())),
+                },
+            });
+            inner.in_flight.fetch_add(1, Ordering::AcqRel);
+            inner.handle_cqe(Box::into_raw(op) as u64, result);
+            let output = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            match result {
+                0 => assert_eq!(output.unwrap_err().kind(), io::ErrorKind::UnexpectedEof),
+                3 => assert_eq!(output.unwrap(), b"winter"),
+                _ => assert_eq!(output.unwrap(), b"raster"),
+            }
+            assert_eq!(inner.in_flight.load(Ordering::Acquire), 0);
+            assert!(!path.exists());
+        }
+        #[cfg(feature = "stats")]
+        assert_eq!(device.io_stats().bytes_read, 18);
+        drop(device);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn evicted_segment_sync_failure_stops_single_and_multi_segment_writes() {
+        if !io_uring_available() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("raster-uring-evict-{}", crate::Guid::new()));
+        let device = IoUringDevice::open_with_options(&dir, 12, false, 1).unwrap();
+        let inner = &device.inner;
+        static DATA: [u8; 8192] = [0; 8192];
+        for len in [4096, 8192] {
+            let segment = inner
+                .segments
+                .get_or_open(0, |_| OpenOptions::new().write(true).open("/dev/null"))
+                .unwrap();
+            let (tx, rx) = mpsc::channel();
+            let op = Box::new(OpState {
+                cursor: SegmentPieceCursor::new(0, len, 12, MAX_RW_COUNT).unwrap(),
+                piece_len: 4096,
+                current_file: Some(segment),
+                kind: OpKind::Write {
+                    data: DATA.as_ptr(),
+                    #[cfg(feature = "stats")]
+                    total_len: len,
+                    done: Some(Box::new(move |r| tx.send(r).unwrap())),
+                },
+            });
+            inner.in_flight.fetch_add(1, Ordering::AcqRel);
+            inner.segment(2, true).unwrap();
+            inner.handle_cqe(Box::into_raw(op) as u64, 4096);
+            let error = rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(inner.in_flight.load(Ordering::Acquire), 0);
+            assert!(!dir.join("log.log1").exists());
+        }
+        #[cfg(feature = "stats")]
+        assert_eq!(device.io_stats().write_count, 0);
+        drop(device);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn checkpoint_writer_reaps_failed_completions_before_drop() {
+        if !io_uring_available() {
+            return;
+        }
+        let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut writer = DirectWriter::new(socket.as_raw_fd()).unwrap();
+        for slot in 0..3 {
+            writer.submit_fsync(slot).unwrap();
+        }
+        assert_eq!(writer.in_flight(), 3);
+        assert_eq!(
+            writer.wait_one().unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(writer.in_flight(), 2);
+        drop(writer);
     }
 
     #[test]

@@ -20,6 +20,7 @@ use crate::types::kv::{Key, KeyContext, ReadContext, Value};
 use crate::types::record::page_frame::{RawFrameStep, decode_raw_frame};
 use crate::types::record::{Layout, Record, RecordInfo, ReservationGuard};
 use crate::types::status::Status;
+use std::sync::PoisonError;
 
 impl<K: Key, V: Value> FasterKvCore<K, V> {
     #[inline(always)]
@@ -289,7 +290,10 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     #[cold]
     fn evict_cached(&self, from: Address, to: Address) {
         let cache = self.cache();
-        let mut evicted = cache.evicted_to.lock().unwrap_or_else(|e| e.into_inner());
+        let mut evicted = cache
+            .evicted_to
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         debug_assert!(*evicted >= from);
         let page_size = cache.log.page_size() as usize;
         let mut address = *evicted;
@@ -351,6 +355,7 @@ mod tests {
     use crate::store::StoreConfig;
     use crate::types::guid::Guid;
     use crate::types::kv::{KeyContext, UpsertContext, ValueSlot};
+    use crate::{DeleteContext, DeleteOptions};
     use std::sync::{Arc, Mutex};
 
     struct LargeValue([u64; 1024]);
@@ -379,6 +384,8 @@ mod tests {
             false
         }
     }
+    // SAFETY: LargeValue initializes the complete fixed-size tombstone.
+    unsafe impl DeleteContext<u64> for Put {}
 
     #[test]
     fn record_larger_than_cache_page_skips_insertion() {
@@ -413,6 +420,32 @@ mod tests {
         );
         // SAFETY: the session protects the complete, unchanged record.
         assert_eq!(unsafe { record.value() }.0, [7; 1024]);
+        assert_eq!(session.upsert(&mut Put(0), 1), Status::Ok);
+        let replacement = store.inner.index.find(0u64.hash()).unwrap().entry.address();
+        assert!(replacement > address);
+        let value = LargeValue([9; 1024]);
+        // SAFETY: the initialized array and the protecting session outlive insertion.
+        assert!(!unsafe {
+            store.inner.insert_cold_cached(
+                &Put(0),
+                &value,
+                replacement,
+                store.safe_read_only_address(),
+            )
+        });
+        assert_eq!(
+            store.inner.index.find(0u64.hash()).unwrap().entry.address(),
+            replacement
+        );
+        let force = DeleteOptions {
+            force_tombstone: true,
+        };
+        assert_eq!(session.delete_with_options(&Put(1), 2, force), Status::Ok);
+        let deleted = store.inner.index.find(1u64.hash()).unwrap().entry.address();
+        let tombstone = store.inner.record(deleted);
+        assert!(tombstone.info().tombstone());
+        // SAFETY: the session protects the freshly initialized tombstone.
+        assert_eq!(unsafe { tombstone.value() }.0, [0; 1024]);
     }
 
     #[derive(Clone)]
@@ -586,14 +619,13 @@ mod tests {
         }
     }
 
-    #[test]
-    fn grow_index_drops_cold_only_and_preserves_colliding_hot_entries() {
+    fn colliding_store() -> FasterKv<CollidingKey, u64> {
         let log = LogConfig {
             page_bits: 12,
             memory_pages: 4,
             mutable_fraction: 0.5,
         };
-        let store = FasterKv::<CollidingKey, u64>::with_read_cache(
+        FasterKv::with_read_cache(
             StoreConfig {
                 index_buckets: 2,
                 log,
@@ -604,14 +636,78 @@ mod tests {
                 log,
                 pre_allocate: true,
             },
-        );
+        )
+    }
+
+    #[test]
+    fn cold_cache_drops_a_truncated_hot_chain_on_insert_and_copy_to_tail() {
+        for truncate_first in [true, false] {
+            let store = colliding_store();
+            let mut session = store.start_session_with_guid(Guid(1));
+            let mut hot = CollidingOp {
+                key: CollidingKey(2),
+                value: 22,
+            };
+            let mut cold = CollidingOp {
+                key: CollidingKey(1),
+                value: 0,
+            };
+            assert_eq!(session.upsert(&mut hot, 1), Status::Ok);
+            let head = || {
+                store
+                    .inner
+                    .index
+                    .find(CollidingKey(2).hash())
+                    .unwrap()
+                    .entry
+                    .address()
+            };
+            let previous = head();
+            let tail = store.tail_address();
+            store.shift_read_only_to(tail);
+            session.refresh();
+            assert_eq!(store.safe_read_only_address(), tail);
+            if truncate_first {
+                assert!(store.advance_begin_monotonic(tail));
+            }
+            let value = 11u64;
+            // SAFETY: the session protects the hot chain and value is a live u64.
+            assert!(unsafe {
+                store
+                    .inner
+                    .insert_cold_cached(&cold, &value, previous, tail)
+            });
+            let first = head();
+            assert!(first.in_read_cache());
+            if !truncate_first {
+                assert_eq!(store.inner.skip_read_cache(first), previous);
+                assert!(store.advance_begin_monotonic(tail));
+                let log = &store.inner.cache().log;
+                assert!(log.read_only.monotonic_update(log.tail()));
+            }
+            assert_eq!(session.read(&mut cold, 2), Status::Ok);
+            assert_eq!(cold.value, 11);
+            let cached = head();
+            assert!(cached.in_read_cache());
+            assert_eq!(cached == first, truncate_first);
+            assert!(store.inner.cache_record(cached).info().in_cold_hlog());
+            assert_eq!(store.inner.skip_read_cache(cached), Address::INVALID);
+            assert_eq!(session.read(&mut hot, 3), Status::NotFound);
+        }
+    }
+
+    #[test]
+    fn grow_index_drops_cold_only_and_preserves_colliding_hot_entries() {
+        let store = colliding_store();
         let mut session = store.start_session_with_guid(Guid(1));
         // Upsert hot key 2.
         let mut hot_op = CollidingOp {
             key: CollidingKey(2),
-            value: 222,
+            value: 111,
         };
         assert_eq!(session.upsert(&mut hot_op, 1), Status::Ok);
+        hot_op.value = 222;
+        assert_eq!(session.upsert(&mut hot_op, 2), Status::Ok);
         let h2 = store
             .inner
             .index
@@ -687,7 +783,7 @@ mod tests {
             key: CollidingKey(2),
             value: 0,
         };
-        assert_eq!(session.read(&mut read_hot, 2), Status::Ok);
+        assert_eq!(session.read(&mut read_hot, 3), Status::Ok);
         assert_eq!(read_hot.value, 222);
     }
 
@@ -715,6 +811,8 @@ mod tests {
             self.out = *value;
         }
     }
+    // SAFETY: OddValue initializes the complete 13-byte tombstone.
+    unsafe impl DeleteContext<u64> for OddRead {}
 
     #[test]
     fn insert_cold_cached_handles_non_multiple_of_8_value_size() {
@@ -764,6 +862,23 @@ mod tests {
         });
         assert_eq!(session.read(&mut req, 1), Status::Ok);
         assert_eq!(req.out, expected);
+        let force = DeleteOptions {
+            force_tombstone: true,
+        };
+        assert_eq!(session.delete_with_options(&req, 2, force), Status::Ok);
+        assert_eq!(session.read(&mut req, 3), Status::NotFound);
+        let address = store
+            .inner
+            .index
+            .find(req.key.hash())
+            .unwrap()
+            .entry
+            .address();
+        assert!(!address.in_read_cache());
+        let record = store.inner.record(address);
+        assert!(record.info().tombstone());
+        // SAFETY: the session protects the freshly initialized tombstone.
+        assert_eq!(unsafe { record.value() }.0, [0; 13]);
     }
 
     #[test]
@@ -1150,21 +1265,22 @@ mod tests {
             .set_tail_page_for_test(Address::MAX_PAGE);
 
         let mut session = store.start_session();
-        // Write 300 keys to main log so early pages flush & evict to MemoryDevice.
-        for k in 1..=300u64 {
+        for k in 1..=1200u64 {
             let mut op = Op::new(k, k * 7);
             assert_eq!(session.upsert(&mut op, k), Status::Ok);
         }
-        session.complete_pending(true);
+        assert_eq!(session.upsert(&mut Op::new(1200, 8400), 1201), Status::Ok);
+        assert!(session.complete_pending(true));
+        assert!(store.head_address() > Address::new(1, 0));
 
-        // Read all 300 keys: early disk-resident keys trigger `insert_cached` until
-        // `Address::MAX_PAGE` fills, after which insertion must skip cleanly without panicking.
-        for k in 1..=300u64 {
+        let mut pending = 0;
+        for k in 1..=1200u64 {
             let mut op = Op::new(k, 0);
-            let status = session.read(&mut op, 1000 + k);
+            let status = session.read(&mut op, 1201 + k);
             let got = match status {
                 Status::Ok => op.value,
                 Status::Pending => {
+                    pending += 1;
                     assert!(session.complete_pending(true));
                     let (st, val) = op.done.take().expect("pending read completed");
                     assert_eq!(st, Status::Ok);
@@ -1176,6 +1292,8 @@ mod tests {
         }
         // Cache tail stays strictly within Address::MAX with bit 47 clear.
         let cache_tail = store.inner.cache().log.tail();
+        assert!(pending > 4096 / 24);
+        assert!(cache_tail.offset() >= 4096 - 24);
         assert_eq!(cache_tail.page(), Address::MAX_PAGE);
         assert!(!cache_tail.in_read_cache());
         assert!(cache_tail <= Address::MAX);

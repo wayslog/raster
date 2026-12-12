@@ -320,11 +320,18 @@ fn single_store_bounded_wait_admission_pause_resume_and_diagnostics() {
     let paused = s2.pause().ok().expect("idle session pauses cleanly");
     assert_eq!(paused.guid(), g2);
     assert_eq!(paused.serial(), 42);
+    assert_eq!(
+        format!("{paused:?}"),
+        format!("PausedSession {{ guid: {g2:?}, serial: 42 }}")
+    );
 
     // Write keys on s1 and advance read_only (bumping epoch) while s3 sits
     // unrefreshed -> epoch_diagnostics identifies s3!
     let g3 = Guid::new();
     let s3 = store.start_session_with_guid(g3);
+    let (paused, status) = paused.resume_timeout(Duration::ZERO).err().unwrap();
+    assert_eq!(status, Status::OutOfMemory);
+    assert_eq!((paused.guid(), paused.serial()), (g2, 42));
     for k in 1..=50u64 {
         let mut op = KvOp::new(1000 + k, k);
         assert_eq!(s1.upsert(&mut op, k), Status::Ok);
@@ -358,6 +365,8 @@ fn single_store_bounded_wait_admission_pause_resume_and_diagnostics() {
         pending.contains(&g1),
         "expected g1 in pending_phase_sessions: {pending:?}"
     );
+    let (paused, status) = paused.resume_timeout(Duration::ZERO).err().unwrap();
+    assert_eq!(status, Status::Aborted);
 
     let store_bg = store.clone();
     let waiter = std::thread::spawn(move || {
@@ -403,6 +412,10 @@ fn f2_paused_session_avoids_checkpoint_stall_and_timeout_admission_waits_cleanly
         .expect("idle F2Session pauses cleanly");
     assert_eq!(paused.guid(), g_paused);
     assert_eq!(paused.serial(), 22);
+    assert_eq!(
+        format!("{paused:?}"),
+        format!("PausedF2Session {{ guid: {g_paused:?}, serial: 22 }}")
+    );
 
     // Start concurrent checkpoint with a 150ms lazy window.
     let cb_done = Arc::new(Mutex::new(None));

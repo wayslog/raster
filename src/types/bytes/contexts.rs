@@ -17,7 +17,7 @@ type UpdateFn = Arc<dyn Fn(&[u8]) -> Vec<u8>>;
 
 /// Shared shallow-key implementation for contexts owning a `key: Vec<u8>` and `dummy_key: SpanByteKey`.
 macro_rules! impl_span_key_context {
-    ([$($generics:tt)*] $target:ty) => {
+    ([$($generics:tt)*] $target:ty $(, $status:ident)?) => {
         // SAFETY: The context owns the full key bytes, keeps them stable across clones,
         // and implements all shallow-key operations without dereferencing `dummy_key`.
         unsafe impl<$($generics)*> KeyContext<SpanByteKey> for $target {
@@ -25,6 +25,12 @@ macro_rules! impl_span_key_context {
             fn key(&self) -> &SpanByteKey {
                 &self.dummy_key
             }
+
+            $(
+                fn clear_write_status(&self) {
+                    self.$status.set(None);
+                }
+            )?
 
             #[inline]
             fn key_hash(&self) -> u64 {
@@ -115,6 +121,11 @@ impl<V> BytesRead<V> {
         self.completed.borrow_mut().take()
     }
 
+    fn clear_result(&mut self) {
+        self.value = None;
+        self.completed.take();
+    }
+
     fn finish_read(&mut self, status: Status) {
         let value = if status == Status::Ok {
             self.value.take()
@@ -129,6 +140,10 @@ impl<V> BytesRead<V> {
 impl_span_key_context!([V] BytesRead<V>);
 
 impl ReadContext<SpanByteKey, SpanByte> for BytesRead<SpanByte> {
+    fn clear_read_result(&mut self) {
+        self.clear_result();
+    }
+
     fn get(&mut self, _: &SpanByte) {
         unreachable!("BytesRead reads via get_from_log with full-record provenance");
     }
@@ -144,6 +159,10 @@ impl ReadContext<SpanByteKey, SpanByte> for BytesRead<SpanByte> {
 }
 
 impl ReadContext<SpanByteKey, AtomicSpanByte> for BytesRead<AtomicSpanByte> {
+    fn clear_read_result(&mut self) {
+        self.clear_result();
+    }
+
     fn get(&mut self, _: &AtomicSpanByte) {
         unreachable!("BytesRead reads via get_from_log with full-record provenance");
     }
@@ -248,7 +267,7 @@ impl BytesUpsert<AtomicSpanByte> {
     }
 }
 
-impl_span_key_context!([V] BytesUpsert<V>);
+impl_span_key_context!([V] BytesUpsert<V>, status);
 
 // SAFETY: `put` initializes every byte of `value_size()`; `SpanByte` is
 // append-only (`put_atomic_ptr` returns `false`).
@@ -415,7 +434,7 @@ impl BytesRmw<AtomicSpanByte> {
     }
 }
 
-impl_span_key_context!([V] BytesRmw<V>);
+impl_span_key_context!([V] BytesRmw<V>, status);
 
 // SAFETY: initial and copy paths initialize every byte matching the reported
 // size; `copy_value_size_ptr` always recomputes `staged` so retries never reuse
@@ -566,7 +585,7 @@ impl BytesDelete {
     }
 }
 
-impl_span_key_context!([] BytesDelete);
+impl_span_key_context!([] BytesDelete, status);
 
 // SAFETY: `value_size()` returns `None` (fixed value header size), which every
 // `Value` implementation (including `SpanByte` and `AtomicSpanByte`) supports.

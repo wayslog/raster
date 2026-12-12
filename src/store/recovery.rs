@@ -14,6 +14,7 @@ use crate::types::kv::{Key, Value};
 use crate::types::record::Layout;
 use crate::types::record::page_frame::{RawFrameStep, decode_raw_frame};
 use crate::types::status::Status;
+use std::sync::PoisonError;
 use std::sync::mpsc;
 
 /// What a successful recovery restored.
@@ -239,7 +240,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         *self
             .continue_tokens
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = tokens;
+            .unwrap_or_else(PoisonError::into_inner) = tokens;
         Ok(RecoveryInfo {
             version: log_meta.version,
             sessions: log_meta.sessions,
@@ -275,8 +276,10 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             limit,
             Box::new(move |r| drop(tx.send(r))),
         );
-        let bytes = rx
-            .recv()
+        let bytes = self
+            .hlog
+            .device
+            .wait_for_completion(rx)
             .map_err(|_| Status::IoError)?
             .map_err(|_| Status::IoError)?;
         if bytes.len() != limit {
@@ -462,7 +465,9 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 }),
             )
         };
-        rx.recv()
+        self.hlog
+            .device
+            .wait_for_completion(rx)
             .map_err(|_| Status::IoError)?
             .map_err(|_| Status::IoError)
     }
@@ -521,7 +526,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         let mut tokens = self
             .continue_tokens
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(PoisonError::into_inner);
         let serial = *tokens.get(&guid)?;
         let session = Session::try_new(self, guid, serial)?;
         tokens.remove(&guid);
@@ -616,6 +621,40 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    #[derive(Clone)]
+    struct PutGet {
+        key: u64,
+        value: u64,
+        out: Rc<Cell<Option<(Status, u64)>>>,
+    }
+    // SAFETY: fixed-size u64 key.
+    unsafe impl KeyContext<u64> for PutGet {
+        fn key(&self) -> &u64 {
+            &self.key
+        }
+    }
+    impl ReadContext<u64, AtomicU64> for PutGet {
+        fn get(&mut self, value: &AtomicU64) {
+            self.value = value.load(Ordering::Relaxed);
+        }
+        fn on_complete(&mut self, status: Status) {
+            self.out.set(Some((status, self.value)));
+        }
+    }
+    // SAFETY: fixed-size AtomicU64 value with atomic in-place store.
+    unsafe impl UpsertContext<u64, AtomicU64> for PutGet {
+        fn put(&mut self, slot: ValueSlot<'_, AtomicU64>) {
+            slot.write(AtomicU64::new(self.value));
+        }
+        fn put_atomic(&mut self, value: &AtomicU64) -> bool {
+            value.store(self.value, Ordering::Relaxed);
+            true
+        }
+    }
+
     #[derive(Default)]
     struct NoReads(AtomicU64);
 
@@ -628,6 +667,26 @@ mod tests {
             self.0.fetch_add(1, Ordering::Relaxed);
             done(Err(std::io::Error::other("segment was truncated")));
         }
+    }
+
+    #[test]
+    fn page_validation_accepts_unaligned_buffers_and_rejects_partial_records() {
+        let validate = |start, input: &mut [u8]| {
+            super::validate_page_bytes_raw::<u64, u64>(1, start, input, |_, _| true)
+        };
+        let mut data = [[0; 8]; 3];
+        data[0] = (1u64 << 48).to_ne_bytes();
+        data[1] = 123u64.to_ne_bytes();
+        data[2] = 456u64.to_ne_bytes();
+        let mut buf = [0; 32];
+        let offset = buf.as_ptr().align_offset(8) + 1;
+        let bytes = &mut buf[offset..offset + 24];
+        bytes.copy_from_slice(&data.as_flattened()[..24]);
+        assert_eq!(validate(0, bytes), Ok(()));
+        assert_eq!(validate(1, bytes), Err(Status::Corruption));
+        assert_eq!(validate(0, &mut bytes[..7]), Err(Status::Corruption));
+        assert_eq!(validate(0, &mut []), Ok(()));
+        assert_eq!(validate(8, &mut []), Err(Status::Corruption));
     }
 
     #[test]
@@ -855,40 +914,6 @@ mod tests {
 
     #[test]
     fn checkpoint_and_recovery_work_across_4096_8191_and_u32_max_versions() {
-        use std::cell::Cell;
-        use std::rc::Rc;
-
-        #[derive(Clone)]
-        struct PutGet {
-            key: u64,
-            value: u64,
-            out: Rc<Cell<Option<(Status, u64)>>>,
-        }
-        // SAFETY: fixed-size u64 key.
-        unsafe impl KeyContext<u64> for PutGet {
-            fn key(&self) -> &u64 {
-                &self.key
-            }
-        }
-        impl ReadContext<u64, AtomicU64> for PutGet {
-            fn get(&mut self, value: &AtomicU64) {
-                self.value = value.load(Ordering::Relaxed);
-            }
-            fn on_complete(&mut self, status: Status) {
-                self.out.set(Some((status, self.value)));
-            }
-        }
-        // SAFETY: fixed-size AtomicU64 value with atomic in-place store.
-        unsafe impl UpsertContext<u64, AtomicU64> for PutGet {
-            fn put(&mut self, slot: ValueSlot<'_, AtomicU64>) {
-                slot.write(AtomicU64::new(self.value));
-            }
-            fn put_atomic(&mut self, value: &AtomicU64) -> bool {
-                value.store(self.value, Ordering::Relaxed);
-                true
-            }
-        }
-
         for start_version in [4095u32, 4096, 4097, 4098, 8191, 8192, 8193, u32::MAX] {
             let root = std::env::temp_dir().join(format!(
                 "raster-recover-wrap-{start_version}-{}",
@@ -915,10 +940,14 @@ mod tests {
                     let mut s = store.start_session();
                     let mut op = PutGet {
                         key: 1,
-                        value: 100,
+                        value: 99,
                         out: Rc::default(),
                     };
                     assert_eq!(s.upsert(&mut op, 1), Status::Ok);
+                    let tail = store.tail_address();
+                    op.value = 100;
+                    assert_eq!(s.upsert(&mut op, 2), Status::Ok);
+                    assert_eq!(store.tail_address(), tail);
                 }
                 // Advance the store's version to `start_version` as if thousands of
                 // prior checkpoints completed.
@@ -971,13 +1000,27 @@ mod tests {
                 start_version.wrapping_add(1)
             );
             let mut session = recovered.start_session();
+            if start_version == u32::MAX {
+                for key in 10_000..11_000 {
+                    let mut next = PutGet {
+                        key,
+                        value: key,
+                        out: Rc::default(),
+                    };
+                    assert_eq!(session.upsert(&mut next, key), Status::Ok);
+                }
+                assert!(recovered.head_address().page() > 0);
+            }
             for (k, expected) in [(1u64, 100u64), (2u64, 200u64)] {
                 let mut op = PutGet {
                     key: k,
                     value: 0,
                     out: Rc::default(),
                 };
-                let status = session.read(&mut op, k);
+                let status = session.read(&mut op, 11_000 + k);
+                if start_version == u32::MAX {
+                    assert_eq!(status, Status::Pending);
+                }
                 let val = if status == Status::Pending {
                     assert!(session.complete_pending(true));
                     let (st, v) = op.out.get().unwrap();
@@ -998,9 +1041,6 @@ mod tests {
 
     #[test]
     fn disk_pending_rmw_and_multi_checkpoint_across_4095_4098_and_8191_8194() {
-        use std::cell::Cell;
-        use std::rc::Rc;
-
         #[derive(Clone)]
         struct RmwOp {
             key: u64,
@@ -1150,26 +1190,44 @@ mod tests {
                 let info = recovered.recover(token, token).unwrap();
                 assert_eq!(info.version, base_version.wrapping_add(step));
                 let mut rs = recovered.start_session();
-                let mut r = RmwOp {
-                    key: target_key,
-                    delta: 0,
+                let mut post = RmwOp {
+                    key: 10_000,
+                    delta: 2,
                     out: Rc::default(),
                 };
-                let st = rs.read(&mut r, 1);
-                let got = if st == Status::Pending {
-                    assert!(rs.complete_pending(true));
-                    let (cst, val) = r.out.get().unwrap();
-                    assert_eq!(cst, Status::Ok);
-                    val
-                } else {
-                    assert_eq!(st, Status::Ok);
-                    r.delta
-                };
-                assert_eq!(
-                    got,
-                    expected_vals[step as usize] + 5,
-                    "base={base_version} step={step}: v RMW must survive and v+1 RMW must not"
-                );
+                assert_eq!(rs.rmw(&mut post, 1), Status::Ok);
+                let first_tail = recovered.tail_address();
+                assert_eq!(rs.rmw(&mut post, 2), Status::Ok);
+                assert_eq!(rs.read(&mut post, 3), Status::Ok);
+                assert_eq!(post.delta, 4);
+                post.delta = 12;
+                assert_eq!(rs.upsert(&mut post, 4), Status::Ok);
+                assert_eq!(recovered.tail_address(), first_tail);
+                for (serial, key, expected) in [
+                    (5, target_key, expected_vals[step as usize] + 5),
+                    (6, 99, 10),
+                    (7, post.key, 12),
+                ] {
+                    let mut r = RmwOp {
+                        key,
+                        delta: 0,
+                        out: Rc::default(),
+                    };
+                    let st = rs.read(&mut r, serial);
+                    if key == 99 {
+                        assert_eq!(st, Status::Pending);
+                    }
+                    let got = if st == Status::Pending {
+                        assert!(rs.complete_pending(true));
+                        let (cst, val) = r.out.get().unwrap();
+                        assert_eq!(cst, Status::Ok);
+                        val
+                    } else {
+                        assert_eq!(st, Status::Ok);
+                        r.delta
+                    };
+                    assert_eq!(got, expected, "base={base_version} step={step} key={key}");
+                }
                 // Both +5 and +100 are present in the live store for subsequent checkpoints.
                 expected_vals[step as usize] += 105;
                 last_token = token;
@@ -1284,12 +1342,16 @@ mod tests {
             value: 4242,
         };
         assert_eq!(session.upsert(&mut op, 1), Status::Ok);
+        let first_tail = recovered.tail_address();
+        op.value = 4343;
+        assert_eq!(session.upsert(&mut op, 2), Status::Ok);
+        assert_eq!(recovered.tail_address(), first_tail);
         let mut read = KvOp {
             key: 99_999,
             value: 0,
         };
-        assert_eq!(session.read(&mut read, 2), Status::Ok);
-        assert_eq!(read.value, 4242);
+        assert_eq!(session.read(&mut read, 3), Status::Ok);
+        assert_eq!(read.value, 4343);
 
         drop(session);
         drop(recovered);
@@ -1299,40 +1361,7 @@ mod tests {
     #[test]
     fn snapshot_recovery_exceeding_memory_frames_persists_pages_and_v_plus_1_invalidations() {
         use crate::types::record::{Layout, Record, RecordInfo};
-        use std::cell::Cell;
         use std::io::Write;
-        use std::rc::Rc;
-
-        #[derive(Clone)]
-        struct KvReadUpsert {
-            key: u64,
-            value: u64,
-            out: Rc<Cell<Option<(Status, u64)>>>,
-        }
-        // SAFETY: fixed-size u64 key.
-        unsafe impl KeyContext<u64> for KvReadUpsert {
-            fn key(&self) -> &u64 {
-                &self.key
-            }
-        }
-        impl ReadContext<u64, AtomicU64> for KvReadUpsert {
-            fn get(&mut self, value: &AtomicU64) {
-                self.value = value.load(Ordering::Relaxed);
-            }
-            fn on_complete(&mut self, status: Status) {
-                self.out.set(Some((status, self.value)));
-            }
-        }
-        // SAFETY: fixed-size AtomicU64 value.
-        unsafe impl UpsertContext<u64, AtomicU64> for KvReadUpsert {
-            fn put(&mut self, slot: ValueSlot<'_, AtomicU64>) {
-                slot.write(AtomicU64::new(self.value));
-            }
-            fn put_atomic(&mut self, value: &AtomicU64) -> bool {
-                value.store(self.value, Ordering::Relaxed);
-                true
-            }
-        }
 
         // Write one aligned `<u64, AtomicU64>` record into `page_buf` at `offset`
         // and return `(record_address, next_offset)`.
@@ -1560,7 +1589,7 @@ mod tests {
                         serial: u64|
          -> (Status, u64) {
             let out = Rc::new(Cell::new(None));
-            let mut op = KvReadUpsert {
+            let mut op = PutGet {
                 key: k,
                 value: 0,
                 out: out.clone(),
@@ -1671,7 +1700,7 @@ mod tests {
         let tok2 = {
             let mut session = recovered.start_session();
             for (serial, k) in (10_000u64..).zip(20_000..21_000u64) {
-                let mut op = KvReadUpsert {
+                let mut op = PutGet {
                     key: k,
                     value: k + 42,
                     out: Rc::new(Cell::new(None)),

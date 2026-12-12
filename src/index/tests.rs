@@ -16,6 +16,22 @@ mod unit_tests {
     }
 
     #[test]
+    fn overflow_buffers_reject_missing_shared_and_cyclic_links() {
+        use crate::index::checkpoint::stream::verify_ht_in_memory;
+        let mut ht = [0u8; 128];
+        let mut ofb = [0u8; 192];
+        ht[56..64].copy_from_slice(&1u64.to_le_bytes());
+        ofb[120..128].copy_from_slice(&2u64.to_le_bytes());
+        assert!(verify_ht_in_memory(&ht, Some(&ofb)).is_ok());
+        assert!(verify_ht_in_memory(&ht, Some(&ofb[..128])).is_err());
+        ht[120..].copy_from_slice(&2u64.to_le_bytes());
+        assert!(verify_ht_in_memory(&ht, Some(&ofb)).is_err());
+        ht[120..].fill(0);
+        ofb[184..].copy_from_slice(&1u64.to_le_bytes());
+        assert!(verify_ht_in_memory(&ht, Some(&ofb)).is_err());
+    }
+
+    #[test]
     fn create_update_find_with_overflow() {
         let index = HashIndex::new(1);
         // Same bucket, twenty distinct tags: forces two overflow buckets.
@@ -585,9 +601,15 @@ mod checkpoint_tests {
                     .try_update(Address::new(2, 64 + tag * 320))
             );
         }
+        let cached = Address::new(1, 64).to_read_cache();
+        assert!(index.find(5).unwrap().try_update(cached));
+        let resolve = |addr| {
+            assert_eq!(addr, cached);
+            Address::new(2, 64)
+        };
         let (ht, ofb) = (dir.join("ht.dat"), dir.join("ofb.dat"));
         let summary = index
-            .write_checkpoint_with_direct(&ht, &ofb, None, false)
+            .write_checkpoint_with_direct(&ht, &ofb, Some(&resolve), false)
             .unwrap();
         assert_eq!(summary.num_ht_bytes, 16 * 64);
         assert_eq!(summary.num_ofb_bytes, 64);

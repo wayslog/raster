@@ -22,6 +22,8 @@ pub use segment_cache::DEFAULT_MAX_OPEN_SEGMENTS;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::mpsc::{Receiver, RecvError, RecvTimeoutError};
+use std::time::Duration;
 
 pub type WriteCallback = Box<dyn FnOnce(io::Result<()>) + Send>;
 pub type ReadCallback = Box<dyn FnOnce(io::Result<Vec<u8>>) + Send>;
@@ -71,6 +73,25 @@ pub trait Device: Send + Sync + 'static {
     /// Resets cumulative I/O transfer statistics for this device.
     #[cfg(feature = "stats")]
     fn reset_io_stats(&self) {}
+}
+
+impl dyn Device {
+    pub(crate) fn wait_for_completion<T>(&self, rx: Receiver<T>) -> Result<T, RecvError> {
+        loop {
+            match rx.try_recv() {
+                Ok(value) => return Ok(value),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => return Err(RecvError),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+            if !self.try_complete() {
+                match rx.recv_timeout(Duration::from_millis(1)) {
+                    Ok(value) => return Ok(value),
+                    Err(RecvTimeoutError::Disconnected) => return Err(RecvError),
+                    Err(RecvTimeoutError::Timeout) => {}
+                }
+            }
+        }
+    }
 }
 
 /// Discards writes; reads complete with an error because nothing was stored.

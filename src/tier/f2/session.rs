@@ -1,7 +1,6 @@
 //! User and internal sessions routing across the hot and cold F2 stores.
 
 use super::F2KvCore;
-use super::checkpoint::F2CheckpointPhase;
 use super::checkpoint::session_history::SessionHistory;
 use crate::common::notify::{
     __sealed::PendingDriver, CompletePendingFuture, ContinuationQueue, PendingNotifier,
@@ -16,7 +15,7 @@ use crate::types::kv::{
 };
 use crate::types::options::DeleteOptions;
 use crate::types::record::AlignedUninitBlock;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::task::Waker;
 use std::time::Duration;
 
@@ -267,7 +266,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
         if self.hot().growing() {
             return;
         }
-        let _cut = self.hot_cut.read().unwrap_or_else(|e| e.into_inner());
+        let _cut = self.hot_cut.read().unwrap_or_else(PoisonError::into_inner);
         self.with_hot(|hot| {
             // SAFETY: A successful cold read copied a complete `V` into
             // 64-byte-aligned mutable storage (`as_mut_ptr()` preserves
@@ -482,14 +481,14 @@ impl<K: Key, V: Value> Drop for F2Session<'_, K, V> {
                             .store
                             .session_gate
                             .read()
-                            .unwrap_or_else(|e| e.into_inner())
+                            .unwrap_or_else(PoisonError::into_inner)
                     });
                     if self.session.user {
                         self.session
                             .store
                             .active_user_guids
                             .lock()
-                            .unwrap_or_else(|e| e.into_inner())
+                            .unwrap_or_else(PoisonError::into_inner)
                             .remove(&self.session.guid);
                         if !self.finished {
                             // Mark this session abandoned under `session_gate.read()`
@@ -538,12 +537,10 @@ impl<K: Key, V: Value> Drop for F2Session<'_, K, V> {
                 .store
                 .session_gate
                 .read()
-                .unwrap_or_else(|e| e.into_inner());
-            let phase = guard.session.store.checkpoint.phase();
+                .unwrap_or_else(PoisonError::into_inner);
             let ready_to_exit = !guard.session.has_pending()
                 && !guard.session.hot().in_checkpoint()
                 && !guard.session.cold().in_checkpoint()
-                && phase != F2CheckpointPhase::HotStoreCheckpoint
                 && !guard
                     .session
                     .store
@@ -560,7 +557,7 @@ impl<K: Key, V: Value> Drop for F2Session<'_, K, V> {
                 if let Some(history) = guard.session.history {
                     history
                         .lock()
-                        .unwrap_or_else(|e| e.into_inner())
+                        .unwrap_or_else(PoisonError::into_inner)
                         .record(guid, serial);
                 }
                 guard
@@ -568,7 +565,7 @@ impl<K: Key, V: Value> Drop for F2Session<'_, K, V> {
                     .store
                     .active_user_guids
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .unwrap_or_else(PoisonError::into_inner)
                     .remove(&guid);
                 guard.finished = true;
                 break;

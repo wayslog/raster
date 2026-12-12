@@ -55,8 +55,8 @@ use crate::types::kv::{Key, Value};
 use crate::types::record::Layout;
 pub use crate::types::status::Status;
 use std::marker::PhantomData;
-use std::sync::Arc;
 use std::sync::atomic::AtomicPtr;
+use std::sync::{Arc, PoisonError};
 
 /// Callback invoked at the end of [`Session::refresh`] (FASTER `SetRefreshCallback`).
 ///
@@ -191,7 +191,7 @@ impl<K: Key, V: Value> FasterKv<K, V> {
                 .inner
                 .refresh_callback
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .unwrap_or_else(PoisonError::into_inner);
             let is_some = callback.is_some();
             let prev = std::mem::replace(&mut *guard, callback);
             self.inner
@@ -575,7 +575,10 @@ impl<K: Key, V: Value> FasterKv<K, V> {
         let Some(policy) = self.auto_compaction_config else {
             return;
         };
-        let mut guard = self.background.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self
+            .background
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if guard.is_some() {
             return;
         }
@@ -593,7 +596,7 @@ impl<K: Key, V: Value> FasterKv<K, V> {
         let worker = self
             .background
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .take();
         let was_running = worker.is_some();
         drop(worker);
@@ -749,7 +752,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             let guard = self
                 .refresh_callback
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .unwrap_or_else(PoisonError::into_inner);
             guard.clone()
         };
         if let Some(cb) = cb {
@@ -764,7 +767,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             .admission_wait
             .0
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(PoisonError::into_inner);
         *seq = seq.wrapping_add(1);
         self.admission_wait.1.notify_all();
     }
@@ -800,6 +803,65 @@ mod tests {
             value.fetch_add(1, Ordering::Relaxed);
             true
         }
+    }
+
+    #[test]
+    fn growth_splits_a_resident_tag_collision_without_losing_atomic_updates() {
+        let store = FasterKv::<u64, AtomicU64>::new(StoreConfig {
+            index_buckets: 16,
+            log: LogConfig {
+                page_bits: 12,
+                memory_pages: 4,
+                mutable_fraction: 0.5,
+            },
+            ..Default::default()
+        });
+        let mut session = store.start_session();
+        let first = 1u64;
+        let mask = (0x3fff << 48) | 31;
+        let other = (2u64..)
+            .find(|key| (key.hash() ^ first.hash()) & mask == 16)
+            .unwrap();
+        let mut initial = Increment(first);
+        assert_eq!(session.rmw(&mut initial, 1), Status::Ok);
+        let first_address = store.find_index_address(first.hash()).unwrap();
+        let tail = store.tail_address();
+        assert_eq!(session.rmw(&mut initial, 2), Status::Ok);
+        assert_eq!(store.tail_address(), tail);
+        assert_eq!(session.rmw(&mut Increment(other), 3), Status::Ok);
+        assert_eq!(store.find_index_address(first.hash()), Some(tail));
+        assert!(store.grow_index(None));
+        assert!(!store.grow_index(None));
+        assert!(session.complete_pending(true));
+        assert_eq!(store.index_buckets(), 32);
+        assert_eq!(store.find_index_address(first.hash()), Some(first_address));
+        assert_eq!(store.find_index_address(other.hash()), Some(tail));
+        let end = store.tail_address();
+        store.shift_read_only_to(end);
+        let epoch = store.epoch().current_epoch();
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| store.wait_for_flushes());
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while store.epoch().current_epoch() == epoch && std::time::Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            let blocked = !waiter.is_finished() && store.epoch().current_epoch() > epoch;
+            drop(session);
+            assert!(blocked);
+            assert_eq!(waiter.join().unwrap(), Ok(()));
+        });
+        assert!(store.flushed_until_address() >= end);
+        let mut records = store.scan_records(
+            first_address,
+            end,
+            crate::store::scan::LogBuffering::UnBuffered,
+        );
+        for (key, count) in [(first, 2), (other, 1)] {
+            let record = records.next_record().unwrap().unwrap();
+            assert_eq!(*record.key, key);
+            assert_eq!(record.value.unwrap().load(Ordering::Relaxed), count);
+        }
+        assert!(records.next_record().unwrap().is_none());
     }
 
     #[test]
@@ -849,6 +911,55 @@ mod tests {
             version: 2,
             holds_old: false,
         };
+        let prepare = OpMode {
+            phase: Phase::Prepare,
+            plain: false,
+            version: 1,
+            holds_old: false,
+        };
+        let disk_value = AtomicU64::new(1);
+        let mut completions = |mode| {
+            // SAFETY: `disk_value` stays live for both operations.
+            unsafe {
+                [
+                    store.inner.rmw_from_disk::<true, false, _>(
+                        &slot,
+                        &mut op,
+                        mode,
+                        observed,
+                        Some((&disk_value, false)),
+                        #[cfg(feature = "stats")]
+                        &mut 0,
+                    ),
+                    store.inner.insert_rmw_if_head(
+                        &slot,
+                        &mut op,
+                        mode,
+                        observed,
+                        Some(&disk_value),
+                        #[cfg(feature = "stats")]
+                        &mut 0,
+                    ),
+                ]
+            }
+        };
+        let (gate, guard) = store.inner.cpr_gate(prepare, hash, snapshot_version);
+        assert_eq!(gate, Gate::Normal);
+        assert_eq!(store.inner.mark_pending(prepare, hash, guard), Some(true));
+        for outcome in completions(new) {
+            assert!(matches!(outcome, Outcome::RetryLater { marked: false }));
+        }
+        store.inner.locks().unwrap().unlock_old(hash);
+        let (gate, guard) = store.inner.cpr_gate(new, hash, snapshot_version);
+        assert_eq!(gate, Gate::ForceRcu);
+        for outcome in completions(prepare) {
+            assert!(matches!(outcome, Outcome::Shift));
+        }
+        drop(guard);
+        assert_eq!(
+            store.inner.index.find(hash).unwrap().entry.address(),
+            observed
+        );
         assert!(matches!(
             store.inner.internal_rmw::<true, false, _>(
                 &slot,
@@ -866,41 +977,8 @@ mod tests {
                 .latest_version(newest, store.inner.hlog.head.load()),
             EntryVersion::Resident(2)
         );
-        let prepare = OpMode {
-            phase: Phase::Prepare,
-            plain: false,
-            version: 1,
-            holds_old: false,
-        };
         let (gate, guard) = store.inner.cpr_gate(prepare, hash, snapshot_version);
-        if gate == Gate::Normal {
-            // This is the real disk-completion path after the stale request
-            // retains an old-side lock. A changed index restarts the RMW.
-            assert_eq!(store.inner.mark_pending(prepare, hash, guard), Some(true));
-            let disk_value = AtomicU64::new(1);
-            let pending = OpMode {
-                holds_old: true,
-                ..prepare
-            };
-            let outcome = {
-                // SAFETY: `disk_value` stays live for the duration of `rmw_from_disk`.
-                unsafe {
-                    store.inner.rmw_from_disk::<true, false, _>(
-                        &slot,
-                        &mut op,
-                        pending,
-                        observed,
-                        Some((&disk_value as *const AtomicU64, false)),
-                        #[cfg(feature = "stats")]
-                        &mut 0,
-                    )
-                }
-            };
-            assert!(matches!(outcome, Outcome::Done(Status::Ok)));
-            store.inner.locks().unwrap().unlock_old(hash);
-        } else {
-            drop(guard);
-        }
+        drop(guard);
         // SAFETY: Both initialized records remain protected by the helper slot.
         let old_value = unsafe { store.inner.record(observed).value().load(Ordering::Relaxed) };
         // SAFETY: The new initialized record has the same epoch protection.

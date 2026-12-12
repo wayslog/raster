@@ -87,6 +87,71 @@ impl Device for BytesDevice {
 }
 
 #[test]
+fn failed_disk_liveness_check_blocks_compaction_until_the_chain_is_readable() {
+    let device = Arc::new(BytesDevice::default());
+    let store = store_with_device("copy-chain", device.clone());
+    let mut session = store.start_session();
+    let mask = (0x3fff << 48) | 15;
+    let bucket = 1u64.hash() & mask;
+    let other = (3000u64..).find(|key| key.hash() & mask == bucket).unwrap();
+    let begin = store.begin_address();
+    assert_eq!(session.upsert(&mut Put(1), 1), Status::Ok);
+    let until = store.tail_address();
+    assert_eq!(session.upsert(&mut Put(other), 2), Status::Ok);
+    for key in 3u64..2000 {
+        if key.hash() & mask != bucket {
+            assert_eq!(session.upsert(&mut Put(key), key), Status::Ok);
+        }
+    }
+    assert!(store.head_address() > until);
+    let tail = store.tail_address();
+    let saved = device.0.lock().unwrap().clone();
+    let offset = until.offset() as usize;
+    let mut rejected = |expected| {
+        assert_eq!(session.compact(until, true, 1, false), Err(expected));
+        assert_eq!(store.begin_address(), begin);
+        assert_eq!(store.tail_address(), tail);
+        assert_eq!(store.pending_ios(), 0);
+        assert_eq!(session.pending_count(), 0);
+    };
+    device.0.lock().unwrap().truncate(offset);
+    rejected(Status::IoError);
+    *device.0.lock().unwrap() = saved.clone();
+    device.0.lock().unwrap()[offset..offset + 8].fill(0);
+    rejected(Status::Corruption);
+    let mut header = [0; 8];
+    header.copy_from_slice(&saved[offset..offset + 8]);
+    header[..6].copy_from_slice(&until.control().to_le_bytes()[..6]);
+    device.0.lock().unwrap()[offset..offset + 8].copy_from_slice(&header);
+    rejected(Status::Corruption);
+    *device.0.lock().unwrap() = saved;
+    assert_eq!(
+        session
+            .compact(until, true, 1, false)
+            .unwrap()
+            .begin_address,
+        until
+    );
+    assert_eq!(
+        session.read(
+            &mut Read {
+                key: 1,
+                ..Default::default()
+            },
+            2000
+        ),
+        Status::Ok
+    );
+    let mut collision = Read {
+        key: other,
+        ..Default::default()
+    };
+    assert_eq!(session.read(&mut collision, 2001), Status::Pending);
+    assert!(session.complete_pending(true));
+    assert_eq!(collision.status.get(), Some(Status::Ok));
+}
+
+#[test]
 fn prepare_copy_transfers_old_lock_to_pending() {
     let store = store("prepare-copy");
     let slot = store.inner.epoch.reserve_helper().unwrap();
@@ -111,35 +176,72 @@ fn prepare_copy_transfers_old_lock_to_pending() {
         types: std::marker::PhantomData,
         search_min: source,
     };
-    let result = store.inner.conditional_insert(
-        &slot,
-        &request,
-        OpMode {
-            phase: Phase::Prepare,
-            version: state.version,
-            plain: false,
-            holds_old: false,
-        },
-    );
+    assert_eq!(*request.key(), key);
+    assert_eq!(request.key_size(), 8);
+    let mut copied_key = 0u64;
+    // SAFETY: The destination is a separate, aligned u64 matching the scanned key.
+    unsafe { request.write_key(&mut copied_key) };
+    assert_eq!(copied_key, key);
+    let prepare = OpMode {
+        phase: Phase::Prepare,
+        version: state.version,
+        plain: false,
+        holds_old: false,
+    };
+    let next = OpMode {
+        phase: Phase::InProgress,
+        version: state.version.wrapping_add(1),
+        ..prepare
+    };
+    let result = store.inner.conditional_insert(&slot, &request, prepare);
     let marked = matches!(result, Outcome::Disk { marked: true, .. });
     let locks = store.inner.locks().unwrap();
-    let old_locked = locks.old_locked(key.hash());
-    let new_allowed = locks.try_lock_new(key.hash());
-    if new_allowed {
-        locks.unlock_new(key.hash());
-    }
-    if old_locked {
-        locks.unlock_old(key.hash());
-    }
+    assert!(marked && locks.old_locked(key.hash()));
+    assert!(!locks.try_lock_new(key.hash()));
+    let batch = std::rc::Rc::new(CopyBatch::default());
+    batch.pending.set(1);
+    let mut pending = PendingCopy {
+        words: AlignedWords::from_words(&words),
+        search_min: source,
+        observed: Address::INVALID,
+        batch: batch.clone(),
+        types: std::marker::PhantomData,
+        #[cfg(feature = "stats")]
+        track_stats: false,
+    };
+    let mut retry = |mode| {
+        pending.retry(
+            &store.inner,
+            &slot,
+            mode,
+            None,
+            #[cfg(feature = "stats")]
+            &mut 0,
+        )
+    };
+    assert!(matches!(retry(next), Step::RetryLater { marked: false }));
+    locks.unlock_old(key.hash());
+    assert!(locks.try_lock_new(key.hash()));
+    assert!(matches!(retry(prepare), Step::RetryLater { marked: false }));
+    locks.unlock_new(key.hash());
+    assert!(matches!(retry(next), Step::Read { address, marked: false, .. } if address == newer));
+    assert_eq!(pending.observed, newer);
+    assert!(matches!(
+        pending.resume(
+            &store.inner,
+            &slot,
+            next,
+            None,
+            None,
+            #[cfg(feature = "stats")]
+            &mut 0,
+        ),
+        Step::Done
+    ));
+    drop(pending);
+    assert_eq!(batch.failure.get(), Some(Status::IoError));
+    assert_eq!(batch.pending.get(), 0);
     store.inner.epoch.release(slot);
-    assert!(
-        marked,
-        "a PREPARE copy must keep its old-side lock while pending"
-    );
-    assert!(
-        old_locked && !new_allowed,
-        "v+1 must wait for the pending copy"
-    );
 }
 
 #[test]
@@ -529,6 +631,65 @@ fn checkpoint_start_failure_reports_completed_compaction() {
     assert_eq!(progress.until, until);
     assert_eq!(progress.begin_address, until);
     assert_eq!(progress.checkpoint, Some(Err(Status::Aborted)));
+}
+
+#[test]
+fn compaction_finishes_index_growth_before_truncating_the_copied_page() {
+    let store = Arc::new(store("compaction-growth"));
+    let mut session = store.start_session();
+    assert_eq!(session.upsert(&mut Put(0), 1), Status::Ok);
+    let until = store.tail_address();
+    store.shift_read_only_to(until);
+    session.refresh();
+    assert_eq!(store.safe_read_only_address(), until);
+    let buckets = store.inner.index.buckets();
+    let weak = Arc::downgrade(&store);
+    store.set_refresh_callback(Some(Arc::new(move || {
+        let store = weak.upgrade().unwrap();
+        store.set_refresh_callback(None);
+        assert!(store.grow_index(None));
+    })));
+    let result = session.compact(until, true, 1, false).unwrap();
+    assert_eq!(result.begin_address, until);
+    assert_eq!(store.inner.index.buckets(), buckets * 2);
+    assert_eq!(store.system_state().phase, Phase::Rest);
+    assert_eq!(session.read(&mut Read::default(), 2), Status::Ok);
+}
+
+#[test]
+fn failed_index_metadata_write_preserves_the_compacted_copy_for_retry() {
+    let store = store_with_device("compact-index-error", Arc::new(BytesDevice::default()));
+    let mut blocker = store.start_session();
+    assert_eq!(blocker.upsert(&mut Put(0), 1), Status::Ok);
+    let until = store.tail_address();
+    store.shift_read_only_to(until);
+    blocker.refresh();
+    let begin = store.begin_address();
+    let dirs = store.inner.dirs.as_ref().unwrap();
+    let progress = std::thread::scope(|scope| {
+        let blocker = blocker;
+        let worker = scope.spawn(|| store.start_session().compact(until, false, 1, true));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while store.system_state().phase != Phase::PrepIndexCheckpoint {
+            assert!(!worker.is_finished() && Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let token = store.inner.cpr.lock().unwrap().token;
+        std::fs::create_dir(dirs.index(token).join("info.dat")).unwrap();
+        drop(blocker);
+        worker.join().unwrap().unwrap()
+    });
+    assert_eq!(progress.begin_address, begin);
+    assert_eq!(progress.until, until);
+    assert_eq!(progress.checkpoint, Some(Err(Status::IoError)));
+    assert!(store.find_index_address(0u64.hash()).unwrap() >= until);
+    let mut retry = store.start_session();
+    let result = retry.compact(until, true, 1, true).unwrap();
+    assert_eq!(result.begin_address, until);
+    assert!(matches!(result.checkpoint, Some(Ok(_))));
+    assert_eq!(retry.read(&mut Read::default(), 1), Status::Ok);
+    drop(retry);
+    std::fs::remove_dir_all(&dirs.root).unwrap();
 }
 
 #[test]

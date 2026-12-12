@@ -102,6 +102,8 @@ struct QueuedMemoryDevice {
     pending_reads: Mutex<VecDeque<(u64, usize, ReadCallback)>>,
     pending_writes: Mutex<VecDeque<Box<dyn FnOnce() + Send>>>,
     defer_writes: AtomicBool,
+    delay_polls: AtomicUsize,
+    short_read_at: Mutex<Option<u64>>,
     in_flight_reads: AtomicUsize,
     peak_reads: AtomicUsize,
     try_complete_calls: AtomicUsize,
@@ -115,6 +117,8 @@ impl QueuedMemoryDevice {
             pending_reads: Mutex::new(VecDeque::new()),
             pending_writes: Mutex::new(VecDeque::new()),
             defer_writes: AtomicBool::new(false),
+            delay_polls: AtomicUsize::new(0),
+            short_read_at: Mutex::new(None),
             in_flight_reads: AtomicUsize::new(0),
             peak_reads: AtomicUsize::new(0),
             try_complete_calls: AtomicUsize::new(0),
@@ -123,6 +127,10 @@ impl QueuedMemoryDevice {
     }
 
     fn complete_one_read(&self) -> bool {
+        self.complete_read_with(Ok)
+    }
+
+    fn complete_read_with(&self, respond: impl FnOnce(Vec<u8>) -> io::Result<Vec<u8>>) -> bool {
         let next = self.pending_reads.lock().unwrap().pop_front();
         let Some((offset, len, done)) = next else {
             return false;
@@ -138,15 +146,8 @@ impl QueuedMemoryDevice {
             }
         };
         self.in_flight_reads.fetch_sub(1, Ordering::AcqRel);
-        done(result);
+        done(result.and_then(respond));
         true
-    }
-
-    #[allow(dead_code)]
-    fn complete_all_writes(&self) {
-        while let Some(job) = self.pending_writes.lock().unwrap().pop_front() {
-            job();
-        }
     }
 }
 
@@ -207,6 +208,8 @@ impl Device for QueuedMemoryDevice {
     fn read_async(&self, offset: u64, len: usize, done: ReadCallback) {
         let cur = self.in_flight_reads.fetch_add(1, Ordering::AcqRel) + 1;
         self.peak_reads.fetch_max(cur, Ordering::AcqRel);
+        let short = *self.short_read_at.lock().unwrap() == Some(offset);
+        let len = if short { len - 1 } else { len };
         self.pending_reads
             .lock()
             .unwrap()
@@ -220,6 +223,20 @@ impl Device for QueuedMemoryDevice {
     fn try_complete(&self) -> bool {
         self.try_complete_calls.fetch_add(1, Ordering::AcqRel);
         if self.auto_complete_in_try_complete.load(Ordering::Acquire) {
+            if self
+                .delay_polls
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |polls| {
+                    polls.checked_sub(1)
+                })
+                .is_ok()
+            {
+                return false;
+            }
+            let write = self.pending_writes.lock().unwrap().pop_front();
+            if let Some(job) = write {
+                job();
+                return true;
+            }
             self.complete_one_read()
         } else {
             false
@@ -228,7 +245,97 @@ impl Device for QueuedMemoryDevice {
 }
 
 #[test]
-fn pending_io_throttling_single_writer_exact_cap_and_disable() {
+fn staged_reads_and_rmw_propagate_device_failures_without_publishing() {
+    use raster::{AtomicSpanByte, BytesRead, BytesRmw, BytesUpsert, FasterKv, SpanByteKey};
+    use std::time::Duration;
+
+    let device = QueuedMemoryDevice::new();
+    let store = FasterKv::<SpanByteKey, AtomicSpanByte>::with_device(
+        StoreConfig {
+            index_buckets: 128,
+            log: LogConfig {
+                page_bits: 12,
+                memory_pages: 4,
+                mutable_fraction: 0.5,
+            },
+            ..Default::default()
+        },
+        device.clone(),
+    );
+    let mut session = store.start_session();
+    let key = [7; 96];
+    let payload = vec![42; 1100];
+    for i in 0..24u8 {
+        let mut put = BytesUpsert::<AtomicSpanByte>::new([i; 96], payload.clone());
+        assert_eq!(session.upsert(&mut put, u64::from(i)), Status::Ok);
+        session.refresh();
+    }
+    let tail = store.tail_address();
+    let mut serial = 24;
+    type Response = fn(Vec<u8>) -> io::Result<Vec<u8>>;
+    let faults: [(Status, Response); 3] = [
+        (Status::IoError, |_| Err(io::Error::other("read failed"))),
+        (Status::IoError, |mut bytes| {
+            bytes.pop();
+            Ok(bytes)
+        }),
+        (Status::Corruption, |mut bytes| {
+            bytes[..8].fill(0);
+            Ok(bytes)
+        }),
+    ];
+    for stage in 0..3 {
+        for (expected, respond) in faults {
+            for update in [false, true] {
+                let mut read = BytesRead::new(key);
+                let mut rmw =
+                    BytesRmw::<AtomicSpanByte>::new(key, b"new", |_| panic!("unexpected update"));
+                let status = if update {
+                    session.rmw(&mut rmw, serial)
+                } else {
+                    session.read(&mut read, serial)
+                };
+                serial += 1;
+                assert_eq!(status, Status::Pending);
+                device
+                    .auto_complete_in_try_complete
+                    .store(false, Ordering::Release);
+                for _ in 0..stage {
+                    assert!(device.complete_one_read());
+                    assert!(!session.complete_pending_wait(Some(Duration::ZERO)));
+                }
+                device
+                    .auto_complete_in_try_complete
+                    .store(true, Ordering::Release);
+                assert_eq!(store.pending_ios(), 1);
+                assert!(device.complete_read_with(respond));
+                assert_eq!(store.pending_ios(), 0);
+                assert_eq!(session.pending_count(), 1);
+                assert_eq!(read.result(), None);
+                assert_eq!(rmw.status(), None);
+                assert!(session.complete_pending(false));
+                if update {
+                    assert_eq!(rmw.status(), Some(expected));
+                } else {
+                    assert_eq!(read.take_result(), Some((expected, None)));
+                }
+                assert_eq!(session.pending_count(), 0);
+                assert_eq!(store.tail_address(), tail);
+            }
+        }
+    }
+    let mut retry = BytesRmw::<AtomicSpanByte>::new(key, b"missing", |old| [old, b"!"].concat());
+    assert_eq!(session.rmw(&mut retry, serial), Status::Pending);
+    assert!(session.complete_pending(true));
+    assert_eq!(retry.status(), Some(Status::Ok));
+    let mut read = BytesRead::new(key);
+    assert_eq!(session.read(&mut read, serial + 1), Status::Ok);
+    assert_eq!(read.bytes().unwrap(), [payload.as_slice(), b"!"].concat());
+}
+
+const PAGED_KEYS: u64 = 900;
+
+fn paged_store() -> (raster::FasterKv<u64, AtomicU64>, Arc<QueuedMemoryDevice>) {
     use raster::FasterKv;
 
     let device = QueuedMemoryDevice::new();
@@ -251,10 +358,9 @@ fn pending_io_throttling_single_writer_exact_cap_and_disable() {
 
     // Populate enough records (each 24 B, ~170/page across 4x4 KiB frames) to
     // push the earliest pages onto the in-memory device.
-    let total_keys: u64 = 900;
     {
         let mut session = store.start_session_with_guid(Guid(1));
-        for k in 0..total_keys {
+        for k in 0..PAGED_KEYS {
             let mut op = KvOp::new(k, k * 10 + 7);
             assert_eq!(session.upsert(&mut op, k + 1), Status::Ok);
             if k % 32 == 0 {
@@ -266,6 +372,381 @@ fn pending_io_throttling_single_writer_exact_cap_and_disable() {
 
     let head_page = store.head_address().page();
     assert!(head_page > 0, "expected keys to be evicted to device");
+    (store, device)
+}
+
+#[test]
+fn polling_device_scans_and_recovers_every_record_without_a_worker_thread() {
+    use raster::{FasterKv, LogBuffering};
+    let dir = common::varlen::TestDirectory::new("polling-recovery");
+    let cfg = StoreConfig {
+        index_buckets: 128,
+        log: LogConfig {
+            page_bits: 12,
+            memory_pages: 4,
+            mutable_fraction: 0.5,
+        },
+        checkpoint_dir: Some(dir.0.clone()),
+        ..Default::default()
+    };
+    let dev = QueuedMemoryDevice::new();
+    let store = FasterKv::<u64, AtomicU64>::with_device(cfg.clone(), dev.clone());
+    let mut session = store.start_session();
+    let guid = session.guid();
+    for key in 0..PAGED_KEYS {
+        assert_eq!(
+            session.upsert(&mut KvOp::new(key, key + 17), key + 1),
+            Status::Ok
+        );
+    }
+    assert!(store.head_address() > store.begin_address());
+    let end = store.tail_address();
+    assert!(!end.offset().is_multiple_of(SECTOR));
+    dev.defer_writes.store(true, Ordering::Release);
+    let token = store.checkpoint(None, None).unwrap();
+    assert!(session.complete_pending(true));
+    assert!(dev.pending_writes.lock().unwrap().is_empty());
+    drop(session);
+    drop(store);
+    let saved = std::mem::take(&mut *dev.storage.lock().unwrap());
+    let dirs = raster::CheckpointDirs {
+        root: dir.0.clone(),
+    };
+    let cpr = dirs.log(token);
+    let snapshot = cpr.join("snapshot.dat");
+    let mut log = raster::LogMetadata::read(&cpr).unwrap();
+    log.use_snapshot_file = true;
+    log.flushed_address = raster::Address::new(0, 64);
+    log.write(&cpr).unwrap();
+    let rejected = |reason| {
+        let mut broken = FasterKv::<u64, AtomicU64>::with_device(cfg.clone(), dev.clone());
+        assert_eq!(broken.recover(token, token).err(), Some(reason));
+        assert!(broken.try_start_session().is_none());
+        assert!(broken.continue_session(guid).is_none());
+    };
+    std::fs::write(&snapshot, &saved[..50]).unwrap();
+    rejected(Status::Corruption);
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(&snapshot).unwrap();
+        std::fs::create_dir(&snapshot).unwrap();
+        rejected(Status::IoError);
+        std::fs::remove_dir(&snapshot).unwrap();
+    }
+    std::fs::write(&snapshot, &saved).unwrap();
+    let mut store = FasterKv::<u64, AtomicU64>::with_device(cfg, dev.clone());
+    assert_eq!(store.recover(token, token).unwrap().sessions, [guid]);
+    assert_eq!(*dev.storage.lock().unwrap(), saved);
+    assert!(dev.pending_writes.lock().unwrap().is_empty());
+    assert_eq!(store.tail_address(), end);
+    let begin = store.begin_address();
+    assert!(store.head_address() > begin);
+    let expected: Vec<_> = (0..PAGED_KEYS).map(|key| (key, key + 17)).collect();
+    let mut records = Vec::new();
+    let mut scan = store.scan(begin, end);
+    while let Some(mut page) = scan.next_page().unwrap() {
+        for rec in page.records() {
+            records.push((*rec.key, rec.value.unwrap().load(Ordering::Relaxed)));
+        }
+        assert_eq!(page.error(), None);
+    }
+    assert_eq!(records, expected);
+    for buffering in [
+        LogBuffering::UnBuffered,
+        LogBuffering::SinglePage,
+        LogBuffering::DoublePage,
+    ] {
+        let mut iter = store.scan_records(begin, end, buffering);
+        records.clear();
+        while let Some(rec) = iter.next_record().unwrap() {
+            records.push((*rec.key, rec.value.unwrap().load(Ordering::Relaxed)));
+        }
+        assert_eq!(records, expected);
+    }
+    let pages = store.scan_concurrent_with_buffers(begin, end, 2);
+    let mut worker = pages.worker().unwrap();
+    records.clear();
+    while let Some(page) = worker.next_page().unwrap() {
+        for rec in page.records() {
+            records.push((*rec.key, rec.value.unwrap().load(Ordering::Relaxed)));
+        }
+        assert_eq!(page.error(), None);
+    }
+    assert_eq!(records, expected);
+    assert_eq!(dev.in_flight_reads.load(Ordering::Acquire), 0);
+    let (session, serial) = store.continue_session(guid).unwrap();
+    assert_eq!(serial, PAGED_KEYS);
+    assert_eq!(session.serial(), PAGED_KEYS);
+}
+
+#[test]
+fn short_second_page_keeps_the_valid_prefix_and_stops_every_buffering_mode() {
+    use raster::{Address, LogBuffering};
+    let (store, dev) = paged_store();
+    let begin = store.begin_address();
+    let second = Address::new(1, 0);
+    let end = Address::new(2, 0);
+    assert!(end <= store.head_address());
+    let mut scan = store.scan(begin, end);
+    let prefix: Vec<_> = scan
+        .next_page()
+        .unwrap()
+        .unwrap()
+        .records()
+        .map(|record| *record.key)
+        .collect();
+    assert!(!prefix.is_empty());
+    for buffering in [
+        LogBuffering::UnBuffered,
+        LogBuffering::SinglePage,
+        LogBuffering::DoublePage,
+    ] {
+        *dev.short_read_at.lock().unwrap() = Some(store.log_device_offset(second));
+        let mut iter = store.scan_records(begin, end, buffering);
+        for key in &prefix {
+            let record = iter.next_record().unwrap().unwrap();
+            assert_eq!(record.key, key);
+            assert_eq!(record.value.unwrap().load(Ordering::Relaxed), key * 10 + 7);
+        }
+        assert_eq!(iter.next_record().err(), Some(Status::IoError));
+        *dev.short_read_at.lock().unwrap() = None;
+        let polls = dev.try_complete_calls.load(Ordering::Acquire);
+        assert_eq!(iter.next_record().err(), Some(Status::IoError));
+        assert_eq!(dev.try_complete_calls.load(Ordering::Acquire), polls);
+        assert_eq!(dev.in_flight_reads.load(Ordering::Acquire), 0);
+        let mut retry = store.scan_records(second, end, buffering);
+        let record = retry.next_record().unwrap().unwrap();
+        assert_eq!(record.address, second);
+        assert_eq!(*record.key, prefix.len() as u64);
+    }
+}
+
+#[test]
+fn failed_prefetch_surfaces_once_per_attempt_without_reissuing_the_read() {
+    let (store, dev) = paged_store();
+    let begin = store.begin_address();
+    let end = raster::Address::new(1, 0);
+    let pages = store.scan_concurrent_with_buffers(begin, end, 1);
+    let mut worker = pages.worker().unwrap();
+    assert!(dev.complete_read_with(|mut bytes| {
+        bytes.pop();
+        Ok(bytes)
+    }));
+    for _ in 0..2 {
+        assert_eq!(worker.next_page().err(), Some(Status::IoError));
+    }
+    let saved = std::mem::take(&mut *dev.storage.lock().unwrap());
+    assert_eq!(
+        store.scan(begin, end).next_page().err(),
+        Some(Status::IoError)
+    );
+    let mut iter = store.scan_records(begin, end, raster::LogBuffering::DoublePage);
+    for _ in 0..2 {
+        assert_eq!(iter.next_record().err(), Some(Status::IoError));
+    }
+    assert_eq!(dev.in_flight_reads.load(Ordering::Acquire), 0);
+    *dev.storage.lock().unwrap() = saved;
+    let pages = store.scan_concurrent(begin, end);
+    let mut worker = pages.worker().unwrap();
+    let page = worker.next_page().unwrap().unwrap();
+    assert_eq!(*page.next_record().unwrap().key, 0);
+}
+
+#[test]
+fn last_session_unwind_finishes_maintenance_and_deferred_flushes() {
+    use raster::FasterKv;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    let dir = common::varlen::TestDirectory::new("abandoned-phases");
+    let dev = QueuedMemoryDevice::new();
+    let dirs = raster::CheckpointDirs {
+        root: dir.0.join("checkpoints"),
+    };
+    let store = FasterKv::<u64, AtomicU64>::with_device(
+        StoreConfig {
+            index_buckets: 64,
+            checkpoint_dir: Some(dirs.root.clone()),
+            log: LogConfig {
+                page_bits: 12,
+                memory_pages: 4,
+                mutable_fraction: 0.5,
+            },
+            ..StoreConfig::default()
+        },
+        dev.clone(),
+    );
+    let mut session = store.start_session();
+    for key in 1..=40 {
+        assert_eq!(session.upsert(&mut KvOp::new(key, key), key), Status::Ok);
+    }
+    let abandon = |session: raster::Session<'_, u64, AtomicU64>| {
+        let result = catch_unwind(AssertUnwindSafe(move || {
+            let _session = session;
+            panic!("session interrupted");
+        }));
+        assert!(result.is_err());
+        assert_eq!(store.num_active_sessions(), 0);
+        assert_eq!(store.system_state().phase, raster::Phase::Rest);
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    assert!(store.grow_index(Some(Box::new(move |n| tx.send(n).unwrap()))));
+    abandon(session);
+    assert_eq!(rx.try_recv().unwrap(), 128);
+    let session = store.start_session();
+    dev.defer_writes.store(true, Ordering::Release);
+    dev.delay_polls.store(64, Ordering::Release);
+    let token = store.checkpoint(None, None).unwrap();
+    abandon(session);
+    assert_eq!(dev.delay_polls.load(Ordering::Acquire), 0);
+    assert!(dev.pending_writes.lock().unwrap().is_empty());
+    let end = store.tail_address();
+    assert_eq!(
+        raster::LogMetadata::read(&dirs.log(token))
+            .unwrap()
+            .final_address,
+        end
+    );
+    let session = store.start_session();
+    let (tx, rx) = std::sync::mpsc::channel();
+    assert!(store.shift_begin_address(end, None, Some(Box::new(move || tx.send(()).unwrap()))));
+    abandon(session);
+    rx.try_recv().unwrap();
+    let mut session = store.start_session();
+    assert_eq!(session.read(&mut KvOp::new(1, 0), 1), Status::NotFound);
+    for key in 1..=64 {
+        assert_eq!(
+            session.upsert(&mut KvOp::new(key, key), key + 1),
+            Status::Ok
+        );
+    }
+    drop(session);
+    dev.delay_polls.store(8, Ordering::Release);
+    store.shift_read_only_to(store.tail_address());
+    store.wait_for_flushes().unwrap();
+    assert_eq!(dev.delay_polls.load(Ordering::Acquire), 0);
+    assert!(dev.pending_writes.lock().unwrap().is_empty());
+}
+
+#[test]
+fn growth_yields_to_other_sessions_and_drains_already_delivered_reads() {
+    use std::task::{Context, Waker};
+    use std::time::Duration;
+
+    let (store, device) = paged_store();
+    let mut reader = store.start_session();
+    let mut blocker = store.start_session();
+    device
+        .auto_complete_in_try_complete
+        .store(false, Ordering::Release);
+    let mut read = KvOp::new(1, 0);
+    assert_eq!(reader.read(&mut read, 1), Status::Pending);
+    assert!(store.grow_index(None));
+    assert!(!reader.complete_pending(false));
+    assert!(!reader.complete_pending_wait(Some(Duration::from_millis(5))));
+    assert!(device.complete_one_read());
+    device
+        .auto_complete_in_try_complete
+        .store(true, Ordering::Release);
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(
+        std::pin::pin!(reader.complete_pending_future())
+            .poll(&mut cx)
+            .is_pending()
+    );
+    assert!(read.out.get().is_none());
+
+    blocker.refresh();
+    assert!(!reader.complete_pending(false));
+    blocker.refresh();
+    assert!(reader.complete_pending_wait(Some(Duration::from_secs(1))));
+    assert_eq!(read.out.take(), Some((Status::Ok, 17)));
+    assert_eq!(store.pending_ios(), 0);
+    assert_eq!(reader.pending_count(), 0);
+}
+
+#[test]
+fn f2_timed_out_read_keeps_its_callback_until_the_future_completes() {
+    use raster::{ColdStore, ColdStoreConfig, F2Kv};
+    use std::task::{Context, Poll, Waker};
+    use std::time::Duration;
+
+    let (hot, device) = paged_store();
+    let dir = common::varlen::TestDirectory::new("f2-read-timeout");
+    let log = LogConfig {
+        page_bits: 12,
+        memory_pages: 4,
+        mutable_fraction: 0.5,
+    };
+    let cold = ColdStore::open(
+        &dir.0,
+        ColdStoreConfig {
+            index_buckets: 64,
+            index_log: log,
+            data_log: log,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let store = F2Kv::new(hot, cold);
+    let mut session = store.start_session();
+    let mut read = KvOp::new(1, 0);
+    device
+        .auto_complete_in_try_complete
+        .store(false, Ordering::Release);
+    assert_eq!(session.read(&mut read, 1), Status::Pending);
+    assert!(!session.complete_pending_wait(Some(Duration::from_millis(5))));
+    assert_eq!(store.pending_ios(), 1);
+    let mut cx = Context::from_waker(Waker::noop());
+    {
+        let mut future = std::pin::pin!(session.complete_pending_future());
+        assert_eq!(future.as_mut().poll(&mut cx), Poll::Pending);
+        assert!(device.complete_read_with(|_| Err(io::Error::other("read failed"))));
+        assert!(read.out.get().is_none());
+        assert_eq!(future.as_mut().poll(&mut cx), Poll::Ready(()));
+    }
+    assert_eq!(read.out.take(), Some((Status::IoError, 0)));
+    assert_eq!(store.pending_ios(), 0);
+    device
+        .auto_complete_in_try_complete
+        .store(true, Ordering::Release);
+    assert_eq!(session.read(&mut read, 2), Status::Pending);
+    assert!(session.complete_pending(true));
+    assert_eq!(read.out.take(), Some((Status::Ok, 17)));
+}
+
+#[test]
+fn pending_reads_retry_from_the_current_index_after_a_begin_shift() {
+    let (store, device) = paged_store();
+    let mut session = store.start_session();
+    let mut removed = KvOp::new(1, 0);
+    let mut replaced = KvOp::new(2, 0);
+    let mut retained = KvOp::new(200, 0);
+    for (serial, op) in [(1, &mut removed), (2, &mut replaced), (3, &mut retained)] {
+        assert_eq!(
+            session.read_with_options(op, serial, Default::default()),
+            Status::Pending
+        );
+        assert!(device.complete_read_with(|_| Err(io::Error::other("read failed"))));
+    }
+    assert_eq!(session.pending_count(), 3);
+    let (mut session, status) = session.pause().unwrap_err();
+    assert_eq!(status, Status::Pending);
+    assert_eq!(session.serial(), 3);
+    assert_eq!(session.upsert(&mut KvOp::new(2, 123), 4), Status::Ok);
+    assert!(store.shift_begin_address(raster::Address::new(1, 0), None, None));
+    assert!(session.complete_pending(true));
+    assert_eq!(removed.out.take(), Some((Status::NotFound, 0)));
+    assert_eq!(replaced.out.take(), Some((Status::Ok, 123)));
+    assert_eq!(retained.out.take(), Some((Status::Ok, 2007)));
+    assert_eq!(session.pending_count(), 0);
+    assert_eq!(store.pending_ios(), 0);
+}
+
+#[test]
+fn pending_io_throttling_single_writer_exact_cap_and_disable() {
+    use raster::FasterKv;
+
+    let total_keys = PAGED_KEYS;
+    let (store, device) = paged_store();
 
     // Issue reads for the earliest (on-disk) keys without calling `complete_pending`
     // in between: throttling must cap in-flight reads strictly at `max_pending_ios = 4`.

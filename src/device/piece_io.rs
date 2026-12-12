@@ -240,6 +240,7 @@ mod tests {
         );
 
         let p1 = cursor.current_piece().unwrap();
+        assert_eq!((cursor.bytes_done(), cursor.total_len()), (196, 500));
         assert_eq!(p1.segment_index, 1);
         assert_eq!(p1.in_segment_offset, 0);
         assert_eq!(p1.buffer_offset, 196);
@@ -249,6 +250,7 @@ mod tests {
             PieceAdvance::Finished
         );
         assert!(cursor.current_piece().is_none());
+        assert_eq!(cursor.bytes_done(), cursor.total_len());
 
         // Mid-sector short direct read must fail immediately with UnexpectedEof.
         let mut direct = SegmentPieceCursor::new(0, 1024, 12, usize::MAX).unwrap();

@@ -23,6 +23,7 @@ use crate::types::guid::Guid;
 use crate::types::kv::{Key, KeyContext, Value};
 use crate::types::record::{AlignedWords, Layout, RecordInfo, ReservationGuard};
 use crate::types::status::Status;
+use std::sync::PoisonError;
 
 #[cfg(test)]
 mod tests;
@@ -384,7 +385,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                 .maintenance
                 .work
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .unwrap_or_else(PoisonError::into_inner);
             if active.is_some() {
                 return Err(Status::Aborted);
             }
@@ -399,7 +400,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                     .maintenance
                     .work
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .unwrap_or_else(PoisonError::into_inner)
                     .take();
             }
         }
@@ -466,7 +467,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
             self.refresh();
             std::thread::yield_now();
         }
-        if let Some(status) = *work.failure.lock().unwrap_or_else(|e| e.into_inner()) {
+        if let Some(status) = *work.failure.lock().unwrap_or_else(PoisonError::into_inner) {
             #[cfg(feature = "stats")]
             if store.stats.enabled() {
                 store.stats.maintenance.record_compaction_finish(false, 0);
@@ -576,7 +577,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                 .maintenance
                 .work
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .unwrap_or_else(PoisonError::into_inner);
             let Some(work) = active.as_ref() else {
                 return;
             };

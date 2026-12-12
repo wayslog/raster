@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
 
 /// Default maximum number of open segment file descriptors retained per file device.
 pub const DEFAULT_MAX_OPEN_SEGMENTS: usize = 256;
@@ -122,14 +122,17 @@ impl SegmentCache {
     pub(crate) fn cached_len(&self) -> usize {
         self.segments
             .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .len()
     }
 
     #[cfg_attr(not(all(windows, not(miri))), allow(dead_code))]
     pub(crate) fn clear(&self) {
         let removed: Vec<Arc<CachedSegment>> = {
-            let mut map = self.segments.write().unwrap_or_else(|e| e.into_inner());
+            let mut map = self
+                .segments
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
             map.drain().map(|(_, seg)| seg).collect()
         };
         drop(removed);
@@ -161,7 +164,7 @@ impl SegmentCache {
         if needs_sync {
             self.evict_sync
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(PoisonError::into_inner)
                 .in_flight += 1;
         }
         Some((victim, needs_sync))
@@ -172,7 +175,11 @@ impl SegmentCache {
             struct EvictGuard<'a>(&'a SegmentCache);
             impl Drop for EvictGuard<'_> {
                 fn drop(&mut self) {
-                    let mut st = self.0.evict_sync.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut st = self
+                        .0
+                        .evict_sync
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
                     st.in_flight -= 1;
                     if st.in_flight == 0 {
                         self.0.evict_sync_cv.notify_all();
@@ -190,7 +197,7 @@ impl SegmentCache {
                 if lowest == u64::MAX || idx >= lowest {
                     self.evict_sync
                         .lock()
-                        .unwrap_or_else(|e| e.into_inner())
+                        .unwrap_or_else(PoisonError::into_inner)
                         .failed_segments
                         .insert(idx);
                 }
@@ -208,7 +215,7 @@ impl SegmentCache {
         open_fn: impl Fn(&Path) -> io::Result<File>,
     ) -> io::Result<Arc<CachedSegment>> {
         {
-            let map = self.segments.read().unwrap_or_else(|e| e.into_inner());
+            let map = self.segments.read().unwrap_or_else(PoisonError::into_inner);
             if let Some(seg) = map.get(&index) {
                 self.touch(seg);
                 return Ok(seg.clone());
@@ -218,7 +225,10 @@ impl SegmentCache {
         // Evict and close one LRU descriptor before opening a new file so
         // non-concurrent workloads stay strictly within `max_open` FDs.
         let pre_evicted = {
-            let mut map = self.segments.write().unwrap_or_else(|e| e.into_inner());
+            let mut map = self
+                .segments
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
             if let Some(seg) = map.get(&index) {
                 self.touch(seg);
                 return Ok(seg.clone());
@@ -258,7 +268,10 @@ impl SegmentCache {
 
         let mut extra_evicted = Vec::new();
         let chosen = {
-            let mut map = self.segments.write().unwrap_or_else(|e| e.into_inner());
+            let mut map = self
+                .segments
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
             if let Some(existing) = map.get(&index) {
                 self.touch(existing);
                 existing.clone()
@@ -291,56 +304,45 @@ impl SegmentCache {
         let files: Vec<Arc<CachedSegment>> = self
             .segments
             .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .values()
             .cloned()
             .collect();
 
         let pending_retries: Vec<u64> = {
-            let mut st = self.evict_sync.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self
+                .evict_sync
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             while st.in_flight != 0 {
                 st = self
                     .evict_sync_cv
                     .wait(st)
-                    .unwrap_or_else(|e| e.into_inner());
+                    .unwrap_or_else(PoisonError::into_inner);
             }
             st.failed_segments.iter().copied().collect()
         };
 
         for idx in pending_retries {
             let lowest = self.lowest_segment.load(Ordering::Acquire);
-            if lowest != u64::MAX && idx < lowest {
-                self.evict_sync
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .failed_segments
-                    .remove(&idx);
-                continue;
-            }
-            let path = self.directory.join(segment_file_name(idx));
-            match open_for_retry(&path) {
-                Ok(file) => {
-                    file.sync_all()?;
-                    self.evict_sync
+            if lowest == u64::MAX || idx >= lowest {
+                let path = self.directory.join(segment_file_name(idx));
+                if let Err(error) = open_for_retry(&path).and_then(|file| file.sync_all()) {
+                    let state = self
+                        .evict_sync
                         .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .failed_segments
-                        .remove(&idx);
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if state.failed_segments.contains(&idx) {
+                        return Err(error);
+                    }
+                    continue;
                 }
-                Err(err)
-                    if err.kind() == io::ErrorKind::NotFound || {
-                        let latest_lowest = self.lowest_segment.load(Ordering::Acquire);
-                        latest_lowest != u64::MAX && idx < latest_lowest
-                    } =>
-                {
-                    self.evict_sync
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .failed_segments
-                        .remove(&idx);
-                }
-                Err(err) => return Err(err),
             }
+            self.evict_sync
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .failed_segments
+                .remove(&idx);
         }
 
         for seg in files {
@@ -353,9 +355,15 @@ impl SegmentCache {
     /// `[lowest_segment, first_kept)` without holding the segment lookup lock
     /// across `unlink()` syscalls.
     pub(crate) fn truncate(&self, first_kept: u64) {
-        let _truncate_guard = self.truncate_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _truncate_guard = self
+            .truncate_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let removed: Vec<Arc<CachedSegment>> = {
-            let mut map = self.segments.write().unwrap_or_else(|e| e.into_inner());
+            let mut map = self
+                .segments
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
             let mut out = Vec::new();
             if !map.is_empty() {
                 map.retain(|&idx, seg| {
@@ -372,7 +380,10 @@ impl SegmentCache {
         drop(removed);
 
         {
-            let mut st = self.evict_sync.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self
+                .evict_sync
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             st.failed_segments.retain(|&idx| idx >= first_kept);
         }
 
@@ -563,6 +574,119 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    #[cfg(all(unix, not(miri)))]
+    fn failed_eviction_sync_requires_a_durable_retry_for_live_files() {
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+
+        let dir = temp_dir("eviction_sync_retry");
+        let cache = SegmentCache::new(dir.clone(), 1);
+        let (stream, _peer) = UnixStream::pair().unwrap();
+        let victim = cache
+            .get_or_open(0, |_| Ok(File::from(OwnedFd::from(stream.try_clone()?))))
+            .unwrap();
+        victim.finish_write().unwrap();
+        let current = cache.get_or_open(1, |path| File::create(path)).unwrap();
+        assert!(victim.finish_write().is_err());
+        assert_eq!(
+            cache.sync(|p| File::open(p)).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        let denied = cache.sync(|_| Err(io::ErrorKind::PermissionDenied.into()));
+        assert_eq!(denied.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        let segment = dir.join("log.log0");
+        std::fs::write(&segment, [42]).unwrap();
+        cache
+            .sync(|path| {
+                assert_eq!(path, segment);
+                File::options().write(true).open(path)
+            })
+            .unwrap();
+        cache.sync(|_| unreachable!()).unwrap();
+        assert_eq!(std::fs::read(segment).unwrap(), [42]);
+        drop(current);
+        drop(cache);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sync_forgets_failed_segments_after_truncation() {
+        let dir = temp_dir("truncated_retries");
+        let cache = SegmentCache::new(dir.clone(), 0);
+        assert_eq!(cache.max_open, DEFAULT_MAX_OPEN_SEGMENTS);
+        assert_eq!(cache.directory(), dir);
+        for index in 0..3 {
+            cache.get_or_open(index, |path| File::create(path)).unwrap();
+        }
+        cache
+            .evict_sync
+            .lock()
+            .unwrap()
+            .failed_segments
+            .extend([0, 1, 2]);
+        cache
+            .sync(|path| {
+                assert_eq!(path, dir.join("log.log0"));
+                cache.truncate(3);
+                File::open(path)
+            })
+            .unwrap();
+        assert_eq!(cache.cached_len(), 0);
+        cache.sync(|_| unreachable!()).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_unlinks_remain_eligible_for_sparse_and_short_truncation() {
+        for limit in [5, 10_000] {
+            let dir = temp_dir("retry_truncate");
+            for index in [1, 3] {
+                std::fs::create_dir(dir.join(segment_file_name(index))).unwrap();
+            }
+            let cache = SegmentCache::new(dir.clone(), 2);
+            std::fs::write(dir.join("log.log4"), [4]).unwrap();
+            cache.truncate(limit);
+            assert_eq!(cache.lowest_segment.load(Ordering::Acquire), 1);
+            assert!(!dir.join("log.log4").exists());
+            for index in [1, 3] {
+                let path = dir.join(segment_file_name(index));
+                std::fs::remove_dir(&path).unwrap();
+                std::fs::write(path, [7]).unwrap();
+            }
+            cache.truncate(limit);
+            assert_eq!(cache.lowest_segment.load(Ordering::Acquire), limit);
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn clearing_a_poisoned_cache_keeps_checked_out_files_readable() {
+        let dir = temp_dir("cache-clear");
+        let cache = SegmentCache::empty_stub(dir.clone(), 1);
+        std::fs::write(dir.join("log.log0"), [7, 8]).unwrap();
+        let first = cache.get_or_open(0, |path| File::open(path)).unwrap();
+        let failed = std::panic::catch_unwind(|| {
+            let _map = cache.segments.write().unwrap();
+            panic!("segment update interrupted");
+        });
+        assert!(failed.is_err());
+        assert!(cache.segments.is_poisoned());
+        assert_eq!(cache.cached_len(), 1);
+        cache.clear();
+        assert_eq!(cache.cached_len(), 0);
+        let current = cache.get_or_open(0, |path| File::open(path)).unwrap();
+        assert!(!Arc::ptr_eq(&first, &current));
+        for segment in [&first, &current] {
+            let mut buf = [0; 2];
+            read_exact_at(&segment.file, &mut buf, 0).unwrap();
+            assert_eq!(buf, [7, 8]);
+        }
+        drop((first, current, cache));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

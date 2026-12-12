@@ -2,7 +2,8 @@
 //! sparse `ofb.dat` checkpoint files, shared by `inspect_path` and fuzz targets.
 
 use super::{
-    FIXED_PAGE_ADDRESS_MASK, IndexBucketFormat, validate_cold8_entry, validate_loaded_entry,
+    FIXED_PAGE_ADDRESS_MASK, IndexBucketFormat, open_overflow_file, validate_cold8_entry,
+    validate_loaded_entry,
 };
 use crate::codec::invalid;
 use crate::device::segment_cache::read_exact_at;
@@ -47,20 +48,7 @@ pub(crate) fn verify_ht_file(
     let mut ht_reader = io::BufReader::with_capacity(1 << 20, ht);
 
     let ofb_file: Option<(File, u64)> = if let Some(dir) = verify_ofb_dir {
-        let ofb_path = dir.join("ofb.dat");
-        let file = fs::File::open(&ofb_path)?;
-        let len = file.metadata()?.len();
-        if len < 64 || !len.is_multiple_of(64) {
-            return Err(invalid(
-                "overflow bucket file length is < 64 or not 64-byte aligned",
-            ));
-        }
-        // Slot 0 is the reserved null pointer in `MallocFixedPageSize`.
-        let mut slot0 = [0u8; 64];
-        read_exact_at(&file, &mut slot0, 0)?;
-        if slot0.iter().any(|&b| b != 0) {
-            return Err(invalid("ofb.dat null slot 0 must be all zeroes"));
-        }
+        let (file, len) = open_overflow_file(&dir.join("ofb.dat"))?;
         Some((file, len / 64))
     } else {
         None

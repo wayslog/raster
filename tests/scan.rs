@@ -4,6 +4,65 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[test]
+fn log_bytes_physical_records_and_live_keys_follow_different_updates() {
+    let store = FasterKv::<SpanByteKey, SpanByte>::new(StoreConfig {
+        index_buckets: 16,
+        log: LogConfig {
+            page_bits: 12,
+            memory_pages: 4,
+            mutable_fraction: 0.5,
+        },
+        ..Default::default()
+    });
+    let mut session = store.start_session();
+    for (serial, key, value) in [(1, b"a", b"old"), (2, b"b", b"two"), (3, b"a", b"new")] {
+        let mut put = BytesUpsert::<SpanByte>::new(key, value);
+        assert_eq!(session.upsert(&mut put, serial), Status::Ok);
+    }
+    store.shift_read_only_to(store.tail_address());
+    session.refresh();
+    assert_eq!(session.delete(&BytesDelete::new(b"b"), 4), Status::Ok);
+    store.shift_read_only_to(store.tail_address());
+    session.refresh();
+
+    let mut scan = store.scan_records(
+        store.begin_address(),
+        store.tail_address(),
+        LogBuffering::SinglePage,
+    );
+    let mut bytes = 0;
+    let mut records = Vec::new();
+    let mut live = std::collections::BTreeMap::new();
+    while let Some(record) = scan.next_record().unwrap() {
+        bytes += record.size() as u64;
+        let key = record.key_bytes()[0];
+        let value = record.value_bytes().map(<[u8]>::to_vec);
+        if let Some(value) = &value {
+            live.insert(key, value.clone());
+        } else {
+            live.remove(&key);
+        }
+        records.push((key, value));
+    }
+    assert_eq!(store.log_size(), bytes);
+    assert_eq!(
+        records,
+        [
+            (b'a', Some(b"old".to_vec())),
+            (b'b', Some(b"two".to_vec())),
+            (b'a', Some(b"new".to_vec())),
+            (b'b', None),
+        ]
+    );
+    assert_eq!(live.len(), 1);
+    for (serial, key, expected) in [(5, b'a', Status::Ok), (6, b'b', Status::NotFound)] {
+        let mut request = BytesRead::new([key]);
+        assert_eq!(session.read(&mut request, serial), expected);
+        assert_eq!(request.bytes(), live.get(&key).map(Vec::as_slice));
+    }
+}
+
+#[test]
 fn scan_rejects_out_of_page_ranges_before_reading_memory_or_disk() {
     use raster::device::{Device, ReadCallback, WriteCallback};
 

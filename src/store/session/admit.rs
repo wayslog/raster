@@ -6,8 +6,8 @@ use crate::types::guid::Guid;
 use crate::types::kv::{Key, Value};
 use crate::types::status::Status;
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, PoisonError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AdmitErr {
@@ -97,7 +97,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
             if store
                 .active_guids
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(PoisonError::into_inner)
                 .contains(&guid)
             {
                 return Err(AdmitErr::Permanent(Status::Aborted));
@@ -129,7 +129,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         if !store
             .active_guids
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .insert(guid)
         {
             store.epoch.demote_to_helper(&slot);
@@ -175,7 +175,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                 .admission_wait
                 .0
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .unwrap_or_else(PoisonError::into_inner);
             let err = match Self::try_new_result(store, guid, serial) {
                 Ok(session) => return Ok(session),
                 Err(AdmitErr::Permanent(status)) => return Err(status),
@@ -198,13 +198,13 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                 .admission_wait
                 .0
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .unwrap_or_else(PoisonError::into_inner);
             if *guard == seq {
                 let _ = store
                     .admission_wait
                     .1
                     .wait_timeout(guard, wait)
-                    .unwrap_or_else(|e| e.into_inner());
+                    .unwrap_or_else(PoisonError::into_inner);
             }
         }
     }

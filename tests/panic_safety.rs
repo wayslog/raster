@@ -40,14 +40,24 @@ impl Drop for TempDir {
     }
 }
 
-#[derive(Clone)]
 struct KvOp {
     key: u64,
     value: u64,
     panic_on_put: bool,
     panic_on_rmw: bool,
     panic_on_complete: bool,
+    panic_on_clone: bool,
     out: Rc<Cell<Option<(Status, u64)>>>,
+}
+
+impl Clone for KvOp {
+    fn clone(&self) -> Self {
+        assert!(!self.panic_on_clone, "request clone failed");
+        Self {
+            out: self.out.clone(),
+            ..*self
+        }
+    }
 }
 
 impl KvOp {
@@ -58,6 +68,7 @@ impl KvOp {
             panic_on_put: false,
             panic_on_rmw: false,
             panic_on_complete: false,
+            panic_on_clone: false,
             out: Rc::default(),
         }
     }
@@ -806,10 +817,19 @@ fn panic_in_log_callback_never_double_invokes_or_wedges_checkpoint() {
 struct PanicOnWriteDevice {
     panic_writes: AtomicBool,
     panic_reads: AtomicBool,
+    panic_sync: AtomicBool,
     pages: Mutex<BTreeMap<u64, Vec<u8>>>,
 }
 
 impl Device for PanicOnWriteDevice {
+    fn sync(&self) -> std::io::Result<()> {
+        assert!(
+            !self.panic_sync.swap(false, Ordering::AcqRel),
+            "sync failed"
+        );
+        Ok(())
+    }
+
     unsafe fn write_async(&self, offset: u64, data: *const u8, len: usize, done: WriteCallback) {
         if self.panic_writes.load(Ordering::Acquire) {
             panic!("intentional synchronous write_async panic");
@@ -836,6 +856,239 @@ impl Device for PanicOnWriteDevice {
         }
         done(Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof)));
     }
+}
+
+#[test]
+fn prepare_unwind_releases_disk_locks_and_keeps_the_remaining_retries() {
+    use raster::Phase;
+    let dir = TempDir::new("prepare-unwind");
+    let device = Arc::new(PanicOnWriteDevice::default());
+    let store = FasterKv::<u64, AtomicU64>::with_device(
+        StoreConfig {
+            checkpoint_dir: Some(dir.path().join("checkpoints")),
+            index_buckets: 128,
+            log: LogConfig {
+                page_bits: 12,
+                memory_pages: 4,
+                mutable_fraction: 0.5,
+            },
+            ..Default::default()
+        },
+        device.clone(),
+    );
+    let mut old = store.start_session();
+    for key in 1..=900 {
+        assert_eq!(old.upsert(&mut KvOp::new(key, key), key), Status::Ok);
+    }
+    assert!(store.head_address() > store.begin_address());
+    let mut next = store.start_session();
+    store.checkpoint(None, None).unwrap();
+    next.refresh();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while store.system_state().phase != Phase::Prepare {
+        old.refresh();
+        assert!(std::time::Instant::now() < deadline);
+    }
+    old.refresh();
+    let mut update = KvOp::new(1, 10);
+    for (step, expected) in [
+        "request clone failed",
+        "intentional synchronous read_async panic",
+        "intentional ReadContext::on_complete panic",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        update.panic_on_clone = step == 0;
+        device.panic_reads.store(step == 1, Ordering::Release);
+        update.panic_on_complete = step == 2;
+        let failure = catch_unwind(AssertUnwindSafe(|| {
+            if step == 2 {
+                assert_eq!(old.read(&mut update, 903), Status::Pending);
+                old.complete_pending(false);
+            } else {
+                let _ = old.rmw(&mut update, 901 + step as u64);
+            }
+        }))
+        .unwrap_err();
+        assert_eq!(failure.downcast_ref::<&str>().copied(), Some(expected));
+        assert_eq!(old.pending_count(), 0);
+        assert_eq!(store.pending_ios(), 0);
+    }
+    assert_eq!(update.out.take(), Some((Status::Ok, 1)));
+    let mut prior = KvOp::new(2, 20);
+    assert_eq!(old.rmw(&mut prior, 904), Status::Pending);
+    while store.system_state().phase == Phase::Prepare {
+        next.refresh();
+        assert!(std::time::Instant::now() < deadline);
+    }
+    next.refresh();
+    assert_eq!(next.upsert(&mut KvOp::new(1, 77), 1), Status::Ok);
+    let mut interrupted = KvOp::new(2, 101);
+    interrupted.panic_on_put = true;
+    assert_eq!(next.upsert(&mut interrupted, 2), Status::Pending);
+    assert_eq!(next.upsert(&mut KvOp::new(2, 202), 3), Status::Pending);
+    assert!(!old.complete_pending(false));
+    let failure = catch_unwind(AssertUnwindSafe(|| next.complete_pending(false))).unwrap_err();
+    assert_eq!(
+        failure.downcast_ref::<&str>().copied(),
+        Some("intentional UpsertContext::put panic")
+    );
+    assert_eq!(next.pending_count(), 1);
+    loop {
+        let old_done = old.complete_pending(false);
+        let next_done = next.complete_pending(false);
+        if old_done && next_done {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline);
+    }
+    assert_eq!(read_u64(&mut next, 1, 4), Some(77));
+    assert_eq!(read_u64(&mut next, 2, 5), Some(202));
+    assert_eq!(store.system_state().phase, Phase::Rest);
+}
+
+#[test]
+fn registered_session_unwind_preserves_only_the_completed_checkpoint_prefix() {
+    use raster::Phase;
+    for (shift, pending_serial) in [
+        (false, None),
+        (false, Some(902)),
+        (true, None),
+        (true, Some(902)),
+        (true, Some(904)),
+    ] {
+        let dir = TempDir::new("registered-unwind");
+        let config = || StoreConfig {
+            index_buckets: 64,
+            filepath: Some(dir.path().join("log")),
+            checkpoint_dir: Some(dir.path().join("ckpt")),
+            log: LogConfig {
+                page_bits: 12,
+                memory_pages: 4,
+                mutable_fraction: 0.5,
+            },
+            ..Default::default()
+        };
+        let store = FasterKv::<u64, AtomicU64>::open(config()).unwrap();
+        let mut old = store.start_session();
+        let guid = old.guid();
+        for key in 1..=900 {
+            assert_eq!(old.upsert(&mut KvOp::new(key, key), key), Status::Ok);
+        }
+        let mut driver = store.start_session();
+        let (tx, rx) = mpsc::channel();
+        let token = store
+            .checkpoint(
+                None,
+                Some(Arc::new(move |status, _| {
+                    tx.send(status).unwrap();
+                })),
+            )
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        driver.refresh();
+        while store.system_state().phase != Phase::Prepare {
+            old.refresh();
+            assert!(std::time::Instant::now() < deadline);
+        }
+        old.refresh();
+        assert_eq!(old.upsert(&mut KvOp::new(901, 41), 901), Status::Ok);
+        if pending_serial == Some(902) {
+            assert_eq!(old.rmw(&mut KvOp::new(1, 7), 902), Status::Pending);
+        }
+        if shift {
+            while store.system_state().phase == Phase::Prepare {
+                driver.refresh();
+                assert!(std::time::Instant::now() < deadline);
+            }
+            old.refresh();
+            assert_eq!(old.upsert(&mut KvOp::new(903, 43), 903), Status::Ok);
+            if pending_serial == Some(904) {
+                assert_eq!(old.rmw(&mut KvOp::new(1, 7), 904), Status::Pending);
+            }
+        }
+        let failure = catch_unwind(AssertUnwindSafe(move || {
+            let _session = old;
+            panic!("interrupted application");
+        }))
+        .unwrap_err();
+        assert_eq!(
+            failure.downcast_ref::<&str>().copied(),
+            Some("interrupted application")
+        );
+        assert!(driver.complete_pending(true));
+        assert_eq!(store.system_state().phase, Phase::Rest);
+        assert_eq!(store.num_active_sessions(), 1);
+        if pending_serial == Some(902) {
+            assert_eq!(rx.try_iter().collect::<Vec<_>>(), [Status::IoError]);
+            let dirs = raster::CheckpointDirs {
+                root: dir.path().join("ckpt"),
+            };
+            assert!(!dirs.index(token).exists() && !dirs.log(token).exists());
+            assert_eq!(read_u64(&mut driver, 1, 1), Some(1));
+            assert_eq!(driver.upsert(&mut KvOp::new(1, 42), 2), Status::Ok);
+            let next = store.checkpoint(None, None).unwrap();
+            assert!(driver.complete_pending(true));
+            assert!(dirs.log(next).join("info.dat").exists());
+            continue;
+        }
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [Status::Ok]);
+        drop(driver);
+        drop(store);
+        let mut restored = FasterKv::<u64, AtomicU64>::open(config()).unwrap();
+        restored.recover(token, token).unwrap();
+        let (mut session, serial) = restored.continue_session(guid).unwrap();
+        assert_eq!(serial, 901);
+        assert_eq!(read_u64(&mut session, 901, 904), Some(41));
+        assert_eq!(read_u64(&mut session, 903, 905), None);
+    }
+}
+
+#[test]
+fn sync_panic_releases_the_checkpoint_and_preserves_the_next_commit() {
+    let dir = TempDir::new("sync-panic");
+    let device = Arc::new(PanicOnWriteDevice::default());
+    let dirs = raster::CheckpointDirs {
+        root: dir.path().join("ckpt"),
+    };
+    let store = FasterKv::<u64, AtomicU64>::with_device(
+        StoreConfig {
+            index_buckets: 64,
+            checkpoint_dir: Some(dirs.root.clone()),
+            log: LogConfig {
+                page_bits: 12,
+                memory_pages: 4,
+                mutable_fraction: 0.5,
+            },
+            ..StoreConfig::default()
+        },
+        device.clone(),
+    );
+    let (tx, rx) = mpsc::channel();
+    let mut session = store.start_session();
+    assert_eq!(session.upsert(&mut KvOp::new(1, 42), 1), Status::Ok);
+    device.panic_sync.store(true, Ordering::Release);
+    let token = store
+        .checkpoint(
+            None,
+            Some(Arc::new(move |status, serial| {
+                tx.send((status, serial)).unwrap();
+            })),
+        )
+        .unwrap();
+    let result = catch_unwind(AssertUnwindSafe(|| session.complete_pending(true)));
+    assert!(result.is_err());
+    assert!(session.complete_pending(true));
+    assert_eq!(store.system_state().phase, raster::Phase::Rest);
+    assert!(!dirs.index(token).exists());
+    assert!(!dirs.log(token).exists());
+    assert_eq!(rx.try_iter().collect::<Vec<_>>(), [(Status::IoError, 1)]);
+    assert_eq!(read_u64(&mut session, 1, 2), Some(42));
+    let retry = store.checkpoint(None, None).unwrap();
+    assert!(session.complete_pending(true));
+    assert!(dirs.index(retry).join("info.dat").is_file());
+    assert!(dirs.log(retry).join("info.dat").is_file());
 }
 
 #[test]

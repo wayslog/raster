@@ -23,7 +23,7 @@ use crate::types::kv::{Key, Value};
 use checkpoint::InFlightColdCheckpoint;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 pub struct ColdStore<K: Key, V: Value> {
     pub(in crate::tier::cold_store) index: ColdIndex,
@@ -264,7 +264,7 @@ impl<K: Key, V: Value> ColdStore<K, V> {
             let guard = self
                 .in_flight_ckpt
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .unwrap_or_else(PoisonError::into_inner);
             (guard.index_driver_guid, guard.data_driver_guid)
         };
         let mut out = self.data.pending_phase_sessions();

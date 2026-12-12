@@ -7,7 +7,7 @@ use crate::types::address::Address;
 use crate::types::guid::Guid;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Default lazy compaction wait window between hot and cold checkpoints
@@ -119,7 +119,7 @@ impl F2CheckpointState {
             .admission_wait
             .0
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(crate) fn wait_admission_change(&self, seq: u64, wait: Duration) {
@@ -127,13 +127,13 @@ impl F2CheckpointState {
             .admission_wait
             .0
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(PoisonError::into_inner);
         if *guard == seq {
             let _ = self
                 .admission_wait
                 .1
                 .wait_timeout(guard, wait)
-                .unwrap_or_else(|e| e.into_inner());
+                .unwrap_or_else(PoisonError::into_inner);
         }
     }
 
@@ -142,27 +142,29 @@ impl F2CheckpointState {
             .admission_wait
             .0
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(PoisonError::into_inner);
         *seq = seq.wrapping_add(1);
         self.admission_wait.1.notify_all();
     }
 
     pub(crate) fn is_pending_for(&self, guid: Guid) -> bool {
-        if self.phase() == F2CheckpointPhase::Rest {
-            return false;
+        match self.phase() {
+            F2CheckpointPhase::HotStoreCheckpoint => true,
+            F2CheckpointPhase::ColdStoreCheckpoint => self
+                .runtime
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pending_callbacks
+                .contains_key(&guid),
+            F2CheckpointPhase::Rest | F2CheckpointPhase::Recover => false,
         }
-        self.runtime
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pending_callbacks
-            .contains_key(&guid)
     }
 
     pub(crate) fn hot_compaction_ceiling(&self) -> Option<Address> {
         if self.phase() != F2CheckpointPhase::ColdStoreCheckpoint {
             return None;
         }
-        let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+        let rt = self.runtime.lock().unwrap_or_else(PoisonError::into_inner);
         if rt.cold_status == StoreCheckpointStatus::Requested {
             rt.hot_checkpoint_ceiling
         } else {
@@ -174,24 +176,36 @@ impl F2CheckpointState {
         if self.phase() != F2CheckpointPhase::ColdStoreCheckpoint {
             return;
         }
-        let mut lazy = self.lazy_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut lazy = self
+            .lazy_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         lazy.compaction_completed = true;
         self.lazy_cv.notify_all();
     }
 
     pub(crate) fn wake_lazy_for_core_mut(&self) {
-        let mut lazy = self.lazy_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut lazy = self
+            .lazy_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         lazy.skip_wait = true;
         self.lazy_cv.notify_all();
     }
 
     pub(crate) fn clear_core_mut_wake(&self) {
-        let mut lazy = self.lazy_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut lazy = self
+            .lazy_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         lazy.skip_wait = false;
     }
 
     pub(crate) fn abort_lazy_for_drop(&self) {
-        let mut lazy = self.lazy_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut lazy = self
+            .lazy_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         lazy.abort_wait = true;
         self.lazy_cv.notify_all();
     }
@@ -203,7 +217,7 @@ impl F2CheckpointState {
         if self.phase() == F2CheckpointPhase::Rest {
             return;
         }
-        let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+        let mut rt = self.runtime.lock().unwrap_or_else(PoisonError::into_inner);
         rt.abandoned_guids.insert(guid);
         if rt.pending_callbacks.remove(&guid).is_some()
             && matches!(
@@ -240,7 +254,7 @@ impl F2CheckpointState {
     #[inline(never)]
     fn heavy_enter_slow(&self, guid: Guid) {
         let delivery = {
-            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            let mut rt = self.runtime.lock().unwrap_or_else(PoisonError::into_inner);
             if matches!(
                 rt.cold_status,
                 StoreCheckpointStatus::Finished | StoreCheckpointStatus::Failed
@@ -258,7 +272,11 @@ impl F2CheckpointState {
         struct CallbackCompleteGuard<'a>(&'a F2CheckpointState);
         impl Drop for CallbackCompleteGuard<'_> {
             fn drop(&mut self) {
-                let mut rt = self.0.runtime.lock().unwrap_or_else(|e| e.into_inner());
+                let mut rt = self
+                    .0
+                    .runtime
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
                 rt.callbacks_remaining = rt.callbacks_remaining.saturating_sub(1);
                 if rt.callbacks_remaining == 0 {
                     rt.callback = None;

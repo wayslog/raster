@@ -11,8 +11,8 @@ use super::{FasterKv, FasterKvCore};
 use crate::index::RetiredBuckets;
 use crate::types::address::Address;
 use crate::types::kv::{Key, Value};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, PoisonError};
 
 pub type TruncateCallback = Box<dyn FnOnce(u64) + Send>;
 pub type GcCompleteCallback = Box<dyn FnOnce() + Send>;
@@ -76,7 +76,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         self.truncations.fetch_add(1, Ordering::AcqRel);
         self.hlog.begin.monotonic_update(address);
         self.epoch.reset_phase_finished();
-        *self.gc.lock().unwrap_or_else(|e| e.into_inner()) = GcRun {
+        *self.gc.lock().unwrap_or_else(PoisonError::into_inner) = GcRun {
             begin: address,
             task: Some(Arc::new(GcTask {
                 begin: address,
@@ -140,7 +140,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     /// address is in flight any more, so release that storage.
     pub(super) fn gc_truncate(&self) {
         let (begin, callback) = {
-            let mut run = self.gc.lock().unwrap_or_else(|e| e.into_inner());
+            let mut run = self.gc.lock().unwrap_or_else(PoisonError::into_inner);
             (run.begin, run.truncate_callback.take())
         };
         self.hlog.truncate(
@@ -163,7 +163,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     /// steal chunks from a subsequent GC generation or outlive teardown to `Rest`.
     pub(super) fn gc_collect_all_for(&self, expected: Option<SystemState>) {
         let task = {
-            let run = self.gc.lock().unwrap_or_else(|e| e.into_inner());
+            let run = self.gc.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(exp) = expected
                 && self.state.load() != exp
             {
@@ -202,7 +202,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
 
     pub(super) fn take_gc_complete_callback(&self) -> Option<GcCompleteCallback> {
         let (task, callback) = {
-            let mut run = self.gc.lock().unwrap_or_else(|e| e.into_inner());
+            let mut run = self.gc.lock().unwrap_or_else(PoisonError::into_inner);
             (run.task.take(), run.complete_callback.take())
         };
         if let Some(task) = task {

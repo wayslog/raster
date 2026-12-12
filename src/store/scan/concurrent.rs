@@ -15,7 +15,7 @@ use std::cell::{Cell, UnsafeCell};
 use std::io;
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
 const SLOT_EMPTY: u64 = 0;
@@ -98,7 +98,10 @@ unsafe impl<K: Key, V: Value> Sync for ConcurrentScanState<K, V> {}
 
 impl<K: Key, V: Value> ConcurrentScanState<K, V> {
     fn notify_waiters(&self) {
-        let mut seq = self.notify_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        let mut seq = self
+            .notify_mutex
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         *seq = seq.wrapping_add(1);
         self.notify_condvar.notify_all();
     }
@@ -336,7 +339,10 @@ impl<'i, 'a, K: Key, V: Value> ConcurrentLogWorker<'i, 'a, K, V> {
             return Err(err);
         }
         loop {
-            let observed_seq = *state.notify_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let observed_seq = *state
+                .notify_mutex
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             let guard = ProtectGuard::protect(&self.iter.scan_epoch, self.slot());
             let head = Address::from_control(state.head_address.load(Ordering::SeqCst));
             if head >= state.until {
@@ -411,18 +417,18 @@ impl<'i, 'a, K: Key, V: Value> ConcurrentLogWorker<'i, 'a, K, V> {
 
             // Unprotect before sleeping so we never pin `scan_epoch` reclamation.
             drop(guard);
+            if self.iter.store.hlog().try_complete_device() {
+                continue;
+            }
 
-            let notify_guard = state.notify_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            let cur_head = Address::from_control(state.head_address.load(Ordering::SeqCst));
-            let cur_slot_state = if cur_head < state.until {
-                state.slots[(cur_head.page() as usize) % state.num_pages]
-                    .state
-                    .load(Ordering::Acquire)
-            } else {
-                SLOT_EMPTY
-            };
+            let notify_guard = state
+                .notify_mutex
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let cur_head = state.head_address.load(Ordering::SeqCst);
+            let cur_slot_state = slot.state.load(Ordering::Acquire);
             if *notify_guard == observed_seq
-                && cur_head == head
+                && cur_head == head.control()
                 && cur_slot_state != encode_slot_state(TAG_READY, head_page)
                 && cur_slot_state != encode_slot_state(TAG_FAILED, head_page)
             {
@@ -560,7 +566,7 @@ fn prefetch_next_pages<K: Key, V: Value>(
         let _guard = state
             .prefetch_lock
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(PoisonError::into_inner);
         loop {
             let tail = Address::from_control(state.tail_address.load(Ordering::Acquire));
             if tail >= state.until {
@@ -657,6 +663,41 @@ mod tests {
             .hlog_mut()
             .recovery_reset(begin, begin, end);
         (store, begin, end)
+    }
+
+    #[test]
+    fn scanners_retry_the_same_page_when_a_helper_becomes_available() {
+        let (store, begin, end) = single_atomic_record_store();
+        let mut slots = Vec::new();
+        while let Some(slot) = store.epoch().reserve_helper() {
+            slots.push(slot);
+        }
+        let mut scanner = store.scan(begin, end);
+        let mut records = store.scan_records(begin, end, LogBuffering::DoublePage);
+        let pages = store.scan_concurrent(begin, end);
+        let mut worker = pages.worker().unwrap();
+        assert_eq!(scanner.next_page().err(), Some(Status::OutOfMemory));
+        assert_eq!(records.next_record().err(), Some(Status::OutOfMemory));
+        assert_eq!(worker.next_page().err(), Some(Status::OutOfMemory));
+        assert_eq!(store.index_distribution().err(), Some(Status::OutOfMemory));
+        assert_eq!(
+            store.index_overflow_buckets().err(),
+            Some(Status::OutOfMemory)
+        );
+        assert_eq!(store.index_stats().err(), Some(Status::OutOfMemory));
+        store.epoch().release(slots.pop().unwrap());
+        {
+            let page = worker.next_page().unwrap().unwrap();
+            assert_eq!(page.next_record().unwrap().address, begin);
+        }
+        assert_eq!(scanner.next_page().unwrap().unwrap().base(), begin);
+        drop(scanner);
+        assert_eq!(records.next_record().unwrap().unwrap().address, begin);
+        drop(records);
+        assert!(store.index_stats().is_ok());
+        for slot in slots {
+            store.epoch().release(slot);
+        }
     }
 
     #[test]
@@ -895,7 +936,6 @@ mod tests {
         let disk = Arc::new(MemDisk::default());
         // Populate 4 disk pages (pages 0..4), 3 records per page (12 records total).
         {
-            let mut map = disk.0.lock().unwrap();
             for page in 0..4u64 {
                 let mut buf = vec![0u8; 4096];
                 let start = if page == 0 { 64usize } else { 0usize };
@@ -907,7 +947,15 @@ mod tests {
                     buf[off + 8..off + 16].copy_from_slice(&key.to_ne_bytes());
                     buf[off + 16..off + 24].copy_from_slice(&val.to_ne_bytes());
                 }
-                map.insert(page, buf);
+                // SAFETY: MemDisk copies the page synchronously before invoking the callback.
+                unsafe {
+                    disk.write_async(
+                        (page << 12) + start as u64,
+                        buf[start..].as_ptr(),
+                        3 * 24,
+                        Box::new(|result| result.unwrap()),
+                    );
+                }
             }
         }
 

@@ -302,11 +302,22 @@ mod tests {
                 ..base
             },
         ];
+        let store = FasterKv::<u64, u64>::new(crate::store::StoreConfig {
+            index_buckets: 16,
+            log: crate::log::LogConfig {
+                page_bits: 12,
+                memory_pages: 4,
+                mutable_fraction: 0.5,
+            },
+            ..Default::default()
+        });
         for cfg in invalid_cases {
             assert_eq!(
                 cfg.validate().unwrap_err().kind(),
                 io::ErrorKind::InvalidInput
             );
+            assert!(!store.auto_compact_once(&cfg));
+            assert!(!store.auto_compaction_scheduled());
         }
     }
 

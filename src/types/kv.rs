@@ -202,6 +202,8 @@ impl<V> ValueSlot<'_, V> {
 /// ```
 pub unsafe trait KeyContext<K: Key> {
     fn key(&self) -> &K;
+    #[doc(hidden)]
+    fn clear_write_status(&self) {}
     #[inline(always)]
     fn key_hash(&self) -> u64 {
         self.key().hash()
@@ -281,6 +283,8 @@ macro_rules! delegate_key_context {
 pub(crate) use delegate_key_context;
 
 pub trait ReadContext<K: Key, V: Value>: KeyContext<K> {
+    #[doc(hidden)]
+    fn clear_read_result(&mut self) {}
     fn get(&mut self, value: &V);
     fn get_atomic(&mut self, value: &V) {
         self.get(value)

@@ -958,10 +958,54 @@ fn cold_index_op_stats_tracks_all_operations() {
 
     index.disable_stats_collection();
     assert!(!index.stats_collection_enabled());
-    let _ = session.lookup(1u64.hash(), 201, |_| {});
-    assert_eq!(index.stats().find_entry_calls, 3);
-
+    let published = |address| ColdIndexOutcome::Entry(ColdIndexEntry::Published(address));
+    let replace = ColdIndexUpdate::CompareExchange {
+        expected: ColdIndexEntry::Published(addr2),
+        address: addr,
+    };
+    let callback = done.clone();
+    done.set(None);
+    assert_eq!(
+        session.update(0u64.hash(), replace, 201, move |result| {
+            callback.set(Some(result));
+        }),
+        Err(Status::Pending)
+    );
     index.enable_stats_collection();
+    assert!(session.complete_pending(true));
+    assert_eq!(done.take(), Some(Ok(published(addr))));
+    let resumed = index.stats();
+    assert_eq!(resumed.try_update_entry_calls, s.try_update_entry_calls);
+    assert_eq!(
+        resumed.try_update_entry_success_count,
+        s.try_update_entry_success_count
+    );
+    assert_eq!(resumed.store.rmws, s.store.rmws);
+
+    index.disable_stats_collection();
+    assert_eq!(
+        session.lookup(0u64.hash(), 202, |_| {}),
+        Ok(published(addr))
+    );
+    assert_eq!(
+        session.update(0u64.hash(), ColdIndexUpdate::Set(addr2), 203, |_| {}),
+        Ok(published(addr2))
+    );
+    let muted = index.stats();
+    assert_eq!(muted.find_entry_calls, s.find_entry_calls);
+    assert_eq!(muted.find_entry_success_count, s.find_entry_success_count);
+    assert_eq!(muted.update_entry_calls, s.update_entry_calls);
+    index.enable_stats_collection();
+    assert_eq!(
+        session.update(0u64.hash(), replace, 204, |_| {}),
+        Ok(published(addr))
+    );
+    let resumed = index.stats();
+    assert_eq!(resumed.try_update_entry_calls, s.try_update_entry_calls + 1);
+    assert_eq!(
+        resumed.try_update_entry_success_count,
+        s.try_update_entry_success_count + 1
+    );
     index.reset_stats();
     assert_eq!(index.stats().find_entry_calls, 0);
 }
@@ -1309,6 +1353,52 @@ fn f2_stats_routing_cross_tier_rmw_compaction_and_read_cache() {
 }
 
 #[test]
+fn print_stats_writes_each_store_report_to_stderr() {
+    let dir = TempDirGuard(temp_dir("stats-stderr"));
+    let index = ColdIndex::open(
+        dir.0.join("index"),
+        ColdIndexConfig {
+            index_buckets: 64,
+            log: SMALL_LOG,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let store = F2Kv::<u64, u64>::open(raster::F2Config {
+        hot_index_buckets: 64,
+        cold_index_buckets: 64,
+        hot_log: SMALL_LOG,
+        cold_index_log: SMALL_LOG,
+        cold_log: SMALL_LOG,
+        ..raster::F2Config::new(dir.0.join("store"))
+    })
+    .unwrap();
+    if std::env::var_os("RASTER_STATS_CHILD").is_some() {
+        index.print_stats();
+        store.hot_store().print_stats();
+        store.cold_store().print_stats();
+        store.print_stats();
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "print_stats_writes_each_store_report_to_stderr"])
+        .env("RASTER_STATS_CHILD", "1")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let mut expected = Vec::new();
+    index.write_stats(&mut expected).unwrap();
+    store.hot_store().write_stats(&mut expected).unwrap();
+    store.cold_store().write_stats(&mut expected).unwrap();
+    store.write_stats(&mut expected).unwrap();
+    assert!(!expected.is_empty());
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        String::from_utf8(expected).unwrap()
+    );
+}
+
+#[test]
 fn display_formatting_idle_and_populated_no_nan_or_inf() {
     let dir = temp_dir("display-fmt");
     let _guard = TempDirGuard(dir.clone());
@@ -1358,6 +1448,16 @@ fn display_formatting_idle_and_populated_no_nan_or_inf() {
     assert!(!pop_text.contains("NaN"));
     assert!(!pop_text.contains("inf"));
     assert!(!pop_text.contains("Inf"));
+
+    let mut buffer = vec![0; pop_text.len()];
+    for (end, _) in pop_text.match_indices('\n') {
+        let mut sink = &mut buffer[..end];
+        let error = store.write_stats(&mut sink).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::WriteZero);
+        assert_eq!(&buffer[..end], &pop_text.as_bytes()[..end]);
+    }
+    store.write_stats(&mut buffer.as_mut_slice()).unwrap();
+    assert_eq!(buffer, pop_text.as_bytes());
 
     // Verify helper types compile and format cleanly.
     let _: StoreStats = store.stats();

@@ -114,8 +114,11 @@ impl<K: Key, V: Value> LogScanner<'_, K, V> {
             self.store
                 .hlog()
                 .read_async(start, len, Box::new(move |r| drop(tx.send(r))));
-            let bytes = rx
-                .recv()
+            let bytes = self
+                .store
+                .hlog()
+                .device
+                .wait_for_completion(rx)
                 .map_err(|_| Status::IoError)?
                 .map_err(|_| Status::IoError)?;
             copy_disk_slice(&mut buf, &bytes, len, valid_bytes)?;

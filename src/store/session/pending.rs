@@ -21,8 +21,8 @@ use crate::types::kv::{
 use crate::types::record::{Layout, Record};
 use crate::types::status::Status;
 use std::io;
-use std::sync::Mutex;
 use std::sync::atomic::Ordering;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 #[cfg(feature = "stats")]
 use std::time::Instant;
@@ -42,6 +42,35 @@ pub(super) fn unlock_discarded_old_lock<K: Key, V: Value>(
             .locks()
             .expect("checkpoint locks exist outside REST")
             .unlock_old(hash);
+    }
+}
+
+impl Outcome {
+    pub(super) fn pin_disk<K: Key, V: Value>(
+        &self,
+        store: &FasterKvCore<K, V>,
+        disk_pin: Option<DiskPin<'_>>,
+        mode: OpMode,
+        ctx: &impl KeyContext<K>,
+    ) -> bool {
+        let Self::Disk {
+            address, marked, ..
+        } = *self
+        else {
+            return true;
+        };
+        if pin_for_disk(disk_pin, &store.hlog.begin, address) {
+            return true;
+        }
+        unlock_discarded_old_lock(store, ctx.key_hash(), marked, mode);
+        false
+    }
+
+    pub(super) fn observed_address(&self) -> Address {
+        match self {
+            Self::Disk { observed, .. } => *observed,
+            _ => Address::default(),
+        }
     }
 }
 
@@ -122,12 +151,8 @@ pub(crate) enum Step {
 }
 
 impl Step {
-    fn from_outcome<K, V>(outcome: Outcome, done: impl FnOnce(Status)) -> Self {
+    pub(super) fn from_pending<K, V>(outcome: Outcome) -> Self {
         match outcome {
-            Outcome::Done(status) => {
-                done(status);
-                Step::Done
-            }
             Outcome::Disk {
                 address, marked, ..
             } => Step::Read {
@@ -136,6 +161,19 @@ impl Step {
                 marked,
             },
             Outcome::RetryLater { marked } => Step::RetryLater { marked },
+            Outcome::Done(_) | Outcome::Shift => unreachable!("not a pending outcome"),
+        }
+    }
+
+    fn from_outcome<K, V>(outcome: Outcome, done: impl FnOnce(Status)) -> Self {
+        match outcome {
+            Outcome::Done(status) => {
+                done(status);
+                Step::Done
+            }
+            pending @ (Outcome::Disk { .. } | Outcome::RetryLater { .. }) => {
+                Self::from_pending::<K, V>(pending)
+            }
             // Marked requests never shift; be conservative if one does.
             Outcome::Shift => Step::RetryLater { marked: false },
         }
@@ -191,9 +229,6 @@ fn lookup<K: Key, V: Value, C: KeyContext<K>>(
         },
     };
     let info = record.info();
-    if info.is_null() {
-        return Lookup::Failed(Status::Corruption);
-    }
     // SAFETY: the record was fully written before its page was flushed.
     if unsafe { ctx.key_equals_ptr(record.key_ptr()) } {
         // SAFETY: as above; the buffer lives as long as `disk`.
@@ -307,33 +342,21 @@ impl<K: Key, V: Value, C: ReadContext<K, V>, F: FnMut(&mut C, Status), const ABO
         loop {
             let truncations = store.truncations.load(Ordering::Acquire);
             let outcome = store.internal_read::<ABORT, C>(&mut self.ctx, mode);
-            match outcome {
-                Outcome::Done(Status::NotFound)
-                    if store.truncations.load(Ordering::Acquire) != truncations =>
-                {
-                    continue;
-                }
-                Outcome::Disk {
-                    address,
-                    observed,
-                    marked,
-                } => {
-                    if !pin_for_disk(disk_pin, &store.hlog.begin, address) {
-                        unlock_discarded_old_lock(store, self.ctx.key_hash(), marked, mode);
-                        continue;
-                    }
-                    self.observed = observed;
-                    self.truncations = truncations;
-                    return Step::from_outcome::<K, V>(outcome, |status| {
-                        (self.complete)(&mut self.ctx, status)
-                    });
-                }
-                _ => {
-                    return Step::from_outcome::<K, V>(outcome, |status| {
-                        (self.complete)(&mut self.ctx, status)
-                    });
-                }
+            if matches!(outcome, Outcome::Done(Status::NotFound))
+                && store.truncations.load(Ordering::Acquire) != truncations
+            {
+                continue;
             }
+            if !outcome.pin_disk(store, disk_pin, mode, &self.ctx) {
+                continue;
+            }
+            if let Outcome::Disk { observed, .. } = outcome {
+                self.observed = observed;
+                self.truncations = truncations;
+            }
+            return Step::from_outcome::<K, V>(outcome, |status| {
+                (self.complete)(&mut self.ctx, status)
+            });
         }
     }
 }
@@ -412,12 +435,7 @@ impl<
             }
             Lookup::Failed(status) => Outcome::Done(status),
         };
-        if let Outcome::Disk {
-            address, marked, ..
-        } = outcome
-            && !pin_for_disk(disk_pin, &store.hlog.begin, address)
-        {
-            unlock_discarded_old_lock(store, self.ctx.key_hash(), marked, mode);
+        if !outcome.pin_disk(store, disk_pin, mode, &self.ctx) {
             return self.retry(
                 store,
                 slot,
@@ -446,12 +464,7 @@ impl<
                 #[cfg(feature = "stats")]
                 invalidations,
             );
-            if let Outcome::Disk {
-                address, marked, ..
-            } = outcome
-                && !pin_for_disk(disk_pin, &store.hlog.begin, address)
-            {
-                unlock_discarded_old_lock(store, self.ctx.key_hash(), marked, mode);
+            if !outcome.pin_disk(store, disk_pin, mode, &self.ctx) {
                 continue;
             }
             return self.step(outcome);
@@ -549,12 +562,7 @@ impl<K: Key, V: Value, C: RmwContext<K, V>, F: FnMut(u64, Address, Address, &mut
             }
             Lookup::Failed(status) => Outcome::Done(status),
         };
-        if let Outcome::Disk {
-            address, marked, ..
-        } = outcome
-            && !pin_for_disk(disk_pin, &store.hlog.begin, address)
-        {
-            unlock_discarded_old_lock(store, self.ctx.key_hash(), marked, mode);
+        if !outcome.pin_disk(store, disk_pin, mode, &self.ctx) {
             return self.retry(
                 store,
                 slot,
@@ -588,12 +596,7 @@ impl<K: Key, V: Value, C: RmwContext<K, V>, F: FnMut(u64, Address, Address, &mut
                 #[cfg(feature = "stats")]
                 invalidations,
             );
-            if let Outcome::Disk {
-                address, marked, ..
-            } = outcome
-                && !pin_for_disk(disk_pin, &store.hlog.begin, address)
-            {
-                unlock_discarded_old_lock(store, hash, marked, mode);
+            if !outcome.pin_disk(store, disk_pin, mode, &self.ctx) {
                 continue;
             }
             return self.step(mode, outcome);
@@ -798,17 +801,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
     ) -> Status {
         let id = self.next_id;
         self.next_id += 1;
-        let step = match outcome {
-            Outcome::Disk {
-                address, marked, ..
-            } => Step::Read {
-                address,
-                len: Layout::<K, V>::min_io_size(),
-                marked,
-            },
-            Outcome::RetryLater { marked } => Step::RetryLater { marked },
-            Outcome::Done(_) | Outcome::Shift => unreachable!("not a pending outcome"),
-        };
+        let step = Step::from_pending::<K, V>(outcome);
         let entry = Entry {
             op: Box::new(op),
             version: self.version,
@@ -916,7 +909,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                 {
                     responses
                         .lock()
-                        .unwrap_or_else(|e| e.into_inner())
+                        .unwrap_or_else(PoisonError::into_inner)
                         .push((id, result));
                 }
                 notifier.notify();
@@ -1130,7 +1123,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
     /// `self.pending`.
     pub(crate) fn drain_responses(&mut self) -> bool {
         if self.growing() {
-            self.heavy_enter();
+            return false;
         }
         struct RemainingResponses<'a> {
             responses: &'a Mutex<Vec<Response>>,
@@ -1141,7 +1134,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                 if self.remaining.len() > 0 {
                     self.responses
                         .lock()
-                        .unwrap_or_else(|e| e.into_inner())
+                        .unwrap_or_else(PoisonError::into_inner)
                         .extend(&mut self.remaining);
                 }
             }
@@ -1149,8 +1142,12 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         let mut progressed = false;
         loop {
             self.store.hlog.try_complete_device();
-            let batch =
-                std::mem::take(&mut *self.responses.lock().unwrap_or_else(|e| e.into_inner()));
+            let batch = std::mem::take(
+                &mut *self
+                    .responses
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner),
+            );
             if batch.is_empty() {
                 break;
             }
@@ -1178,9 +1175,13 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
     /// Refreshes the epoch/state machine and runs any queued `RetryLater` entries.
     /// Returns true if no pending entries remain and the store is cleanly at REST.
     pub(crate) fn refresh_and_retry(&mut self) -> bool {
+        let was_growing = self.growing();
         self.refresh();
         if self.growing() {
             return false;
+        }
+        if was_growing && !self.pending.is_empty() {
+            self.drain_responses();
         }
         let mut remaining = std::mem::take(&mut self.retry).into_iter();
         while let Some(id) = remaining.next() {

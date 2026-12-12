@@ -96,14 +96,18 @@ pub(crate) fn invalid(message: &str) -> io::Error {
 /// Writes `bytes` to `path` atomically (write `.tmp`, `sync_all`, `rename`,
 /// `sync_dir`) so a crash never leaves a torn metadata file.
 pub(crate) fn write_durable(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    replace_file(path, bytes)?;
+    sync_dir(parent_dir(path))
+}
+
+/// Replaces the file atomically. The caller must sync the parent directory.
+pub(super) fn replace_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let temporary = path.with_extension("tmp");
     let mut file = fs::File::create(&temporary)?;
     file.write_all(bytes)?;
     file.sync_all()?;
     drop(file);
-    fs::rename(&temporary, path)?;
-    sync_dir(parent_dir(path))?;
-    Ok(())
+    fs::rename(&temporary, path)
 }
 
 /// Reads the first 8 bytes of `path` as a little-endian magic word without
@@ -118,8 +122,11 @@ pub(crate) fn peek_magic(path: &Path) -> io::Result<u64> {
 /// Reads a metadata/catalog file up to [`MAX_METADATA_FILE_BYTES`], rejecting
 /// oversized inputs before allocating unbounded memory.
 pub(crate) fn read_bounded_metadata(path: &Path) -> io::Result<Vec<u8>> {
-    let file = fs::File::open(path)?;
-    let len = file.metadata()?.len();
+    let metadata = fs::metadata(path)?;
+    if !metadata.is_file() {
+        return Err(invalid("checkpoint metadata must be a regular file"));
+    }
+    let len = metadata.len();
     if len > MAX_METADATA_FILE_BYTES {
         return Err(invalid(&format!(
             "metadata file exceeds {} byte limit ({} bytes)",
@@ -127,7 +134,8 @@ pub(crate) fn read_bounded_metadata(path: &Path) -> io::Result<Vec<u8>> {
         )));
     }
     let mut buf = Vec::with_capacity(len as usize);
-    file.take(MAX_METADATA_FILE_BYTES + 1)
+    fs::File::open(path)?
+        .take(MAX_METADATA_FILE_BYTES + 1)
         .read_to_end(&mut buf)?;
     if buf.len() as u64 > MAX_METADATA_FILE_BYTES {
         return Err(invalid("metadata file grew past safety limit during read"));

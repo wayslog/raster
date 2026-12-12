@@ -6,7 +6,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
@@ -37,7 +37,7 @@ impl PendingNotifier {
     /// executor waker can never deadlock on `PendingNotifier`.
     pub(crate) fn notify(&self) {
         let waker = {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             guard.seq = guard.seq.wrapping_add(1);
             self.seq.store(guard.seq, Ordering::Release);
             let w = guard.waker.take();
@@ -53,7 +53,7 @@ impl PendingNotifier {
     /// any replaced waker outside the lock.
     pub(crate) fn register_waker(&self, waker: &Waker) {
         let displaced = {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             if guard.waker.as_ref().is_some_and(|w| w.will_wake(waker)) {
                 None
             } else {
@@ -66,7 +66,7 @@ impl PendingNotifier {
     /// Clears any registered waker (e.g. on `Future::drop`), dropping it outside the lock.
     pub(crate) fn clear_waker(&self) {
         let displaced = {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             guard.waker.take()
         };
         drop(displaced);
@@ -77,7 +77,7 @@ impl PendingNotifier {
         if timeout == Some(Duration::ZERO) || self.seq() != seen_seq {
             return;
         }
-        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if guard.seq != seen_seq {
             return;
         }
@@ -86,10 +86,14 @@ impl PendingNotifier {
                 let _ = self
                     .cvar
                     .wait_timeout(guard, dur)
-                    .unwrap_or_else(|e| e.into_inner());
+                    .unwrap_or_else(PoisonError::into_inner);
             }
             None => {
-                drop(self.cvar.wait(guard).unwrap_or_else(|e| e.into_inner()));
+                drop(
+                    self.cvar
+                        .wait(guard)
+                        .unwrap_or_else(PoisonError::into_inner),
+                );
             }
         }
     }

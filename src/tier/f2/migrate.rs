@@ -267,8 +267,10 @@ unsafe fn is_live<K: Key, V: Value>(
                 store
                     .hlog()
                     .read_async(cursor, len, Box::new(move |result| drop(tx.send(result))));
-                let bytes = rx
-                    .recv()
+                let bytes = store
+                    .hlog()
+                    .device
+                    .wait_for_completion(rx)
                     .map_err(|_| Status::IoError)?
                     .map_err(|_| Status::IoError)?;
                 if bytes.len() != len {

@@ -67,12 +67,12 @@ fn seeded_store(dir: &TestDirectory, seed_hot: bool) -> Store {
     F2Kv::new(hot, cold)
 }
 
-fn read(
-    session: &mut F2Session<'_, VarKey, VarValue>,
+fn read<const COLLIDE: bool>(
+    session: &mut F2Session<'_, VarKey<COLLIDE>, VarValue>,
     key: u64,
     serial: u64,
 ) -> (bool, Status, Vec<u8>) {
-    let mut request = VarRequest::<false>::new(key, 73, 0);
+    let mut request = VarRequest::<COLLIDE>::new(key, 73, 0);
     let status = session.read(&mut request, serial);
     if status == Status::Pending {
         assert!(session.complete_pending(true));
@@ -133,6 +133,109 @@ fn pending_cold_reads_can_overlap_hot_writes_and_deletes() {
     assert_eq!(reader.serial(), 2);
     assert_eq!(read(&mut reader, 0, 3), (false, Status::Ok, vec![27; 16]));
     assert_eq!(read(&mut reader, 1, 4), (false, Status::NotFound, vec![]));
+}
+
+#[test]
+fn cold_promotion_restarts_from_the_evicted_hot_winner() {
+    let dir = TestDirectory::new("f2-promote-evicted-winner");
+    let store = seeded_store(&dir, false);
+    let mut updater = store.start_session();
+    let mut pending = VarRequest::<false>::new(1, 73, 0);
+    pending.suffix.push(17);
+    assert_eq!(updater.rmw(&mut pending, 1), Status::Pending);
+    {
+        let mut writer = store.start_session();
+        let mut newer = VarRequest::<false>::new(1, 73, 51);
+        newer.data.fill(9);
+        assert_eq!(writer.upsert(&mut newer, 1), Status::Ok);
+        for id in 200..264 {
+            assert_eq!(
+                writer.upsert(&mut VarRequest::new(id, 73, 400), id),
+                Status::Ok
+            );
+            writer.refresh();
+        }
+    }
+    assert!(store.hot_compaction_limit().page() > 0);
+    assert!(updater.complete_pending(true));
+    assert_eq!(pending.out.borrow_mut().take(), Some((Status::Ok, vec![])));
+    let mut expected = vec![9; 51];
+    expected.push(17);
+    assert_eq!(read(&mut updater, 1, 2), (false, Status::Ok, expected));
+    assert_eq!(store.pending_ios(), 0);
+}
+
+#[test]
+fn synchronous_promotion_recomputes_a_variable_value_after_a_hot_write() {
+    use raster::{BytesRead, BytesRmw, BytesUpsert, SpanByte, SpanByteKey};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let dir = TestDirectory::new("f2-sync-promotion");
+    let log = LogConfig {
+        page_bits: 12,
+        memory_pages: 4,
+        mutable_fraction: 0.5,
+    };
+    let cold = ColdStore::<SpanByteKey, SpanByte>::open(
+        &dir.0,
+        ColdStoreConfig {
+            index_buckets: 64,
+            index_log: log,
+            data_log: log,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut seed = BytesUpsert::<SpanByte>::new(b"key", b"cold");
+    assert_eq!(cold.start_session().upsert(&mut seed, 1), Status::Ok);
+    let hot = FasterKv::new(StoreConfig {
+        index_buckets: 64,
+        log,
+        ..Default::default()
+    });
+    let store = F2Kv::new(hot, cold);
+    let mut session = store.start_session();
+    let mut read = BytesRead::new(b"key");
+    assert_eq!(session.read(&mut read, 17), Status::Ok);
+    assert_eq!(read.bytes().unwrap(), b"cold");
+    let (start, ready) = mpsc::channel();
+    let (published, wait) = mpsc::channel();
+    let timeout = Duration::from_secs(5);
+    let inputs = Rc::new(RefCell::new(Vec::new()));
+    let seen = inputs.clone();
+    let mut update = BytesRmw::<SpanByte>::new(b"key", b"initial", move |value| {
+        seen.borrow_mut().push(value.to_vec());
+        if seen.borrow().len() == 1 {
+            start.send(()).unwrap();
+            wait.recv_timeout(timeout).unwrap();
+        }
+        [value, b"!"].concat()
+    });
+    std::thread::scope(|scope| {
+        let store = &store;
+        scope.spawn(move || {
+            ready.recv_timeout(timeout).unwrap();
+            let mut write = BytesUpsert::<SpanByte>::new(b"key", b"hot winner");
+            assert_eq!(store.start_session().upsert(&mut write, 1), Status::Ok);
+            published.send(()).unwrap();
+        });
+        assert_eq!(session.rmw(&mut update, 18), Status::Ok);
+    });
+    assert_eq!(*inputs.borrow(), [b"cold".to_vec(), b"hot winner".to_vec()]);
+    assert_eq!(session.serial(), 18);
+    assert_eq!(update.status(), None);
+    assert_eq!(session.read(&mut read, 19), Status::Ok);
+    assert_eq!(read.bytes().unwrap(), b"hot winner!");
+    assert_eq!(store.pending_ios(), 0);
+    #[cfg(feature = "stats")]
+    {
+        let rmws = store.stats().hot.rmws;
+        assert_eq!((rmws.total, rmws.sync, rmws.pending), (1, 1, 0));
+        assert_eq!(rmws.per_req_record_invalidations[1], 1);
+    }
 }
 
 #[test]
@@ -512,6 +615,7 @@ fn background_compaction_advances_both_configured_layers() {
         std::thread::sleep(Duration::from_millis(5));
     }
     drop(worker);
+    assert!(!store.auto_compaction_scheduled());
     assert_eq!(read(&mut session, 200, 328).2, vec![12; 400]);
     assert_eq!(read(&mut session, 3, 329).2, vec![3; 400]);
 }
@@ -867,9 +971,7 @@ fn f2_read_cache_preserves_colliding_hot_chain() {
     );
 }
 
-#[test]
-fn f2_read_cache_async_hot_disk_miss_caches_cold_read() {
-    let dir = TestDirectory::new("f2-rc-async-hot-miss");
+fn colliding_disk_store(dir: &TestDirectory, cache: bool) -> F2Kv<VarKey<true>, VarValue> {
     let log = LogConfig {
         page_bits: 12,
         memory_pages: 4,
@@ -898,7 +1000,7 @@ fn f2_read_cache_async_hot_disk_miss_caches_cold_read() {
     let hot = FasterKv::open(StoreConfig {
         index_buckets: 1,
         filepath: Some(dir.0.join("hot")),
-        read_cache: Some(ReadCacheConfig {
+        read_cache: cache.then_some(ReadCacheConfig {
             pre_allocate: false,
             log,
         }),
@@ -909,40 +1011,64 @@ fn f2_read_cache_async_hot_disk_miss_caches_cold_read() {
     let store = F2Kv::new(hot, cold);
     let mut session = store.try_start_session().unwrap();
 
-    // Spill colliding hot keys onto hot disk so a lookup for cold-only key 0
-    // goes Pending on the hot store before falling back to read_cold_cached.
     for key in 100..228u64 {
         let mut req = VarRequest::<true>::new(key, 73, 300);
         req.data.fill(key as u8);
         assert_eq!(session.upsert(&mut req, key), Status::Ok);
     }
+    drop(session);
+    store
+}
 
-    let read_key = |session: &mut F2Session<'_, VarKey<true>, VarValue>, key: u64, serial: u64| {
-        let mut req = VarRequest::<true>::new(key, 73, 0);
-        let status = session.read(&mut req, serial);
-        let pending = status == Status::Pending;
-        if pending {
-            assert!(session.complete_pending(true));
-        } else {
-            ReadContext::on_complete(&mut req, status);
-        }
-        let (done, val) = req.out.borrow_mut().take().unwrap();
-        (pending, done, val)
-    };
+#[test]
+fn disk_collision_misses_route_reads_and_rmw_through_both_layers() {
+    let dir = TestDirectory::new("f2-disk-collisions");
+    let store = colliding_disk_store(&dir, false);
+    let mut session = store.start_session();
+    assert_eq!(read(&mut session, 1, 1), (true, Status::Ok, vec![1; 300]));
+    assert_eq!(read(&mut session, 99, 2), (true, Status::NotFound, vec![]));
+    assert_eq!(read(&mut session, 63, 3), (true, Status::Ok, vec![63; 300]));
+    for (key, mut expected) in [
+        (100, vec![100; 300]),
+        (63, vec![63; 300]),
+        (1, vec![1; 300]),
+        (99, vec![]),
+    ] {
+        let mut update = VarRequest::<true>::new(key, 73, 0);
+        update.suffix.push(15);
+        assert_eq!(
+            session.rmw(&mut update, session.serial() + 1),
+            Status::Pending
+        );
+        assert!(session.complete_pending(true));
+        assert_eq!(update.out.borrow_mut().take(), Some((Status::Ok, vec![])));
+        expected.push(15);
+        let serial = session.serial() + 1;
+        assert_eq!(
+            read(&mut session, key, serial),
+            (false, Status::Ok, expected)
+        );
+        assert!(update.out.borrow().is_none());
+    }
+    assert_eq!(store.pending_ios(), 0);
+}
+
+#[test]
+fn f2_read_cache_async_hot_disk_miss_caches_cold_read() {
+    let dir = TestDirectory::new("f2-rc-async-hot-miss");
+    let store = colliding_disk_store(&dir, true);
+    let mut session = store.start_session();
 
     // 1st read goes Pending on hot disk collision chain, misses hot, reads cold,
     // and backfills hot ReadCache via the async continuation.
-    assert_eq!(
-        read_key(&mut session, 0, 300),
-        (true, Status::Ok, vec![0; 300])
-    );
+    assert_eq!(read(&mut session, 0, 300), (true, Status::Ok, vec![0; 300]));
     // 2nd read hits hot ReadCache synchronously.
     assert_eq!(
-        read_key(&mut session, 0, 301),
+        read(&mut session, 0, 301),
         (false, Status::Ok, vec![0; 300])
     );
     // Colliding hot key 100 on hot disk remains reachable behind the cached cold entry.
-    assert_eq!(read_key(&mut session, 100, 302).2, vec![100; 300]);
+    assert_eq!(read(&mut session, 100, 302).2, vec![100; 300]);
 }
 
 #[test]

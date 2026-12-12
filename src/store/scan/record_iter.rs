@@ -121,26 +121,13 @@ impl<'a, K: Key, V: Value> LogRecordIterator<'a, K, V> {
     /// (including invalid records and tombstones, with `value: None` for
     /// tombstones). Returns `Ok(None)` at the end of the clamped range.
     pub fn next_record(&mut self) -> Result<Option<ScannedRecord<'_, K, V>>, Status> {
+        if !self.primed {
+            self.prime_frames()?;
+        }
         loop {
-            if !self.primed {
-                if let Some(err) = self.initial_error {
-                    return Err(err);
-                }
-                if self.next_issue >= self.until {
-                    self.primed = true;
-                    return Ok(None);
-                }
-                self.prime_frames()?;
-                self.primed = true;
-            }
             match self.frames[self.active].state {
                 FrameState::Error(status) => return Err(status),
-                FrameState::Empty => {
-                    if self.next_issue >= self.until {
-                        return Ok(None);
-                    }
-                    self.fill_frame(self.active)?;
-                }
+                FrameState::Empty => return Ok(None),
                 FrameState::Pending { .. } => {
                     self.await_active_frame()?;
                 }
@@ -161,11 +148,8 @@ impl<'a, K: Key, V: Value> LogRecordIterator<'a, K, V> {
                         DecodeStep::EndOfPage => {
                             self.offset = 0;
                             self.frames[self.active].state = FrameState::Empty;
-                            if self.next_issue < self.until
-                                && let Err(err) = self.fill_frame(self.active)
-                                && err != Status::OutOfMemory
-                            {
-                                self.frames[self.active].state = FrameState::Error(err);
+                            if self.next_issue < self.until {
+                                self.fill_frame(self.active)?;
                             }
                             self.active = (self.active + 1) % self.frames.len();
                         }
@@ -176,31 +160,20 @@ impl<'a, K: Key, V: Value> LogRecordIterator<'a, K, V> {
     }
 
     pub(super) fn prime_frames(&mut self) -> Result<(), Status> {
-        let count = self.frames.len();
-        for step in 0..count {
+        if let Some(err) = self.initial_error {
+            return Err(err);
+        }
+        for idx in 0..self.frames.len() {
             if self.next_issue >= self.until {
                 break;
             }
-            let idx = (self.active + step) % count;
-            if matches!(self.frames[idx].state, FrameState::Empty)
-                && let Err(err) = self.fill_frame(idx)
-            {
-                if step == 0 {
-                    return Err(err);
-                }
-                if err != Status::OutOfMemory {
-                    self.frames[idx].state = FrameState::Error(err);
-                }
-                break;
-            }
+            self.fill_frame(idx)?;
         }
+        self.primed = true;
         Ok(())
     }
 
     fn fill_frame(&mut self, idx: usize) -> Result<(), Status> {
-        if self.next_issue >= self.until {
-            return Ok(());
-        }
         if self.slot.is_none() {
             self.slot = self.store.epoch().reserve_helper();
         }
@@ -244,7 +217,7 @@ impl<'a, K: Key, V: Value> LogRecordIterator<'a, K, V> {
             self.frames[self.active].state = state;
             return Ok(());
         };
-        let bytes = match rx.recv() {
+        let bytes = match self.store.hlog().device.wait_for_completion(rx) {
             Ok(Ok(bytes)) => bytes,
             _ => {
                 self.frames[self.active].state = FrameState::Error(Status::IoError);

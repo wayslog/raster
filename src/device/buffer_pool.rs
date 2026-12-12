@@ -8,7 +8,7 @@ use super::SECTOR;
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// Minimum heap alignment for pooled buffers (satisfies both 512e and 4Kn unbuffered I/O).
 const BUFFER_ALIGN: usize = if (SECTOR as usize) > 4096 {
@@ -192,7 +192,7 @@ impl AlignedBufferPool {
         self.buckets[level]
             .0
             .lock()
-            .unwrap_or_else(|err| err.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .len()
     }
 
@@ -213,7 +213,7 @@ impl Drop for AlignedBufferPool {
             let Ok(layout) = Layout::from_size_align(cap, BUFFER_ALIGN) else {
                 continue;
             };
-            let mut bucket = padded.0.lock().unwrap_or_else(|err| err.into_inner());
+            let mut bucket = padded.0.lock().unwrap_or_else(PoisonError::into_inner);
             for BufferPtr(ptr) in bucket.drain(..) {
                 // SAFETY: Every pointer cached in `buckets[level]` was allocated
                 // with `Layout::from_size_align(SECTOR << level, BUFFER_ALIGN)` and

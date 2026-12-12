@@ -9,7 +9,7 @@ use super::{Device, ReadCallback, SECTOR, WriteCallback, validate_device_params}
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 
 type Job = Box<dyn FnOnce() + Send>;
@@ -94,6 +94,16 @@ impl FileInner {
             )?;
             let _ = cursor.advance(piece.len, piece.len, false, None)?;
         }
+        Ok(())
+    }
+
+    fn write(&self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        self.for_each_piece(offset, bytes.len(), true, |seg, at, from, piece| {
+            write_all_at(&seg.file, &bytes[from..from + piece], at)?;
+            seg.finish_write()
+        })?;
+        #[cfg(feature = "stats")]
+        self.io_stats.record_write(bytes.len() as u64);
         Ok(())
     }
 
@@ -218,7 +228,7 @@ impl FileDevice {
                         loop {
                             let job = {
                                 let mut guard =
-                                    queue.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                                    queue.jobs.lock().unwrap_or_else(PoisonError::into_inner);
                                 loop {
                                     if let Some(job) = guard.0.pop() {
                                         break job;
@@ -226,8 +236,10 @@ impl FileDevice {
                                     if guard.1 {
                                         return;
                                     }
-                                    guard =
-                                        queue.ready.wait(guard).unwrap_or_else(|e| e.into_inner());
+                                    guard = queue
+                                        .ready
+                                        .wait(guard)
+                                        .unwrap_or_else(PoisonError::into_inner);
                                 }
                             };
                             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
@@ -284,11 +296,22 @@ impl FileDevice {
         self.inner.io_stats.reset();
     }
 
-    fn submit(&self, job: Job) {
+    fn submit<T: 'static>(
+        &self,
+        task: impl FnOnce(&FileInner) -> io::Result<T> + Send + 'static,
+        done: Box<dyn FnOnce(io::Result<T>) + Send>,
+        panic_message: &'static str,
+    ) {
+        let inner = self.inner.clone();
+        let job = Box::new(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| task(&inner)))
+                .unwrap_or_else(|_| Err(io::Error::other(panic_message)));
+            done(result);
+        });
         self.queue
             .jobs
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .0
             .push(job);
         self.queue.ready.notify_one();
@@ -311,44 +334,18 @@ impl Device for FileDevice {
             // caller instead of waking another thread.
             // SAFETY: the caller keeps the buffer valid until `done` runs.
             let bytes = unsafe { std::slice::from_raw_parts(data, len) };
-            let result = self
-                .inner
-                .for_each_piece(offset, len, true, |seg, at, from, piece| {
-                    write_all_at(&seg.file, &bytes[from..from + piece], at)?;
-                    seg.finish_write()
-                });
-            #[cfg(feature = "stats")]
-            if result.is_ok() {
-                self.inner.io_stats.record_write(len as u64);
-            }
-            return done(result);
+            return done(self.inner.write(offset, bytes));
         }
-        let inner = self.inner.clone();
         let data = SendPtr(data);
-        struct WriteDoneGuard(Option<WriteCallback>);
-        impl Drop for WriteDoneGuard {
-            fn drop(&mut self) {
-                if let Some(cb) = self.0.take() {
-                    cb(Err(io::Error::other("device write worker panicked")));
-                }
-            }
-        }
-        self.submit(Box::new(move || {
-            let mut guard = WriteDoneGuard(Some(done));
-            // SAFETY: the caller keeps the buffer valid until `done` runs.
-            let bytes = unsafe { std::slice::from_raw_parts(data.get(), len) };
-            let result = inner.for_each_piece(offset, len, true, |seg, at, from, piece| {
-                write_all_at(&seg.file, &bytes[from..from + piece], at)?;
-                seg.finish_write()
-            });
-            #[cfg(feature = "stats")]
-            if result.is_ok() {
-                inner.io_stats.record_write(len as u64);
-            }
-            if let Some(cb) = guard.0.take() {
-                cb(result);
-            }
-        }));
+        self.submit(
+            move |inner| {
+                // SAFETY: the caller keeps the buffer valid until `done` runs.
+                let bytes = unsafe { std::slice::from_raw_parts(data.get(), len) };
+                inner.write(offset, bytes)
+            },
+            done,
+            "device write worker panicked",
+        );
     }
 
     fn sync(&self) -> io::Result<()> {
@@ -384,22 +381,11 @@ impl Device for FileDevice {
             // them to another thread. The caller still sees `Pending`.
             return done(self.inner.read(offset, len));
         }
-        let inner = self.inner.clone();
-        struct ReadDoneGuard(Option<ReadCallback>);
-        impl Drop for ReadDoneGuard {
-            fn drop(&mut self) {
-                if let Some(cb) = self.0.take() {
-                    cb(Err(io::Error::other("device read worker panicked")));
-                }
-            }
-        }
-        self.submit(Box::new(move || {
-            let mut guard = ReadDoneGuard(Some(done));
-            let result = inner.read(offset, len);
-            if let Some(cb) = guard.0.take() {
-                cb(result);
-            }
-        }));
+        self.submit(
+            move |inner| inner.read(offset, len),
+            done,
+            "device read worker panicked",
+        );
     }
 
     fn try_complete(&self) -> bool {
@@ -427,10 +413,17 @@ impl Device for FileDevice {
 
 impl Drop for FileDevice {
     fn drop(&mut self) {
-        self.queue.jobs.lock().unwrap_or_else(|e| e.into_inner()).1 = true;
+        self.queue
+            .jobs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .1 = true;
         self.queue.ready.notify_all();
+        let current = std::thread::current().id();
         for worker in self.workers.drain(..) {
-            let _ = worker.join();
+            if worker.thread().id() != current {
+                let _ = worker.join();
+            }
         }
     }
 }
@@ -455,6 +448,14 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         // SAFETY: `data` outlives the wait below.
         unsafe {
+            let empty = tx.clone();
+            device.write_async(
+                0,
+                data.as_ptr(),
+                0,
+                Box::new(move |r| empty.send(r).unwrap()),
+            );
+            rx.recv().unwrap().unwrap();
             device.write_async(
                 4096,
                 data.as_ptr(),
@@ -467,6 +468,10 @@ mod tests {
         // Unaligned read spanning a segment boundary.
         device.read_async(8000, 300, Box::new(move |r| tx.send(r).unwrap()));
         assert_eq!(rx.recv().unwrap().unwrap(), &data.as_slice()[3904..4204]);
+        let (tx, rx) = mpsc::channel();
+        device.read_async(16_384, 0, Box::new(move |r| tx.send(r).unwrap()));
+        assert!(rx.recv().unwrap().unwrap().is_empty());
+        assert!(!dir.join("log.log2").exists());
         drop(device);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -754,6 +759,38 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(windows))]
+    fn final_owner_can_release_the_device_on_its_worker() {
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!("raster-worker-owner-{}", crate::Guid::new()));
+        let device = Arc::new(FileDevice::open_with(&dir, 12, 1, true).unwrap());
+        let owner = device.clone();
+        let (go, start) = mpsc::channel();
+        let (sent, finished) = mpsc::channel();
+        let release: ReadCallback = Box::new(move |result| {
+            assert_eq!(result.unwrap(), [7]);
+            start.recv().unwrap();
+            drop(owner);
+            sent.send(()).unwrap();
+        });
+        std::fs::write(dir.join("log.log0"), [7; 4096]).unwrap();
+        if device.is_direct() {
+            device.read_async(0, 1, release);
+        } else {
+            device.submit(
+                |inner| inner.read(0, 1),
+                release,
+                "device read worker panicked",
+            );
+        }
+        drop(device);
+        go.send(()).unwrap();
+        finished.recv_timeout(Duration::from_secs(5)).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn worker_thread_survives_panicking_job() {
         if cfg!(windows) {
             return;
@@ -762,21 +799,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let dev = FileDevice::open(&dir, 20, 1).unwrap();
         let (tx1, rx1) = mpsc::channel();
-        dev.submit(Box::new(move || {
-            let _ = tx1.send(());
-            panic!("intentional worker job panic");
-        }));
-        rx1.recv_timeout(std::time::Duration::from_secs(5))
-            .expect("first job executed");
-        let (tx2, rx2) = mpsc::channel();
-        dev.submit(Box::new(move || {
-            let _ = tx2.send(42u64);
-        }));
-        assert_eq!(
-            rx2.recv_timeout(std::time::Duration::from_secs(5))
-                .expect("worker thread survived prior panic"),
-            42
+        dev.submit(
+            |_| -> io::Result<()> { panic!("interrupted write") },
+            Box::new(move |result| {
+                tx1.send((result.unwrap_err().to_string(), std::thread::panicking()))
+                    .unwrap();
+                panic!("interrupted callback");
+            }),
+            "device write worker panicked",
         );
+        let timeout = std::time::Duration::from_secs(5);
+        assert_eq!(
+            rx1.recv_timeout(timeout).unwrap(),
+            ("device write worker panicked".to_owned(), false)
+        );
+        let (tx2, rx2) = mpsc::channel();
+        dev.submit(
+            |inner| inner.write(0, b"next"),
+            Box::new(move |result| tx2.send(result).unwrap()),
+            "device write worker panicked",
+        );
+        rx2.recv_timeout(timeout).unwrap().unwrap();
+        let (tx3, rx3) = mpsc::channel();
+        dev.submit(
+            |inner| inner.read(0, 4),
+            Box::new(move |result| tx3.send(result).unwrap()),
+            "device read worker panicked",
+        );
+        assert_eq!(rx3.recv_timeout(timeout).unwrap().unwrap(), b"next");
         drop(dev);
         let _ = std::fs::remove_dir_all(&dir);
     }

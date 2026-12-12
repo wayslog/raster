@@ -130,6 +130,183 @@ fn migration_and_failed_checkpoint_report_separate_results() {
 }
 
 #[test]
+fn prepare_cold_rmw_is_recovered_before_a_conflicting_new_version_write() {
+    use raster::{F2CheckpointPhase, Phase};
+    use std::time::{Duration, Instant};
+
+    let dir = TestDirectory::new("f2-prepare-cold-rmw");
+    let mut config = config(&dir);
+    config.cold_index_log.memory_pages = 64;
+    let store = Store::open(config.clone()).unwrap();
+    {
+        let mut seed = store.start_session();
+        for key in 0..96 {
+            let mut request = VarRequest::new(key, 73, 400);
+            request.data.fill(key as u8);
+            assert_eq!(seed.upsert(&mut request, key + 1), Status::Ok);
+        }
+    }
+    let cutoff = store.hot_compaction_limit();
+    assert_eq!(store.compact_hot(cutoff, 1).unwrap().begin_address, cutoff);
+    assert!(store.cold_compaction_limit().page() > 0);
+    let mut old = store.start_session();
+    let mut new = store.start_session();
+    let old_guid = old.guid();
+    let new_guid = new.guid();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let token = store.checkpoint_async(false, None).unwrap();
+    let phase = || store.hot_store().system_state().phase;
+    while phase() != Phase::PrepIndexCheckpoint {
+        assert!(Instant::now() < deadline, "{:?}", phase());
+        std::thread::yield_now();
+    }
+    new.refresh();
+    while phase() != Phase::Prepare {
+        old.refresh();
+        assert!(Instant::now() < deadline, "{:?}", phase());
+        std::thread::yield_now();
+    }
+    old.refresh();
+    assert!(store.checkpoint_pending_sessions().contains(&new_guid));
+    let mut missing = VarRequest::new(1234, 73, 0);
+    missing.suffix.push(15);
+    assert_eq!(old.rmw(&mut missing, 1), Status::Ok);
+    let mut promote = VarRequest::new(1, 73, 0);
+    promote.suffix.push(17);
+    assert_eq!(old.rmw(&mut promote, 2), Status::Pending);
+    while phase() == Phase::Prepare {
+        new.refresh();
+        assert!(Instant::now() < deadline);
+    }
+    new.refresh();
+    let mut replacement = VarRequest::new(1, 73, 12);
+    replacement.data.fill(27);
+    assert_eq!(new.upsert(&mut replacement, 1), Status::Pending);
+    assert!(!new.complete_pending(false));
+    let mut newer = VarRequest::new(1234, 73, 1);
+    newer.data.fill(21);
+    assert_eq!(new.upsert(&mut newer, 2), Status::Ok);
+    assert_eq!(old.rmw(&mut missing, 3), Status::Ok);
+    while store.checkpoint_phase() != F2CheckpointPhase::ColdStoreCheckpoint {
+        old.complete_pending(false);
+        new.complete_pending(false);
+        assert!(Instant::now() < deadline, "{:?}", phase());
+        std::thread::yield_now();
+    }
+    let pending = store.checkpoint_pending_sessions();
+    assert!(pending.contains(&old_guid) && pending.contains(&new_guid));
+    while store.checkpoint_phase() != F2CheckpointPhase::Rest {
+        old.complete_pending(false);
+        new.complete_pending(false);
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    assert_eq!(promote.out.borrow_mut().take(), Some((Status::Ok, vec![])));
+    assert_eq!(read(&mut new, 1, 3), (Status::Ok, vec![27; 12]));
+    assert_eq!(read(&mut old, 1234, 4), (Status::Ok, vec![21, 15]));
+    drop((old, new));
+    drop(store);
+
+    let mut reopened = Store::open(config).unwrap();
+    reopened.recover(token).unwrap();
+    let (mut old, serial) = reopened.continue_session(old_guid).unwrap();
+    assert_eq!(serial, 2);
+    assert_eq!(reopened.continue_session(new_guid).unwrap().1, 0);
+    let mut expected = vec![1; 400];
+    expected.push(17);
+    assert_eq!(read(&mut old, 1, 3), (Status::Ok, expected));
+    assert_eq!(read(&mut old, 1234, 4), (Status::Ok, vec![15]));
+}
+
+#[test]
+fn failed_async_catalog_publication_removes_every_component_and_allows_retry() {
+    use raster::F2CheckpointPhase;
+    use std::fs;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    let dir = TestDirectory::new("f2-async-catalog-failure");
+    let config = config(&dir);
+    let mut store = Store::open(config.clone()).unwrap();
+    let previous = store.checkpoint().unwrap();
+    let catalog = dir.0.join("f2-checkpoints");
+    let temporary = catalog.with_extension("tmp");
+    let original = fs::read(&catalog).unwrap();
+    let mut session = store.start_session();
+    let guid = session.guid();
+    let mut request = VarRequest::<false>::new(9, 73, 32);
+    request.data.fill(91);
+    assert_eq!(session.upsert(&mut request, 17), Status::Ok);
+    let wait = Some(Duration::from_secs(10));
+    for expected in [Status::IoError, Status::Corruption] {
+        if expected == Status::IoError {
+            fs::create_dir(&temporary).unwrap();
+        } else {
+            fs::write(&catalog, b"truncated").unwrap();
+        }
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let callback = events.clone();
+        let token = store
+            .checkpoint_async(
+                false,
+                Some(Arc::new(move |status, serial| {
+                    callback.lock().unwrap().push((status, serial));
+                })),
+            )
+            .unwrap();
+        assert!(session.complete_pending_wait(wait));
+        assert_eq!(store.checkpoint_phase(), F2CheckpointPhase::Rest);
+        assert_eq!(*events.lock().unwrap(), [(expected, 17)]);
+        assert!(store.checkpoint_pending_sessions().is_empty());
+        for component in ["hot", "cold", "cold/cold-index"] {
+            for parent in ["index-checkpoints", "cpr-checkpoints"] {
+                let path = dir.0.join(component).join(parent);
+                assert!(!path.join(token.to_string()).exists(), "{path:?}");
+                assert_eq!(fs::read_dir(&path).unwrap().count(), 1, "{path:?}");
+            }
+        }
+        if expected == Status::IoError {
+            assert_eq!(fs::read(&catalog).unwrap(), original);
+            fs::remove_dir(&temporary).unwrap();
+        } else {
+            assert_eq!(store.latest_checkpoint(), Err(Status::Corruption));
+            fs::write(&catalog, &original).unwrap();
+        }
+        assert_eq!(store.latest_checkpoint(), Ok(previous));
+    }
+    let retry = store.checkpoint_async(false, None).unwrap();
+    assert!(session.complete_pending_wait(wait));
+    assert_eq!(store.checkpoint_phase(), F2CheckpointPhase::Rest);
+    drop(session);
+    store.wait_for_checkpoint().unwrap();
+    drop(store);
+
+    let mut reopened = Store::open(config).unwrap();
+    assert_eq!(reopened.latest_checkpoint(), Ok(retry));
+    assert_eq!(reopened.checkpoint(), Err(Status::Aborted));
+    assert!(matches!(
+        reopened.try_start_session_with_guid_timeout(guid, Duration::ZERO),
+        Err(Status::Aborted)
+    ));
+    assert!(matches!(
+        reopened.compact_hot(reopened.hot_compaction_limit(), 1),
+        Err(Status::Aborted)
+    ));
+    assert!(matches!(
+        reopened.compact_cold(reopened.cold_compaction_limit(), 1),
+        Err(Status::Aborted)
+    ));
+    reopened.recover(retry).unwrap();
+    let (mut session, serial) = reopened.continue_session(guid).unwrap();
+    assert_eq!(serial, 17);
+    assert!(matches!(
+        reopened.try_start_session_with_guid_timeout(guid, Duration::ZERO),
+        Err(Status::Aborted)
+    ));
+    assert_eq!(read(&mut session, 9, 18), (Status::Ok, vec![91; 32]));
+}
+
+#[test]
 fn multi_generation_checkpoints_remove_retired_dirs_and_bound_catalog_size() {
     let dir = TestDirectory::new("f2-reclaim-catalog");
     let config = config(&dir);
@@ -924,7 +1101,6 @@ fn concurrent_f2_rejection_and_failure_isolation() {
     use raster::{F2CheckpointPhase, LogCallback};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
     // 1. Memory-only hot tier (`hot_dir == ""`) rejects checkpoint_async with InvalidArgument.
     let mem_dir = TestDirectory::new("f2-conc-mem-only");
@@ -950,9 +1126,7 @@ fn concurrent_f2_rejection_and_failure_isolation() {
     let baseline = store.checkpoint().unwrap();
 
     // 2a. Second concurrent checkpoint_async returns Err(Status::Aborted) & try_start_session returns None.
-    let active_t = store
-        .checkpoint_async_with_wait(Duration::from_secs(5), None)
-        .unwrap();
+    let active_t = store.checkpoint_async(true, None).unwrap();
     assert_eq!(store.checkpoint_async(false, None), Err(Status::Aborted));
     assert!(store.try_start_session().is_none());
     // Calling quiescent checkpoint() via core_mut wakes lazy_cv cleanly (finishing active_t first!).

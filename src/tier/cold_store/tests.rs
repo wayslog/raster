@@ -284,7 +284,7 @@ fn cold_checkpoint_reopens_and_restores_tombstones() {
 }
 
 #[test]
-fn replay_waits_for_a_disk_backed_index_update() {
+fn replay_orders_disk_backed_and_resident_updates_to_the_same_key() {
     let root = std::env::temp_dir().join(format!("raster-cold-replay-{}", Guid::new()));
     let (token, index_token) = {
         let mut store = ColdStore::<u64, u64>::open(&root, test_config(256)).unwrap();
@@ -303,9 +303,11 @@ fn replay_waits_for_a_disk_backed_index_update() {
             .final_address;
 
         let mut session = store.try_start_session().unwrap();
-        let mut op = request(0, 500);
-        let status = session.upsert(&mut op, 1);
-        assert_eq!(finish(&mut session, &op, status), Status::Ok);
+        for serial in 1..=2 {
+            let mut op = request(0, 500 + serial);
+            let status = session.upsert(&mut op, serial);
+            assert_eq!(finish(&mut session, &op, status), Status::Ok);
+        }
         drop(session);
         let token = store.checkpoint().unwrap();
 
@@ -346,7 +348,7 @@ fn replay_waits_for_a_disk_backed_index_update() {
     let mut session = store.try_start_session().unwrap();
     let mut op = request(0, 0);
     assert_eq!(session.read(&mut op, 1), Status::Ok);
-    assert_eq!(op.value, 500);
+    assert_eq!(op.value, 502);
     drop(session);
     drop(store);
     std::fs::remove_dir_all(root).unwrap();
@@ -643,25 +645,38 @@ fn standalone_checkpoint_failure_cleans_up_orphan_index_checkpoint_dir() {
 
 struct InMemFaultDevice {
     data: Mutex<Vec<u8>>,
+    defer: std::sync::atomic::AtomicBool,
+    queued: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     fail_reads: Arc<std::sync::atomic::AtomicBool>,
     fail_writes: std::sync::atomic::AtomicBool,
     fail_sync: std::sync::atomic::AtomicBool,
     read_count: std::sync::atomic::AtomicUsize,
     failed_reads: std::sync::atomic::AtomicUsize,
-    on_read_arm: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
+    before_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl InMemFaultDevice {
     fn new() -> Self {
         Self {
             data: Mutex::new(Vec::new()),
+            defer: false.into(),
+            queued: Mutex::new(None),
             fail_reads: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fail_writes: std::sync::atomic::AtomicBool::new(false),
             fail_sync: std::sync::atomic::AtomicBool::new(false),
             read_count: std::sync::atomic::AtomicUsize::new(0),
             failed_reads: std::sync::atomic::AtomicUsize::new(0),
-            on_read_arm: Mutex::new(None),
+            before_read: Mutex::new(None),
         }
+    }
+
+    fn defer_read(&self) {
+        self.defer.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn resume_read(&self) {
+        let complete = self.queued.lock().unwrap().take().expect("queued read");
+        complete();
     }
 }
 
@@ -686,8 +701,9 @@ impl Device for InMemFaultDevice {
     fn read_async(&self, offset: u64, len: usize, done: ReadCallback) {
         self.read_count
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        if let Some(target) = self.on_read_arm.lock().unwrap().as_ref() {
-            target.store(true, std::sync::atomic::Ordering::Release);
+        let hook = self.before_read.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
         }
         if self.fail_reads.load(std::sync::atomic::Ordering::Acquire) {
             self.failed_reads
@@ -704,7 +720,12 @@ impl Device for InMemFaultDevice {
             out[..copy_end - start].copy_from_slice(&buf[start..copy_end]);
         }
         drop(buf);
-        done(Ok(out));
+        if self.defer.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            let job = Box::new(move || done(Ok(out)));
+            assert!(self.queued.lock().unwrap().replace(job).is_none());
+        } else {
+            done(Ok(out));
+        }
     }
 
     fn sync(&self) -> io::Result<()> {
@@ -714,6 +735,380 @@ impl Device for InMemFaultDevice {
             Ok(())
         }
     }
+}
+
+#[test]
+fn cold_read_releases_prepare_lock_on_stale_head_and_shifts_for_new_version() {
+    use crate::common::reclaim::ReclaimTracker;
+    use crate::store::{FasterKv, StoreConfig, state::Phase};
+    use std::ops::ControlFlow;
+    let root = std::env::temp_dir().join(format!("raster-cold-pin-{}", Guid::new()));
+    let device = Arc::new(InMemFaultDevice::new());
+    let data = FasterKv::with_device(
+        StoreConfig {
+            checkpoint_dir: Some(root.clone()),
+            index_buckets: 128,
+            log: SMALL_LOG,
+            ..Default::default()
+        },
+        device.clone(),
+    );
+    let tracker = ReclaimTracker::new(1);
+    let slot = tracker.reserve().unwrap();
+    let mut old = data.start_session();
+    old.set_disk_pin(tracker.slot(slot).cold_data_pin());
+    let begin = data.begin_address();
+    let original = data.tail_address();
+    assert_eq!(old.upsert(&mut request(1, 7), 1), Status::Ok);
+    let until = data.tail_address();
+    for k in 2..=1200 {
+        assert_eq!(old.upsert(&mut request(k, k), k), Status::Ok);
+    }
+    assert_eq!(old.upsert(&mut request(1, 9), 1201), Status::Ok);
+    assert!(original < data.head_address());
+    let mut new = data.start_session();
+    data.checkpoint_hybrid_log(None).unwrap();
+    old.refresh();
+    assert_eq!(old.phase(), Phase::Prepare);
+    assert!(data.advance_begin_monotonic(until));
+    let mut read = request(1, 0);
+    assert_eq!(
+        old.read_cold(
+            &mut read,
+            original,
+            begin,
+            #[cfg(feature = "stats")]
+            None
+        ),
+        ControlFlow::Continue(())
+    );
+    assert!(tracker.is_pinned(slot));
+    assert_eq!(old.pending_count(), 0);
+    assert_eq!(data.pending_ios(), 0);
+    assert!(!old.store().locks().unwrap().old_locked(1u64.hash()));
+    assert_eq!(
+        old.read_cold(
+            &mut read,
+            data.tail_address(),
+            until,
+            #[cfg(feature = "stats")]
+            None
+        ),
+        ControlFlow::Break(Status::Corruption)
+    );
+    new.refresh();
+    new.refresh();
+    assert_eq!(new.phase(), Phase::InProgress);
+    assert_eq!(new.upsert(&mut request(1, 42), 1), Status::Ok);
+    let latest = data.find_index_address(1u64.hash()).unwrap();
+    assert_eq!(
+        old.read_cold(
+            &mut read,
+            latest,
+            until,
+            #[cfg(feature = "stats")]
+            None
+        ),
+        ControlFlow::Break(Status::Ok)
+    );
+    assert_eq!(read.value, 42);
+    assert_eq!(old.serial(), 1201);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let a = old.complete_pending(false);
+        let b = new.complete_pending(false);
+        if a && b {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline);
+    }
+    drop((old, new));
+    tracker.release(slot);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn evict_first_key(session: &mut ColdStoreSession<'_, u64, u64>) {
+    for key in 1..=2048 {
+        let mut op = request(key, key);
+        let status = session.upsert(&mut op, key);
+        assert_eq!(finish(session, &op, status), Status::Ok);
+    }
+}
+
+#[test]
+fn timeouts_and_dropped_futures_preserve_cold_index_and_data_continuations() {
+    use std::task::{Context, Waker};
+    use std::time::Duration;
+    let index = Arc::new(InMemFaultDevice::new());
+    let data = Arc::new(InMemFaultDevice::new());
+    let store =
+        ColdStore::with_devices(test_config(2048), None, index.clone(), data.clone()).unwrap();
+    let mut session = store.start_session();
+    evict_first_key(&mut session);
+    let wait = Some(Duration::from_millis(5));
+    let mut cx = Context::from_waker(Waker::noop());
+    {
+        let mut lookup = store.index.try_start_session().unwrap();
+        let result = Rc::new(Cell::new(None));
+        let observed = result.clone();
+        index.defer_read();
+        assert_eq!(
+            lookup.lookup(1u64.hash(), 1, move |r| observed.set(Some(r))),
+            Err(Status::Pending)
+        );
+        assert!(!lookup.complete_pending_wait(wait));
+        assert!(
+            std::pin::pin!(lookup.complete_pending_future())
+                .poll(&mut cx)
+                .is_pending()
+        );
+        assert!(result.get().is_none());
+        index.resume_read();
+        assert!(lookup.complete_pending(true));
+        assert!(matches!(
+            result.take(),
+            Some(Ok(ColdIndexOutcome::Entry(ColdIndexEntry::Published(_))))
+        ));
+    }
+    let mut op = request(1, 0);
+    index.defer_read();
+    data.defer_read();
+    assert_eq!(session.read(&mut op, 2049), Status::Pending);
+    assert!(!session.complete_pending_wait(wait));
+    assert!(
+        std::pin::pin!(session.complete_pending_future())
+            .poll(&mut cx)
+            .is_pending()
+    );
+    index.resume_read();
+    assert!(!session.complete_pending_wait(wait));
+    assert!(op.completion.get().is_none());
+    assert!(session.has_in_flight_disk_io());
+    data.resume_read();
+    assert!(session.complete_pending(true));
+    assert_eq!(op.completion.take(), Some((Status::Ok, 1)));
+    assert_eq!(store.pending_ios(), 0);
+
+    let delayed = data.clone();
+    let refreshes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let polls = refreshes.clone();
+    data.defer_read();
+    assert_eq!(session.read(&mut op, 2050), Status::Pending);
+    store.data.set_refresh_callback(Some(Arc::new(move || {
+        if polls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 63 {
+            delayed.resume_read();
+        }
+    })));
+    assert!(session.complete_pending(true));
+    store.data.set_refresh_callback(None);
+    assert!(refreshes.load(std::sync::atomic::Ordering::Relaxed) >= 64);
+    assert_eq!(op.completion.take(), Some((Status::Ok, 1)));
+    assert_eq!(store.pending_ios(), 0);
+
+    let mut writer = store.start_session();
+    for (key, delete) in [(2, false), (3, true)] {
+        let mut op = request(key, 9);
+        data.defer_read();
+        let status = if delete {
+            session.delete(&op, 2050 + key, DeleteOptions::default())
+        } else {
+            session.rmw(&mut op, 2050 + key)
+        };
+        assert_eq!(status, Status::Pending);
+        assert!(!session.complete_pending_wait(wait));
+        let mut update = request(key, 1000);
+        let status = writer.upsert(&mut update, key);
+        assert_eq!(finish(&mut writer, &update, status), Status::Ok);
+        data.resume_read();
+        assert!(session.complete_pending(true));
+        assert_eq!(op.completion.take().unwrap().0, Status::Ok);
+        let mut verify = request(key, 0);
+        let status = writer.read(&mut verify, key + 1);
+        if delete {
+            assert_eq!(finish(&mut writer, &verify, status), Status::NotFound);
+        } else {
+            assert_eq!(status, Status::Ok);
+            assert_eq!(verify.value, 1009);
+        }
+        assert_eq!(store.pending_ios(), 0);
+    }
+}
+
+#[test]
+fn a_cold_lookup_restarts_when_compaction_wins_before_the_data_pin() {
+    use crate::common::reclaim::ReclaimTracker;
+    use std::sync::atomic::Ordering;
+    for update in [false, true] {
+        let index = Arc::new(InMemFaultDevice::new());
+        let data = Arc::new(InMemFaultDevice::new());
+        let store = Arc::new(
+            ColdStore::with_devices(test_config(2048), None, index.clone(), data.clone()).unwrap(),
+        );
+        let pins = ReclaimTracker::new(1);
+        let slot = pins.reserve().unwrap();
+        let mut session = store.start_session();
+        evict_first_key(&mut session);
+        let original = store.data.begin_address();
+        let until = store
+            .data
+            .scan(original, store.data.head_address())
+            .next_page()
+            .unwrap()
+            .unwrap()
+            .records()
+            .nth(1)
+            .unwrap()
+            .address;
+        session.set_disk_pins(
+            pins.slot(slot).cold_data_pin(),
+            pins.slot(slot).cold_index_pin(),
+        );
+        let reads = data.read_count.load(Ordering::Acquire);
+        let writer = store.clone();
+        *index.before_read.lock().unwrap() = Some(Box::new(move || {
+            let mut other = writer.start_session();
+            let mut replacement = request(1, 40);
+            let status = other.upsert(&mut replacement, 1);
+            assert_eq!(finish(&mut other, &replacement, status), Status::Ok);
+            assert!(writer.data.advance_begin_monotonic(until));
+        }));
+        let mut op = request(1, 2);
+        let status = if update {
+            session.rmw(&mut op, 2049)
+        } else {
+            session.read(&mut op, 2049)
+        };
+        assert_eq!(status, Status::Pending);
+        assert!(session.complete_pending(true));
+        let (status, value) = op.completion.take().unwrap();
+        assert_eq!(status, Status::Ok);
+        if !update {
+            assert_eq!(value, 40);
+        }
+        assert_eq!(store.data.begin_address(), until);
+        assert_eq!(data.read_count.load(Ordering::Acquire), reads);
+        let mut verify = request(1, 0);
+        assert_eq!(session.read(&mut verify, 2050), Status::Ok);
+        assert_eq!(verify.value, if update { 42 } else { 40 });
+        assert_eq!(store.pending_ios(), 0);
+        drop(session);
+        pins.release(slot);
+    }
+}
+
+#[test]
+fn failed_or_conflicting_index_publication_invalidates_the_unpublished_record() {
+    use crate::store::scan::LogBuffering;
+    use std::sync::atomic::Ordering;
+    let index = Arc::new(InMemFaultDevice::new());
+    let store = ColdStore::with_devices(
+        test_config(2048),
+        None,
+        index.clone(),
+        Arc::new(InMemFaultDevice::new()),
+    )
+    .unwrap();
+    let mut session = store.start_session();
+    evict_first_key(&mut session);
+    #[cfg(feature = "stats")]
+    {
+        store.reset_stats();
+        store.enable_stats_collection();
+    }
+    let mut other = store.start_session();
+    let start = store.data.tail_address();
+    let mut failed = request(1, 101);
+    assert_eq!(session.upsert(&mut failed, 2049), Status::Pending);
+    index.fail_reads.store(true, Ordering::Release);
+    assert!(session.complete_pending(true));
+    assert_eq!(failed.completion.take().unwrap().0, Status::IoError);
+    assert!(store.data.tail_address() > start);
+    assert_eq!(store.pending_ios(), 0);
+    index.fail_reads.store(false, Ordering::Release);
+    let mut before = request(1, 0);
+    assert_eq!(other.read(&mut before, 1), Status::Pending);
+    assert!(other.complete_pending(true));
+    assert_eq!(before.completion.take(), Some((Status::Ok, 1)));
+
+    let mut retry = request(1, 102);
+    assert_eq!(session.upsert(&mut retry, 2050), Status::Pending);
+    index.defer_read();
+    assert!(!session.complete_pending(false));
+    let mut update = request(1, 103);
+    let status = other.upsert(&mut update, 2);
+    assert_eq!(finish(&mut other, &update, status), Status::Ok);
+    index.resume_read();
+    assert!(session.complete_pending(true));
+    assert_eq!(retry.completion.take().unwrap().0, Status::Ok);
+    assert_eq!(other.read(&mut before, 3), Status::Ok);
+    assert_eq!(before.value, 102);
+    assert_eq!(store.pending_ios(), 0);
+    #[cfg(feature = "stats")]
+    {
+        let upserts = store.stats().data.upserts;
+        assert_eq!(upserts.total, 3);
+        assert_eq!(upserts.per_req_record_invalidations[1], 2);
+    }
+    drop(session);
+    drop(other);
+    let end = store.data.tail_address();
+    store.data.shift_read_only_to(end);
+    let mut records = store
+        .data
+        .scan_records(start, end, LogBuffering::SinglePage);
+    let mut writes = Vec::new();
+    while let Some(record) = records.next_record().unwrap() {
+        writes.push((*record.value.unwrap(), record.info.invalid()));
+    }
+    assert_eq!(
+        writes,
+        [(101, true), (102, true), (103, false), (102, false)]
+    );
+}
+
+#[test]
+fn failed_index_and_data_reads_leave_cold_mutations_unpublished() {
+    use std::sync::atomic::Ordering;
+
+    let index = Arc::new(InMemFaultDevice::new());
+    let data = Arc::new(InMemFaultDevice::new());
+    let store =
+        ColdStore::with_devices(test_config(2048), None, index.clone(), data.clone()).unwrap();
+    let mut session = store.start_session();
+    evict_first_key(&mut session);
+    let tail = store.log_size();
+    let mut serial = 2048;
+    for (device, upsert_reads_device) in [(&index, true), (&data, false)] {
+        device.fail_reads.store(true, Ordering::Release);
+        let mut update = request(1, 9);
+        let delete = request(1, 0);
+        assert_eq!(session.rmw(&mut update, serial + 1), Status::Pending);
+        assert_eq!(
+            session.delete(&delete, serial + 2, DeleteOptions::default()),
+            Status::Pending
+        );
+        serial += 2;
+        assert!(session.complete_pending(true));
+        for op in [&update, &delete] {
+            assert_eq!(op.completion.take().unwrap().0, Status::IoError);
+        }
+        if upsert_reads_device {
+            serial += 1;
+            assert_eq!(session.upsert(&mut update, serial), Status::Pending);
+            assert!(session.complete_pending(true));
+            assert_eq!(update.completion.take().unwrap().0, Status::IoError);
+        }
+        assert_eq!(store.pending_ios(), 0);
+        assert_eq!(store.log_size(), tail);
+        assert!(device.failed_reads.load(Ordering::Acquire) >= 2);
+        device.fail_reads.store(false, Ordering::Release);
+    }
+    let mut update = request(1, 9);
+    let status = session.rmw(&mut update, serial + 1);
+    assert_eq!(finish(&mut session, &update, status), Status::Ok);
+    let mut read = request(1, 0);
+    assert_eq!(session.read(&mut read, serial + 2), Status::Ok);
+    assert_eq!(read.value, 10);
 }
 
 #[test]
@@ -785,6 +1180,76 @@ fn pure_in_memory_cold_store_evicted_ops_without_tempdir() {
     let mut r_del = request(1, 0);
     let st = session.read(&mut r_del, count + 5);
     assert_eq!(finish(&mut session, &r_del, st), Status::NotFound);
+}
+
+#[test]
+fn prune_protects_both_in_flight_tokens_until_extra_sessions_are_durable() {
+    use crate::codec::SessionRecord;
+    use crate::store::state::Phase;
+    let root = std::env::temp_dir().join(format!("raster-cold-prune-{}", Guid::new()));
+    let store = ColdStore::<u64, u64>::with_devices(
+        test_config(64),
+        Some(root.clone()),
+        Arc::new(InMemFaultDevice::new()),
+        Arc::new(InMemFaultDevice::new()),
+    )
+    .unwrap();
+    let data = store.data.checkpoint_dirs().unwrap();
+    let index = store.index.checkpoint_dirs();
+    let user = Guid::new();
+    for fail in [true, false] {
+        let token = Guid::new();
+        let (result, active) = std::thread::scope(|scope| {
+            let mut holder = store.data.start_session();
+            let active = holder.guid();
+            let shared = &store;
+            let worker = scope.spawn(move || {
+                shared.checkpoint_concurrent_with_token(
+                    Some(token),
+                    vec![(active, 123), (user, 77), (user, 76)],
+                )
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while store.data.system_state().phase != Phase::PrepIndexCheckpoint {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            assert_eq!(store.prune_checkpoints_except(&[]).unwrap(), 0);
+            assert_eq!(store.prune_checkpoints_except(&[token]).unwrap(), 0);
+            assert!(index.index(token).join("info.dat").is_file());
+            assert!(index.log(token).join("info.dat").is_file());
+            if fail {
+                std::fs::create_dir(data.log(token).join(format!("{user}.dat"))).unwrap();
+            }
+            assert!(holder.complete_pending(true));
+            (worker.join().unwrap(), active)
+        });
+        if fail {
+            assert_eq!(result, Err(Status::IoError));
+            for dirs in [data, index] {
+                assert!(!dirs.index(token).exists());
+                assert!(!dirs.log(token).exists());
+            }
+        } else {
+            assert_eq!(result, Ok((token, token)));
+            assert_eq!(
+                SessionRecord::read(&data.log(token), user).unwrap().serial,
+                77
+            );
+            assert_eq!(
+                SessionRecord::read(&data.log(token), active)
+                    .unwrap()
+                    .serial,
+                0
+            );
+            assert_eq!(
+                LogMetadata::read(&data.log(token)).unwrap().sessions.len(),
+                2
+            );
+        }
+    }
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -887,7 +1352,9 @@ fn recover_cold_index_read_failure_during_replay_leaves_store_unready() {
     data_dev.read_count.store(0, Ordering::Release);
     idx_dev.failed_reads.store(0, Ordering::Release);
     idx_dev.fail_reads.store(false, Ordering::Release);
-    *data_dev.on_read_arm.lock().unwrap() = Some(idx_dev.fail_reads.clone());
+    let fail = idx_dev.fail_reads.clone();
+    *data_dev.before_read.lock().unwrap() =
+        Some(Box::new(move || fail.store(true, Ordering::Release)));
 
     let mut recovering = ColdStore::<u64, u64>::with_devices(
         test_config(256),
@@ -912,7 +1379,6 @@ fn recover_cold_index_read_failure_during_replay_leaves_store_unready() {
     drop(recovering);
 
     // Clearing the fault allows a fresh ColdStore instance to recover completely.
-    *data_dev.on_read_arm.lock().unwrap() = None;
     idx_dev.fail_reads.store(false, Ordering::Release);
     let mut fresh = ColdStore::<u64, u64>::with_devices(
         test_config(256),

@@ -64,6 +64,54 @@ fn temp_dir(name: &str) -> std::path::PathBuf {
 }
 
 #[test]
+#[cfg(not(miri))]
+fn checkpoint_trace_records_each_transition_in_order() {
+    if std::env::var_os("RASTER_TRACE_CHILD").is_some() {
+        let dir = temp_dir("checkpoint-trace");
+        {
+            let store = store(&dir);
+            let mut session = store.start_session();
+            assert_eq!(session.rmw(&mut Incr { key: 7 }, 1), Status::Ok);
+            store.checkpoint(None, None).unwrap();
+            assert_eq!(store.system_state().phase, Phase::PrepIndexCheckpoint);
+            assert!(session.complete_pending(true));
+            assert_eq!(store.system_state().phase, Phase::Rest);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "checkpoint_trace_records_each_transition_in_order",
+            "--nocapture",
+        ])
+        .env("RASTER_TRACE_CHILD", "1")
+        .env("RASTER_CPR_TRACE", "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{stderr}");
+    let phases: Vec<_> = stderr
+        .lines()
+        .filter_map(|line| line.strip_prefix("cpr "))
+        .map(|line| line.split_once(" at ").unwrap().0)
+        .collect();
+    assert_eq!(
+        phases,
+        [
+            "PrepIndexCheckpoint -> IndexCheckpoint",
+            "IndexCheckpoint -> Prepare",
+            "Prepare -> InProgress",
+            "InProgress -> WaitPending",
+            "WaitPending -> WaitFlush",
+            "WaitFlush -> PersistenceCallback",
+            "PersistenceCallback -> Rest",
+        ]
+    );
+}
+
+#[test]
 fn initial_empty_checkpoint_recovers_and_accepts_new_writes() {
     let dir = temp_dir("ckpt-empty-recover");
     let (token, guid) = {
@@ -437,6 +485,79 @@ thread_local! {
 mod common;
 use common::varlen::{self as variable, TestDirectory};
 
+#[test]
+fn prepare_operations_on_newer_records_keep_the_previous_checkpoint_serial() {
+    let dir = TestDirectory::new("prepare-version-shift");
+    let store = variable::store(&dir, false, false);
+    let mut writer = store.start_session();
+    for key in 1..=4 {
+        assert_eq!(
+            writer.upsert(&mut variable::request(key, 1), key),
+            Status::Ok
+        );
+    }
+    let index = store.checkpoint_index(None).unwrap();
+    assert!(writer.complete_pending(true));
+    let mut clients = [1, 2, 3, 4].map(|key| {
+        let mut client = store.start_session();
+        let mut request = variable::request(key, 0);
+        assert_eq!(client.read(&mut request, 10 + key), Status::Ok);
+        assert_eq!(request.data, [88]);
+        client
+    });
+    let guids = clients.each_ref().map(Session::guid);
+    let log = store.checkpoint_hybrid_log(None).unwrap();
+    for client in &mut clients {
+        client.refresh();
+    }
+    assert_eq!(store.system_state().phase, Phase::Prepare);
+    writer.refresh();
+    assert_eq!(store.system_state().phase, Phase::InProgress);
+    writer.refresh();
+    for key in 1..=4 {
+        let mut put = variable::request(key, 1);
+        put.data.fill(key as u8);
+        assert_eq!(writer.upsert(&mut put, 4 + key), Status::Ok);
+    }
+
+    let mut read = variable::request(1, 0);
+    assert_eq!(clients[0].read(&mut read, 21), Status::Ok);
+    assert_eq!(read.data, [1]);
+    assert_eq!(
+        clients[1].upsert(&mut variable::request(2, 2), 22),
+        Status::Ok
+    );
+    let mut update = variable::request(3, 0);
+    update.suffix.push(9);
+    assert_eq!(clients[2].rmw(&mut update, 23), Status::Ok);
+    assert_eq!(clients[3].delete(&variable::request(4, 0), 24), Status::Ok);
+    assert_eq!(clients.each_ref().map(Session::serial), [21, 22, 23, 24]);
+    while store.system_state().phase != Phase::Rest {
+        writer.complete_pending(false);
+        for client in &mut clients {
+            client.complete_pending(false);
+        }
+    }
+    assert_eq!(variable::request(2, 0).read(&mut writer, 9).1, [88, 88]);
+    assert_eq!(variable::request(3, 0).read(&mut writer, 10).1, [3, 9]);
+    assert_eq!(
+        writer.read(&mut variable::request(4, 0), 11),
+        Status::NotFound
+    );
+    drop(clients);
+    drop(writer);
+    drop(store);
+
+    let mut reopened = variable::store(&dir, false, false);
+    reopened.recover(index, log).unwrap();
+    for (key, guid) in (1..).zip(guids) {
+        let (mut session, serial) = reopened.continue_session(guid).unwrap();
+        assert_eq!(serial, 10 + key);
+        let (status, value, _) = variable::request(key, 0).read(&mut session, serial + 1);
+        assert_eq!((status, value), (Status::Ok, vec![88]));
+    }
+}
+
 fn variable_recovery(mode: &str, large: bool, threads: u64, name: &str) {
     let dir = TestDirectory::new(name);
     let keys = 64;
@@ -641,6 +762,63 @@ fn direct_rc_store(dir: &std::path::Path) -> Store {
         },
         device,
     )
+}
+
+#[test]
+#[cfg(not(miri))]
+fn direct_checkpoint_reports_index_creation_and_publication_failures() {
+    use std::fs;
+    use std::sync::mpsc;
+    let dir = temp_dir("direct-checkpoint-errors");
+    let dirs = CheckpointDirs {
+        root: dir.join("checkpoints"),
+    };
+    let store = direct_rc_store(&dir);
+    let mut session = store.start_session();
+    assert_eq!(session.rmw(&mut Incr { key: 7 }, 17), Status::Ok);
+    let prior = store.checkpoint(None, None).unwrap();
+    assert!(session.complete_pending(true));
+    for blocked in [Some("ht.dat"), Some("ofb.dat"), None] {
+        let (tx, rx) = mpsc::channel();
+        let index = tx.clone();
+        let token = store
+            .checkpoint(
+                Some(Box::new(move |status| index.send((status, None)).unwrap())),
+                Some(Arc::new(move |status, serial| {
+                    tx.send((status, Some(serial))).unwrap()
+                })),
+            )
+            .unwrap();
+        let path = dirs.index(token);
+        if let Some(file) = blocked {
+            fs::create_dir(path.join(file)).unwrap();
+        } else {
+            session.refresh();
+            assert_eq!(store.system_state().phase, Phase::IndexCheckpoint);
+            assert!(path.join("ht.dat").is_file());
+            fs::rename(path, dir.join("unpublished")).unwrap();
+        }
+        assert!(session.complete_pending(true));
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            [(Status::IoError, None), (Status::IoError, Some(17))]
+        );
+        assert!(!dirs.index(token).exists() && !dirs.log(token).exists());
+        assert!(dirs.index(prior).join("info.dat").is_file());
+        assert!(dirs.log(prior).join("info.dat").is_file());
+    }
+    let retry = store.checkpoint(None, None).unwrap();
+    assert!(session.complete_pending(true));
+    let guid = session.guid();
+    drop(session);
+    drop(store);
+    let mut restored = direct_rc_store(&dir);
+    restored.recover(retry, retry).unwrap();
+    let (session, serial) = restored.continue_session(guid).unwrap();
+    assert_eq!(serial, 17);
+    drop(session);
+    drop(restored);
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

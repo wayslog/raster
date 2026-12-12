@@ -8,7 +8,10 @@
 #[cfg(all(target_os = "linux", feature = "io_uring", not(miri)))]
 pub(crate) mod async_uring;
 pub(crate) mod stream;
+#[cfg(test)]
+mod tests;
 
+use crate::codec::invalid;
 use crate::common::observe;
 use crate::device::aligned_buf::{AlignedBuf, UninitAlignedBuf};
 use crate::device::piece_io::apply_linux_direct_flag;
@@ -30,6 +33,22 @@ pub(crate) const OFB_SLAB_BYTES: u64 = OFB_SLAB_ITEMS * 64;
 /// Low 48-bit `FixedPageAddress` mask inside `HashBucketOverflowEntry`
 /// (stripping transient high-16-bit C++ `pin` / `kLocked` flags).
 pub(crate) const FIXED_PAGE_ADDRESS_MASK: u64 = (1u64 << 48) - 1;
+
+fn open_overflow_file(path: &Path) -> io::Result<(File, u64)> {
+    let file = File::open(path)?;
+    let len = file.metadata()?.len();
+    if len < 64 || !len.is_multiple_of(64) {
+        return Err(invalid(
+            "overflow bucket file length is < 64 or not 64-byte aligned",
+        ));
+    }
+    let mut null_slot = [0u8; 64];
+    read_exact_at(&file, &mut null_slot, 0)?;
+    if null_slot != [0; 64] {
+        return Err(invalid("ofb.dat null slot 0 must be all zeroes"));
+    }
+    Ok((file, len))
+}
 
 /// On-disk bucket encoding for `ht.dat`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -341,70 +360,45 @@ impl Table {
             let offset = index as u64 * 64;
 
             #[cfg(all(target_os = "linux", feature = "io_uring", not(miri)))]
-            if let Some(writer) = async_writer.as_mut() {
-                let slot = next_slot;
-                while pending[slot].is_some() {
-                    let (done_id, written) = writer.wait_one()?;
-                    if written == 0 {
-                        return Err(io::Error::from(io::ErrorKind::WriteZero));
-                    }
-                    let done_slot = done_id as usize;
-                    if let Some((done_off, done_len)) = pending[done_slot].take() {
-                        if written > done_len {
-                            return Err(io::Error::other(
-                                "io_uring direct index write exceeded requested length",
-                            ));
-                        }
-                        if written < done_len {
-                            // SAFETY: `encode_chunk_direct` initialized `0..done_len`.
-                            let slice = unsafe { bufs[done_slot].as_slice_init(done_len) };
-                            write_all_at(ht, &slice[written..], done_off + written as u64)?;
-                        }
+            let slot = if let Some(writer) = async_writer.as_mut() {
+                while pending[next_slot].is_some() {
+                    let (id, written) = writer.wait_one()?;
+                    let done_slot = id as usize;
+                    if let Some((offset, len)) = pending[done_slot].take() {
+                        // SAFETY: `encode_chunk_direct` initialized `0..len`.
+                        let bytes = unsafe { bufs[done_slot].as_slice_init(len) };
+                        async_uring::finish_write(ht, offset, bytes, written)?;
                     }
                 }
-                Self::encode_chunk_direct(
-                    chunk,
-                    &mut bufs[slot],
-                    resolve,
-                    &mut allocated,
-                    &mut overflow,
-                );
-                // SAFETY: `encode_chunk_direct` initialized `0..byte_len`.
-                let slice = unsafe { bufs[slot].as_slice_init(byte_len) };
-                let ptr = slice.as_ptr();
+                next_slot
+            } else {
+                0
+            };
+            #[cfg(not(all(target_os = "linux", feature = "io_uring", not(miri))))]
+            let slot = 0;
+            Self::encode_chunk_direct(
+                chunk,
+                &mut bufs[slot],
+                resolve,
+                &mut allocated,
+                &mut overflow,
+            );
+            // SAFETY: `encode_chunk_direct` initialized `0..byte_len`.
+            let slice = unsafe { bufs[slot].as_slice_init(byte_len) };
+            #[cfg(all(target_os = "linux", feature = "io_uring", not(miri)))]
+            if let Some(writer) = async_writer.as_mut() {
                 // SAFETY: `bufs` outlives `async_writer`, and we wait for `slot` before
                 // mutating `bufs[slot]` again; `DirectWriter::drop` drains on early error.
                 unsafe {
-                    writer.submit_write(offset, ptr, byte_len, slot as u64)?;
+                    writer.submit_write(offset, slice.as_ptr(), byte_len, slot as u64)?;
                 }
                 pending[slot] = Some((offset, byte_len));
                 next_slot ^= 1;
             } else {
-                Self::encode_chunk_direct(
-                    chunk,
-                    &mut bufs[0],
-                    resolve,
-                    &mut allocated,
-                    &mut overflow,
-                );
-                // SAFETY: `encode_chunk_direct` initialized `0..byte_len`.
-                let slice = unsafe { bufs[0].as_slice_init(byte_len) };
                 write_all_at(ht, slice, offset)?;
             }
-
             #[cfg(not(all(target_os = "linux", feature = "io_uring", not(miri))))]
-            {
-                Self::encode_chunk_direct(
-                    chunk,
-                    &mut bufs[0],
-                    resolve,
-                    &mut allocated,
-                    &mut overflow,
-                );
-                // SAFETY: `encode_chunk_direct` initialized `0..byte_len`.
-                let slice = unsafe { bufs[0].as_slice_init(byte_len) };
-                write_all_at(ht, slice, offset)?;
-            }
+            write_all_at(ht, slice, offset)?;
 
             index += chunk.len();
             if overflow.len() >= OFB_FLUSH_WORDS {
@@ -420,22 +414,12 @@ impl Table {
         #[cfg(all(target_os = "linux", feature = "io_uring", not(miri)))]
         if let Some(writer) = async_writer.as_mut() {
             while writer.in_flight() > 0 {
-                let (done_id, written) = writer.wait_one()?;
-                if written == 0 {
-                    return Err(io::Error::from(io::ErrorKind::WriteZero));
-                }
-                let done_slot = done_id as usize;
-                if let Some((done_off, done_len)) = pending[done_slot].take() {
-                    if written > done_len {
-                        return Err(io::Error::other(
-                            "io_uring direct index write exceeded requested length",
-                        ));
-                    }
-                    if written < done_len {
-                        // SAFETY: `encode_chunk_direct` initialized `0..done_len`.
-                        let slice = unsafe { bufs[done_slot].as_slice_init(done_len) };
-                        write_all_at(ht, &slice[written..], done_off + written as u64)?;
-                    }
+                let (id, written) = writer.wait_one()?;
+                let done_slot = id as usize;
+                if let Some((offset, len)) = pending[done_slot].take() {
+                    // SAFETY: `encode_chunk_direct` initialized `0..len`.
+                    let bytes = unsafe { bufs[done_slot].as_slice_init(len) };
+                    async_uring::finish_write(ht, offset, bytes, written)?;
                 }
             }
         }
@@ -605,7 +589,6 @@ impl Table {
         verify: Option<&CheckpointVerify<'_>>,
         bucket_format: IndexBucketFormat,
     ) -> io::Result<()> {
-        let invalid = |what: &str| io::Error::new(io::ErrorKind::InvalidData, what.to_string());
         let mut ht_file = File::open(ht)?;
         let actual_len = ht_file.metadata()?.len();
         let expected_ht_len = self.buckets() * 64;
@@ -624,13 +607,7 @@ impl Table {
             return Err(invalid("index checkpoint num_ht_bytes mismatch"));
         }
 
-        let ofb_file = File::open(ofb)?;
-        let ofb_len = ofb_file.metadata()?.len();
-        if ofb_len < 64 || !ofb_len.is_multiple_of(64) {
-            return Err(invalid(
-                "overflow bucket file length is < 64 or not 64-byte aligned",
-            ));
-        }
+        let (ofb_file, ofb_len) = open_overflow_file(ofb)?;
         if let Some(v) = verify
             && (v.expected_num_ofb_bytes < 64
                 || !v.expected_num_ofb_bytes.is_multiple_of(64)

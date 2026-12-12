@@ -1,4 +1,4 @@
-use raster::StoreConfig;
+use raster::{ConfigError, F2Config, Guid, StoreConfig};
 
 const CONFIG: &str = r#"
 [faster]
@@ -53,6 +53,35 @@ fn faster_from_toml_file() {
         128
     );
     std::fs::remove_file(file).unwrap();
+}
+
+#[test]
+fn config_file_errors_preserve_the_cause_for_the_caller() {
+    use std::error::Error;
+
+    let path = std::env::temp_dir().join(format!("raster-{}.toml", Guid::new()));
+    let error = StoreConfig::from_toml_file(&path).unwrap_err();
+    let ConfigError::Io(ref cause) = error else {
+        panic!("expected a file error, got {error:?}");
+    };
+    assert_eq!(cause.kind(), std::io::ErrorKind::NotFound);
+    assert!(error.source().unwrap().is::<std::io::Error>());
+    assert_eq!(error.to_string(), cause.to_string());
+
+    std::fs::write(&path, "[faster").unwrap();
+    let error = StoreConfig::from_toml_file(&path).unwrap_err();
+    let ConfigError::Toml(ref cause) = error else {
+        panic!("expected a parse error, got {error:?}");
+    };
+    assert!(error.source().unwrap().is::<toml::de::Error>());
+    assert_eq!(error.to_string(), cause.to_string());
+
+    std::fs::write(&path, CONFIG.replace("table_size = 128", "table_size = 3")).unwrap();
+    let error = StoreConfig::from_toml_file(&path).unwrap_err();
+    std::fs::remove_file(path).unwrap();
+    assert!(matches!(error, ConfigError::Invalid(_)));
+    assert!(error.to_string().contains("index.table_size"));
+    assert!(error.source().is_none());
 }
 
 #[test]
@@ -165,8 +194,6 @@ fn toml_and_direct_configuration_share_preallocation_defaults() {
 
 #[test]
 fn parses_f2_log_geometry_and_compaction_budgets() {
-    use raster::F2Config;
-
     let text = r#"
 [f2]
 filepath = "f2_store"
@@ -214,6 +241,16 @@ mutable_fraction = 0.5
     assert_eq!(cold_policy.log_size_budget, 512 << 20);
     assert_eq!(cold_policy.threads, 2);
     assert!(config.hot_compaction.is_none());
+    for (section, setting, diagnostic) in [
+        ("[f2.cold]", "checkpoint_dir = 'other'", "cold checkpoints"),
+        ("[f2.cold]", "read_cache.enabled = true", "read_cache"),
+    ] {
+        let input = text.replace(section, &format!("{section}\n{setting}"));
+        assert!(matches!(
+            F2Config::from_toml_str(&input),
+            Err(ConfigError::Invalid(message)) if message.contains(diagnostic)
+        ));
+    }
     assert!(
         F2Config::from_toml_str(&text.replace("table_size = 1024", "table_size = 17")).is_err()
     );
@@ -239,8 +276,6 @@ mutable_fraction = 0.5
 
 #[test]
 fn parses_device_options_and_validates_bounds() {
-    use raster::F2Config;
-
     let default_store = StoreConfig::from_toml_str(CONFIG).unwrap();
     assert!(!default_store.device.direct);
     assert_eq!(default_store.device.segment_bits, 30);

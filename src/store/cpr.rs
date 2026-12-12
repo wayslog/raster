@@ -18,7 +18,7 @@ use crate::types::kv::{Key, Value};
 use crate::types::status::Status;
 use std::io;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
 #[derive(Default)]
@@ -200,7 +200,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         let mut session_log = make_session_log(driver_guid);
         let mut extra = Some(extra_sessions);
         let mut on_rest: Option<OnRestCallback> = Some(Box::new(move |status| {
-            let mut guard = done_cb.0.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = done_cb.0.lock().unwrap_or_else(PoisonError::into_inner);
             *guard = Some(status);
             done_cb.1.notify_all();
         }));
@@ -223,7 +223,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         let status = if let Some(mut driver) = driver {
             let status = loop {
                 driver.complete_pending(false);
-                if let Some(status) = *done.0.lock().unwrap_or_else(|e| e.into_inner()) {
+                if let Some(status) = *done.0.lock().unwrap_or_else(PoisonError::into_inner) {
                     break status;
                 }
                 std::thread::yield_now();
@@ -232,14 +232,14 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             status
         } else {
             loop {
-                let guard = done.0.lock().unwrap_or_else(|e| e.into_inner());
+                let guard = done.0.lock().unwrap_or_else(PoisonError::into_inner);
                 if let Some(status) = *guard {
                     break status;
                 }
                 let (guard, _) = done
                     .1
                     .wait_timeout(guard, Duration::from_millis(1))
-                    .unwrap_or_else(|e| e.into_inner());
+                    .unwrap_or_else(PoisonError::into_inner);
                 if let Some(status) = *guard {
                     break status;
                 }
@@ -252,7 +252,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 let _dir_gate = self
                     .checkpoint_dir_gate
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                    .unwrap_or_else(PoisonError::into_inner);
                 dirs.remove(token);
             }
             return Err(status);
@@ -314,7 +314,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         let _dir_gate = self
             .checkpoint_dir_gate
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(PoisonError::into_inner);
         let rest = self.state.load();
         if rest.phase != Phase::Rest || rest.action != Action::None {
             return None;
@@ -345,7 +345,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             let table_size = self
                 .external_index_buckets
                 .unwrap_or_else(|| self.index.buckets());
-            let mut run = self.cpr.lock().unwrap_or_else(|e| e.into_inner());
+            let mut run = self.cpr.lock().unwrap_or_else(PoisonError::into_inner);
             *run = CprRun {
                 token,
                 index_meta: IndexMetadata {
@@ -416,7 +416,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 let elapsed = self
                     .cpr
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .unwrap_or_else(PoisonError::into_inner)
                     .started
                     .map(|t| t.elapsed())
                     .unwrap_or_default();
@@ -442,7 +442,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 }
                 Action::CheckpointIndex => {
                     let (token, status, elapsed_us, index_callback, on_rest) = {
-                        let mut run = self.cpr.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut run = self.cpr.lock().unwrap_or_else(PoisonError::into_inner);
                         let token = run.token;
                         let elapsed_us = run
                             .started
@@ -481,7 +481,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                         let _dir_gate = self
                             .checkpoint_dir_gate
                             .lock()
-                            .unwrap_or_else(|e| e.into_inner());
+                            .unwrap_or_else(PoisonError::into_inner);
                         dirs.remove_for(token, true, false);
                     }
                     self.state.store(next);
@@ -495,7 +495,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 }
                 _ => {
                     let (token, status, elapsed_us, on_rest) = {
-                        let mut run = self.cpr.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut run = self.cpr.lock().unwrap_or_else(PoisonError::into_inner);
                         let token = run.token;
                         let elapsed_us = run
                             .started
@@ -548,7 +548,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                         let _dir_gate = self
                             .checkpoint_dir_gate
                             .lock()
-                            .unwrap_or_else(|e| e.into_inner());
+                            .unwrap_or_else(PoisonError::into_inner);
                         dirs.remove_for(token, current.action == Action::CheckpointFull, true);
                     }
                     self.state.store(next);
@@ -566,7 +566,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         match next.phase {
             Phase::Prepare if current.action == Action::CheckpointFull => {
                 let (status, index_callback) = {
-                    let mut run = self.cpr.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut run = self.cpr.lock().unwrap_or_else(PoisonError::into_inner);
                     if self.state.load() != current {
                         return false;
                     }
@@ -591,7 +591,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 return true;
             }
             Phase::GcInProgress => {
-                let _run = self.cpr.lock().unwrap_or_else(|e| e.into_inner());
+                let _run = self.cpr.lock().unwrap_or_else(PoisonError::into_inner);
                 if self.state.load() != current {
                     return false;
                 }
@@ -607,7 +607,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 return true;
             }
             Phase::GrowInProgress => {
-                let run = self.grow.lock().unwrap_or_else(|e| e.into_inner());
+                let run = self.grow.lock().unwrap_or_else(PoisonError::into_inner);
                 if self.state.load() != current {
                     return false;
                 }
@@ -625,7 +625,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 return true;
             }
             Phase::WaitFlush => {
-                let mut run = self.cpr.lock().unwrap_or_else(|e| e.into_inner());
+                let mut run = self.cpr.lock().unwrap_or_else(PoisonError::into_inner);
                 if self.state.load() != current {
                     return false;
                 }
@@ -654,7 +654,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         if !self.state.compare_exchange(current, next) {
             return false;
         }
-        let mut run = self.cpr.lock().unwrap_or_else(|e| e.into_inner());
+        let mut run = self.cpr.lock().unwrap_or_else(PoisonError::into_inner);
         trace_debug!(
             from = ?current.phase,
             to = ?next.phase,
@@ -670,7 +670,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 drop(run);
                 self.cpr
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .unwrap_or_else(PoisonError::into_inner)
                     .index_result = Some(Ok(IndexCheckpointSummary {
                     num_ht_bytes: 0,
                     num_ofb_bytes: 0,
@@ -689,7 +689,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             impl<K: Key, V: Value> Drop for IndexCommitGuard<'_, K, V> {
                 fn drop(&mut self) {
                     if self.armed {
-                        let mut run = self.core.cpr.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut run = self.core.cpr.lock().unwrap_or_else(PoisonError::into_inner);
                         if run.index_result.is_none() {
                             #[cfg(all(target_os = "linux", feature = "io_uring", not(miri)))]
                             if run.async_index.is_some() {
@@ -719,7 +719,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                     Ok(Some(state)) => {
                         self.cpr
                             .lock()
-                            .unwrap_or_else(|e| e.into_inner())
+                            .unwrap_or_else(PoisonError::into_inner)
                             .async_index = Some(state);
                         index_guard.armed = false;
                         return true;
@@ -727,7 +727,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                     Err(err) => {
                         self.cpr
                             .lock()
-                            .unwrap_or_else(|e| e.into_inner())
+                            .unwrap_or_else(PoisonError::into_inner)
                             .index_result = Some(Err(err));
                         index_guard.armed = false;
                         return true;
@@ -749,7 +749,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             );
             self.cpr
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(PoisonError::into_inner)
                 .index_result = Some(result);
             index_guard.armed = false;
             return true;
@@ -770,11 +770,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             impl<K: Key, V: Value> Drop for CommitGuard<'_, K, V> {
                 fn drop(&mut self) {
                     if self.armed {
-                        self.core
-                            .cpr
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .failed = true;
+                        self.core.fail_checkpoint();
                         self.core.cpr_log_committed.store(true, Ordering::Release);
                     }
                 }
@@ -795,7 +791,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 false
             };
             if !commit_ok {
-                self.cpr.lock().unwrap_or_else(|e| e.into_inner()).failed = true;
+                self.fail_checkpoint();
             }
             guard.armed = false;
             self.cpr_log_committed.store(true, Ordering::Release);
@@ -835,13 +831,18 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         let _dir_gate = self
             .checkpoint_dir_gate
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(PoisonError::into_inner);
         let state = self.state.load();
         let active_token = if matches!(
             state.action,
             Action::CheckpointFull | Action::CheckpointIndex | Action::CheckpointHybridLog
         ) {
-            Some(self.cpr.lock().unwrap_or_else(|e| e.into_inner()).token)
+            Some(
+                self.cpr
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .token,
+            )
         } else {
             None
         };
@@ -893,7 +894,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     }
 
     pub(super) fn register_session(&self, guid: Guid) {
-        let mut run = self.cpr.lock().unwrap_or_else(|e| e.into_inner());
+        let mut run = self.cpr.lock().unwrap_or_else(PoisonError::into_inner);
         if run.excluded_driver_guid == Some(guid) {
             return;
         }
@@ -903,7 +904,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     /// Whether WAIT_FLUSH may finish: the log is durable up to the final
     /// address, or a flush failed and the checkpoint reports an I/O error.
     pub(super) fn log_flushed(&self) -> bool {
-        let mut run = self.cpr.lock().unwrap_or_else(|e| e.into_inner());
+        let mut run = self.cpr.lock().unwrap_or_else(PoisonError::into_inner);
         if self.hlog.flushed_until() >= run.log_meta.final_address {
             return true;
         }
@@ -914,22 +915,29 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         false
     }
 
+    pub(super) fn fail_checkpoint(&self) {
+        self.cpr
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .failed = true;
+    }
+
     pub(super) fn persist_session(&self, record: SessionRecord) {
         let dir = {
-            let run = self.cpr.lock().unwrap_or_else(|e| e.into_inner());
+            let run = self.cpr.lock().unwrap_or_else(PoisonError::into_inner);
             if run.failed || run.excluded_driver_guid == Some(record.guid) {
                 return;
             }
             self.dirs.as_ref().expect("checkpoint dir").log(run.token)
         };
         if record.write(&dir).is_err() {
-            self.cpr.lock().unwrap_or_else(|e| e.into_inner()).failed = true;
+            self.fail_checkpoint();
         }
     }
 
     pub(super) fn persistence_callback(&self, guid: Guid, serial: u64) {
         let (callback, session_callback, status) = {
-            let run = self.cpr.lock().unwrap_or_else(|e| e.into_inner());
+            let run = self.cpr.lock().unwrap_or_else(PoisonError::into_inner);
             let status = if run.failed {
                 Status::IoError
             } else {
@@ -982,7 +990,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                         self.index_checkpoint_complete()
                     }))
                     .unwrap_or_else(|_| {
-                        let mut run = self.cpr.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut run = self.cpr.lock().unwrap_or_else(PoisonError::into_inner);
                         if self.state.load() == current {
                             run.index_result =
                                 Some(Err(std::io::Error::other("index checkpoint poll panicked")));

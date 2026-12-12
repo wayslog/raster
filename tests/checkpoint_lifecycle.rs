@@ -548,6 +548,67 @@ fn single_store_failed_checkpoints_cleanup_token_dirs() {
 }
 
 #[test]
+fn split_checkpoint_write_errors_release_the_store_and_only_remove_failed_tokens() {
+    use std::time::Duration;
+
+    let dir = TempDir::new("split_checkpoint_failure");
+    let store = FasterKv::<u64, AtomicU64>::with_device(
+        StoreConfig {
+            index_buckets: 256,
+            checkpoint_dir: Some(dir.path().to_owned()),
+            log: small_log(),
+            ..StoreConfig::default()
+        },
+        Arc::new(GatedMemoryDevice::default()),
+    );
+    let mut session = store.start_session();
+    assert_eq!(session.upsert(&mut KvOp::new(1, 10), 7), Status::Ok);
+    let wait = Some(Duration::from_secs(5));
+    let previous = store.checkpoint(None, None).unwrap();
+    assert!(session.complete_pending_wait(wait));
+    let index = dir.path().join("index-checkpoints");
+    let log = dir.path().join("cpr-checkpoints");
+    let results = Arc::new(Mutex::new(Vec::new()));
+    let callback = results.clone();
+    let token = store
+        .checkpoint_index(Some(Box::new(move |status| {
+            callback.lock().unwrap().push((status, 0));
+        })))
+        .unwrap();
+    let failed_index = index.join(token.to_string());
+    assert_eq!(
+        session.compact(store.begin_address(), true, 1, false),
+        Err(Status::Aborted)
+    );
+    std::fs::create_dir(failed_index.join("ht.dat")).unwrap();
+    assert!(session.complete_pending_wait(wait));
+    assert_eq!(*results.lock().unwrap(), [(Status::IoError, 0)]);
+    assert!(!failed_index.exists());
+
+    let callback = results.clone();
+    let token = store
+        .checkpoint_hybrid_log(Some(Arc::new(move |status, serial| {
+            callback.lock().unwrap().push((status, serial));
+        })))
+        .unwrap();
+    let failed_log = log.join(token.to_string());
+    std::fs::create_dir(failed_log.join(format!("{}.dat", session.guid()))).unwrap();
+    assert!(session.complete_pending_wait(wait));
+    assert_eq!(
+        *results.lock().unwrap(),
+        [(Status::IoError, 0), (Status::IoError, 7)]
+    );
+    assert!(!failed_log.exists());
+
+    let retry = store.checkpoint(None, None).unwrap();
+    assert!(session.complete_pending_wait(wait));
+    for token in [previous, retry] {
+        assert!(index.join(token.to_string()).join("info.dat").is_file());
+        assert!(log.join(token.to_string()).join("info.dat").is_file());
+    }
+}
+
+#[test]
 fn single_store_prune_checkpoints_except_and_in_flight_protection() {
     let dir = TempDir::new("single_prune");
     let ckpt_dir = dir.path().join("checkpoints");

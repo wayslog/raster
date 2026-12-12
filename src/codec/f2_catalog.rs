@@ -2,7 +2,7 @@
 //! catalogs (`f2-checkpoints`), shared by live F2 recovery, offline inspection,
 //! and fuzz targets.
 
-use super::wire::{Decoder, Encoder, invalid, read_bounded_metadata, write_durable};
+use super::wire::{Decoder, Encoder, invalid, read_bounded_metadata, replace_file};
 use crate::common::epoch::MAX_CONFIGURABLE_SLOTS;
 use crate::types::address::Address;
 use crate::types::guid::Guid;
@@ -144,8 +144,13 @@ impl F2Catalog {
         Self::decode_bytes(&bytes).map(Some)
     }
 
+    pub(crate) fn replace(&self, path: &Path) -> io::Result<()> {
+        replace_file(path, &self.encode_bytes())
+    }
+
+    #[cfg(test)]
     pub(crate) fn write(&self, path: &Path) -> io::Result<()> {
-        write_durable(path, &self.encode_bytes())
+        super::wire::write_durable(path, &self.encode_bytes())
     }
 }
 

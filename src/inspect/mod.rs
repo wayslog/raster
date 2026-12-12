@@ -198,8 +198,8 @@ fn inspect_index_meta_bytes(path: &Path, bytes: &[u8]) -> ArtifactReport {
     }
 }
 
-fn inspect_log_meta_bytes(path: &Path, bytes: &[u8]) -> ArtifactReport {
-    match LogMetadata::decode_bytes(bytes) {
+fn inspect_log_meta(path: &Path, result: io::Result<LogMetadata>) -> ArtifactReport {
+    match result {
         Ok(meta) => {
             let valid = !meta.use_snapshot_file || meta.flushed_address <= meta.final_address;
             let error = (!valid).then(|| "snapshot flushed_address exceeds final_address".into());
@@ -239,7 +239,7 @@ fn inspect_log_meta_bytes(path: &Path, bytes: &[u8]) -> ArtifactReport {
     }
 }
 
-fn inspect_file(path: &Path) -> ArtifactReport {
+fn inspect_file(path: &Path, checkpoint_dir: Option<&Path>) -> ArtifactReport {
     let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
     let parent_kind = path
         .parent()
@@ -342,24 +342,38 @@ fn inspect_file(path: &Path) -> ArtifactReport {
     };
 
     if file_name == "info.dat" {
-        return match parent_kind {
-            Some("index-checkpoints") => inspect_index_meta_bytes(path, &bytes),
-            Some("cpr-checkpoints") => inspect_log_meta_bytes(path, &bytes),
-            _ if bytes.len() == CPP_INDEX_METADATA_STRUCT_BYTES
-                || (bytes.len() >= CPP_INDEX_METADATA_FILE_BYTES
-                    && bytes.len().is_multiple_of(CPP_INDEX_METADATA_FILE_BYTES)) =>
-            {
-                inspect_index_meta_bytes(path, &bytes)
+        match parent_kind {
+            Some("index-checkpoints") => return inspect_index_meta_bytes(path, &bytes),
+            Some("cpr-checkpoints") => {
+                return inspect_log_meta(path, LogMetadata::decode_bytes(&bytes));
             }
-            _ if bytes.len() >= CPP_LOG_METADATA_FILE_BYTES => inspect_log_meta_bytes(path, &bytes),
-            _ => ArtifactReport {
-                path: path.to_path_buf(),
-                kind: ArtifactKind::Unknown,
-                valid: false,
-                summary: "corrupt or truncated info.dat".into(),
-                error: Some(format!("unexpected info.dat size {} bytes", bytes.len())),
-                details: Vec::new(),
-            },
+            _ => {}
+        }
+        let index_size = bytes.len() == CPP_INDEX_METADATA_STRUCT_BYTES
+            || (bytes.len() >= CPP_INDEX_METADATA_FILE_BYTES
+                && bytes.len().is_multiple_of(CPP_INDEX_METADATA_FILE_BYTES));
+        if bytes.len() >= CPP_LOG_METADATA_FILE_BYTES {
+            let log = LogMetadata::decode_bytes(&bytes);
+            if log.is_ok() || !index_size {
+                return match checkpoint_dir {
+                    Some(dir) => inspect_cpr_files(dir, log),
+                    None => inspect_log_meta(path, log),
+                };
+            }
+        }
+        if index_size {
+            return match checkpoint_dir {
+                Some(dir) => inspect_index_files(dir, IndexMetadata::decode_bytes(&bytes)),
+                None => inspect_index_meta_bytes(path, &bytes),
+            };
+        }
+        return ArtifactReport {
+            path: path.to_path_buf(),
+            kind: ArtifactKind::Unknown,
+            valid: false,
+            summary: "corrupt or truncated info.dat".into(),
+            error: Some(format!("unexpected info.dat size {} bytes", bytes.len())),
+            details: Vec::new(),
         };
     }
 
@@ -419,7 +433,11 @@ fn inspect_file(path: &Path) -> ArtifactReport {
 }
 
 fn inspect_index_checkpoint_dir(dir: &Path) -> ArtifactReport {
-    let meta = match IndexMetadata::read(dir) {
+    inspect_index_files(dir, IndexMetadata::read(dir))
+}
+
+fn inspect_index_files(dir: &Path, result: io::Result<IndexMetadata>) -> ArtifactReport {
+    let meta = match result {
         Ok(m) => m,
         Err(err) => {
             return ArtifactReport {
@@ -537,7 +555,11 @@ fn inspect_index_checkpoint_dir(dir: &Path) -> ArtifactReport {
 }
 
 fn inspect_cpr_checkpoint_dir(dir: &Path) -> ArtifactReport {
-    let meta = match LogMetadata::read(dir) {
+    inspect_cpr_files(dir, LogMetadata::read(dir))
+}
+
+fn inspect_cpr_files(dir: &Path, result: io::Result<LogMetadata>) -> ArtifactReport {
+    let meta = match result {
         Ok(m) => m,
         Err(err) => {
             return ArtifactReport {
@@ -1066,7 +1088,7 @@ pub fn inspect_path(path: &Path) -> io::Result<InspectReport> {
     let mut artifacts = Vec::new();
 
     if metadata.is_file() {
-        artifacts.push(inspect_file(path));
+        artifacts.push(inspect_file(path, None));
     } else if metadata.is_dir() {
         if path.join("f2-checkpoints").is_file() {
             inspect_f2_root(path, &mut artifacts);
@@ -1092,20 +1114,7 @@ pub fn inspect_path(path: &Path) -> io::Result<InspectReport> {
             match parent_name {
                 Some("index-checkpoints") => artifacts.push(inspect_index_checkpoint_dir(path)),
                 Some("cpr-checkpoints") => artifacts.push(inspect_cpr_checkpoint_dir(path)),
-                _ => {
-                    let info_path = path.join("info.dat");
-                    let len = fs::metadata(&info_path).map(|m| m.len()).unwrap_or(0);
-                    if len == CPP_INDEX_METADATA_STRUCT_BYTES as u64
-                        || (len >= CPP_INDEX_METADATA_FILE_BYTES as u64
-                            && len.is_multiple_of(CPP_INDEX_METADATA_FILE_BYTES as u64))
-                    {
-                        artifacts.push(inspect_index_checkpoint_dir(path));
-                    } else if len >= CPP_LOG_METADATA_FILE_BYTES as u64 {
-                        artifacts.push(inspect_cpr_checkpoint_dir(path));
-                    } else {
-                        artifacts.push(inspect_file(&info_path));
-                    }
-                }
+                _ => artifacts.push(inspect_file(&path.join("info.dat"), Some(path))),
             }
         } else {
             artifacts.push(ArtifactReport {

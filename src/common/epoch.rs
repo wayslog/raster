@@ -5,8 +5,8 @@
 //! past the epoch in which they were registered.
 use crate::types::guid::Guid;
 use std::cell::UnsafeCell;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 /// Default number of user session epoch slots (FASTER `kMaxNumThreads` parity).
 pub const MAX_SLOTS: usize = 128;
@@ -385,7 +385,7 @@ impl LightEpoch {
             let mut overflow = self
                 .overflow_drain
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .unwrap_or_else(PoisonError::into_inner);
             overflow.push((prior, overflow_action));
             self.overflow_count.0.fetch_add(1, Ordering::AcqRel);
             self.drain_count.0.fetch_add(1, Ordering::AcqRel);
@@ -421,7 +421,7 @@ impl LightEpoch {
                 let mut overflow = self
                     .overflow_drain
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                    .unwrap_or_else(PoisonError::into_inner);
                 if overflow.is_empty() {
                     Vec::new()
                 } else {
@@ -618,7 +618,7 @@ impl LightEpoch {
                 let mut overflow = self
                     .overflow_drain
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                    .unwrap_or_else(PoisonError::into_inner);
                 let mut ready = Vec::new();
                 let mut i = 0;
                 while i < overflow.len() {
@@ -646,6 +646,35 @@ impl LightEpoch {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn teardown_drains_overflow_once_after_the_last_protection_ends() {
+        let epoch = LightEpoch::default();
+        let slot = epoch.reserve().unwrap();
+        let index = epoch.slot_index(&slot);
+        let executed = Arc::new(AtomicU64::new(0));
+        let total = epoch.drain.len() + 3;
+        {
+            let _outer = epoch.ensure_slot_protected(index);
+            for _ in 0..total {
+                let counter = executed.clone();
+                epoch.bump_with_action(move || {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                });
+            }
+            drop(epoch.ensure_slot_protected(index));
+            assert!(epoch.is_protected(&slot));
+            assert_eq!(epoch.overflow_count.0.load(Ordering::Relaxed), 3);
+            assert_eq!(executed.load(Ordering::Relaxed), 0);
+        }
+        assert!(!epoch.is_protected(&slot));
+        epoch.release(slot);
+        epoch.drain_all();
+        epoch.drain_all();
+        assert_eq!(executed.load(Ordering::Relaxed), total as u64);
+        assert_eq!(epoch.overflow_count.0.load(Ordering::Relaxed), 0);
+        assert_eq!(epoch.drain_count.0.load(Ordering::Relaxed), 0);
+    }
 
     #[test]
     fn action_waits_for_protected_slot() {

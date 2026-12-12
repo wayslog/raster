@@ -246,3 +246,27 @@ unsafe impl Value for SpanByte {
         }
     }
 }
+
+#[test]
+fn inline_headers_keep_empty_and_overflowing_payload_sizes_distinct() {
+    for (len, size) in [
+        (0, 4),
+        (1, 5),
+        (u32::MAX - 4, u32::MAX),
+        (u32::MAX, u32::MAX),
+    ] {
+        let key = SpanByteKey { len };
+        let value = SpanByte { len };
+        assert_eq!(format!("{key:?}"), format!("SpanByteKey {{ len: {len} }}"));
+        assert_eq!(format!("{value:?}"), format!("SpanByte {{ len: {len} }}"));
+        assert_eq!((key.len(), value.len()), (len as usize, len as usize));
+        assert_eq!((key.is_empty(), value.is_empty()), (len == 0, len == 0));
+        assert_eq!((key.size(), value.size()), (size, size));
+    }
+    assert_eq!(SpanByteKey::EMPTY.hash(), faster_hash(b""));
+    use super::{BytesRmw, BytesUpsert};
+    use crate::types::kv::{RmwContext, UpsertContext};
+    let empty = SpanByte { len: 0 };
+    assert!(!BytesUpsert::<SpanByte>::new(b"key", b"new").put_atomic(&empty));
+    assert!(!BytesRmw::<SpanByte>::new(b"key", b"v", <[u8]>::to_vec).rmw_atomic(&empty));
+}
