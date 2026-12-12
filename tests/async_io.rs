@@ -103,6 +103,7 @@ struct QueuedMemoryDevice {
     pending_writes: Mutex<VecDeque<Box<dyn FnOnce() + Send>>>,
     defer_writes: AtomicBool,
     delay_polls: AtomicUsize,
+    short_read_at: Mutex<Option<u64>>,
     in_flight_reads: AtomicUsize,
     peak_reads: AtomicUsize,
     try_complete_calls: AtomicUsize,
@@ -117,6 +118,7 @@ impl QueuedMemoryDevice {
             pending_writes: Mutex::new(VecDeque::new()),
             defer_writes: AtomicBool::new(false),
             delay_polls: AtomicUsize::new(0),
+            short_read_at: Mutex::new(None),
             in_flight_reads: AtomicUsize::new(0),
             peak_reads: AtomicUsize::new(0),
             try_complete_calls: AtomicUsize::new(0),
@@ -206,6 +208,8 @@ impl Device for QueuedMemoryDevice {
     fn read_async(&self, offset: u64, len: usize, done: ReadCallback) {
         let cur = self.in_flight_reads.fetch_add(1, Ordering::AcqRel) + 1;
         self.peak_reads.fetch_max(cur, Ordering::AcqRel);
+        let short = *self.short_read_at.lock().unwrap() == Some(offset);
+        let len = if short { len - 1 } else { len };
         self.pending_reads
             .lock()
             .unwrap()
@@ -473,6 +477,48 @@ fn polling_device_scans_and_recovers_every_record_without_a_worker_thread() {
     let (session, serial) = store.continue_session(guid).unwrap();
     assert_eq!(serial, PAGED_KEYS);
     assert_eq!(session.serial(), PAGED_KEYS);
+}
+
+#[test]
+fn short_second_page_keeps_the_valid_prefix_and_stops_every_buffering_mode() {
+    use raster::{Address, LogBuffering};
+    let (store, dev) = paged_store();
+    let begin = store.begin_address();
+    let second = Address::new(1, 0);
+    let end = Address::new(2, 0);
+    assert!(end <= store.head_address());
+    let mut scan = store.scan(begin, end);
+    let prefix: Vec<_> = scan
+        .next_page()
+        .unwrap()
+        .unwrap()
+        .records()
+        .map(|record| *record.key)
+        .collect();
+    assert!(!prefix.is_empty());
+    for buffering in [
+        LogBuffering::UnBuffered,
+        LogBuffering::SinglePage,
+        LogBuffering::DoublePage,
+    ] {
+        *dev.short_read_at.lock().unwrap() = Some(store.log_device_offset(second));
+        let mut iter = store.scan_records(begin, end, buffering);
+        for key in &prefix {
+            let record = iter.next_record().unwrap().unwrap();
+            assert_eq!(record.key, key);
+            assert_eq!(record.value.unwrap().load(Ordering::Relaxed), key * 10 + 7);
+        }
+        assert_eq!(iter.next_record().err(), Some(Status::IoError));
+        *dev.short_read_at.lock().unwrap() = None;
+        let polls = dev.try_complete_calls.load(Ordering::Acquire);
+        assert_eq!(iter.next_record().err(), Some(Status::IoError));
+        assert_eq!(dev.try_complete_calls.load(Ordering::Acquire), polls);
+        assert_eq!(dev.in_flight_reads.load(Ordering::Acquire), 0);
+        let mut retry = store.scan_records(second, end, buffering);
+        let record = retry.next_record().unwrap().unwrap();
+        assert_eq!(record.address, second);
+        assert_eq!(*record.key, prefix.len() as u64);
+    }
 }
 
 #[test]
