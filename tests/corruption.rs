@@ -298,6 +298,17 @@ fn single_bit_flip_in_every_checkpoint_artifact_returns_corruption() {
             }),
         ),
         (
+            "ofb_null_slot_bitflip",
+            Box::new(move |root| {
+                let dir = CheckpointDirs {
+                    root: root.join("checkpoints"),
+                }
+                .index(token);
+                flip_bit(&dir.join("ofb.dat"), 0);
+                assert!(!raster::inspect_path(&dir).unwrap().valid);
+            }),
+        ),
+        (
             "ofb_body_bitflip",
             Box::new(move |root| {
                 let p = CheckpointDirs {

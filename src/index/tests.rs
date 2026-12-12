@@ -16,6 +16,22 @@ mod unit_tests {
     }
 
     #[test]
+    fn overflow_buffers_reject_missing_shared_and_cyclic_links() {
+        use crate::index::checkpoint::stream::verify_ht_in_memory;
+        let mut ht = [0u8; 128];
+        let mut ofb = [0u8; 192];
+        ht[56..64].copy_from_slice(&1u64.to_le_bytes());
+        ofb[120..128].copy_from_slice(&2u64.to_le_bytes());
+        assert!(verify_ht_in_memory(&ht, Some(&ofb)).is_ok());
+        assert!(verify_ht_in_memory(&ht, Some(&ofb[..128])).is_err());
+        ht[120..].copy_from_slice(&2u64.to_le_bytes());
+        assert!(verify_ht_in_memory(&ht, Some(&ofb)).is_err());
+        ht[120..].fill(0);
+        ofb[184..].copy_from_slice(&1u64.to_le_bytes());
+        assert!(verify_ht_in_memory(&ht, Some(&ofb)).is_err());
+    }
+
+    #[test]
     fn create_update_find_with_overflow() {
         let index = HashIndex::new(1);
         // Same bucket, twenty distinct tags: forces two overflow buckets.
