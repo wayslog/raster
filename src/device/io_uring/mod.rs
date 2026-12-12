@@ -959,12 +959,37 @@ mod tests {
         );
         assert_eq!(device.inner.in_flight.load(Ordering::Acquire), 0);
         std::fs::remove_dir(unavailable).unwrap();
+        device
+            .inner
+            .segments
+            .get_or_open(1, |_| OpenOptions::new().write(true).open("/dev/full"))
+            .unwrap();
+        assert_eq!(write(4096).unwrap_err().kind(), io::ErrorKind::StorageFull);
+        assert_eq!(device.inner.in_flight.load(Ordering::Acquire), 0);
+        assert_eq!(
+            std::fs::read(dir.join("log.log0")).unwrap()[4096..],
+            data.as_slice()[..4096]
+        );
+        device.inner.segments.clear();
         write(4096).unwrap();
 
         let (tx, rx) = mpsc::channel();
         device.read_async(8000, 300, Box::new(move |r| tx.send(r).unwrap()));
         let read = rx.recv().unwrap().unwrap();
         assert_eq!(read, &data.as_slice()[3904..4204]);
+        let (tx, rx) = mpsc::channel();
+        device.read_async(16_380, 8, Box::new(move |r| tx.send(r).unwrap()));
+        assert_eq!(
+            rx.recv().unwrap().unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        let (tx, rx) = mpsc::channel();
+        device.read_async(u64::MAX, 8, Box::new(move |r| tx.send(r).unwrap()));
+        assert_eq!(
+            rx.recv().unwrap().unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(device.inner.in_flight.load(Ordering::Acquire), 0);
 
         // Zero-length read and write short-circuit cleanly.
         let (tx, rx) = mpsc::channel();
