@@ -849,6 +849,55 @@ mod tests {
             version: 2,
             holds_old: false,
         };
+        let prepare = OpMode {
+            phase: Phase::Prepare,
+            plain: false,
+            version: 1,
+            holds_old: false,
+        };
+        let disk_value = AtomicU64::new(1);
+        let mut completions = |mode| {
+            // SAFETY: `disk_value` stays live for both operations.
+            unsafe {
+                [
+                    store.inner.rmw_from_disk::<true, false, _>(
+                        &slot,
+                        &mut op,
+                        mode,
+                        observed,
+                        Some((&disk_value, false)),
+                        #[cfg(feature = "stats")]
+                        &mut 0,
+                    ),
+                    store.inner.insert_rmw_if_head(
+                        &slot,
+                        &mut op,
+                        mode,
+                        observed,
+                        Some(&disk_value),
+                        #[cfg(feature = "stats")]
+                        &mut 0,
+                    ),
+                ]
+            }
+        };
+        let (gate, guard) = store.inner.cpr_gate(prepare, hash, snapshot_version);
+        assert_eq!(gate, Gate::Normal);
+        assert_eq!(store.inner.mark_pending(prepare, hash, guard), Some(true));
+        for outcome in completions(new) {
+            assert!(matches!(outcome, Outcome::RetryLater { marked: false }));
+        }
+        store.inner.locks().unwrap().unlock_old(hash);
+        let (gate, guard) = store.inner.cpr_gate(new, hash, snapshot_version);
+        assert_eq!(gate, Gate::ForceRcu);
+        for outcome in completions(prepare) {
+            assert!(matches!(outcome, Outcome::Shift));
+        }
+        drop(guard);
+        assert_eq!(
+            store.inner.index.find(hash).unwrap().entry.address(),
+            observed
+        );
         assert!(matches!(
             store.inner.internal_rmw::<true, false, _>(
                 &slot,
@@ -866,41 +915,8 @@ mod tests {
                 .latest_version(newest, store.inner.hlog.head.load()),
             EntryVersion::Resident(2)
         );
-        let prepare = OpMode {
-            phase: Phase::Prepare,
-            plain: false,
-            version: 1,
-            holds_old: false,
-        };
         let (gate, guard) = store.inner.cpr_gate(prepare, hash, snapshot_version);
-        if gate == Gate::Normal {
-            // This is the real disk-completion path after the stale request
-            // retains an old-side lock. A changed index restarts the RMW.
-            assert_eq!(store.inner.mark_pending(prepare, hash, guard), Some(true));
-            let disk_value = AtomicU64::new(1);
-            let pending = OpMode {
-                holds_old: true,
-                ..prepare
-            };
-            let outcome = {
-                // SAFETY: `disk_value` stays live for the duration of `rmw_from_disk`.
-                unsafe {
-                    store.inner.rmw_from_disk::<true, false, _>(
-                        &slot,
-                        &mut op,
-                        pending,
-                        observed,
-                        Some((&disk_value as *const AtomicU64, false)),
-                        #[cfg(feature = "stats")]
-                        &mut 0,
-                    )
-                }
-            };
-            assert!(matches!(outcome, Outcome::Done(Status::Ok)));
-            store.inner.locks().unwrap().unlock_old(hash);
-        } else {
-            drop(guard);
-        }
+        drop(guard);
         // SAFETY: Both initialized records remain protected by the helper slot.
         let old_value = unsafe { store.inner.record(observed).value().load(Ordering::Relaxed) };
         // SAFETY: The new initialized record has the same epoch protection.

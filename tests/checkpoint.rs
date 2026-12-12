@@ -64,6 +64,54 @@ fn temp_dir(name: &str) -> std::path::PathBuf {
 }
 
 #[test]
+#[cfg(not(miri))]
+fn checkpoint_trace_records_each_transition_in_order() {
+    if std::env::var_os("RASTER_TRACE_CHILD").is_some() {
+        let dir = temp_dir("checkpoint-trace");
+        {
+            let store = store(&dir);
+            let mut session = store.start_session();
+            assert_eq!(session.rmw(&mut Incr { key: 7 }, 1), Status::Ok);
+            store.checkpoint(None, None).unwrap();
+            assert_eq!(store.system_state().phase, Phase::PrepIndexCheckpoint);
+            assert!(session.complete_pending(true));
+            assert_eq!(store.system_state().phase, Phase::Rest);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "checkpoint_trace_records_each_transition_in_order",
+            "--nocapture",
+        ])
+        .env("RASTER_TRACE_CHILD", "1")
+        .env("RASTER_CPR_TRACE", "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{stderr}");
+    let phases: Vec<_> = stderr
+        .lines()
+        .filter_map(|line| line.strip_prefix("cpr "))
+        .map(|line| line.split_once(" at ").unwrap().0)
+        .collect();
+    assert_eq!(
+        phases,
+        [
+            "PrepIndexCheckpoint -> IndexCheckpoint",
+            "IndexCheckpoint -> Prepare",
+            "Prepare -> InProgress",
+            "InProgress -> WaitPending",
+            "WaitPending -> WaitFlush",
+            "WaitFlush -> PersistenceCallback",
+            "PersistenceCallback -> Rest",
+        ]
+    );
+}
+
+#[test]
 fn initial_empty_checkpoint_recovers_and_accepts_new_writes() {
     let dir = temp_dir("ckpt-empty-recover");
     let (token, guid) = {

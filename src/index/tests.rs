@@ -601,9 +601,15 @@ mod checkpoint_tests {
                     .try_update(Address::new(2, 64 + tag * 320))
             );
         }
+        let cached = Address::new(1, 64).to_read_cache();
+        assert!(index.find(5).unwrap().try_update(cached));
+        let resolve = |addr| {
+            assert_eq!(addr, cached);
+            Address::new(2, 64)
+        };
         let (ht, ofb) = (dir.join("ht.dat"), dir.join("ofb.dat"));
         let summary = index
-            .write_checkpoint_with_direct(&ht, &ofb, None, false)
+            .write_checkpoint_with_direct(&ht, &ofb, Some(&resolve), false)
             .unwrap();
         assert_eq!(summary.num_ht_bytes, 16 * 64);
         assert_eq!(summary.num_ofb_bytes, 64);

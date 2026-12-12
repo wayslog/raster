@@ -806,10 +806,19 @@ fn panic_in_log_callback_never_double_invokes_or_wedges_checkpoint() {
 struct PanicOnWriteDevice {
     panic_writes: AtomicBool,
     panic_reads: AtomicBool,
+    panic_sync: AtomicBool,
     pages: Mutex<BTreeMap<u64, Vec<u8>>>,
 }
 
 impl Device for PanicOnWriteDevice {
+    fn sync(&self) -> std::io::Result<()> {
+        assert!(
+            !self.panic_sync.swap(false, Ordering::AcqRel),
+            "sync failed"
+        );
+        Ok(())
+    }
+
     unsafe fn write_async(&self, offset: u64, data: *const u8, len: usize, done: WriteCallback) {
         if self.panic_writes.load(Ordering::Acquire) {
             panic!("intentional synchronous write_async panic");
@@ -836,6 +845,52 @@ impl Device for PanicOnWriteDevice {
         }
         done(Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof)));
     }
+}
+
+#[test]
+fn sync_panic_releases_the_checkpoint_and_preserves_the_next_commit() {
+    let dir = TempDir::new("sync-panic");
+    let device = Arc::new(PanicOnWriteDevice::default());
+    let dirs = raster::CheckpointDirs {
+        root: dir.path().join("ckpt"),
+    };
+    let store = FasterKv::<u64, AtomicU64>::with_device(
+        StoreConfig {
+            index_buckets: 64,
+            checkpoint_dir: Some(dirs.root.clone()),
+            log: LogConfig {
+                page_bits: 12,
+                memory_pages: 4,
+                mutable_fraction: 0.5,
+            },
+            ..StoreConfig::default()
+        },
+        device.clone(),
+    );
+    let (tx, rx) = mpsc::channel();
+    let mut session = store.start_session();
+    assert_eq!(session.upsert(&mut KvOp::new(1, 42), 1), Status::Ok);
+    device.panic_sync.store(true, Ordering::Release);
+    let token = store
+        .checkpoint(
+            None,
+            Some(Arc::new(move |status, serial| {
+                tx.send((status, serial)).unwrap();
+            })),
+        )
+        .unwrap();
+    let result = catch_unwind(AssertUnwindSafe(|| session.complete_pending(true)));
+    assert!(result.is_err());
+    assert!(session.complete_pending(true));
+    assert_eq!(store.system_state().phase, raster::Phase::Rest);
+    assert!(!dirs.index(token).exists());
+    assert!(!dirs.log(token).exists());
+    assert_eq!(rx.try_iter().collect::<Vec<_>>(), [(Status::IoError, 1)]);
+    assert_eq!(read_u64(&mut session, 1, 2), Some(42));
+    let retry = store.checkpoint(None, None).unwrap();
+    assert!(session.complete_pending(true));
+    assert!(dirs.index(retry).join("info.dat").is_file());
+    assert!(dirs.log(retry).join("info.dat").is_file());
 }
 
 #[test]

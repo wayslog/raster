@@ -8,6 +8,8 @@
 #[cfg(all(target_os = "linux", feature = "io_uring", not(miri)))]
 pub(crate) mod async_uring;
 pub(crate) mod stream;
+#[cfg(test)]
+mod tests;
 
 use crate::codec::invalid;
 use crate::common::observe;

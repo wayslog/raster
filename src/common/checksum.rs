@@ -112,7 +112,7 @@ mod tests {
 
         let payload = b"RasterKV persistent CRC32C streaming verification payload 0123456789";
         let one_shot = crc32c(payload);
-        let mut streamed = Crc32c::new();
+        let mut streamed = Crc32c::default();
         for chunk in payload.chunks(7) {
             streamed.update(chunk);
         }

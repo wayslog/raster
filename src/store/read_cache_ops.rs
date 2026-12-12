@@ -1150,21 +1150,22 @@ mod tests {
             .set_tail_page_for_test(Address::MAX_PAGE);
 
         let mut session = store.start_session();
-        // Write 300 keys to main log so early pages flush & evict to MemoryDevice.
-        for k in 1..=300u64 {
+        for k in 1..=1200u64 {
             let mut op = Op::new(k, k * 7);
             assert_eq!(session.upsert(&mut op, k), Status::Ok);
         }
-        session.complete_pending(true);
+        assert_eq!(session.upsert(&mut Op::new(1200, 8400), 1201), Status::Ok);
+        assert!(session.complete_pending(true));
+        assert!(store.head_address() > Address::new(1, 0));
 
-        // Read all 300 keys: early disk-resident keys trigger `insert_cached` until
-        // `Address::MAX_PAGE` fills, after which insertion must skip cleanly without panicking.
-        for k in 1..=300u64 {
+        let mut pending = 0;
+        for k in 1..=1200u64 {
             let mut op = Op::new(k, 0);
-            let status = session.read(&mut op, 1000 + k);
+            let status = session.read(&mut op, 1201 + k);
             let got = match status {
                 Status::Ok => op.value,
                 Status::Pending => {
+                    pending += 1;
                     assert!(session.complete_pending(true));
                     let (st, val) = op.done.take().expect("pending read completed");
                     assert_eq!(st, Status::Ok);
@@ -1176,6 +1177,8 @@ mod tests {
         }
         // Cache tail stays strictly within Address::MAX with bit 47 clear.
         let cache_tail = store.inner.cache().log.tail();
+        assert!(pending > 4096 / 24);
+        assert!(cache_tail.offset() >= 4096 - 24);
         assert_eq!(cache_tail.page(), Address::MAX_PAGE);
         assert!(!cache_tail.in_read_cache());
         assert!(cache_tail <= Address::MAX);

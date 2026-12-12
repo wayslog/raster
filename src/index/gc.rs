@@ -9,6 +9,9 @@ use crate::types::address::Address;
 use std::ptr;
 use std::sync::atomic::Ordering;
 
+#[cfg(test)]
+mod tests;
+
 /// Buckets per garbage-collection or growth chunk (FASTER `kHashTableChunkSize`).
 pub const CHUNK_BUCKETS: u64 = 16_384;
 
