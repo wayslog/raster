@@ -28,7 +28,7 @@ pub(crate) struct SessionSnapshot {
     /// Un-resumed recovered sessions carried forward from prior recovery.
     resumable: BTreeMap<Guid, u64>,
     pub(crate) snapshot_seq: u64,
-    max_completed: usize,
+    pub(super) max_completed: usize,
 }
 
 pub(crate) struct MergedSessions {

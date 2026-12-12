@@ -3,7 +3,7 @@
 use super::session::Session;
 use super::state::{Action, Phase, SystemState, is_next_record_version};
 use super::{FasterKv, FasterKvCore};
-use crate::codec::{IndexMetadata, LogMetadata, SessionRecord};
+use crate::codec::{IndexMetadata, LogMetadata};
 use crate::device::SECTOR;
 use crate::device::aligned_buf::AlignedBuf;
 use crate::index::CheckpointVerify;
@@ -165,17 +165,10 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         } else {
             None
         };
-        let mut tokens = std::collections::HashMap::new();
-        for &guid in &log_meta.sessions {
-            let record = SessionRecord::read(&log_dir, guid).map_err(artifact_err)?;
-            if record.version != log_meta.version {
-                return Err(Status::Corruption);
-            }
-            tokens.insert(guid, record.serial);
-        }
-        if tokens.len() != log_meta.sessions.len() {
-            return Err(Status::Corruption);
-        }
+        let tokens = log_meta
+            .session_serials(&log_dir)
+            .collect::<std::io::Result<_>>()
+            .map_err(artifact_err)?;
         *index_load_started = true;
         if replay.is_none() {
             if index_meta.num_ht_bytes == 0
@@ -407,38 +400,41 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                     if !self.valid_previous(info.previous(), address) {
                         return Err(Status::Corruption);
                     }
-                    if !info.invalid() {
-                        if !is_next_record_version(info.version(), version)
-                            && !info.tombstone()
+                    let next_version = is_next_record_version(info.version(), version);
+                    if info.invalid() && (!next_version || replay.is_some()) {
+                        continue;
+                    }
+                    let target = if next_version {
+                        if !info.invalid() {
+                            record.set_invalid();
+                            changed = true;
+                        }
+                        if info.previous() >= start {
+                            continue;
+                        }
+                        info.previous()
+                    } else {
+                        if !info.tombstone()
                             // SAFETY: complete aligned value lies within `bytes`.
                             && !unsafe { V::validate_persisted_ptr(record.value_ptr()) }
                         {
                             return Err(Status::Corruption);
                         }
-                        // SAFETY: the complete inline key is available in aligned memory.
-                        let hash = unsafe { K::hash_ptr(record.key_ptr()) };
-                        if !is_next_record_version(info.version(), version) {
-                            if let Some(replay) = replay.as_deref_mut() {
-                                replay(hash, address)?;
-                            } else {
-                                self.index.find_or_create(hash).store(address);
-                            }
+                        address
+                    };
+                    // SAFETY: the complete inline key is available in aligned memory.
+                    let hash = unsafe { K::hash_ptr(record.key_ptr()) };
+                    if let Some(replay) = replay.as_deref_mut() {
+                        replay(hash, target)?;
+                    } else if !info.invalid() && target != Address::INVALID {
+                        self.index.find_or_create(hash).store(target);
+                    } else if let Some(slot) = self.index.find(hash)
+                        && (!info.invalid() || slot.entry.address() >= address)
+                    {
+                        if target == Address::INVALID {
+                            let _ = slot.try_clear();
                         } else {
-                            record.set_invalid();
-                            changed = true;
-                            if info.previous() < start {
-                                if let Some(replay) = replay.as_deref_mut() {
-                                    replay(hash, info.previous())?;
-                                } else if info.previous() == Address::INVALID {
-                                    // Clear any existing entry pointing into the invalidated
-                                    // v+1 chain without creating a zombie `Address::INVALID` slot.
-                                    if let Some(slot) = self.index.find(hash) {
-                                        let _ = slot.try_clear();
-                                    }
-                                } else {
-                                    self.index.find_or_create(hash).store(info.previous());
-                                }
-                            }
+                            slot.store(target);
                         }
                     }
                 }
@@ -1452,8 +1448,25 @@ mod tests {
                 index
                     .find_or_create(<u64 as crate::types::kv::Key>::hash(&0u64))
                     .store(v1_over0);
-                let (_v1_new1, _next) =
+                let (v1_new1, next) =
                     write_rec(1, buf, off, next_version, Address::INVALID, 9001, 999_001);
+                let (v1_head, next) = write_rec(1, buf, next, next_version, v1_new1, 9001, 999_002);
+                index
+                    .find_or_create(<u64 as crate::types::kv::Key>::hash(&9001u64))
+                    .store(v1_head);
+                let failed_offset = next;
+                write_rec(
+                    1,
+                    buf,
+                    failed_offset,
+                    next_version,
+                    Address::INVALID,
+                    1000,
+                    999_003,
+                );
+                let failed = RecordInfo::new(Address::INVALID, next_version, false).with_invalid();
+                buf[failed_offset..failed_offset + 8]
+                    .copy_from_slice(&failed.to_word().to_ne_bytes());
             } else if p == 3 {
                 let (v1_over1, next) =
                     write_rec(3, buf, off, next_version, pre_addrs[1], 1, 999_111);
@@ -1630,16 +1643,31 @@ mod tests {
                 assert!(!matches!(k, 9001 | 9003 | 9007));
                 assert!(v < 999_000);
             }
-            // All 6 v+1 records across page 1 (< flushed), page 3 (non-resident snapshot),
-            // and page 7 (resident memory snapshot) must have `invalid == true`!
             assert_eq!(
                 invalidated_v1,
-                vec![(1, 0), (1, 9001), (3, 1), (3, 9003), (7, 2), (7, 9007)]
+                vec![
+                    (1, 0),
+                    (1, 9001),
+                    (1, 9001),
+                    (1, 1000),
+                    (3, 1),
+                    (3, 9003),
+                    (7, 2),
+                    (7, 9007)
+                ]
             );
         }
 
-        // Append several more pages to evict resident page 7, take a fold-over checkpoint,
-        // and recover a third store to ensure evicted snapshot pages stay durable on log.log0.
+        drop(recovered);
+        let mut recovered = FasterKv::<u64, AtomicU64>::open(recover_cfg()).unwrap();
+        recovered.recover(token, token).unwrap();
+        {
+            let mut session = recovered.start_session();
+            assert_eq!(read_key(&mut session, 0, 1), (Status::Ok, 10_000));
+            assert_eq!(read_key(&mut session, 9001, 2).0, Status::NotFound);
+            assert_eq!(read_key(&mut session, 1000, 3), (Status::Ok, 10_007));
+        }
+
         let tok2 = {
             let mut session = recovered.start_session();
             for (serial, k) in (10_000u64..).zip(20_000..21_000u64) {

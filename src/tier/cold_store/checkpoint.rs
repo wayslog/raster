@@ -7,6 +7,7 @@ use super::ColdStore;
 use crate::codec::read_cold_index_token;
 use crate::store::Status;
 use crate::store::checkpoint_dirs::CheckpointDirs;
+use crate::store::cpr::ExtraSessions;
 use crate::store::recovery::RecoveryInfo;
 use crate::types::guid::Guid;
 use crate::types::kv::{Key, Value};
@@ -246,7 +247,10 @@ impl<K: Key, V: Value> ColdStore<K, V> {
         // Phase 2: Cold data hybrid log concurrent CPR checkpoint under the SAME `shared_token`.
         let data_token = match self.data.run_cpr_checkpoint_blocking_with_token(
             Some(shared_token),
-            extra_sessions,
+            ExtraSessions {
+                entries: extra_sessions,
+                max_total: crate::MAX_CONFIGURABLE_SLOTS,
+            },
             |_| None,
             |driver_guid, start| {
                 let mut in_flight = self

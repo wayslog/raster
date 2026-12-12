@@ -378,6 +378,24 @@ in_mem_size_mb = 128
 "#;
 
     #[test]
+    fn toml_accepts_the_completed_session_limit_and_rejects_larger_values() {
+        let parse = |limit: usize| {
+            let text = F2_BASE.replace("[f2]", &format!("[f2]\nmax_completed_sessions = {limit}"));
+            F2Config::from_toml_str(&text)
+        };
+        assert_eq!(
+            parse(MAX_CONFIGURABLE_SLOTS)
+                .unwrap()
+                .max_completed_sessions,
+            MAX_CONFIGURABLE_SLOTS
+        );
+        assert!(matches!(
+            parse(MAX_CONFIGURABLE_SLOTS + 1),
+            Err(ConfigError::Invalid(message)) if message.contains("max_completed_sessions")
+        ));
+    }
+
+    #[test]
     fn from_toml_file_and_hot_read_cache_and_validation_errors() {
         let path = std::env::temp_dir().join(format!("raster-f2-cfg-{}.toml", Guid::new()));
         std::fs::write(&path, F2_BASE).unwrap();

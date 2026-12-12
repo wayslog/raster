@@ -302,6 +302,19 @@ impl LogMetadata {
         let bytes = read_bounded_metadata(&dir.join("info.dat"))?;
         Self::decode_bytes(&bytes)
     }
+
+    pub(crate) fn session_serials(
+        &self,
+        dir: &Path,
+    ) -> impl Iterator<Item = io::Result<(Guid, u64)>> {
+        self.sessions.iter().map(move |&guid| {
+            let record = SessionRecord::read(dir, guid)?;
+            if record.version != self.version {
+                return Err(invalid("session version does not match log metadata"));
+            }
+            Ok((guid, record.serial))
+        })
+    }
 }
 
 impl SessionRecord {
