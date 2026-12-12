@@ -437,6 +437,79 @@ thread_local! {
 mod common;
 use common::varlen::{self as variable, TestDirectory};
 
+#[test]
+fn prepare_operations_on_newer_records_keep_the_previous_checkpoint_serial() {
+    let dir = TestDirectory::new("prepare-version-shift");
+    let store = variable::store(&dir, false, false);
+    let mut writer = store.start_session();
+    for key in 1..=4 {
+        assert_eq!(
+            writer.upsert(&mut variable::request(key, 1), key),
+            Status::Ok
+        );
+    }
+    let index = store.checkpoint_index(None).unwrap();
+    assert!(writer.complete_pending(true));
+    let mut clients = [1, 2, 3, 4].map(|key| {
+        let mut client = store.start_session();
+        let mut request = variable::request(key, 0);
+        assert_eq!(client.read(&mut request, 10 + key), Status::Ok);
+        assert_eq!(request.data, [88]);
+        client
+    });
+    let guids = clients.each_ref().map(Session::guid);
+    let log = store.checkpoint_hybrid_log(None).unwrap();
+    for client in &mut clients {
+        client.refresh();
+    }
+    assert_eq!(store.system_state().phase, Phase::Prepare);
+    writer.refresh();
+    assert_eq!(store.system_state().phase, Phase::InProgress);
+    writer.refresh();
+    for key in 1..=4 {
+        let mut put = variable::request(key, 1);
+        put.data.fill(key as u8);
+        assert_eq!(writer.upsert(&mut put, 4 + key), Status::Ok);
+    }
+
+    let mut read = variable::request(1, 0);
+    assert_eq!(clients[0].read(&mut read, 21), Status::Ok);
+    assert_eq!(read.data, [1]);
+    assert_eq!(
+        clients[1].upsert(&mut variable::request(2, 2), 22),
+        Status::Ok
+    );
+    let mut update = variable::request(3, 0);
+    update.suffix.push(9);
+    assert_eq!(clients[2].rmw(&mut update, 23), Status::Ok);
+    assert_eq!(clients[3].delete(&variable::request(4, 0), 24), Status::Ok);
+    assert_eq!(clients.each_ref().map(Session::serial), [21, 22, 23, 24]);
+    while store.system_state().phase != Phase::Rest {
+        writer.complete_pending(false);
+        for client in &mut clients {
+            client.complete_pending(false);
+        }
+    }
+    assert_eq!(variable::request(2, 0).read(&mut writer, 9).1, [88, 88]);
+    assert_eq!(variable::request(3, 0).read(&mut writer, 10).1, [3, 9]);
+    assert_eq!(
+        writer.read(&mut variable::request(4, 0), 11),
+        Status::NotFound
+    );
+    drop(clients);
+    drop(writer);
+    drop(store);
+
+    let mut reopened = variable::store(&dir, false, false);
+    reopened.recover(index, log).unwrap();
+    for (key, guid) in (1..).zip(guids) {
+        let (mut session, serial) = reopened.continue_session(guid).unwrap();
+        assert_eq!(serial, 10 + key);
+        let (status, value, _) = variable::request(key, 0).read(&mut session, serial + 1);
+        assert_eq!((status, value), (Status::Ok, vec![88]));
+    }
+}
+
 fn variable_recovery(mode: &str, large: bool, threads: u64, name: &str) {
     let dir = TestDirectory::new(name);
     let keys = 64;

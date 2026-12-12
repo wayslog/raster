@@ -237,6 +237,7 @@ fn auto_compaction_keeps_the_log_near_its_budget() {
         std::thread::sleep(config.check_interval);
     }
     drop(compactor);
+    assert!(!store.auto_compaction_scheduled());
     assert!(
         store.begin_address() > begin,
         "auto compaction truncated the log"

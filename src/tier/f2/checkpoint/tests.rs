@@ -190,13 +190,21 @@ fn mixed_cold_index_token_rejects_the_generation() {
         .unwrap()
         .unwrap();
     let cold_dir = store.inner.cold.data_store().checkpoint_dirs().unwrap();
-    write_cold_index_token(
-        &cold_dir
-            .index(catalog.current.cold.token)
-            .join("cold-index-token"),
-        catalog.previous.unwrap().index.token,
-    )
-    .unwrap();
+    let path = cold_dir
+        .index(catalog.current.cold.token)
+        .join("cold-index-token");
+    write_cold_index_token(&path, catalog.current.index.token).unwrap();
+    for target in [&path, &cold_dir.root, &fixture.config.root] {
+        assert!(crate::inspect_path(target).unwrap().valid);
+    }
+    write_cold_index_token(&path, catalog.previous.unwrap().index.token).unwrap();
+    let report = crate::inspect_path(&fixture.config.root).unwrap();
+    assert!(!report.valid);
+    assert!(report.artifacts.iter().any(|a| {
+        a.error
+            .as_deref()
+            .is_some_and(|e| e.contains("!= catalog index token"))
+    }));
     drop(store);
 
     let mut reopened = fixture.open();
@@ -235,10 +243,43 @@ fn component_load_failure_poisons_the_recovery_instance() {
 #[test]
 fn rejects_overlapping_layer_directories() {
     let fixture = Fixture::new();
-    let mut config = fixture.config.clone();
-    config.hot_dir = config.cold_dir.join("cold-index");
-    let result = Store::open(config);
-    assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::InvalidInput));
+    for path in [
+        "cold/cold-index",
+        "f2-checkpoints",
+        "f2-checkpoints.tmp/hot",
+        "../hot",
+    ] {
+        let mut config = fixture.config.clone();
+        config.hot_dir = path.into();
+        assert!(
+            matches!(Store::open(config), Err(error) if error.kind() == io::ErrorKind::InvalidInput)
+        );
+    }
+    let mut config = fixture.catalog_less_config();
+    config.hot_dir = config.cold_dir.join("hot");
+    assert!(
+        matches!(Store::open(config.clone()), Err(error) if error.kind() == io::ErrorKind::InvalidInput)
+    );
+    config.cold_dir.clear();
+    assert!(
+        matches!(Store::open(config), Err(error) if error.kind() == io::ErrorKind::InvalidInput)
+    );
+}
+
+#[test]
+fn standalone_cold_directory_with_memory_hot_accepts_sessions_without_a_catalog() {
+    let fixture = Fixture::new();
+    let mut config = fixture.catalog_less_config();
+    config.hot_dir.clear();
+    config.max_sessions = 0;
+    let mut store = Store::open(config).unwrap();
+    assert_eq!(store.checkpoint(), Err(Status::InvalidArgument));
+    assert_eq!(store.latest_checkpoint(), Err(Status::InvalidArgument));
+    let store = Arc::new(store);
+    assert!(store.spawn_configured_compaction().is_none());
+    let mut session = store.start_session();
+    assert_eq!(session.upsert(&mut Put(7), 1), Status::Ok);
+    assert_eq!(read_key(&mut session, 7, 2), 7);
 }
 
 #[test]
@@ -984,7 +1025,7 @@ struct InMemF2Device {
     data: Mutex<Vec<u8>>,
     fail_reads: std::sync::atomic::AtomicBool,
     fail_writes: std::sync::atomic::AtomicBool,
-    fail_sync: std::sync::atomic::AtomicBool,
+    fail_sync_on: AtomicU64,
 }
 
 impl InMemF2Device {
@@ -993,7 +1034,7 @@ impl InMemF2Device {
             data: Mutex::new(Vec::new()),
             fail_reads: std::sync::atomic::AtomicBool::new(false),
             fail_writes: std::sync::atomic::AtomicBool::new(false),
-            fail_sync: std::sync::atomic::AtomicBool::new(false),
+            fail_sync_on: AtomicU64::new(0),
         }
     }
 }
@@ -1040,11 +1081,253 @@ impl crate::device::Device for InMemF2Device {
     }
 
     fn sync(&self) -> io::Result<()> {
-        if self.fail_sync.load(Ordering::Acquire) {
+        if self
+            .fail_sync_on
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+            == Ok(1)
+        {
             Err(io::Error::other("injected f2 sync failure"))
         } else {
             Ok(())
         }
+    }
+}
+
+#[test]
+fn joint_checkpoint_sync_failures_preserve_the_published_generation() {
+    let fixture = Fixture::new();
+    let hot = Arc::new(InMemF2Device::new());
+    let index = Arc::new(InMemF2Device::new());
+    let data = Arc::new(InMemF2Device::new());
+    let open = || {
+        Store::open_with_devices(
+            fixture.config.clone(),
+            hot.clone(),
+            index.clone(),
+            data.clone(),
+        )
+        .unwrap()
+    };
+    let mut store = open();
+    let previous = store.checkpoint().unwrap();
+    {
+        let mut session = store.start_session();
+        assert_eq!(session.upsert(&mut Put(7), 1), Status::Ok);
+    }
+    for device in [&hot, &index, &data] {
+        for sync in [1, 2] {
+            device.fail_sync_on.store(sync, Ordering::Release);
+            assert_eq!(store.checkpoint(), Err(Status::IoError));
+            assert_eq!(store.latest_checkpoint(), Ok(previous));
+            device.fail_sync_on.store(sync, Ordering::Release);
+            let failed = store.checkpoint_async(false, None).unwrap();
+            assert_eq!(store.wait_for_checkpoint(), Err(Status::IoError));
+            assert_eq!(store.latest_checkpoint(), Ok(previous));
+            for component in ["hot", "cold", "cold/cold-index"] {
+                for parent in ["index-checkpoints", "cpr-checkpoints"] {
+                    let dir = fixture.config.root.join(component).join(parent);
+                    assert!(!dir.join(failed.to_string()).exists());
+                    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "{dir:?}");
+                }
+            }
+        }
+    }
+    let current = store.checkpoint().unwrap();
+    drop(store);
+    let mut reopened = open();
+    reopened.recover(current).unwrap();
+    assert_eq!(read_key(&mut reopened.start_session(), 7, 1), 7);
+}
+
+fn seed_hot_log(store: &Store) {
+    let mut session = store.start_session();
+    for key in 1..=2048 {
+        assert_eq!(session.upsert(&mut Put(key), key), Status::Ok);
+    }
+}
+
+#[test]
+fn read_and_routed_rmw_report_each_tier_failure_without_promoting_a_value() {
+    let fixture = Fixture::new();
+    let mut cfg = fixture.config.clone();
+    cfg.root.clear();
+    cfg.cold_index_buckets = 2048;
+    cfg.max_sessions = 1;
+    let hot = Arc::new(InMemF2Device::new());
+    let index = Arc::new(InMemF2Device::new());
+    let data = Arc::new(InMemF2Device::new());
+    let store = Store::open_with_devices(cfg, hot.clone(), index.clone(), data.clone()).unwrap();
+    seed_hot_log(&store);
+    let verify_failure = |layer: &str, device: &InMemF2Device| {
+        let before = store.hot_log_size();
+        let mut session = store.start_session();
+        let guid = session.guid();
+        device.fail_reads.store(true, Ordering::Release);
+        let mut read = Get::new(1);
+        assert_eq!(session.read(&mut read, 1), Status::Pending, "{layer}");
+        let (mut session, reason) = session.pause().unwrap_err();
+        assert_eq!(reason, Status::Pending);
+        let mut rmw = AddRmw::new(1, 10);
+        assert_eq!(session.rmw(&mut rmw, 2), Status::Pending, "{layer}");
+        assert_eq!(read.done.get(), None);
+        assert_eq!(rmw.done.get(), None);
+        assert!(session.complete_pending(true));
+        assert_eq!(read.done.take(), Some((Status::IoError, 0)), "{layer}");
+        assert_eq!(rmw.done.take(), Some(Status::IoError), "{layer}");
+        assert_eq!(store.hot_log_size(), before);
+        assert_eq!(store.pending_ios(), 0);
+        device.fail_reads.store(false, Ordering::Release);
+
+        let paused = session.pause().ok().unwrap();
+        let blocker = store.start_session();
+        let (paused, reason) = paused.resume().err().unwrap();
+        assert_eq!(reason, Status::OutOfMemory);
+        drop(blocker);
+        let mut session = paused.resume().unwrap();
+        assert_eq!((session.guid(), session.serial()), (guid, 2));
+        assert_eq!(read_key(&mut session, 1, 3), 1);
+        assert_eq!((read.done.get(), rmw.done.get()), (None, None));
+    };
+    verify_failure("hot", &hot);
+    let until = store.hot_compaction_limit();
+    assert_eq!(store.compact_hot(until, 1).unwrap().begin_address, until);
+    assert!(store.cold_compaction_limit().page() > 0);
+    verify_failure("index", &index);
+    verify_failure("data", &data);
+
+    let mut session = store.start_session();
+    let mut retry = AddRmw::new(1, 10);
+    assert_eq!(session.rmw(&mut retry, 1), Status::Pending);
+    assert!(session.complete_pending(true));
+    assert_eq!(retry.done.take(), Some(Status::Ok));
+    assert_eq!(read_key(&mut session, 1, 2), 11);
+}
+
+#[test]
+fn cold_promotion_waits_for_hot_index_growth_and_preserves_later_serials() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    seed_hot_log(&store);
+    let until = store.hot_compaction_limit();
+    assert_eq!(store.compact_hot(until, 1).unwrap().begin_address, until);
+    let mut session = store.start_session();
+    let mut blocker = store.start_session();
+    let mut promote = AddRmw::new(1, 33);
+    assert_eq!(session.rmw(&mut promote, 1), Status::Pending);
+    assert_eq!(session.upsert(&mut Put(3000), 2), Status::Ok);
+    let before = store.hot_log_size();
+    assert!(store.inner.hot.grow_index(None));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while session.cold().has_pending() {
+        assert!(!session.complete_pending(false));
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    assert_eq!(store.pending_ios(), 0);
+    assert_eq!(promote.done.get(), None);
+    assert_eq!(store.hot_log_size(), before);
+    while !session.complete_pending(false) {
+        blocker.refresh();
+        assert!(Instant::now() < deadline);
+    }
+    assert_eq!(promote.done.take(), Some(Status::Ok));
+    assert_eq!(session.serial(), 2);
+    assert_eq!(read_key(&mut session, 1, 3), 34);
+    assert_eq!(read_key(&mut session, 3000, 4), 3000);
+}
+
+#[test]
+fn failed_hot_flush_reaches_disk_rmw_and_cold_promotion_callbacks() {
+    let fixture = Fixture::new();
+    let hot = Arc::new(InMemF2Device::new());
+    let mut store = Store::open_with_devices(
+        fixture.config.clone(),
+        hot.clone(),
+        Arc::new(InMemF2Device::new()),
+        Arc::new(InMemF2Device::new()),
+    )
+    .unwrap();
+    seed_hot_log(&store);
+    let cutoff = store.hot_compaction_limit();
+    assert_eq!(store.compact_hot(cutoff, 1).unwrap().begin_address, cutoff);
+    let previous = store.checkpoint().unwrap();
+    let mut session = store.start_session();
+    for key in 2049..=4096 {
+        assert_eq!(session.upsert(&mut Put(key), key), Status::Ok);
+    }
+    hot.fail_writes.store(true, Ordering::Release);
+    let mut serial = 4097;
+    loop {
+        let status = session.upsert(&mut Put(serial), serial);
+        if status == Status::IoError {
+            break;
+        }
+        assert_eq!(status, Status::Ok);
+        serial += 1;
+        assert!(serial <= 6144);
+    }
+    assert_eq!(store.wait_for_flushes(), Err(Status::IoError));
+    for key in [2049, 1] {
+        let mut update = AddRmw::new(key, 17);
+        serial += 1;
+        assert_eq!(session.rmw(&mut update, serial), Status::Pending);
+        assert!(session.complete_pending(true));
+        assert_eq!(update.done.take(), Some(Status::IoError));
+        serial += 1;
+        assert_eq!(read_key(&mut session, key, serial), key);
+        assert_eq!(store.pending_ios(), 0);
+    }
+    drop(session);
+    assert_eq!(store.checkpoint(), Err(Status::IoError));
+    assert_eq!(store.latest_checkpoint(), Ok(previous));
+}
+
+#[test]
+fn compaction_read_errors_preserve_both_source_boundaries_until_retry() {
+    let fixture = Fixture::new();
+    let mut cfg = fixture.config.clone();
+    cfg.root.clear();
+    cfg.max_sessions = 0;
+    cfg.max_completed_sessions = 0;
+    let hot = Arc::new(InMemF2Device::new());
+    let data = Arc::new(InMemF2Device::new());
+    let store = Store::open_with_devices(
+        cfg,
+        hot.clone(),
+        Arc::new(InMemF2Device::new()),
+        data.clone(),
+    )
+    .unwrap();
+    seed_hot_log(&store);
+    for hot_source in [true, false] {
+        let (device, source, until) = if hot_source {
+            (&hot, store.hot_store(), store.hot_compaction_limit())
+        } else {
+            (
+                &data,
+                store.cold_store().data_store(),
+                store.cold_compaction_limit(),
+            )
+        };
+        let compact = |threads| {
+            if hot_source {
+                store.compact_hot(until, threads)
+            } else {
+                store.compact_cold(until, threads)
+            }
+        };
+        let begin = source.begin_address();
+        assert!(until.page() > begin.page());
+        device.fail_reads.store(true, Ordering::Release);
+        for threads in [1, 3] {
+            assert_eq!(compact(threads).unwrap_err(), Status::IoError);
+            assert_eq!(source.begin_address(), begin);
+            assert_eq!(store.pending_ios(), 0);
+        }
+        device.fail_reads.store(false, Ordering::Release);
+        assert_eq!(read_key(&mut store.start_session(), 1, 1), 1);
+        assert_eq!(compact(2).unwrap().begin_address, until);
+        assert_eq!(read_key(&mut store.start_session(), 1, 1), 1);
     }
 }
 
@@ -1200,7 +1483,7 @@ fn f2_compact_hot_and_checkpoint_async_rollback_cleanly_on_cold_index_fault() {
     );
 
     // 2. Inject ColdIndex sync failure during concurrent checkpoint_async -> state resets to Rest and orphan dirs cleaned.
-    cold_idx_dev.fail_sync.store(true, Ordering::Release);
+    cold_idx_dev.fail_sync_on.store(1, Ordering::Release);
     let _tok = store.checkpoint_async(false, None).unwrap();
     assert_eq!(store.wait_for_checkpoint(), Err(Status::IoError));
     assert_eq!(store.checkpoint_phase(), F2CheckpointPhase::Rest);
@@ -1219,7 +1502,7 @@ fn f2_compact_hot_and_checkpoint_async_rollback_cleanly_on_cold_index_fault() {
     }
 
     // Clearing sync fault allows subsequent checkpoint_async to succeed.
-    cold_idx_dev.fail_sync.store(false, Ordering::Release);
+    cold_idx_dev.fail_sync_on.store(0, Ordering::Release);
     let good_tok = store.checkpoint_async(false, None).unwrap();
     assert_eq!(store.wait_for_checkpoint(), Ok(()));
     assert_eq!(store.latest_checkpoint(), Ok(good_tok));

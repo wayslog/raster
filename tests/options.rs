@@ -59,6 +59,55 @@ fn operation_options_preserve_default_behavior_and_control_missing_keys() {
 }
 
 #[test]
+fn rmw_after_a_disk_collision_miss_obeys_create_if_not_exists() {
+    let dir = TestDirectory::new("options-disk-collisions");
+    let store = FasterKv::<variable::VarKey<true>, variable::VarValue>::open(StoreConfig {
+        filepath: Some(dir.0.clone()),
+        index_buckets: 1,
+        ..variable::config(&dir, false)
+    })
+    .unwrap();
+    let mut session = store.start_session();
+    for key in 0..96 {
+        let mut request = variable::VarRequest::new(key, 73, 400);
+        assert_eq!(session.upsert(&mut request, key + 1), Status::Ok);
+    }
+    let tail = store.tail_address();
+    let mut missing = variable::VarRequest::new(100, 73, 0);
+    missing.suffix.extend_from_slice(b"created");
+    missing.expected_rmw_status = Status::NotFound;
+    assert_eq!(
+        session.rmw_with_options(
+            &mut missing,
+            97,
+            RmwOptions {
+                create_if_not_exists: false
+            }
+        ),
+        Status::Pending
+    );
+    assert!(session.complete_pending(true));
+    assert_eq!(
+        missing.out.borrow_mut().take(),
+        Some((Status::NotFound, vec![]))
+    );
+    assert_eq!(store.tail_address(), tail);
+    missing.expected_rmw_status = Status::Ok;
+    assert_eq!(session.rmw(&mut missing, 98), Status::Pending);
+    assert!(session.complete_pending(true));
+    assert_eq!(missing.out.borrow_mut().take(), Some((Status::Ok, vec![])));
+    assert_eq!(
+        missing.read(&mut session, 99),
+        (Status::Ok, b"created".to_vec(), false)
+    );
+    let mut original = variable::VarRequest::new(0, 73, 0);
+    assert_eq!(
+        original.read(&mut session, 100),
+        (Status::Ok, vec![88; 400], true)
+    );
+}
+
+#[test]
 fn pending_read_retains_abort_if_tombstone() {
     let dir = TestDirectory::new("options-pending");
     let store = variable::store(&dir, false, false);
@@ -135,6 +184,105 @@ fn diagnostics_count_sessions_and_primary_bucket_chains() {
         400
     );
     assert_eq!(store.num_active_sessions(), 1);
+}
+
+#[test]
+fn prepare_reads_hold_new_writes_until_the_checkpoint_prefix_is_fixed() {
+    use std::time::{Duration, Instant};
+
+    let dir = TestDirectory::new("prepare-retry");
+    let log = LogConfig {
+        page_bits: 12,
+        memory_pages: 4,
+        mutable_fraction: 0.5,
+    };
+    let config = StoreConfig {
+        filepath: Some(dir.0.clone()),
+        index_buckets: 128,
+        log,
+        read_cache: Some(ReadCacheConfig {
+            log,
+            pre_allocate: false,
+        }),
+        ..Default::default()
+    };
+    let store = FasterKv::<SpanByteKey, SpanByte>::open(config.clone()).unwrap();
+    let mut reader = store.start_session();
+    for i in 1..=32u8 {
+        let mut put = BytesUpsert::<SpanByte>::new([i], vec![i; 800]);
+        assert_eq!(reader.upsert(&mut put, u64::from(i)), Status::Ok);
+        reader.refresh();
+    }
+    let mut cached = BytesRead::new([1]);
+    assert_eq!(reader.read(&mut cached, 33), Status::Pending);
+    assert!(reader.complete_pending(true));
+    assert_eq!(cached.take_result(), Some((Status::Ok, Some(vec![1; 800]))));
+    assert_eq!(reader.read(&mut BytesRead::new([1]), 34), Status::Ok);
+    let index = store.checkpoint_index(None).unwrap();
+    assert!(reader.complete_pending(true));
+    let mut writer = store.start_session();
+    let writer_guid = writer.guid();
+    let token = store.checkpoint_hybrid_log(None).unwrap();
+    reader.refresh();
+    assert_eq!(store.system_state().phase, Phase::Prepare);
+    let mut reads = [1, 2, 3].map(|key| BytesRead::new([key]));
+    for (serial, read) in (35..).zip(&mut reads) {
+        assert_eq!(reader.read(read, serial), Status::Pending);
+    }
+
+    writer.refresh();
+    assert_eq!(store.system_state().phase, Phase::InProgress);
+    writer.refresh();
+    let delete = BytesDelete::new([1]);
+    let mut put = BytesUpsert::<SpanByte>::new([2], b"new");
+    let mut rmw = BytesRmw::<SpanByte>::new([3], b"missing", |old| vec![old[0] + 1]);
+    assert_eq!(
+        writer.delete_with_options(&delete, 1, DeleteOptions::default()),
+        Status::Pending
+    );
+    assert_eq!(writer.upsert(&mut put, 2), Status::Pending);
+    assert_eq!(writer.rmw(&mut rmw, 3), Status::Pending);
+    assert!(!writer.complete_pending(false));
+    assert_eq!(
+        (delete.status(), put.status(), rmw.status()),
+        (None, None, None)
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let reads_done = reader.complete_pending(false);
+        let writes_done = writer.complete_pending(false);
+        if reads_done && writes_done {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{:?}", store.system_state());
+    }
+    for (key, read) in (1..).zip(reads) {
+        assert_eq!(read.take_result(), Some((Status::Ok, Some(vec![key; 800]))));
+    }
+    for status in [delete.status(), put.status(), rmw.status()] {
+        assert_eq!(status, Some(Status::Ok));
+    }
+    assert_eq!(writer.read(&mut BytesRead::new([1]), 4), Status::NotFound);
+    for (key, value) in [(2, b"new".as_slice()), (3, &[4])] {
+        let mut read = BytesRead::new([key]);
+        assert_eq!(writer.read(&mut read, 4 + u64::from(key)), Status::Ok);
+        assert_eq!(read.bytes(), Some(value));
+    }
+    drop(writer);
+    drop(reader);
+    drop(store);
+
+    let mut reopened = FasterKv::<SpanByteKey, SpanByte>::open(config).unwrap();
+    reopened.recover(index, token).unwrap();
+    let (mut resumed, serial) = reopened.continue_session(writer_guid).unwrap();
+    assert_eq!(serial, 0);
+    for key in 1..=3u8 {
+        let mut read = BytesRead::new([key]);
+        assert_eq!(resumed.read(&mut read, u64::from(key)), Status::Pending);
+        assert!(resumed.complete_pending(true));
+        assert_eq!(read.take_result(), Some((Status::Ok, Some(vec![key; 800]))));
+    }
 }
 
 #[test]
