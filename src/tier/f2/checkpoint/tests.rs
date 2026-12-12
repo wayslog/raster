@@ -1446,6 +1446,76 @@ fn interrupted_promotion_during_prepare_releases_the_old_lock() {
 }
 
 #[test]
+fn cold_promotion_retries_after_an_old_writer_changes_or_holds_the_hot_head() {
+    use crate::store::state::Phase;
+    for replace in [false, true] {
+        let mut fixture = Fixture::new();
+        fixture.config.hot_index_buckets = 16;
+        fixture.config.cold_index_log.memory_pages = 256;
+        let store = fixture.open();
+        seed_hot_log(&store);
+        let until = store.hot_compaction_limit();
+        assert_eq!(store.compact_hot(until, 1).unwrap().begin_address, until);
+        let mut next = store.start_session();
+        let mut old = store.start_session();
+        let key = 1u64;
+        next.with_hot(|hot| assert_eq!(hot.try_lock_old_for_routed(key.hash()), Ok(false)));
+        store.inner.hot.checkpoint_hybrid_log(None).unwrap();
+        old.refresh();
+        next.refresh();
+        next.refresh();
+        assert_eq!(old.hot().phase(), Phase::Prepare);
+        assert_eq!(next.hot().phase(), Phase::InProgress);
+
+        let published = 3000u64;
+        old.with_hot(|hot| {
+            let locks = hot.store().locks().unwrap();
+            assert!(locks.try_lock_new(published.hash()));
+            assert_eq!(hot.try_lock_old_for_routed(published.hash()), Err(()));
+            locks.unlock_new(published.hash());
+        });
+        assert_eq!(next.upsert(&mut Put(published), 1), Status::Ok);
+        old.with_hot(|hot| {
+            assert_eq!(hot.try_lock_old_for_routed(published.hash()), Err(()));
+            assert!(!hot.store().locks().unwrap().old_locked(published.hash()));
+        });
+        let mut promote = AddRmw::new(key, 10);
+        assert_eq!(next.rmw(&mut promote, 2), Status::Pending);
+        assert!(next.cold().has_pending());
+        let writer_key = if replace {
+            assert_eq!(old.upsert(&mut Put(key), 1), Status::Ok);
+            (2u64..512)
+                .find(|k| k.hash() & 15 == key.hash() & 15)
+                .unwrap()
+        } else {
+            key
+        };
+        let mut writer = AddRmw::new(writer_key, 100);
+        assert_eq!(old.rmw(&mut writer, 2), Status::Pending);
+        old.with_hot(|hot| assert!(hot.store().locks().unwrap().old_locked(key.hash())));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while next.cold().has_pending() {
+            assert!(!next.complete_pending(false));
+            assert!(Instant::now() < deadline);
+        }
+        assert!(next.hot().has_retry());
+        assert_eq!(promote.done.get(), None);
+        assert!(!next.complete_pending(false));
+        assert_eq!(promote.done.get(), None);
+        while !old.complete_pending(false) | !next.complete_pending(false) {
+            assert!(Instant::now() < deadline);
+        }
+        assert_eq!(writer.done.take(), Some(Status::Ok));
+        assert_eq!(promote.done.take(), Some(Status::Ok));
+        assert_eq!(read_key(&mut next, key, 3), if replace { 11 } else { 111 });
+        if replace {
+            assert_eq!(read_key(&mut next, writer_key, 4), writer_key + 100);
+        }
+        assert_eq!(store.pending_ios(), 0);
+    }
+}
+
+#[test]
 fn cold_promotion_restarts_through_an_evicted_hot_collision() {
     let mut fixture = Fixture::new();
     fixture.config.hot_index_buckets = 16;

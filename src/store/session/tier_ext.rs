@@ -139,6 +139,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                 Outcome::Shift => {
                     let serial = self.serial;
                     self.shift(serial, serial);
+                    continue;
                 }
                 Outcome::Disk {
                     address, marked, ..
@@ -159,48 +160,28 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                             return ControlFlow::Continue(());
                         }
                     }
-                    #[cfg(feature = "stats")]
-                    if let Some(ref tracker) = tracker {
-                        tracker.mark_pending(&self.store.stats);
-                    }
-                    let lock_guard = MarkedLockGuard::new(self.store, ctx.key_hash(), &outcome);
-                    let op = PendingRead::<C, _, false> {
-                        ctx: ctx.clone(),
-                        complete: C::on_complete,
-                        observed: entry,
-                        cold_begin: Some(begin),
-                        truncations: self.store.truncations.load(Ordering::Acquire),
-                    };
-                    return ControlFlow::Break(self.suspend_with_entry_stats(
-                        outcome,
-                        op,
-                        lock_guard,
-                        #[cfg(feature = "stats")]
-                        tracker.map(EntryStats::External),
-                    ));
                 }
-                Outcome::RetryLater { .. } => {
-                    #[cfg(feature = "stats")]
-                    if let Some(ref tracker) = tracker {
-                        tracker.mark_pending(&self.store.stats);
-                    }
-                    let lock_guard = MarkedLockGuard::new(self.store, ctx.key_hash(), &outcome);
-                    let op = PendingRead::<C, _, false> {
-                        ctx: ctx.clone(),
-                        complete: C::on_complete,
-                        observed: entry,
-                        cold_begin: Some(begin),
-                        truncations: self.store.truncations.load(Ordering::Acquire),
-                    };
-                    return ControlFlow::Break(self.suspend_with_entry_stats(
-                        outcome,
-                        op,
-                        lock_guard,
-                        #[cfg(feature = "stats")]
-                        tracker.map(EntryStats::External),
-                    ));
-                }
+                Outcome::RetryLater { .. } => {}
             }
+            #[cfg(feature = "stats")]
+            if let Some(ref tracker) = tracker {
+                tracker.mark_pending(&self.store.stats);
+            }
+            let lock_guard = MarkedLockGuard::new(self.store, ctx.key_hash(), &outcome);
+            let op = PendingRead::<C, _, false> {
+                ctx: ctx.clone(),
+                complete: C::on_complete,
+                observed: entry,
+                cold_begin: Some(begin),
+                truncations: self.store.truncations.load(Ordering::Acquire),
+            };
+            return ControlFlow::Break(self.suspend_with_entry_stats(
+                outcome,
+                op,
+                lock_guard,
+                #[cfg(feature = "stats")]
+                tracker.map(EntryStats::External),
+            ));
         }
     }
 
