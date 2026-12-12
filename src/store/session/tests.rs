@@ -5,6 +5,117 @@ use crate::store::{FasterKv, StoreConfig};
 use crate::types::bytes::{BytesRead, BytesRmw, BytesUpsert, SpanByte, SpanByteKey};
 
 #[test]
+fn cold_checkpoint_commits_when_the_last_session_leaves_before_start() {
+    use crate::codec::{IndexMetadata, LogMetadata};
+    type Store = FasterKv<u64, u64>;
+    let root = std::env::temp_dir().join(format!("raster-cold-drain-{}", Guid::new()));
+    let config = || StoreConfig {
+        index_buckets: 16,
+        max_sessions: 1,
+        log: LogConfig {
+            page_bits: 12,
+            memory_pages: 4,
+            mutable_fraction: 0.5,
+        },
+        ..Default::default()
+    };
+    for data in [false, true] {
+        let open = |config| {
+            if data {
+                Store::open_cold_data_store(config, 64)
+            } else {
+                Store::open_cold_index_store(config)
+            }
+        };
+        let mut bad_log = config();
+        bad_log.log.page_bits = 0;
+        let mut bad_device = config();
+        bad_device.device.segment_bits = 0;
+        for invalid in [bad_log, bad_device] {
+            assert_eq!(
+                open(invalid).err().unwrap().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+        let memory = open(config()).unwrap();
+        assert!(memory.checkpoint_dirs().is_none());
+        assert!(memory.checkpoint(None, None).is_none());
+        assert_eq!(memory.prune_checkpoints_except(&[]).unwrap(), 0);
+
+        let path = root.join(if data { "data" } else { "cold-index" });
+        let store = open(StoreConfig {
+            filepath: Some(path.clone()),
+            ..config()
+        })
+        .unwrap();
+        let dirs = store.checkpoint_dirs().unwrap();
+        assert_eq!(dirs.root, path);
+        let last = store.start_session();
+        let token = store
+            .run_cpr_checkpoint_blocking(
+                |driver| {
+                    assert!(driver.is_none());
+                    None
+                },
+                |driver, start| {
+                    assert!(driver.is_none());
+                    drop(last);
+                    start()
+                },
+            )
+            .unwrap();
+        assert_eq!(store.system_state().phase, Phase::Rest);
+        assert_eq!(store.num_active_sessions(), 0);
+        let meta = IndexMetadata::read(&dirs.index(token)).unwrap();
+        assert_eq!(meta.table_size, if data { 64 } else { 16 });
+        assert_eq!(dirs.index(token).join("ht.dat").is_file(), !data);
+        assert_eq!(dirs.index(token).join("ofb.dat").is_file(), !data);
+        assert!(
+            LogMetadata::read(&dirs.log(token))
+                .unwrap()
+                .sessions
+                .is_empty()
+        );
+        assert!(store.try_start_session().is_some());
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn short_disk_prefixes_request_only_bytes_that_fit_on_the_page() {
+    use super::pending::{DiskError, DiskRecord};
+    let mut bytes = (1u64 << 48).to_ne_bytes().to_vec();
+    bytes.extend(42u64.to_ne_bytes());
+    bytes.extend(5u32.to_ne_bytes());
+    bytes.extend(b"value");
+    for (received, next) in [(8, 16), (15, 16), (16, 20), (19, 20), (20, 25), (24, 25)] {
+        let mut disk = DiskRecord::new(bytes[..received].to_vec(), Address::new(0, 4064));
+        assert!(matches!(
+            disk.record::<u64, SpanByte>(4096),
+            Err(DiskError::NeedMore(len)) if len == next
+        ));
+    }
+    let mut disk = DiskRecord::new(bytes.clone(), Address::new(0, 4064));
+    assert!(disk.record::<u64, SpanByte>(4096).is_ok());
+    for remaining in [8, 16, 24] {
+        let mut disk = DiskRecord::new(
+            bytes[..remaining].to_vec(),
+            Address::new(0, 4096 - remaining as u64),
+        );
+        assert!(matches!(
+            disk.record::<u64, SpanByte>(4096),
+            Err(DiskError::Corruption)
+        ));
+    }
+    bytes[16..20].copy_from_slice(&u32::MAX.to_ne_bytes());
+    let mut disk = DiskRecord::new(bytes, Address::new(0, 64));
+    assert!(matches!(
+        disk.record::<u64, SpanByte>(4096),
+        Err(DiskError::Corruption)
+    ));
+}
+
+#[test]
 fn advancing_begin_before_the_first_disk_pin_releases_each_prepare_lock() {
     let root = std::env::temp_dir().join(format!("raster-session-pin-{}", Guid::new()));
     let store = FasterKv::<SpanByteKey, SpanByte>::new(StoreConfig {

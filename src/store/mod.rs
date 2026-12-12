@@ -806,6 +806,65 @@ mod tests {
     }
 
     #[test]
+    fn growth_splits_a_resident_tag_collision_without_losing_atomic_updates() {
+        let store = FasterKv::<u64, AtomicU64>::new(StoreConfig {
+            index_buckets: 16,
+            log: LogConfig {
+                page_bits: 12,
+                memory_pages: 4,
+                mutable_fraction: 0.5,
+            },
+            ..Default::default()
+        });
+        let mut session = store.start_session();
+        let first = 1u64;
+        let mask = (0x3fff << 48) | 31;
+        let other = (2u64..)
+            .find(|key| (key.hash() ^ first.hash()) & mask == 16)
+            .unwrap();
+        let mut initial = Increment(first);
+        assert_eq!(session.rmw(&mut initial, 1), Status::Ok);
+        let first_address = store.find_index_address(first.hash()).unwrap();
+        let tail = store.tail_address();
+        assert_eq!(session.rmw(&mut initial, 2), Status::Ok);
+        assert_eq!(store.tail_address(), tail);
+        assert_eq!(session.rmw(&mut Increment(other), 3), Status::Ok);
+        assert_eq!(store.find_index_address(first.hash()), Some(tail));
+        assert!(store.grow_index(None));
+        assert!(!store.grow_index(None));
+        assert!(session.complete_pending(true));
+        assert_eq!(store.index_buckets(), 32);
+        assert_eq!(store.find_index_address(first.hash()), Some(first_address));
+        assert_eq!(store.find_index_address(other.hash()), Some(tail));
+        let end = store.tail_address();
+        store.shift_read_only_to(end);
+        let epoch = store.epoch().current_epoch();
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| store.wait_for_flushes());
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while store.epoch().current_epoch() == epoch && std::time::Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            let blocked = !waiter.is_finished() && store.epoch().current_epoch() > epoch;
+            drop(session);
+            assert!(blocked);
+            assert_eq!(waiter.join().unwrap(), Ok(()));
+        });
+        assert!(store.flushed_until_address() >= end);
+        let mut records = store.scan_records(
+            first_address,
+            end,
+            crate::store::scan::LogBuffering::UnBuffered,
+        );
+        for (key, count) in [(first, 2), (other, 1)] {
+            let record = records.next_record().unwrap().unwrap();
+            assert_eq!(*record.key, key);
+            assert_eq!(record.value.unwrap().load(Ordering::Relaxed), count);
+        }
+        assert!(records.next_record().unwrap().is_none());
+    }
+
+    #[test]
     fn prepare_rejects_new_version_published_after_index_snapshot() {
         let store = FasterKv::<u64, AtomicU64>::new(StoreConfig {
             index_buckets: 64,
