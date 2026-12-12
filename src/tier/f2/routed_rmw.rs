@@ -13,6 +13,9 @@ use std::ops::ControlFlow;
 use std::rc::Rc;
 use std::sync::PoisonError;
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Clone, Copy)]
 struct HotSnapshot {
     head: Address,
