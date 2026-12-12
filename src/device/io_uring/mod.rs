@@ -1016,6 +1016,98 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_and_partial_completions_resume_on_the_original_file() {
+        if !io_uring_available() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("raster-uring-retry-{}", crate::Guid::new()));
+        let device = IoUringDevice::open(&dir, 12).unwrap();
+        let inner = &device.inner;
+        for result in [-EAGAIN, -EINTR, 3, 0] {
+            let path = dir.join("log.log0");
+            std::fs::write(&path, b"raster").unwrap();
+            let segment = inner.segment(0, false).unwrap();
+            inner.segments.clear();
+            std::fs::remove_file(&path).unwrap();
+            let (tx, rx) = mpsc::channel();
+            let mut buffer = inner.pool.acquire(6);
+            if result == 3 {
+                buffer.as_mut_slice()[..3].copy_from_slice(b"win");
+            }
+            let op = Box::new(OpState {
+                cursor: SegmentPieceCursor::new(0, 6, 12, MAX_RW_COUNT).unwrap(),
+                piece_len: 6,
+                current_file: Some(segment),
+                kind: OpKind::Read {
+                    buffer,
+                    skip: 0,
+                    requested_len: 6,
+                    #[cfg(feature = "stats")]
+                    total_len: 6,
+                    done: Some(Box::new(move |r| tx.send(r).unwrap())),
+                },
+            });
+            inner.in_flight.fetch_add(1, Ordering::AcqRel);
+            inner.handle_cqe(Box::into_raw(op) as u64, result);
+            let output = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            match result {
+                0 => assert_eq!(output.unwrap_err().kind(), io::ErrorKind::UnexpectedEof),
+                3 => assert_eq!(output.unwrap(), b"winter"),
+                _ => assert_eq!(output.unwrap(), b"raster"),
+            }
+            assert_eq!(inner.in_flight.load(Ordering::Acquire), 0);
+            assert!(!path.exists());
+        }
+        #[cfg(feature = "stats")]
+        assert_eq!(device.io_stats().bytes_read, 18);
+        drop(device);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn evicted_segment_sync_failure_stops_single_and_multi_segment_writes() {
+        if !io_uring_available() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("raster-uring-evict-{}", crate::Guid::new()));
+        let device = IoUringDevice::open_with_options(&dir, 12, false, 1).unwrap();
+        let inner = &device.inner;
+        static DATA: [u8; 8192] = [0; 8192];
+        for len in [4096, 8192] {
+            let segment = inner
+                .segments
+                .get_or_open(0, |_| OpenOptions::new().write(true).open("/dev/null"))
+                .unwrap();
+            let (tx, rx) = mpsc::channel();
+            let op = Box::new(OpState {
+                cursor: SegmentPieceCursor::new(0, len, 12, MAX_RW_COUNT).unwrap(),
+                piece_len: 4096,
+                current_file: Some(segment),
+                kind: OpKind::Write {
+                    data: DATA.as_ptr(),
+                    #[cfg(feature = "stats")]
+                    total_len: len,
+                    done: Some(Box::new(move |r| tx.send(r).unwrap())),
+                },
+            });
+            inner.in_flight.fetch_add(1, Ordering::AcqRel);
+            inner.segment(2, true).unwrap();
+            inner.handle_cqe(Box::into_raw(op) as u64, 4096);
+            let error = rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(inner.in_flight.load(Ordering::Acquire), 0);
+            assert!(!dir.join("log.log1").exists());
+        }
+        #[cfg(feature = "stats")]
+        assert_eq!(device.io_stats().write_count, 0);
+        drop(device);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn checkpoint_writer_reaps_failed_completions_before_drop() {
         if !io_uring_available() {
             return;
