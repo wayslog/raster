@@ -694,6 +694,7 @@ impl<K: Key, V: Value> Drop for Session<'_, K, V> {
 
                     // Abandon any remaining pending entries and unlock any old-side
                     // checkpoint locks under epoch protection before demoting the slot.
+                    let mut abandoned_old = false;
                     if !self.0.pending.is_empty() {
                         let _prot = store.epoch.scoped_protection(slot_ref);
                         let locks = store.locks();
@@ -701,6 +702,7 @@ impl<K: Key, V: Value> Drop for Session<'_, K, V> {
                             if entry.marked
                                 && let Some(locks) = locks
                             {
+                                abandoned_old = true;
                                 locks.unlock_old(entry.op.hash());
                             }
                         }
@@ -722,12 +724,20 @@ impl<K: Key, V: Value> Drop for Session<'_, K, V> {
                         )
                         && self.0.session_persisted_generation != Some(generation)
                     {
-                        store.persist_session(SessionRecord {
-                            guid: self.0.guid,
-                            serial: self.0.checkpoint_serial,
-                            version,
-                        });
-                        self.0.session_persisted_generation = Some(generation);
+                        if abandoned_old {
+                            store.fail_checkpoint();
+                        } else {
+                            let serial = if self.0.version == version {
+                                self.0.serial
+                            } else {
+                                self.0.checkpoint_serial
+                            };
+                            store.persist_session(SessionRecord {
+                                guid: self.0.guid,
+                                serial,
+                                version,
+                            });
+                        }
                     }
 
                     // Exclude this dying session from phase barriers immediately,

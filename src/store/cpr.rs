@@ -770,11 +770,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             impl<K: Key, V: Value> Drop for CommitGuard<'_, K, V> {
                 fn drop(&mut self) {
                     if self.armed {
-                        self.core
-                            .cpr
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .failed = true;
+                        self.core.fail_checkpoint();
                         self.core.cpr_log_committed.store(true, Ordering::Release);
                     }
                 }
@@ -795,10 +791,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                 false
             };
             if !commit_ok {
-                self.cpr
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .failed = true;
+                self.fail_checkpoint();
             }
             guard.armed = false;
             self.cpr_log_committed.store(true, Ordering::Release);
@@ -922,6 +915,13 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         false
     }
 
+    pub(super) fn fail_checkpoint(&self) {
+        self.cpr
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .failed = true;
+    }
+
     pub(super) fn persist_session(&self, record: SessionRecord) {
         let dir = {
             let run = self.cpr.lock().unwrap_or_else(PoisonError::into_inner);
@@ -931,10 +931,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             self.dirs.as_ref().expect("checkpoint dir").log(run.token)
         };
         if record.write(&dir).is_err() {
-            self.cpr
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .failed = true;
+            self.fail_checkpoint();
         }
     }
 

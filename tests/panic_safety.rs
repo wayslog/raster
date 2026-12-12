@@ -949,6 +949,103 @@ fn prepare_unwind_releases_disk_locks_and_keeps_the_remaining_retries() {
 }
 
 #[test]
+fn registered_session_unwind_preserves_only_the_completed_checkpoint_prefix() {
+    use raster::Phase;
+    for (shift, pending_serial) in [
+        (false, None),
+        (false, Some(902)),
+        (true, None),
+        (true, Some(902)),
+        (true, Some(904)),
+    ] {
+        let dir = TempDir::new("registered-unwind");
+        let config = || StoreConfig {
+            index_buckets: 64,
+            filepath: Some(dir.path().join("log")),
+            checkpoint_dir: Some(dir.path().join("ckpt")),
+            log: LogConfig {
+                page_bits: 12,
+                memory_pages: 4,
+                mutable_fraction: 0.5,
+            },
+            ..Default::default()
+        };
+        let store = FasterKv::<u64, AtomicU64>::open(config()).unwrap();
+        let mut old = store.start_session();
+        let guid = old.guid();
+        for key in 1..=900 {
+            assert_eq!(old.upsert(&mut KvOp::new(key, key), key), Status::Ok);
+        }
+        let mut driver = store.start_session();
+        let (tx, rx) = mpsc::channel();
+        let token = store
+            .checkpoint(
+                None,
+                Some(Arc::new(move |status, _| {
+                    tx.send(status).unwrap();
+                })),
+            )
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        driver.refresh();
+        while store.system_state().phase != Phase::Prepare {
+            old.refresh();
+            assert!(std::time::Instant::now() < deadline);
+        }
+        old.refresh();
+        assert_eq!(old.upsert(&mut KvOp::new(901, 41), 901), Status::Ok);
+        if pending_serial == Some(902) {
+            assert_eq!(old.rmw(&mut KvOp::new(1, 7), 902), Status::Pending);
+        }
+        if shift {
+            while store.system_state().phase == Phase::Prepare {
+                driver.refresh();
+                assert!(std::time::Instant::now() < deadline);
+            }
+            old.refresh();
+            assert_eq!(old.upsert(&mut KvOp::new(903, 43), 903), Status::Ok);
+            if pending_serial == Some(904) {
+                assert_eq!(old.rmw(&mut KvOp::new(1, 7), 904), Status::Pending);
+            }
+        }
+        let failure = catch_unwind(AssertUnwindSafe(move || {
+            let _session = old;
+            panic!("interrupted application");
+        }))
+        .unwrap_err();
+        assert_eq!(
+            failure.downcast_ref::<&str>().copied(),
+            Some("interrupted application")
+        );
+        assert!(driver.complete_pending(true));
+        assert_eq!(store.system_state().phase, Phase::Rest);
+        assert_eq!(store.num_active_sessions(), 1);
+        if pending_serial == Some(902) {
+            assert_eq!(rx.try_iter().collect::<Vec<_>>(), [Status::IoError]);
+            let dirs = raster::CheckpointDirs {
+                root: dir.path().join("ckpt"),
+            };
+            assert!(!dirs.index(token).exists() && !dirs.log(token).exists());
+            assert_eq!(read_u64(&mut driver, 1, 1), Some(1));
+            assert_eq!(driver.upsert(&mut KvOp::new(1, 42), 2), Status::Ok);
+            let next = store.checkpoint(None, None).unwrap();
+            assert!(driver.complete_pending(true));
+            assert!(dirs.log(next).join("info.dat").exists());
+            continue;
+        }
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [Status::Ok]);
+        drop(driver);
+        drop(store);
+        let mut restored = FasterKv::<u64, AtomicU64>::open(config()).unwrap();
+        restored.recover(token, token).unwrap();
+        let (mut session, serial) = restored.continue_session(guid).unwrap();
+        assert_eq!(serial, 901);
+        assert_eq!(read_u64(&mut session, 901, 904), Some(41));
+        assert_eq!(read_u64(&mut session, 903, 905), None);
+    }
+}
+
+#[test]
 fn sync_panic_releases_the_checkpoint_and_preserves_the_next_commit() {
     let dir = TempDir::new("sync-panic");
     let device = Arc::new(PanicOnWriteDevice::default());
