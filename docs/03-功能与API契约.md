@@ -2,6 +2,8 @@
 
 ## 当前 RasterKV API
 
+单层存储的常用类型和操作 trait 可通过 `use rasterkv::prelude::*;` 导入。使用双层存储时，再导入 `rasterkv::{F2Config, F2Kv}`。
+
 Rust 公共入口为 crate 根 `rasterkv::*` 与分层子模块 `rasterkv::{types, device, scan, store, tier, inspect}`（及可选 `rasterkv::stats`；其中 F2 位于 `rasterkv::tier::f2`、`rasterkv::tier::cold_store`、`rasterkv::tier::cold_index`）。这部分描述当前实现：已提供跨平台 `FileDevice`（含 Linux `O_DIRECT` 与 Windows IOCP `FILE_FLAG_NO_BUFFERING`）、Linux 可选 `--features io_uring` `IoUringDevice`、`NullDevice` 与组合化 `DeviceOptions`（嵌入 `StoreConfig::device`、`F2Config::device`、`ColdIndexConfig::device`、`ColdStoreConfig::{index_device,data_device}`），以及可选 `--features stats` / `--features tracing` 可观测接口；分层边界详见 [ADR 0008](adr/0008-layered-module-architecture-and-clean-crate-surface.md)。C++ FASTER 二进制检查点互通见 [ADR 0009](adr/0009-cpp-faster-binary-compatibility.md)。`StorageDevice`/Azure Blob 仍按 [ADR 0005](adr/0005-extended-storage-and-checkpoint-format-scope.md) 排除在支持范围外。
 
 ### 键、值和上下文

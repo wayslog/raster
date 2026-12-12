@@ -5,7 +5,7 @@
 //! - [`SpanByte`]: append-on-update immutable byte values (zero locking).
 //! - [`AtomicSpanByte`]: concurrent in-place updatable byte values with
 //!   automatic RCU append when a value outgrows its allocated capacity.
-use rasterkv::*;
+use rasterkv::prelude::*;
 
 fn main() {
     let config = StoreConfig {

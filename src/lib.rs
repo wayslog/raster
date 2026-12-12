@@ -26,10 +26,10 @@
 //!
 //! # Quick Start (Zero `unsafe`)
 //!
+//! Import the [`prelude`] for a single store, its session, and basic operations.
+//!
 //! ```rust
-//! use rasterkv::{
-//!     BytesRead, BytesUpsert, FasterKv, LogConfig, SpanByte, SpanByteKey, Status, StoreConfig,
-//! };
+//! use rasterkv::prelude::*;
 //!
 //! let store = FasterKv::<SpanByteKey, SpanByte>::new(StoreConfig {
 //!     index_buckets: 64,
@@ -49,6 +49,15 @@
 //! assert_eq!(session.read(&mut get, 2), Status::Ok);
 //! assert_eq!(get.bytes(), Some(b"world".as_slice()));
 //! ```
+//!
+//! # API by task
+//!
+//! - [`store`] and [`scan`] cover sessions, checkpoints, compaction, and log iteration.
+//! - [`types`] defines key and value layouts, operation contexts, and options.
+//! - [`tier`] provides F2 and its cold store and index.
+//! - [`device`] provides storage backends. [`inspect`] checks checkpoints offline.
+//!
+//! The crate root also re-exports individual items from these modules.
 //!
 //! # Feature Flags & MSRV
 //!
@@ -89,7 +98,7 @@ pub mod fuzz_support;
 pub(crate) mod index;
 pub mod inspect;
 pub(crate) mod log;
-pub use store::scan;
+pub mod prelude;
 #[cfg(feature = "stats")]
 pub mod stats;
 pub mod store;
@@ -97,46 +106,54 @@ pub mod tier;
 pub mod types;
 
 pub use common::notify::{CompletePendingFuture, PendingSession};
-#[cfg(all(target_os = "linux", feature = "io_uring", not(miri)))]
-pub use device::IoUringDevice;
-pub use device::{
-    DEFAULT_MAX_OPEN_SEGMENTS, DEFAULT_MAX_PENDING_IOS, Device, DeviceOptions, FileDevice,
-    IoBackend, MAX_IO_THREADS, MAX_SEGMENT_BITS, MIN_SEGMENT_BITS, NullDevice, ReadCallback,
-    SECTOR, WriteCallback,
-};
 pub use index::IndexStats;
-pub use inspect::{
-    ArtifactKind, ArtifactReport, IndexMetadata, InspectReport, LogMetadata, SessionRecord,
-    inspect_path,
-};
 pub use log::read_cache::ReadCacheConfig;
 pub use log::{FIRST_VALID_OFFSET, LogConfig};
-pub use scan::{
-    ConcurrentLogPage, ConcurrentLogPageIterator, ConcurrentLogWorker, LogBuffering,
-    LogRecordIterator, LogScanner, ScanPage, ScannedRecord,
-};
+#[doc(no_inline)]
+pub use prelude::*;
+pub use store::{MAX_SLOTS as MAX_SESSIONS, scan};
+pub use tier::{F2Config, F2Kv, F2Session};
+
+#[cfg(all(target_os = "linux", feature = "io_uring", not(miri)))]
+#[doc(hidden)]
+pub use device::IoUringDevice;
 #[cfg(feature = "stats")]
+#[doc(hidden)]
 pub use stats::{
     ColdIndexOpStats, ColdStoreStats, ConditionalInsertStats, F2Stats, HashIndexOpStats, IoStats,
     LATENCY_BUCKETS, LatencyHistogram, MaintenanceStats, OpStats, PER_REQ_BUCKETS, ReadCacheStats,
     StoreStats,
 };
-pub use store::{
-    Action, AutoCompaction, AutoCompactionConfig, CheckpointDirs, CompactionResult, ConfigError,
-    EpochDiagnostics, FasterKv, GcCompleteCallback, GrowCallback, IndexCallback, LaggingSession,
-    LogCallback, MAX_CONFIGURABLE_SLOTS, MAX_SLOTS as MAX_SESSIONS, PausedSession, Phase,
-    RecoveryInfo, RefreshCallback, Session, Status, StoreConfig, SystemState, TruncateCallback,
-};
-pub use tier::{
-    ColdIndex, ColdIndexConfig, ColdIndexEntry, ColdIndexOutcome, ColdIndexResult,
-    ColdIndexSession, ColdIndexUpdate, ColdStore, ColdStoreConfig, ColdStoreSession,
-    DEFAULT_LAZY_COMPACTION_WAIT, DEFAULT_MAX_COMPLETED_SESSIONS, F2CheckpointPhase,
-    F2CompactionOptions, F2Config, F2EpochDiagnostics, F2IndexDistribution, F2Kv, F2Session,
-    PausedF2Session,
-};
-pub use types::{
-    Address, AtomicSpanByte, BytesDelete, BytesRead, BytesRmw, BytesUpsert, DeleteContext,
-    DeleteOptions, Guid, Key, KeyContext, ReadContext, ReadOptions, RecordInfo, RmwContext,
-    RmwOptions, SpanByte, SpanByteKey, UpsertContext, Value, ValueSlot, faster_hash,
-    faster_hash_u64,
+
+#[doc(hidden)]
+pub use {
+    device::{
+        DEFAULT_MAX_OPEN_SEGMENTS, DEFAULT_MAX_PENDING_IOS, Device, DeviceOptions, FileDevice,
+        IoBackend, MAX_IO_THREADS, MAX_SEGMENT_BITS, MIN_SEGMENT_BITS, NullDevice, ReadCallback,
+        SECTOR, WriteCallback,
+    },
+    inspect::{
+        ArtifactKind, ArtifactReport, IndexMetadata, InspectReport, LogMetadata, SessionRecord,
+        inspect_path,
+    },
+    scan::{
+        ConcurrentLogPage, ConcurrentLogPageIterator, ConcurrentLogWorker, LogBuffering,
+        LogRecordIterator, LogScanner, ScanPage, ScannedRecord,
+    },
+    store::{
+        Action, AutoCompaction, AutoCompactionConfig, CheckpointDirs, CompactionResult,
+        ConfigError, EpochDiagnostics, GcCompleteCallback, GrowCallback, IndexCallback,
+        LaggingSession, LogCallback, MAX_CONFIGURABLE_SLOTS, PausedSession, Phase, RecoveryInfo,
+        RefreshCallback, SystemState, TruncateCallback,
+    },
+    tier::{
+        ColdIndex, ColdIndexConfig, ColdIndexEntry, ColdIndexOutcome, ColdIndexResult,
+        ColdIndexSession, ColdIndexUpdate, ColdStore, ColdStoreConfig, ColdStoreSession,
+        DEFAULT_LAZY_COMPACTION_WAIT, DEFAULT_MAX_COMPLETED_SESSIONS, F2CheckpointPhase,
+        F2CompactionOptions, F2EpochDiagnostics, F2IndexDistribution, PausedF2Session,
+    },
+    types::{
+        Address, DeleteOptions, Guid, Key, ReadOptions, RecordInfo, RmwOptions, Value, faster_hash,
+        faster_hash_u64,
+    },
 };
