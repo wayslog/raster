@@ -146,9 +146,10 @@ fn advancing_begin_before_the_first_disk_pin_releases_each_prepare_lock() {
     store.checkpoint_hybrid_log(None).unwrap();
     session.refresh();
     assert_eq!(session.phase(), Phase::Prepare);
-    let first = session
-        .store
-        .internal_read::<false, _>(read.key_hash(), &mut read, session.mode());
+    let first =
+        session
+            .store
+            .internal_read::<false, false, _>(read.key_hash(), &mut read, session.mode());
     let second = session.store.internal_rmw::<true, false, _>(
         session.slot(),
         &mut rmw,
@@ -166,7 +167,7 @@ fn advancing_begin_before_the_first_disk_pin_releases_each_prepare_lock() {
     let locks = store.core().locks().unwrap();
     assert!(
         session
-            .suspend_read::<false, true, _, _>(
+            .suspend_read::<false, true, false, _, _>(
                 first,
                 &read,
                 BytesRead::on_complete,

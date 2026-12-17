@@ -118,9 +118,9 @@ impl HashIndex {
     }
 
     #[inline(always)]
-    pub(crate) fn find_for_read<const HOT: bool>(&self, hash: u64) -> Option<Slot<'_>> {
+    pub(crate) fn find_for_read<const CHECK_OCCUPIED: bool>(&self, hash: u64) -> Option<Slot<'_>> {
         let table = self.table();
-        let slot = if HOT && !table.may_contain(hash) {
+        let slot = if CHECK_OCCUPIED && !table.may_contain(hash) {
             None
         } else {
             table.find(hash)

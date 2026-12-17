@@ -10,9 +10,17 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+struct WindowBacking(PooledAlignedBuffer);
+
+// SAFETY: `WindowBacking` never mutates or creates `&mut` references to its
+// backing buffer while shared across child windows; each child exclusively owns
+// a disjoint aligned `[offset..offset + len)` subrange, and `Drop` recycles the
+// parent buffer only after the last `Arc<WindowBacking>` is released.
+unsafe impl Sync for WindowBacking {}
+
 #[derive(Default)]
 struct ReadWindow {
-    allocation: std::sync::Weak<Mutex<PooledAlignedBuffer>>,
+    allocation: std::sync::Weak<WindowBacking>,
     used: usize,
 }
 
@@ -30,11 +38,25 @@ pub(crate) const MAX_BUFFERS_PER_LEVEL: usize = 256;
 /// Default total byte budget retained across all size classes in a pool (64 MiB).
 pub(crate) const DEFAULT_MAX_POOL_BYTES: usize = 64 * 1024 * 1024;
 
+#[cfg(not(miri))]
+const OVER_ALIGN_THRESHOLD: usize = DEFAULT_MAX_POOL_BYTES;
+#[cfg(miri)]
+const OVER_ALIGN_THRESHOLD: usize = 4 * BUFFER_ALIGN;
+
 fn buffer_layout(cap: usize) -> Result<Layout, std::alloc::LayoutError> {
-    if cap >= DEFAULT_MAX_POOL_BYTES {
+    if cap >= OVER_ALIGN_THRESHOLD {
         Layout::from_size_align(cap.saturating_add(BUFFER_ALIGN - 1), align_of::<usize>())
     } else {
         Layout::from_size_align(cap, BUFFER_ALIGN)
+    }
+}
+
+#[inline]
+fn usable_bytes(layout: Layout) -> usize {
+    if layout.align() < BUFFER_ALIGN {
+        layout.size() - (BUFFER_ALIGN - 1)
+    } else {
+        layout.size()
     }
 }
 
@@ -111,7 +133,7 @@ impl AlignedBufferPool {
                 Ok(mut bucket) => {
                     let popped = bucket.pop();
                     if popped.is_some() {
-                        self.cached_bytes.fetch_sub(layout.size(), Ordering::AcqRel);
+                        self.cached_bytes.fetch_sub(cap, Ordering::AcqRel);
                     }
                     popped
                 }
@@ -124,10 +146,11 @@ impl AlignedBufferPool {
             return PooledAlignedBuffer {
                 ptr,
                 layout,
-                level,
                 len,
-                pool: Some(self.clone()),
-                parent: None,
+                owner: BufferOwner::Pooled {
+                    pool: self.clone(),
+                    level,
+                },
             };
         }
 
@@ -141,10 +164,8 @@ impl AlignedBufferPool {
         PooledAlignedBuffer {
             ptr,
             layout,
-            level: LEVELS,
             len,
-            pool: None,
-            parent: None,
+            owner: BufferOwner::Oversized,
         }
     }
 
@@ -153,14 +174,18 @@ impl AlignedBufferPool {
         allow(dead_code)
     )]
     pub(super) fn acquire_window(self: &Arc<Self>, len: usize) -> PooledAlignedBuffer {
-        debug_assert!(len.is_power_of_two() && len >= BUFFER_ALIGN);
+        assert!(
+            len >= BUFFER_ALIGN && len.is_multiple_of(BUFFER_ALIGN),
+            "window length {len} must be a non-zero multiple of {BUFFER_ALIGN}"
+        );
         let mut window = self
             .read_window
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let current = window.allocation.upgrade().filter(|owner| {
-            owner.lock().unwrap_or_else(PoisonError::into_inner).len - window.used >= len
-        });
+        let current = window
+            .allocation
+            .upgrade()
+            .filter(|owner| owner.0.len - window.used >= len);
         let parent = if let Some(current) = current {
             current
         } else {
@@ -168,24 +193,19 @@ impl AlignedBufferPool {
                 drop(window);
                 return self.acquire(len);
             };
-            let parent = Arc::new(Mutex::new(backing));
+            let parent = Arc::new(WindowBacking(backing));
             window.allocation = Arc::downgrade(&parent);
             window.used = 0;
             parent
         };
-        let base = parent
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_mut_ptr();
+        let base = parent.0.aligned_ptr();
         let ptr = NonNull::new(base.wrapping_add(window.used)).unwrap();
         window.used += len;
         PooledAlignedBuffer {
             ptr,
             layout: Layout::from_size_align(len, BUFFER_ALIGN).unwrap(),
-            level: LEVELS,
             len,
-            pool: None,
-            parent: Some(parent),
+            owner: BufferOwner::Window(parent),
         }
     }
 
@@ -209,14 +229,15 @@ impl AlignedBufferPool {
                 continue;
             };
             let layout = buffer_layout(cap).unwrap();
-            self.cached_bytes.fetch_sub(layout.size(), Ordering::AcqRel);
+            self.cached_bytes.fetch_sub(cap, Ordering::AcqRel);
             return Some(PooledAlignedBuffer {
                 ptr,
                 layout,
-                level,
                 len: cap,
-                pool: Some(self.clone()),
-                parent: None,
+                owner: BufferOwner::Pooled {
+                    pool: self.clone(),
+                    level,
+                },
             });
         }
         None
@@ -256,11 +277,11 @@ impl AlignedBufferPool {
     }
 
     fn return_buffer(&self, level: usize, ptr: NonNull<u8>, layout: Layout) {
-        if level < LEVELS && layout.size() <= self.max_bytes {
+        let usable = usable_bytes(layout);
+        if level < LEVELS && usable <= self.max_bytes {
             match self.buckets[level].0.lock() {
                 Ok(mut bucket)
-                    if bucket.len() < MAX_BUFFERS_PER_LEVEL
-                        && self.try_reserve_bytes(layout.size()) =>
+                    if bucket.len() < MAX_BUFFERS_PER_LEVEL && self.try_reserve_bytes(usable) =>
                 {
                     bucket.push(BufferPtr(ptr));
                     return;
@@ -312,15 +333,22 @@ impl Drop for AlignedBufferPool {
     }
 }
 
+enum BufferOwner {
+    Pooled {
+        pool: Arc<AlignedBufferPool>,
+        level: usize,
+    },
+    Oversized,
+    Window(#[allow(dead_code)] Arc<WindowBacking>),
+}
+
 /// An exclusive, aligned byte range. A window keeps its parent alive until
 /// the last range returns, then the parent recycles or frees the allocation.
 pub(crate) struct PooledAlignedBuffer {
     ptr: NonNull<u8>,
     layout: Layout,
-    level: usize,
     len: usize,
-    pool: Option<Arc<AlignedBufferPool>>,
-    parent: Option<Arc<Mutex<PooledAlignedBuffer>>>,
+    owner: BufferOwner,
 }
 
 // SAFETY: Each buffer owns a disjoint range. The pool assigns windows under
@@ -379,11 +407,7 @@ impl PooledAlignedBuffer {
     #[cfg(test)]
     #[inline]
     pub(crate) fn capacity(&self) -> usize {
-        if self.layout.align() < BUFFER_ALIGN {
-            self.layout.size() - (BUFFER_ALIGN - 1)
-        } else {
-            self.layout.size()
-        }
+        usable_bytes(self.layout)
     }
 
     /// Zeroes bytes `[from..self.len())` using raw pointer writes so callers
@@ -407,14 +431,15 @@ impl PooledAlignedBuffer {
 
 impl Drop for PooledAlignedBuffer {
     fn drop(&mut self) {
-        if self.parent.is_some() {
-            return;
-        }
-        if let Some(pool) = self.pool.take() {
-            pool.return_buffer(self.level, self.ptr, self.layout);
-        } else {
-            // SAFETY: Unpooled buffer allocated with `self.layout` in `AlignedBufferPool::acquire`.
-            unsafe { dealloc(self.ptr.as_ptr(), self.layout) };
+        match &self.owner {
+            BufferOwner::Window(_) => {}
+            BufferOwner::Pooled { pool, level } => {
+                pool.return_buffer(*level, self.ptr, self.layout);
+            }
+            BufferOwner::Oversized => {
+                // SAFETY: Unpooled buffer allocated with `self.layout` in `AlignedBufferPool::acquire`.
+                unsafe { dealloc(self.ptr.as_ptr(), self.layout) };
+            }
         }
     }
 }
@@ -456,17 +481,24 @@ mod tests {
 
     #[test]
     fn large_buffer_reuses_the_aligned_window_and_accounts_for_padding() {
-        let size = DEFAULT_MAX_POOL_BYTES;
-        let allocation = size + BUFFER_ALIGN - 1;
-        let pool = AlignedBufferPool::with_max_bytes(allocation);
+        let size = OVER_ALIGN_THRESHOLD;
+        let pool = AlignedBufferPool::with_max_bytes(size);
         let mut buffer = pool.acquire(size);
         let start = buffer.as_ptr();
         assert!(start.addr().is_multiple_of(BUFFER_ALIGN));
+        assert!(buffer.layout.align() < BUFFER_ALIGN);
+        assert_eq!(buffer.layout.size(), size + BUFFER_ALIGN - 1);
         assert_eq!(buffer.capacity(), size);
         assert_eq!(buffer.as_slice()[size - 1], 0);
         buffer.as_mut_slice()[size - 2..].fill(7);
         drop(buffer);
-        assert_eq!(pool.cached_bytes(), allocation);
+        assert_eq!(pool.cached_bytes(), size);
+        let win1 = pool.acquire_window(BUFFER_ALIGN);
+        let win2 = pool.acquire_window(BUFFER_ALIGN);
+        assert_eq!(win1.as_ptr(), start);
+        assert_eq!(win2.as_ptr(), start.wrapping_add(BUFFER_ALIGN));
+        drop((win1, win2));
+        assert_eq!(pool.cached_bytes(), size);
         let mut buffer = pool.acquire(size);
         assert_eq!(pool.cached_bytes(), 0);
         assert_eq!(buffer.as_ptr(), start);

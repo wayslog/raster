@@ -1095,6 +1095,11 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
 
 impl<K: Key, V: Value> Drop for FasterKvCore<K, V> {
     fn drop(&mut self) {
+        while self.has_background_reads() {
+            if !self.hlog.try_complete_device() {
+                std::thread::yield_now();
+            }
+        }
         // No sessions remain (they borrow the store); run deferred actions
         // such as freeing the lock table while the log is still alive.
         self.epoch.drain_all();

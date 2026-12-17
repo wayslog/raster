@@ -47,9 +47,13 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         {
             return None;
         }
+        debug_assert!(
+            self.is_epoch_protected(),
+            "read_index_head requires active epoch protection"
+        );
         let store = self.store;
         let hash = ctx.key_hash();
-        let address = match store.internal_read::<false, C>(hash, ctx, self.mode()) {
+        let address = match store.internal_read::<false, false, C>(hash, ctx, self.mode()) {
             Outcome::Done(Status::Ok) => {
                 self.serial = serial;
                 return Some(IndexHit::Resident(()));
@@ -109,7 +113,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
     }
 
     pub(crate) fn has_retry(&self) -> bool {
-        !self.retry.is_empty()
+        !self.retry.is_empty() || self.ready_response.is_some()
     }
 
     pub(crate) fn is_epoch_protected(&self) -> bool {
@@ -153,10 +157,12 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         }
         self.pending.is_empty()
             && self.retry.is_empty()
+            && self.ready_response.is_none()
             && !self.in_checkpoint()
             && !self.is_epoch_protected()
             && !self.store.epoch.has_deferred_actions()
             && !self.store.hlog.has_pending_flushes()
+            && !self.store.has_background_reads()
             && !self.store.has_refresh_callback.load(Ordering::Relaxed)
     }
 

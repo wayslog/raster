@@ -184,40 +184,49 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     }
 
     #[inline(always)]
-    pub(super) fn internal_read<const ABORT: bool, C: ReadContext<K, V>>(
+    pub(super) fn internal_read<
+        const ABORT: bool,
+        const CHECK_OCCUPIED: bool,
+        C: ReadContext<K, V>,
+    >(
         &self,
         hash: u64,
         ctx: &mut C,
         mode: OpMode,
     ) -> Outcome {
         if mode.plain {
-            self.read_attempt::<false, ABORT, C>(hash, ctx, mode)
+            self.read_attempt::<false, ABORT, CHECK_OCCUPIED, C>(hash, ctx, mode)
         } else {
-            self.read_general::<ABORT, C>(hash, ctx, mode)
+            self.read_general::<ABORT, CHECK_OCCUPIED, C>(hash, ctx, mode)
         }
     }
 
     /// Reads outside the plain fast path, kept out of line so the fast path
     /// stays small enough to inline fully.
     #[inline(never)]
-    fn read_general<const ABORT: bool, C: ReadContext<K, V>>(
+    fn read_general<const ABORT: bool, const CHECK_OCCUPIED: bool, C: ReadContext<K, V>>(
         &self,
         hash: u64,
         ctx: &mut C,
         mode: OpMode,
     ) -> Outcome {
-        self.read_attempt::<true, ABORT, C>(hash, ctx, mode)
+        self.read_attempt::<true, ABORT, CHECK_OCCUPIED, C>(hash, ctx, mode)
     }
 
     /// `RC`: index entries may point into the read cache.
     #[inline(always)]
-    fn read_attempt<const RC: bool, const ABORT: bool, C: ReadContext<K, V>>(
+    fn read_attempt<
+        const RC: bool,
+        const ABORT: bool,
+        const CHECK_OCCUPIED: bool,
+        C: ReadContext<K, V>,
+    >(
         &self,
         hash: u64,
         ctx: &mut C,
         mode: OpMode,
     ) -> Outcome {
-        let Some(slot) = self.index.find_for_read::<ABORT>(hash) else {
+        let Some(slot) = self.index.find_for_read::<CHECK_OCCUPIED>(hash) else {
             return Outcome::Done(Status::NotFound);
         };
         let mut entry = slot.entry.address();

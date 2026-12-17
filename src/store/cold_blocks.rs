@@ -6,8 +6,10 @@ use crate::device::aligned_buf::{AlignedBuf, UninitAlignedBuf};
 use crate::log::LogConfig;
 pub(super) use packed::CHUNK_BYTES;
 use std::borrow::Cow;
+use std::mem::MaybeUninit;
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
@@ -297,10 +299,11 @@ impl Region {
     }
 }
 
-pub(super) struct ColdBlocks {
+pub(in crate::store) struct ColdBlocks {
     width: u64,
     span_limit: u64,
     contiguous_page: bool,
+    active_reservations: AtomicUsize,
     pending_spans: Mutex<Vec<Expansion>>,
     column_spans: Option<Box<Mutex<columns::ColumnSpans>>>,
     index: Option<packed::IndexLayout>,
@@ -381,6 +384,29 @@ pub(super) struct BlockFill {
 }
 
 impl BlockFill {
+    fn new(blocks: Arc<ColdBlocks>, offset: u64, reservation: Reservation) -> Self {
+        if reservation != Reservation::Single {
+            blocks.active_reservations.fetch_add(1, Ordering::AcqRel);
+        }
+        Self {
+            blocks,
+            offset,
+            reservation,
+        }
+    }
+
+    fn release_reservation(&mut self) -> bool {
+        if self.reservation != Reservation::Single {
+            self.reservation = Reservation::Single;
+            return self
+                .blocks
+                .active_reservations
+                .fetch_sub(1, Ordering::AcqRel)
+                == 1;
+        }
+        false
+    }
+
     pub(super) fn sample_start(&self, size: usize) -> Option<Instant> {
         let small = self.reservation == Reservation::Single || size as u64 <= SECTOR * 2;
         let piece = self.blocks.width == MAX_READ && size as u64 == INDEX_PIECE;
@@ -435,7 +461,6 @@ impl BlockFill {
                 .expect("reserved expansion");
             list.swap_remove(i)
         };
-        self.reservation = Reservation::Single;
         let ready: Vec<_> = expansion
             .waiters
             .into_iter()
@@ -446,8 +471,13 @@ impl BlockFill {
                 (w.deliver, record)
             })
             .collect();
-        if let (Some(mut slot), Some(bytes)) = (slot, bytes) {
-            slot.insert(self.offset, bytes.into_owned(), &self.blocks, elapsed);
+        if let (Some(mut guard), Some(bytes)) = (slot.take(), bytes) {
+            guard.insert(self.offset, bytes.into_owned(), &self.blocks, elapsed);
+        }
+        drop(slot);
+        let drained = self.release_reservation();
+        if drained {
+            self.blocks.try_apply_deferred_truncate();
         }
         for (deliver, record) in ready {
             let _ = catch_unwind(AssertUnwindSafe(|| deliver(record)));
@@ -488,11 +518,15 @@ impl Slot {
                 layout.observe_pack(packed.is_some());
                 if let Some(block) = packed {
                     self.store_packed(layout, offset, block);
+                    let packed_bytes = self.index_slot(layout).payload_len();
                     if blocks.slots.len() > 1
                         && width >= 2 * SMALL_BLOCK
-                        && self.index_slot(layout).payload_len() + 2 * SECTOR as usize
-                            <= width as usize
+                        && packed_bytes + 2 * SECTOR as usize <= width as usize
                     {
+                        // Size the two 512 B edge-sector table against full `width`
+                        // (`count = 32` empty headers + 1 KiB payload) so any later
+                        // partial read on a different block (`available = width - used`,
+                        // `count <= 16`) resets `Region::Partial` and drops stale edges.
                         for start in [0, (width - SECTOR) as usize] {
                             self.region.insert(
                                 Block {
@@ -554,6 +588,7 @@ impl ColdBlocks {
             width,
             span_limit: (1 << config.page_bits.min(segment_bits)).min(budget / 2),
             contiguous_page: segment_bits >= config.page_bits,
+            active_reservations: AtomicUsize::new(0),
             column_spans: None,
             pending_spans: Mutex::new(Vec::new()),
             index: None,
@@ -570,6 +605,11 @@ impl ColdBlocks {
                 })
                 .collect(),
         }
+    }
+
+    #[inline]
+    pub(in crate::store) fn has_active_reservations(&self) -> bool {
+        self.active_reservations.load(Ordering::Acquire) != 0
     }
 
     fn slot(&self, offset: u64) -> MutexGuard<'_, Slot> {
@@ -639,11 +679,7 @@ impl ColdBlocks {
         } else {
             Reservation::Single
         };
-        Fill::Submit(BlockFill {
-            blocks: self.clone(),
-            offset,
-            reservation,
-        })
+        Fill::Submit(BlockFill::new(self.clone(), offset, reservation))
     }
 
     pub(super) fn lookup(
@@ -662,18 +698,25 @@ impl ColdBlocks {
             && let Some(bytes) = block.suffix(offset)
         {
             let count = bytes.len().min(len);
-            let mut buffer = UninitAlignedBuf::new(len.next_multiple_of(align), align);
-            let dst = buffer.as_mut_uninit_slice(len);
+            let padded_len = len.next_multiple_of(align);
+            let mut buffer = UninitAlignedBuf::new(padded_len, align);
+            let dst = buffer.as_mut_uninit_slice(padded_len);
             dst[..count].copy_from_slice(&bytes[..count]);
             if count < len {
                 drop(slot);
                 let next = offset + count as u64;
                 let other = self.slot(next);
-                let Some(rest) = other.flushed.as_ref().and_then(|b| b.suffix(next)) else {
+                let Some(tail) = other
+                    .flushed
+                    .as_ref()
+                    .and_then(|b| b.suffix(next))
+                    .and_then(|rest| rest.get(..len - count))
+                else {
                     return BlockRead::Bypass;
                 };
-                dst[count..].copy_from_slice(&rest[..len - count]);
+                dst[count..len].copy_from_slice(tail);
             }
+            dst[len..padded_len].fill(MaybeUninit::new(0));
             return BlockRead::Flushed(buffer);
         }
         let mut expand = false;

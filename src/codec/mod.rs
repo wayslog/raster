@@ -2,6 +2,7 @@
 //! metadata artifacts (`IndexMetadata`, `LogMetadata`, `SessionRecord`) and
 //! optional F2 two-generation catalog helpers.
 
+pub(crate) mod cold_chunk;
 pub(crate) mod cold_token;
 pub(crate) mod f2_catalog;
 pub(crate) mod store_meta;

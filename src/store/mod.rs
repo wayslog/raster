@@ -78,7 +78,7 @@ pub(crate) struct FasterKvCore<K: Key, V: Value> {
     pub(in crate::store) hlog: HybridLog,
     /// Boxed so that a store without a read cache keeps its hot fields packed.
     pub(in crate::store) read_cache: Option<Box<ReadCache>>,
-    cold_blocks: Option<Arc<cold_blocks::ColdBlocks>>,
+    pub(in crate::store) cold_blocks: Option<Arc<cold_blocks::ColdBlocks>>,
     pub(in crate::store) index: HashIndex,
     pub(in crate::store) epoch: Arc<LightEpoch>,
     pub(in crate::store) state: AtomicSystemState,
@@ -297,13 +297,6 @@ impl<K: Key, V: Value> FasterKv<K, V> {
     /// Number of asynchronous read I/Os currently in flight on this store.
     pub fn pending_ios(&self) -> usize {
         self.inner.pending_ios()
-    }
-
-    pub(crate) fn pending_index_floor(&self) -> Address {
-        self.inner
-            .cold_blocks
-            .as_ref()
-            .map_or(Address::MAX, |cache| cache.pending_floor())
     }
 
     /// Waits for all already-initiated read-only page flushes to reach the
@@ -544,6 +537,7 @@ impl<K: Key, V: Value> FasterKv<K, V> {
                     && Layout::<K, V>::min_io_size() == cold_blocks::CHUNK_BYTES
                 {
                     cache.enable_index(config.log.page_bits);
+                    cache.set_index_device(device.clone());
                 } else if external_index_buckets.is_some() && device.is_direct() {
                     cache.enable_columns(Layout::<K, V>::min_io_size());
                 }
@@ -797,6 +791,13 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             .unwrap_or_else(PoisonError::into_inner);
         *seq = seq.wrapping_add(1);
         self.admission_wait.1.notify_all();
+    }
+
+    #[inline]
+    pub(in crate::store) fn has_background_reads(&self) -> bool {
+        self.cold_blocks
+            .as_ref()
+            .is_some_and(|cache| cache.has_active_reservations())
     }
 }
 

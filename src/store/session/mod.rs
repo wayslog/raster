@@ -177,7 +177,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
     where
         C: ReadContext<K, V> + Clone + 'static,
     {
-        self.read_configured::<false, false, C, _>(ctx, serial, None, C::on_complete)
+        self.read_configured::<false, false, false, C, _>(ctx, serial, None, C::on_complete)
     }
 
     pub fn read_with_options<C>(&mut self, ctx: &mut C, serial: u64, options: ReadOptions) -> Status
@@ -185,14 +185,20 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         C: ReadContext<K, V> + Clone + 'static,
     {
         if options.abort_if_tombstone {
-            self.read_configured::<true, false, C, _>(ctx, serial, None, C::on_complete)
+            self.read_configured::<true, false, false, C, _>(ctx, serial, None, C::on_complete)
         } else {
-            self.read_configured::<false, false, C, _>(ctx, serial, None, C::on_complete)
+            self.read_configured::<false, false, false, C, _>(ctx, serial, None, C::on_complete)
         }
     }
 
     #[inline]
-    pub(crate) fn read_configured<const ABORT: bool, const CHECK_TRUNCATIONS: bool, C, F>(
+    pub(crate) fn read_configured<
+        const ABORT: bool,
+        const CHECK_TRUNCATIONS: bool,
+        const CHECK_OCCUPIED: bool,
+        C,
+        F,
+    >(
         &mut self,
         ctx: &mut C,
         serial: u64,
@@ -224,7 +230,10 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
             } else {
                 0
             };
-            match self.store.internal_read::<ABORT, C>(hash, ctx, self.mode()) {
+            match self
+                .store
+                .internal_read::<ABORT, CHECK_OCCUPIED, C>(hash, ctx, self.mode())
+            {
                 Outcome::Done(Status::NotFound)
                     if CHECK_TRUNCATIONS
                         && self.store.truncations.load(Ordering::Acquire) != truncations =>
@@ -248,7 +257,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                 }
                 Outcome::Shift => self.shift(previous, serial),
                 outcome => {
-                    match self.suspend_read::<ABORT, CHECK_TRUNCATIONS, C, F>(
+                    match self.suspend_read::<ABORT, CHECK_TRUNCATIONS, CHECK_OCCUPIED, C, F>(
                         outcome,
                         ctx,
                         complete,
@@ -266,7 +275,13 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
 
     #[cold]
     #[inline(never)]
-    fn suspend_read<const ABORT: bool, const CHECK_TRUNCATIONS: bool, C, F>(
+    fn suspend_read<
+        const ABORT: bool,
+        const CHECK_TRUNCATIONS: bool,
+        const CHECK_OCCUPIED: bool,
+        C,
+        F,
+    >(
         &mut self,
         outcome: Outcome,
         ctx: &C,
@@ -288,7 +303,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
             self.store.truncations.load(Ordering::Acquire)
         };
         let lock_guard = MarkedLockGuard::new(self.store, ctx.key_hash(), &outcome);
-        let op = PendingRead::<C, F, ABORT> {
+        let op = PendingRead::<C, F, ABORT, CHECK_OCCUPIED> {
             ctx: ctx.clone(),
             complete,
             observed,

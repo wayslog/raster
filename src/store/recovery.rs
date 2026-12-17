@@ -482,6 +482,21 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         })
     }
 
+    fn issue_hlog_page_read(
+        &self,
+        page: u64,
+        tail: Address,
+    ) -> (u64, usize, mpsc::Receiver<std::io::Result<Vec<u8>>>) {
+        let limit = self.page_limit_until(page, tail);
+        let (tx, rx) = mpsc::channel();
+        self.hlog.read_async(
+            Address::new(page, 0),
+            limit,
+            Box::new(move |r| drop(tx.send(r))),
+        );
+        (page, limit, rx)
+    }
+
     /// Loads the last pages from the main HLog device into memory and resets
     /// the log boundaries (FASTER `RestoreHybridLog`).
     fn restore_hybrid_log(&mut self, begin: Address, tail: Address) -> Result<(), Status> {
@@ -498,10 +513,40 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         let start_page = end_page
             .saturating_sub(self.hlog.frames().saturating_sub(4).max(1))
             .max(begin.page());
-        for page in start_page..end_page {
-            let mut bytes = self.read_page_prefix_from_hlog(page, tail)?;
+        const PIPELINE_DEPTH: usize = 8;
+        let mut inflight = std::collections::VecDeque::with_capacity(PIPELINE_DEPTH);
+        let mut next_issue = start_page;
+        while next_issue < end_page && inflight.len() < PIPELINE_DEPTH {
+            inflight.push_back(self.issue_hlog_page_read(next_issue, tail));
+            next_issue += 1;
+        }
+        let mut status = Ok(());
+        while let Some((page, limit, rx)) = inflight.pop_front() {
+            let received = self
+                .hlog
+                .device
+                .wait_for_completion(rx)
+                .map_err(|_| Status::IoError)
+                .and_then(|res| res.map_err(|_| Status::IoError));
+            if status.is_err() {
+                continue;
+            }
+            let mut bytes = match received {
+                Ok(bytes) if bytes.len() == limit => bytes,
+                _ => {
+                    status = Err(Status::IoError);
+                    continue;
+                }
+            };
+            if next_issue < end_page {
+                inflight.push_back(self.issue_hlog_page_read(next_issue, tail));
+                next_issue += 1;
+            }
             let start_offset = Self::page_valid_start_offset(page, begin);
-            self.validate_page_bytes(page, start_offset, &mut bytes)?;
+            if let Err(err) = self.validate_page_bytes(page, start_offset, &mut bytes) {
+                status = Err(err);
+                continue;
+            }
             if page == start_page
                 && let Some(cache) = self.cold_blocks.as_mut().and_then(std::sync::Arc::get_mut)
             {
@@ -509,6 +554,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             }
             self.hlog.load_page(page, &bytes);
         }
+        status?;
         let head = if start_page == 0 {
             Address::new(0, FIRST_VALID_OFFSET)
         } else {

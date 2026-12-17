@@ -181,7 +181,7 @@ impl<'a> ColdIndexSession<'a> {
             }
         };
         let mut request = Request::new(hash, self.mask, Change::Read, complete);
-        let status = self.session.read_configured::<false, true, _, _>(
+        let status = self.session.read_configured::<false, true, false, _, _>(
             &mut request,
             serial,
             None,

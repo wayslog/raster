@@ -192,8 +192,10 @@ impl Table {
                 continue;
             }
             // Publish the stripe before making the tentative slot visible.
+            // Acquire load synchronizes with any peer writer that set `bit`
+            // earlier so downstream readers see `bit` transitively on ARM64.
             let bit = 1 << (hash & self.mask & 63);
-            if self.occupied.load(Ordering::Relaxed) & bit == 0 {
+            if self.occupied.load(Ordering::Acquire) & bit == 0 {
                 self.occupied.fetch_or(bit, Ordering::Release);
             }
             let entry = Entry::new(Address::INVALID, tag, false);

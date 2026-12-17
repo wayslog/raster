@@ -8,25 +8,21 @@
 //! - Each 64-bit slot in `Chunk` stores `address:48 | pos_tag:3 | 0:13`, where
 //!   `pos_tag = (slot & 0x7) as u64` (`bits [51..53]` of the user key hash).
 
+use crate::codec::cold_chunk::{
+    CHUNK_RECORD_BYTES, CHUNK_SLOTS as SLOTS, OUTER_TAG_BITS, pos_tag_bits,
+};
 use crate::log::FIRST_VALID_OFFSET;
 use crate::store::Status;
 use crate::types::address::Address;
 use crate::types::kv::{Key, KeyContext, ReadContext, RmwContext, Value, ValueSlot};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub(super) const SLOTS: usize = 32;
-pub(super) const OUTER_TAG_BITS: u32 = 3;
 pub(super) const SLOT_SHIFT: u32 = Address::ADDRESS_BITS + OUTER_TAG_BITS; // 51
 const ADDRESS_MASK_48: u64 = (1u64 << 48) - 1;
 
 #[inline]
 pub(super) const fn slot_for_hash(hash: u64) -> usize {
     ((hash >> SLOT_SHIFT) as usize) & (SLOTS - 1)
-}
-
-#[inline]
-const fn pos_tag_bits(slot: usize) -> u64 {
-    ((slot as u64) & 0x7) << 48
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,7 +136,9 @@ const _: () = {
     assert!(std::mem::align_of::<ChunkKey>() == 8);
     assert!(std::mem::size_of::<Chunk>() == 256);
     assert!(std::mem::align_of::<Chunk>() == 64);
-    assert!(crate::types::record::Layout::<ChunkKey, Chunk>::size(16, 256) == 320);
+    assert!(
+        crate::types::record::Layout::<ChunkKey, Chunk>::size(16, 256) == CHUNK_RECORD_BYTES as u32
+    );
 };
 
 // SAFETY: The inline array has no padding or owned resources and every word

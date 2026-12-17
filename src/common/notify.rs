@@ -239,7 +239,13 @@ impl<T> PendingEntries<T> {
     }
 
     pub(crate) fn insert(&mut self, id: u64, value: T) {
-        if self.first.is_none() {
+        if let Some((key, existing)) = &mut self.first
+            && *key == id
+        {
+            *existing = value;
+            return;
+        }
+        if self.first.is_none() && !self.others.contains_key(&id) {
             self.first = Some((id, value));
         } else {
             self.others.insert(id, value);

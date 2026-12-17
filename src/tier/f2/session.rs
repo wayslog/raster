@@ -202,7 +202,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
                     expected,
                 }
             });
-            let status = hot.read_configured::<true, true, _, _>(
+            let status = hot.read_configured::<true, true, true, _, _>(
                 ctx,
                 serial,
                 Some(hash),

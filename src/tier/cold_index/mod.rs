@@ -101,6 +101,10 @@ impl ColdIndex {
         self.store.pending_index_floor()
     }
 
+    pub(crate) fn defer_truncate_to(&self, target: crate::types::address::Address) {
+        self.store.defer_cold_index_truncate_to(target);
+    }
+
     pub(crate) fn log(&self) -> &crate::log::HybridLog {
         self.store.hlog()
     }

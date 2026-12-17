@@ -646,9 +646,14 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
         for (i, log) in logs.into_iter().enumerate() {
             let desired_before_flush = log.begin.load().min(floor[i]);
             let desired = desired_before_flush.min(log.flushed_until());
-            let mut safe_target = desired.min(min_pins[i]);
+            let unconstrained = desired.min(min_pins[i]);
+            let mut safe_target = unconstrained;
             if i == 2 && safe_target > last_truncated[i] {
-                safe_target = safe_target.min(self.cold.cold_index().pending_read_floor());
+                let read_floor = self.cold.cold_index().pending_read_floor();
+                if read_floor < safe_target {
+                    self.cold.cold_index().defer_truncate_to(unconstrained);
+                    safe_target = read_floor;
+                }
             }
             if safe_target > last_truncated[i] {
                 log.truncate(safe_target, Box::new(|_| {}));

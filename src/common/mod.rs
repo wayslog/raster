@@ -20,6 +20,7 @@ pub(crate) fn prefetch_read(ptr: *const u8) {
         // SAFETY: PRFM is a cache hint that does not dereference the pointer.
         unsafe {
             std::arch::asm!("prfm pldl1keep, [{0}]", in(reg) ptr, options(readonly, nostack, preserves_flags));
+            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
         }
     }
     #[cfg(any(miri, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
