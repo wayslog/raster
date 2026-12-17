@@ -9,8 +9,9 @@ use crate::common::epoch::SlotId;
 use crate::common::notify::{CompletePendingFuture, drive_pending_wait};
 use crate::common::reclaim::{DiskPin, pin_for_disk};
 use crate::device::SECTOR;
-use crate::device::aligned_buf::AlignedBuf;
+use crate::device::aligned_buf::{AlignedBuf, UninitAlignedBuf};
 use crate::store::FasterKvCore;
+use crate::store::cold_blocks::{BlockRead, Fill, ReadMode, SPAN_READS, WaitingRead};
 use crate::store::cpr_gate::OpMode;
 use crate::store::ops::Outcome;
 use crate::store::state::{Action, Phase};
@@ -20,7 +21,7 @@ use crate::types::kv::{
 };
 use crate::types::record::{Layout, Record};
 use crate::types::status::Status;
-use std::io;
+use std::borrow::Cow;
 use std::sync::atomic::Ordering;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
@@ -76,7 +77,7 @@ impl Outcome {
 
 /// A record read from the device, owned in record-aligned, padded memory.
 pub(crate) struct DiskRecord {
-    buffer: AlignedBuf,
+    buffer: UninitAlignedBuf,
     len: usize,
     pub address: Address,
 }
@@ -90,7 +91,7 @@ impl DiskRecord {
     pub fn new_aligned(bytes: Vec<u8>, address: Address, align: usize) -> Self {
         let len = bytes.len();
         Self {
-            buffer: AlignedBuf::from_bytes_padded(&bytes, align),
+            buffer: AlignedBuf::from_bytes_padded(&bytes, align).into(),
             len,
             address,
         }
@@ -106,7 +107,7 @@ impl DiskRecord {
             return Err(DiskError::Corruption);
         }
         // SAFETY: the aligned buffer owns len bytes; subsequent access is staged.
-        let record = unsafe { Record::<K, V>::from_ptr(self.buffer.as_mut_ptr()) };
+        let record = unsafe { Record::<K, V>::from_ptr(self.buffer.as_raw_ptr()) };
         let info = record.info();
         if info.is_null() || info.is_skip() {
             return Err(DiskError::Corruption);
@@ -129,6 +130,12 @@ impl DiskRecord {
 pub(crate) enum DiskError {
     NeedMore(usize),
     Corruption,
+}
+
+enum IndexPrefetch {
+    Adjacent,
+    Predicted,
+    Recovered(usize),
 }
 
 pub(crate) enum Step {
@@ -341,7 +348,7 @@ impl<K: Key, V: Value, C: ReadContext<K, V>, F: FnMut(&mut C, Status), const ABO
     ) -> Step {
         loop {
             let truncations = store.truncations.load(Ordering::Acquire);
-            let outcome = store.internal_read::<ABORT, C>(&mut self.ctx, mode);
+            let outcome = store.internal_read::<ABORT, C>(self.ctx.key_hash(), &mut self.ctx, mode);
             if matches!(outcome, Outcome::Done(Status::NotFound))
                 && store.truncations.load(Ordering::Acquire) != truncations
             {
@@ -791,6 +798,12 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         )
     }
 
+    pub(crate) fn reserve_pending_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
     #[cold]
     pub(super) fn suspend_with_entry_stats(
         &mut self,
@@ -799,21 +812,18 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         lock_guard: MarkedLockGuard<'_, K, V>,
         #[cfg(feature = "stats")] tracked: Option<EntryStats>,
     ) -> Status {
-        let id = self.next_id;
-        self.next_id += 1;
+        let id = self.reserve_pending_id();
         let step = Step::from_pending::<K, V>(outcome);
         let entry = Entry {
             op: Box::new(op),
             version: self.version,
             marked: lock_guard.armed,
             awaiting_io: false,
-            address: Address::INVALID,
             #[cfg(feature = "stats")]
             tracked,
         };
-        self.pending.insert(id, entry);
         lock_guard.disarm();
-        self.advance(id, step);
+        self.advance(id, entry, step);
         Status::Pending
     }
 
@@ -860,9 +870,9 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         }
     }
 
-    fn issue(&mut self, id: u64, address: Address, len: usize) {
-        #[cfg(feature = "stats")]
-        if let Some(entry) = self.pending.get_mut(&id) {
+    #[cfg(feature = "stats")]
+    fn record_io(&mut self, id: u64) {
+        if let Some(entry) = self.pending.get_mut(id) {
             match entry.tracked.as_mut() {
                 Some(EntryStats::Local { kind, iops, .. }) => {
                     *iops = iops.saturating_add(1);
@@ -874,16 +884,103 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                 None => {}
             }
         }
-        if let Some(entry) = self.pending.get_mut(&id) {
-            entry.awaiting_io = true;
+    }
+
+    fn prefetch_index(&mut self, id: u64, offset: u64, mode: IndexPrefetch) {
+        #[cfg(not(feature = "stats"))]
+        let _ = id;
+        let Some(blocks) = self.store.cold_blocks.as_ref() else {
+            return;
+        };
+        let log = &self.store.hlog;
+        let busy = self.store.pending_ios.load(Ordering::Acquire);
+        let limit = self.store.max_pending_ios;
+        let split = matches!(mode, IndexPrefetch::Recovered(len) if len as u64 > log.page_size())
+            && (limit == 0 || busy + 2 < limit);
+        let slots = 1 + usize::from(split);
+        if (limit != 0 && busy + slots >= limit)
+            || self
+                .store
+                .pending_ios
+                .compare_exchange(busy, busy + slots, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+        {
+            return;
         }
-        let guard = self.acquire_pending_io_guard();
+        let guard = PendingIoGuard(self.store.pending_ios.clone());
+        let second = split.then(|| PendingIoGuard(self.store.pending_ios.clone()));
+        let reserved = match mode {
+            IndexPrefetch::Adjacent => blocks.reserve_adjacent(offset, &log.begin, false),
+            IndexPrefetch::Predicted => blocks.reserve_adjacent(offset, &log.begin, true),
+            IndexPrefetch::Recovered(len) => blocks
+                .reserve_recovered_neighbor(offset, len, &log.begin)
+                .map(|(fill, start)| (fill, start, len)),
+        };
+        let Some((fill, start, len)) = reserved else {
+            return;
+        };
+        #[cfg(feature = "stats")]
+        self.record_io(id);
+        let span = fill.is_span();
+        if matches!(mode, IndexPrefetch::Recovered(_)) {
+            #[cfg(feature = "stats")]
+            if split {
+                self.record_io(id);
+            }
+            return fill.read_pages(log, len, false, [Some(guard), second, None, None]);
+        }
+        let finish = move |bytes: Option<Cow<'_, [u8]>>| {
+            if let Some(bytes) = bytes
+                && bytes.len() == len
+            {
+                fill.complete(bytes, None);
+            }
+            drop(guard);
+        };
+        if span {
+            log.read_slice_async(
+                start,
+                len,
+                Box::new(move |r| finish(r.ok().map(Cow::Borrowed))),
+            );
+        } else {
+            log.read_async(
+                start,
+                len,
+                Box::new(move |r| finish(r.ok().map(Cow::Owned))),
+            );
+        }
+    }
+
+    fn deliver_read(&self, id: u64) -> impl Fn(Option<DiskRecord>) + Send + use<K, V> {
         let responses = self.responses.clone();
         let notifier = self.notifier.clone();
-        let read_len = if self.store.hlog.is_direct_device() {
-            let page_rem =
-                usize::try_from(self.store.hlog.page_size().saturating_sub(address.offset()))
-                    .unwrap_or(usize::MAX);
+        move |disk| {
+            responses
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((id, disk));
+            notifier.notify();
+        }
+    }
+
+    fn queue_cached_read(&mut self, id: u64, disk: DiskRecord) {
+        if self.pending.len() == 1 && self.ready_response.is_none() {
+            self.ready_response = Some((id, Some(disk)));
+            self.notifier.notify();
+        } else {
+            self.deliver_read(id)(Some(disk));
+        }
+    }
+
+    fn issue(&mut self, id: u64, address: Address, len: usize) -> [Option<u64>; 2] {
+        let mut targets = [None; 2];
+        let store = self.store;
+        let log = &store.hlog;
+        let direct = log.is_direct_device();
+        let read_len = if direct {
+            let page_rem = usize::try_from(log.page_size().saturating_sub(address.offset()))
+                .unwrap_or(usize::MAX);
             let sector_end = (address.offset() + len as u64).next_multiple_of(SECTOR);
             usize::try_from(sector_end - address.offset())
                 .unwrap_or(usize::MAX)
@@ -892,29 +989,191 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         } else {
             len
         };
-        self.store.hlog.read_async(
+        let align = Layout::<K, V>::RECORD_ALIGN;
+        let record = move |buffer: AlignedBuf| DiskRecord {
+            buffer: buffer.into(),
+            len: read_len,
             address,
-            read_len,
-            Box::new(move |result| {
-                // Decrement pending I/O count strictly before making the response
-                // observable to `complete_pending`, while unwinding safely on panic.
-                drop(guard);
-                let result = result.and_then(|bytes| {
-                    if bytes.len() == read_len {
-                        Ok(bytes)
-                    } else {
-                        Err(io::Error::from(io::ErrorKind::UnexpectedEof))
-                    }
-                });
-                {
-                    responses
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .push((id, result));
+        };
+        let mut start = address;
+        let mut size = read_len;
+        let mut record_offset = 0;
+        let mut fill = None;
+        let mut whole_pages = false;
+        if let Some(blocks) = &store.cold_blocks
+            && address.page() < log.head.load().page()
+        {
+            let offset = log.device_offset(address);
+            let sequential = self.read_pattern.observe(offset, direct);
+            let begin = log.begin.load();
+            let page_read = blocks.needs_index_page(address, begin);
+            let distant = !page_read && self.read_pattern.distant_run(blocks);
+            let cached = blocks.find_index(address, len, align);
+            let targeted = distant && !self.read_pattern.revisiting();
+            let repeated = distant && !targeted;
+            if targeted {
+                targets = self.read_pattern.targets(log.page_size());
+            } else if (repeated || (cached.is_some() && sequential))
+                && let Some(offsets) = self.read_pattern.adjacent(log.page_size())
+            {
+                for next in offsets.into_iter().flatten() {
+                    self.prefetch_index(id, next, IndexPrefetch::Adjacent);
                 }
-                notifier.notify();
-            }),
-        );
+            }
+            if let Some(buffer) = cached {
+                self.queue_cached_read(
+                    id,
+                    DiskRecord {
+                        buffer: buffer.into(),
+                        len,
+                        address,
+                    },
+                );
+                return targets;
+            }
+            let mode = if targeted {
+                ReadMode::Predicted
+            } else if sequential || repeated {
+                ReadMode::Sequential
+            } else {
+                ReadMode::Adaptive
+            };
+            let read = if page_read {
+                blocks.index_page_read(address, begin, store.num_active_sessions() > 1)
+            } else {
+                blocks.lookup(offset, len, align, mode)
+            };
+            match read {
+                BlockRead::Hit(buffer) => {
+                    self.queue_cached_read(
+                        id,
+                        DiskRecord {
+                            buffer: buffer.into(),
+                            len,
+                            address,
+                        },
+                    );
+                    return targets;
+                }
+                BlockRead::Flushed(buffer) => {
+                    self.queue_cached_read(
+                        id,
+                        DiskRecord {
+                            buffer,
+                            len,
+                            address,
+                        },
+                    );
+                    return targets;
+                }
+                BlockRead::Read { prefix, len } if direct || sequential => {
+                    let skip = (offset % SECTOR) as usize;
+                    let (prefix, len) = if targeted {
+                        (skip, read_len + skip)
+                    } else {
+                        // Only a device request needs the trailing sector bytes.
+                        (prefix, len.max(prefix + read_len))
+                    };
+                    let expanded = targeted || len > read_len + skip;
+                    let subscribe = || {
+                        let deliver = self.deliver_read(id);
+                        WaitingRead {
+                            buffer: None,
+                            range: prefix..prefix + read_len,
+                            align,
+                            deliver: Box::new(move |buffer| deliver(buffer.map(record))),
+                        }
+                    };
+                    let base = offset - prefix as u64;
+                    match blocks.fill(base, expanded.then_some(len), subscribe) {
+                        Fill::Joined => {
+                            if page_read {
+                                self.prefetch_index(id, base, IndexPrefetch::Recovered(len));
+                            }
+                            return targets;
+                        }
+                        Fill::Bypass => {}
+                        Fill::Submit(request) => {
+                            fill = Some(request);
+                            whole_pages = page_read;
+                            start = Address::new(base / log.page_size(), base % log.page_size());
+                            record_offset = prefix;
+                            size = len;
+                        }
+                    }
+                }
+                BlockRead::Read { .. } | BlockRead::Bypass => {}
+            }
+        }
+        #[cfg(feature = "stats")]
+        self.record_io(id);
+        let guard = self.acquire_pending_io_guard();
+        let deliver = self.deliver_read(id);
+        if whole_pages {
+            let owner = WaitingRead {
+                range: record_offset..record_offset + read_len,
+                align,
+                buffer: None,
+                deliver: Box::new(move |buf| deliver(buf.map(record))),
+            };
+            let pages = fill.expect("reserved index range");
+            let shared = pages.register_pages(owner);
+            // Leave room for a demand read on every independent range.
+            // A competing submission can always take priority over this lane.
+            let busy = store.pending_ios.load(Ordering::Acquire);
+            let limit = store.max_pending_ios;
+            let extra = if size as u64 == log.page_size() { 3 } else { 1 };
+            let split = (limit == 0 || busy + SPAN_READS + extra <= limit)
+                && store
+                    .pending_ios
+                    .compare_exchange(busy, busy + extra, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok();
+            let mut guards = [Some(guard), None, None, None];
+            if split {
+                for item in &mut guards[1..=extra] {
+                    *item = Some(PendingIoGuard(store.pending_ios.clone()));
+                    #[cfg(feature = "stats")]
+                    self.record_io(id);
+                }
+            }
+            pages.read_pages(log, size, true, guards);
+            let single =
+                split && size as u64 == log.page_size() && store.num_active_sessions() == 1;
+            if let Some(offset) = shared.or_else(|| single.then(|| log.device_offset(start))) {
+                self.prefetch_index(id, offset, IndexPrefetch::Recovered(size));
+            }
+            return targets;
+        }
+        let span = fill.as_ref().is_some_and(|f| f.is_span());
+        let start_time = fill.as_ref().and_then(|f| f.sample_start(size));
+        let finish = move |result: Option<Cow<'_, [u8]>>| {
+            drop(guard);
+            let disk = result.filter(|bytes| bytes.len() == size).map(|bytes| {
+                let buffer = AlignedBuf::from_bytes_padded(
+                    &bytes[record_offset..record_offset + read_len],
+                    align,
+                );
+                if let Some(fill) = fill {
+                    fill.complete(bytes, start_time);
+                }
+                record(buffer)
+            });
+            deliver(disk);
+        };
+        if span {
+            log.read_slice_async(
+                start,
+                size,
+                Box::new(move |r| finish(r.ok().map(Cow::Borrowed))),
+            );
+        } else {
+            log.read_async(
+                start,
+                size,
+                Box::new(move |r| finish(r.ok().map(Cow::Owned))),
+            );
+        }
+        targets
     }
 
     fn issue_guarded(&mut self, id: u64, address: Address, len: usize) {
@@ -926,7 +1185,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         impl<K: Key, V: Value> Drop for IssueGuard<'_, '_, K, V> {
             fn drop(&mut self) {
                 if self.armed
-                    && let Some(entry) = self.session.pending.remove(&self.id)
+                    && let Some(entry) = self.session.pending.remove(self.id)
                     && entry.marked
                     && let Some(locks) = self.session.store.locks()
                 {
@@ -939,14 +1198,18 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
             id,
             armed: true,
         };
-        guard.session.issue(id, address, len);
+        let targets = guard.session.issue(id, address, len);
+        for at in targets.into_iter().flatten() {
+            guard
+                .session
+                .prefetch_index(id, at, IndexPrefetch::Predicted);
+        }
         guard.armed = false;
     }
 
-    pub(super) fn advance(&mut self, id: u64, step: Step) {
+    pub(super) fn advance(&mut self, id: u64, mut entry: Entry<K, V>, step: Step) {
         match step {
             Step::Done => {
-                let entry = self.pending.remove(&id).expect("pending entry");
                 #[cfg(feature = "stats")]
                 if let Some(EntryStats::Local {
                     kind,
@@ -976,16 +1239,19 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                 len,
                 marked,
             } => {
-                self.pending.get_mut(&id).expect("pending entry").marked |= marked;
-                self.pending.get_mut(&id).expect("pending entry").address = address;
+                entry.marked |= marked;
+                entry.awaiting_io = true;
+                self.pending.insert(id, entry);
                 self.issue_guarded(id, address, len);
             }
             Step::RetryLater { marked } => {
-                self.pending.get_mut(&id).expect("pending entry").marked |= marked;
+                entry.marked |= marked;
+                self.pending.insert(id, entry);
                 self.retry.push(id);
             }
             Step::Park { marked } => {
-                self.pending.get_mut(&id).expect("pending entry").marked |= marked;
+                entry.marked |= marked;
+                self.pending.insert(id, entry);
             }
         }
     }
@@ -1012,7 +1278,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
     /// a panic inside a user completion callback never leaves a stranded entry
     /// or leaked old-side checkpoint lock behind for `Session::drop`.
     fn run_pending_entry(&mut self, id: u64, resume_disk: Option<Option<DiskRecord>>) {
-        let Some(mut entry) = self.pending.remove(&id) else {
+        let Some(mut entry) = self.pending.remove(id) else {
             return;
         };
         entry.awaiting_io = false;
@@ -1068,52 +1334,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
             *inv = inv.saturating_add(invalidations);
         }
         unwind.marked = false;
-        match step {
-            Step::Done => {
-                #[cfg(feature = "stats")]
-                if let Some(EntryStats::Local {
-                    kind,
-                    iops,
-                    invalidations,
-                    started,
-                }) = entry.tracked
-                {
-                    self.store
-                        .stats
-                        .record_pending_finish(kind, iops, invalidations);
-                    self.store
-                        .stats
-                        .latency
-                        .record_us(started.elapsed().as_micros().min(u64::MAX as u128) as u64);
-                }
-                if entry.marked {
-                    let locks = self
-                        .store
-                        .locks()
-                        .expect("marked requests outlive the checkpoint");
-                    locks.unlock_old(entry.op.hash());
-                }
-            }
-            Step::Read {
-                address,
-                len,
-                marked,
-            } => {
-                entry.marked |= marked;
-                entry.address = address;
-                self.pending.insert(id, entry);
-                self.issue_guarded(id, address, len);
-            }
-            Step::RetryLater { marked } => {
-                entry.marked |= marked;
-                self.pending.insert(id, entry);
-                self.retry.push(id);
-            }
-            Step::Park { marked } => {
-                entry.marked |= marked;
-                self.pending.insert(id, entry);
-            }
-        }
+        self.advance(id, entry, step);
     }
 
     /// Drains ready asynchronous disk responses without refreshing the state
@@ -1140,18 +1361,32 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
             }
         }
         let mut progressed = false;
-        loop {
+        while !self.pending.is_empty()
+            || self.in_checkpoint()
+            || self.store.hlog.has_pending_flushes()
+        {
+            if let Some(response) = self.ready_response.take() {
+                progressed = true;
+                self.process_response(response);
+                continue;
+            }
             self.store.hlog.try_complete_device();
-            let batch = std::mem::take(
-                &mut *self
-                    .responses
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner),
-            );
-            if batch.is_empty() {
+            let mut responses = self
+                .responses
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if responses.is_empty() {
                 break;
             }
             progressed = true;
+            if responses.len() == 1 {
+                let response = responses.pop().unwrap();
+                drop(responses);
+                self.process_response(response);
+                continue;
+            }
+            let batch = std::mem::take(&mut *responses);
+            drop(responses);
             let responses = self.responses.clone();
             let mut cursor = RemainingResponses {
                 responses: &responses,
@@ -1159,17 +1394,15 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
             };
             // Staged record reads can complete synchronously. Drain their
             // ready continuations before returning to the caller's work.
-            for (id, result) in cursor.remaining.by_ref() {
-                let address = self.pending.get(&id).map(|e| e.address);
-                if let Some(address) = address {
-                    let disk = result.ok().map(|bytes| {
-                        DiskRecord::new_aligned(bytes, address, Layout::<K, V>::RECORD_ALIGN)
-                    });
-                    self.run_pending_entry(id, Some(disk));
-                }
+            for response in cursor.remaining.by_ref() {
+                self.process_response(response);
             }
         }
         progressed
+    }
+
+    fn process_response(&mut self, (id, disk): Response) {
+        self.run_pending_entry(id, Some(disk));
     }
 
     /// Refreshes the epoch/state machine and runs any queued `RetryLater` entries.
@@ -1301,7 +1534,7 @@ mod disk_record_tests {
             assert_eq!(*record.key(), 42);
             assert_eq!(*record.value(), 7);
             assert_eq!(record.size(), 24);
-            assert_eq!(*disk.buffer.as_mut_ptr().cast::<u64>().add(2), 7);
+            assert_eq!(*disk.buffer.as_raw_ptr().cast::<u64>().add(2), 7);
         }
     }
 
@@ -1317,5 +1550,287 @@ mod disk_record_tests {
             empty.record::<u64, u8>(4096),
             Err(DiskError::Corruption)
         ));
+    }
+}
+
+#[cfg(test)]
+mod prefetch_tests {
+    use super::*;
+    use crate::device::{Device, DeviceOptions, ReadCallback, WriteCallback};
+    use crate::log::LogConfig;
+    use crate::store::{FasterKv, StoreConfig};
+    use std::sync::Arc;
+
+    #[derive(Default)]
+    struct Deferred(Mutex<Option<ReadCallback>>);
+
+    impl Device for Deferred {
+        fn is_direct(&self) -> bool {
+            true
+        }
+
+        unsafe fn write_async(&self, _: u64, _: *const u8, _: usize, _: WriteCallback) {
+            unreachable!()
+        }
+
+        fn read_async(&self, offset: u64, len: usize, done: ReadCallback) {
+            assert_eq!(offset, (1 << 22) + (128 << 10));
+            assert_eq!(len, 128 << 10);
+            assert!(self.0.lock().unwrap().replace(done).is_none());
+        }
+    }
+
+    #[derive(Default)]
+    struct Reads(Mutex<Vec<(u64, usize)>>);
+
+    impl Device for Reads {
+        fn is_direct(&self) -> bool {
+            true
+        }
+
+        unsafe fn write_async(&self, _: u64, _: *const u8, _: usize, _: WriteCallback) {
+            unreachable!()
+        }
+
+        fn read_async(&self, offset: u64, len: usize, done: ReadCallback) {
+            self.0.lock().unwrap().push((offset, len));
+            done(Ok(vec![0; len]));
+        }
+    }
+    #[test]
+    fn cold_cache_copies_requested_bytes_and_keeps_device_reads_sector_aligned() {
+        let device = Arc::new(Reads::default());
+        let store = FasterKv::<u64, [u8; 512]>::with_device_cold_index_store(
+            StoreConfig {
+                index_buckets: 8,
+                max_sessions: 1,
+                log: LogConfig {
+                    page_bits: 16,
+                    memory_pages: 8,
+                    mutable_fraction: 0.5,
+                },
+                device: DeviceOptions {
+                    direct: true,
+                    pre_allocate: false,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            device.clone(),
+        );
+        let mut session = store.start_session();
+        session.store.hlog.head.store(Address::new(1, 0));
+        let address = Address::new(0, 64);
+        let mut read = |id, len| {
+            session.issue_guarded(id, address, len);
+            let (completed, disk) = session.responses.lock().unwrap().pop().unwrap();
+            assert_eq!(completed, id);
+            disk.unwrap().len
+        };
+        assert_eq!(read(1, 528), 960);
+        assert_eq!(read(2, 528), 528);
+        assert_eq!(read(3, 832), 832);
+        assert_eq!(*device.0.lock().unwrap(), [(0, 1024)]);
+        assert_eq!(store.pending_ios(), 0);
+    }
+
+    #[test]
+    fn strided_reads_submit_demand_before_two_predictions() {
+        let device = Arc::new(Reads::default());
+        let store = FasterKv::<u64, [u8; 304]>::with_device_cold_index_store(
+            StoreConfig {
+                index_buckets: 8,
+                max_sessions: 1,
+                log: LogConfig {
+                    page_bits: 22,
+                    memory_pages: 64,
+                    mutable_fraction: 0.5,
+                },
+                device: DeviceOptions {
+                    direct: true,
+                    pre_allocate: false,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            device.clone(),
+        );
+        let mut session = store.start_session();
+        session.store.hlog.head.store(Address::new(2, 0));
+        let page = 1 << 22;
+        let step = 320 * 80;
+        session.read_pattern.observe(page, true);
+        session.read_pattern.observe(page + step, true);
+        session.issue_guarded(1, Address::new(1, 2 * step), 320);
+        assert_eq!(
+            *device.0.lock().unwrap(),
+            [2, 3, 4].map(|i| (page + i * step, 512))
+        );
+        assert_eq!(store.pending_ios(), 0);
+    }
+
+    #[test]
+    fn shared_recovered_reads_respect_demand_and_prefetch_limits() {
+        use crate::device::ReadChunkCallback;
+        type Request = (u64, usize, usize, ReadChunkCallback);
+        #[derive(Default)]
+        struct PageReads(Mutex<Vec<Request>>);
+
+        impl Device for PageReads {
+            fn is_direct(&self) -> bool {
+                true
+            }
+
+            unsafe fn write_async(&self, _: u64, _: *const u8, _: usize, _: WriteCallback) {
+                unreachable!()
+            }
+
+            fn read_async(&self, _: u64, _: usize, _: ReadCallback) {
+                unreachable!()
+            }
+            fn read_chunks_async(
+                &self,
+                offset: u64,
+                len: usize,
+                chunk: usize,
+                done: ReadChunkCallback,
+            ) {
+                self.0.lock().unwrap().push((offset, len, chunk, done));
+            }
+        }
+
+        let mut sample = vec![0; 128 << 10];
+        for row in sample.as_chunks_mut::<320>().0 {
+            row[64] = 1;
+        }
+        for (limit, expected) in [(3, 2), (4, 3), (5, 4), (128, 8), (0, 8)] {
+            let device = Arc::new(PageReads::default());
+            let mut store = FasterKv::<u64, [u8; 304]>::with_device_cold_index_store(
+                StoreConfig {
+                    index_buckets: 8,
+                    max_sessions: 2,
+                    log: LogConfig {
+                        page_bits: 23,
+                        memory_pages: 32,
+                        mutable_fraction: 0.5,
+                    },
+                    device: DeviceOptions {
+                        max_pending_ios: limit,
+                        direct: true,
+                        pre_allocate: false,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                device.clone(),
+            );
+            let core = store.core_mut();
+            let cache = Arc::get_mut(core.cold_blocks.as_mut().unwrap()).unwrap();
+            cache.restore_index(core.hlog.begin.load(), 8, &sample);
+            core.hlog.head.store(Address::new(8, 0));
+            {
+                let mut session = store.start_session();
+                session.issue_guarded(0, Address::new(1, 320), 320);
+                let streams = if limit == 0 || limit >= 8 { 4 } else { 1 };
+                let requests = std::mem::take(&mut *device.0.lock().unwrap());
+                assert_eq!(requests.len(), streams);
+                assert_eq!(store.pending_ios(), streams);
+                let mut next = 1 << 23;
+                for (offset, len, chunk, mut done) in requests {
+                    assert_eq!(offset, next);
+                    assert_eq!(chunk, 1 << 19);
+                    assert_eq!(len % chunk, 0);
+                    next += len as u64;
+                    done(Err(std::io::Error::other("read failed")));
+                }
+                assert_eq!(next, 2 << 23);
+                assert_eq!(store.pending_ios(), 0);
+                assert_eq!(session.responses.lock().unwrap().len(), 1);
+            }
+            let mut session = store.start_session();
+            let _peer = store.start_session();
+            for (id, page) in [2, 3, 5, 4].into_iter().enumerate() {
+                session.issue_guarded(id as u64, Address::new(page, 320), 320);
+                if id == 1 {
+                    assert_eq!(store.pending_ios(), if expected == 8 { 2 } else { 1 });
+                } else if id == 2 {
+                    assert_eq!(
+                        store.pending_ios(),
+                        if expected == 8 { 6 } else { expected.min(4) }
+                    );
+                }
+            }
+            assert_eq!(store.pending_ios(), expected);
+            let reads = std::mem::take(&mut *device.0.lock().unwrap());
+            assert_eq!(reads.len(), expected);
+            let pages = if expected <= 3 {
+                &[(2, 2), (4, 2), (0, 2)][..]
+            } else if expected == 4 {
+                &[(2, 2), (4, 2), (0, 1), (1, 1)][..]
+            } else {
+                &[
+                    (2, 1),
+                    (3, 1),
+                    (4, 1),
+                    (5, 1),
+                    (0, 1),
+                    (1, 1),
+                    (6, 1),
+                    (7, 1),
+                ][..]
+            };
+            for ((offset, len, chunk, mut done), &(page, count)) in reads.into_iter().zip(pages) {
+                assert_eq!((offset, len), (page << 23, count << 23));
+                let companion = expected == 8 && matches!(page, 3 | 5);
+                assert_eq!(chunk, if companion { 2 << 20 } else { 4 << 20 });
+                done(Err(std::io::Error::other("read failed")));
+            }
+            assert_eq!(store.pending_ios(), 0);
+            assert_eq!(store.pending_index_floor(), Address::MAX);
+            assert_eq!(session.responses.lock().unwrap().len(), 4);
+        }
+    }
+
+    #[test]
+    fn prefetch_leaves_capacity_for_demand_and_releases_failed_reservations() {
+        let device = Arc::new(Deferred::default());
+        let store = FasterKv::<u64, [u8; 304]>::with_device_cold_index_store(
+            StoreConfig {
+                index_buckets: 8,
+                max_sessions: 1,
+                log: LogConfig {
+                    page_bits: 22,
+                    memory_pages: 64,
+                    mutable_fraction: 0.5,
+                },
+                device: DeviceOptions {
+                    max_pending_ios: 2,
+                    direct: true,
+                    pre_allocate: false,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            device.clone(),
+        );
+        let mut session = store.start_session();
+        let first = (1 << 22) + (128 << 10);
+        let foreground = session.acquire_pending_io_guard();
+        session.prefetch_index(1, first, IndexPrefetch::Adjacent);
+        assert!(device.0.lock().unwrap().is_none());
+        drop(foreground);
+        for result in [Err(std::io::Error::other("read failed")), Ok(vec![0; 8])] {
+            session.prefetch_index(1, first, IndexPrefetch::Adjacent);
+            assert_eq!(store.pending_ios(), 1);
+            assert_eq!(store.pending_index_floor(), Address::new(1, 128 << 10));
+            session.prefetch_index(1, first + (128 << 10), IndexPrefetch::Adjacent);
+            let done = device.0.lock().unwrap().take().unwrap();
+            done(result);
+            assert_eq!(store.pending_ios(), 0);
+            assert_eq!(store.pending_index_floor(), Address::MAX);
+        }
+        session.store.hlog.begin.store(Address::new(1, 256 << 10));
+        session.prefetch_index(1, first, IndexPrefetch::Adjacent);
+        assert!(device.0.lock().unwrap().is_none());
     }
 }

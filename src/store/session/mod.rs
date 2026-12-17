@@ -23,10 +23,10 @@ use super::ops::Outcome;
 use super::state::Phase;
 use crate::codec::SessionRecord;
 use crate::common::epoch::SlotId;
+use crate::common::notify::PendingEntries;
 use crate::common::notify::{__sealed::PendingDriver, PendingNotifier};
 use crate::common::reclaim::DiskPin;
 use crate::store::scan::{LogScanner, ScanPage};
-use crate::types::address::Address;
 use crate::types::guid::Guid;
 use crate::types::kv::{
     DeleteContext, Key, KeyContext, ReadContext, RmwContext, UpsertContext, Value,
@@ -34,8 +34,6 @@ use crate::types::kv::{
 use crate::types::options::{DeleteOptions, ReadOptions, RmwOptions};
 use crate::types::record::AlignedWords;
 use crate::types::status::Status;
-use std::collections::HashMap;
-use std::io;
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -44,7 +42,7 @@ use std::time::Duration;
 #[cfg(feature = "stats")]
 use std::time::Instant;
 
-pub(super) type Response = (u64, io::Result<Vec<u8>>);
+pub(super) type Response = (u64, Option<pending::DiskRecord>);
 
 pub(super) struct PendingIoGuard(pub(super) Arc<AtomicUsize>);
 
@@ -109,7 +107,6 @@ pub(super) struct Entry<K, V> {
     pub(super) marked: bool,
     /// True while a device `read_async` callback is currently outstanding for this entry.
     pub(super) awaiting_io: bool,
-    pub(super) address: Address,
     #[cfg(feature = "stats")]
     pub(super) tracked: Option<EntryStats>,
 }
@@ -127,8 +124,10 @@ pub struct Session<'a, K: Key, V: Value> {
     /// Serial at the switch to version v+1; persisted by the checkpoint.
     pub(super) checkpoint_serial: u64,
     pub(super) next_id: u64,
-    pub(super) pending: HashMap<u64, Entry<K, V>>,
+    read_pattern: super::cold_blocks::ReadPattern,
+    pub(super) pending: PendingEntries<Entry<K, V>>,
     pub(super) responses: Arc<Mutex<Vec<Response>>>,
+    pub(super) ready_response: Option<Response>,
     /// Pending operations to re-run after the next refresh.
     pub(super) retry: Vec<u64>,
     /// Requests with smaller ids were issued before the current GC started.
@@ -178,7 +177,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
     where
         C: ReadContext<K, V> + Clone + 'static,
     {
-        self.read_configured::<false, false, C, _>(ctx, serial, C::on_complete)
+        self.read_configured::<false, false, C, _>(ctx, serial, None, C::on_complete)
     }
 
     pub fn read_with_options<C>(&mut self, ctx: &mut C, serial: u64, options: ReadOptions) -> Status
@@ -186,9 +185,9 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         C: ReadContext<K, V> + Clone + 'static,
     {
         if options.abort_if_tombstone {
-            self.read_configured::<true, false, C, _>(ctx, serial, C::on_complete)
+            self.read_configured::<true, false, C, _>(ctx, serial, None, C::on_complete)
         } else {
-            self.read_configured::<false, false, C, _>(ctx, serial, C::on_complete)
+            self.read_configured::<false, false, C, _>(ctx, serial, None, C::on_complete)
         }
     }
 
@@ -197,6 +196,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         &mut self,
         ctx: &mut C,
         serial: u64,
+        prefetched_hash: Option<u64>,
         complete: F,
     ) -> Status
     where
@@ -216,13 +216,15 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         // while the session switches versions.
         let previous = std::mem::replace(&mut self.serial, serial);
         let mut complete = complete;
+        // KeyContext keeps the hash stable through retries and pending clones.
+        let hash = prefetched_hash.unwrap_or_else(|| ctx.key_hash());
         loop {
             let truncations = if CHECK_TRUNCATIONS {
                 self.store.truncations.load(Ordering::Acquire)
             } else {
                 0
             };
-            match self.store.internal_read::<ABORT, C>(ctx, self.mode()) {
+            match self.store.internal_read::<ABORT, C>(hash, ctx, self.mode()) {
                 Outcome::Done(Status::NotFound)
                     if CHECK_TRUNCATIONS
                         && self.store.truncations.load(Ordering::Acquire) != truncations =>

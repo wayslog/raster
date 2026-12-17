@@ -8,9 +8,8 @@ use crate::store::{FasterKvCore, Status};
 use crate::types::address::Address;
 use crate::types::kv::{Key, KeyContext, ReadContext, RmwContext, Value, delegate_key_context};
 use crate::types::record::AlignedUninitBlock;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::ops::ControlFlow;
-use std::rc::Rc;
 use std::sync::PoisonError;
 
 #[cfg(test)]
@@ -252,16 +251,13 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
             OldLockGuard::new(self.store.hot.core(), self.hot().slot_index(), hash, locked);
 
         let ready = self.ready.clone();
-        let entry_id_cell = Rc::new(Cell::new(None::<u64>));
-        let entry_id_cb = entry_id_cell.clone();
+        let entry_id = self.hot_mut().reserve_pending_id();
         let mut read = ColdValueRead {
             ctx: ctx.clone(),
             words: Vec::new(),
             complete: move |ctx: &mut C, words: Vec<AlignedUninitBlock>, status| {
                 let mut pending = ctx.clone();
-                let entry_id_cb = entry_id_cb.clone();
                 ready.push(Box::new(move |session| {
-                    let entry_id = entry_id_cb.get().expect("parked routed RMW entry id");
                     session.continue_routed_rmw_after_cold(
                         entry_id,
                         &mut pending,
@@ -277,8 +273,9 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
         let flow = match cold_status {
             Status::Pending => {
                 let marked = old_lock.is_armed();
-                let id = self.with_hot(|hot| {
+                self.with_hot(|hot| {
                     hot.park_external(
+                        entry_id,
                         hash,
                         marked,
                         #[cfg(feature = "stats")]
@@ -286,7 +283,6 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
                     )
                 });
                 old_lock.disarm();
-                entry_id_cell.set(Some(id));
                 ControlFlow::Break(Status::Pending)
             }
             Status::Ok => self.try_publish_rmw_sync(
@@ -383,8 +379,10 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
             Outcome::RetryLater { marked } => {
                 let hash = ctx.key_hash();
                 let marked = old_lock.is_armed() || marked;
-                let id = self.with_hot(|hot| {
+                let id = self.hot_mut().reserve_pending_id();
+                self.with_hot(|hot| {
                     hot.park_external(
+                        id,
                         hash,
                         marked,
                         #[cfg(feature = "stats")]

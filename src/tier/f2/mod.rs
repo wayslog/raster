@@ -579,6 +579,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
                 return Err(err);
             }
         };
+        let buckets = hot.bucket_hint();
         hot.park_epoch();
         let mut cold = match self.cold.try_start_session_with_guid_result(guid) {
             Ok(session) => session,
@@ -604,6 +605,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
                 .insert(guid);
         }
         Ok(F2Session {
+            buckets,
             store: self,
             guid,
             user,
@@ -643,7 +645,10 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
         for (i, log) in logs.into_iter().enumerate() {
             let desired_before_flush = log.begin.load().min(floor[i]);
             let desired = desired_before_flush.min(log.flushed_until());
-            let safe_target = desired.min(min_pins[i]);
+            let mut safe_target = desired.min(min_pins[i]);
+            if i == 2 && safe_target > last_truncated[i] {
+                safe_target = safe_target.min(self.cold.cold_index().pending_read_floor());
+            }
             if safe_target > last_truncated[i] {
                 log.truncate(safe_target, Box::new(|_| {}));
                 last_truncated[i] = safe_target;

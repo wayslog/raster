@@ -1,10 +1,10 @@
 //! Session epoch refresh and cooperative CPR / GC / index-growth phase transitions.
 use super::{Entry, Session};
 use crate::codec::SessionRecord;
+use crate::common::notify::PendingEntries;
 use crate::store::FasterKvCore;
 use crate::store::state::{Action, Phase, SystemState};
 use crate::types::kv::{Key, Value};
-use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 
 impl<K: Key, V: Value> Session<'_, K, V> {
@@ -226,7 +226,7 @@ impl<K: Key, V: Value> Session<'_, K, V> {
     }
 
     /// Takes the old-side lock for every request issued before PREPARE.
-    fn mark_all_pending(store: &FasterKvCore<K, V>, pending: &mut HashMap<u64, Entry<K, V>>) {
+    fn mark_all_pending(store: &FasterKvCore<K, V>, pending: &mut PendingEntries<Entry<K, V>>) {
         let locks = store.locks().expect("checkpoint locks exist in PREPARE");
         for entry in pending.values_mut().filter(|e| !e.marked) {
             assert!(

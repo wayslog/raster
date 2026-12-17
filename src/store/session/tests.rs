@@ -2,6 +2,7 @@ use super::*;
 use crate::common::reclaim::ReclaimTracker;
 use crate::log::LogConfig;
 use crate::store::{FasterKv, StoreConfig};
+use crate::types::address::Address;
 use crate::types::bytes::{BytesRead, BytesRmw, BytesUpsert, SpanByte, SpanByteKey};
 
 #[test]
@@ -34,7 +35,7 @@ fn cold_checkpoint_commits_when_the_last_session_leaves_before_start() {
         for invalid in [bad_log, bad_device] {
             assert_eq!(
                 open(invalid).err().unwrap().kind(),
-                io::ErrorKind::InvalidInput
+                std::io::ErrorKind::InvalidInput
             );
         }
         let memory = open(config()).unwrap();
@@ -147,7 +148,7 @@ fn advancing_begin_before_the_first_disk_pin_releases_each_prepare_lock() {
     assert_eq!(session.phase(), Phase::Prepare);
     let first = session
         .store
-        .internal_read::<false, _>(&mut read, session.mode());
+        .internal_read::<false, _>(read.key_hash(), &mut read, session.mode());
     let second = session.store.internal_rmw::<true, false, _>(
         session.slot(),
         &mut rmw,

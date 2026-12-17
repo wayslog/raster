@@ -280,6 +280,19 @@ impl HybridLog {
         frame.wrapping_add(address.offset() as usize)
     }
 
+    /// Bring a resident header closer while the index callback is queued.
+    /// The eventual read still checks the log bounds under its own epoch.
+    #[inline(always)]
+    pub(crate) fn prefetch_for_read(&self, address: Address, min_size: usize) {
+        let ptr = self.get(address);
+        crate::common::prefetch_read(ptr);
+        // A key or value can start on the next cache line. Overlap its
+        // load with the deferred callback without scanning a large value.
+        if (ptr.addr() & 63) + min_size > 64 {
+            crate::common::prefetch_read(ptr.wrapping_add(64));
+        }
+    }
+
     /// Hints that the record at `address` is about to be updated, so its cache
     /// line is fetched once in exclusive state instead of shared then upgraded.
     /// Prefetches never fault, so any address is acceptable. A compiler fence
@@ -705,6 +718,20 @@ impl HybridLog {
             .read_async(self.device_offset(address), len, done);
     }
 
+    pub(crate) fn read_slice_async(
+        &self,
+        address: Address,
+        len: usize,
+        done: crate::device::ReadSliceCallback,
+    ) {
+        self.device
+            .read_slice_async(self.device_offset(address), len, done);
+    }
+
+    pub(crate) fn has_pending_flushes(&self) -> bool {
+        self.storage.pending_flushes.load(Ordering::Acquire) != 0
+    }
+
     /// Opportunistically reaps completed asynchronous I/Os from the device.
     #[inline]
     pub(crate) fn try_complete_device(&self) -> bool {
@@ -714,7 +741,7 @@ impl HybridLog {
 
 impl Drop for HybridLog {
     fn drop(&mut self) {
-        while self.storage.pending_flushes.load(Ordering::Acquire) != 0 {
+        while self.has_pending_flushes() {
             if !self.device.try_complete() {
                 std::thread::yield_now();
             }

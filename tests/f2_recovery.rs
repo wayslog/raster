@@ -1528,6 +1528,9 @@ fn concurrent_f2_simultaneous_checkpoint_starts_and_drop_op_panic() {
     let cfg = config(&dir);
     let mut store = Arc::new(Store::open(cfg.clone()).unwrap());
     for _round in 0..5 {
+        // Keep the winning checkpoint in its hot phase until every contender
+        // has tried to start one, even if a thread is descheduled at the barrier.
+        let paused_session = store.try_start_session().unwrap();
         let racers = 4usize;
         let barrier = Arc::new(Barrier::new(racers));
         let winners: usize = std::thread::scope(|scope| {
@@ -1548,6 +1551,11 @@ fn concurrent_f2_simultaneous_checkpoint_starts_and_drop_op_panic() {
             handles.into_iter().map(|h| h.join().unwrap()).sum()
         });
         assert_eq!(winners, 1, "exactly one racing checkpoint_async must win");
+        assert_eq!(
+            store.checkpoint_phase(),
+            F2CheckpointPhase::HotStoreCheckpoint
+        );
+        drop(paused_session);
         assert_eq!(store.wait_for_checkpoint(), Ok(()));
     }
     // `core_mut()` (via quiescent checkpoint) must observe the live worker cleanly joined.

@@ -14,7 +14,29 @@ pub struct Table {
     pub(super) overflow_buckets: AtomicU64,
 }
 
+/// Only the primary bucket array is needed for a read hint. Never
+/// follow an overflow link before entering the index epoch.
+#[derive(Clone, Copy)]
+pub(crate) struct BucketHint {
+    base: *const Bucket,
+    mask: u64,
+}
+
+impl BucketHint {
+    #[inline(always)]
+    pub(crate) fn prefetch(self, hash: u64) {
+        crate::common::prefetch_read(self.base.wrapping_add((hash & self.mask) as usize).cast());
+    }
+}
+
 impl Table {
+    pub(crate) fn read_hint(&self) -> BucketHint {
+        BucketHint {
+            base: self.buckets.as_ptr(),
+            mask: self.mask,
+        }
+    }
+
     /// Histogram of occupied, non-tentative entries per primary bucket,
     /// including its overflow chain. Callers protect the table's epoch.
     pub(crate) fn distribution(&self) -> std::collections::BTreeMap<usize, usize> {

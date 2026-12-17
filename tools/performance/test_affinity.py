@@ -1,6 +1,7 @@
 """Unit tests for affinity role binding, I/O backend env parsing, and runner guards."""
 import contextlib
 import io
+import json
 import os
 import tempfile
 import unittest
@@ -140,6 +141,33 @@ class AffinityAndRunnerTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             affinity.verify("RASTER_AFFINITY error=incomplete_worker_set\n", 4)
 
+    def test_f2_screen_requires_explicit_workloads(self):
+        with contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+            f2_run.parse_args(["out", "cpp", "rust", "--cpu", "4", "--screen"])
+        self.assertIn("--screen requires --workloads", err.getvalue())
+
+    def test_f2_screen_and_confirmation_measure_only_the_selected_workload(self):
+        root = Path(self.tmpdir.name)
+        binary = str(self.fake_bin)
+        info = dict(threads=1, requests=8192, pending=8192, checksum=2, elapsed_ns=40, p99_ns=8)
+        for mode, extra, calls, pairs in [("screen", ["--screen"], 2, 1), ("summary", [], 14, 6)]:
+            out = root / mode
+            with mock.patch.object(f2_run.subprocess, "run") as run, mock.patch.dict(
+                os.environ, {}, clear=True
+            ), contextlib.redirect_stdout(io.StringIO()):
+                run.return_value.stdout = json.dumps(info)
+                run.return_value.stderr = ""
+                f2_run.main([
+                    str(out), binary, binary, "--cpu", "4", "--log-root", str(root),
+                    "--workloads", "rmw", *extra,
+                ])
+            self.assertEqual(run.call_count, calls)
+            self.assertTrue(all("rmw" in call.args[0] for call in run.call_args_list))
+            results = json.loads((out / f"{mode}.json").read_text())
+            self.assertEqual(list(results), ["rmw"])
+            self.assertEqual(len(results["rmw"]["pairs"]), pairs)
+            self.assertEqual((out / "summary.json").exists(), mode == "summary")
+
     def test_f2_build_command_aux_counts(self):
         base_env = {"RASTER_BENCH_PIN_LIBRARY": str(self.pin_lib)}
         for backend, io_threads, expected_rust_aux in (
@@ -190,6 +218,23 @@ class AffinityAndRunnerTests(unittest.TestCase):
                         [out, b, b, "--pin", "--threads", "4", "--rust-io-threads", "8"]
                     )
 
+    def test_fixed_selects_only_exact_summary_cases(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            for mode, count in (("memory", 18), ("disk", 8), ("compact", 1)):
+                args = [mode, "out", "cpp", "rust", "--pair"]
+                all_cases = fixed_run.parse_args(args)[0].cases
+                self.assertEqual(len(all_cases), count)
+                for case in all_cases:
+                    name = "/".join(map(str, case))
+                    selected = fixed_run.parse_args([*args, "--case", name])[0].cases
+                    self.assertEqual(selected, [case])
+            args = ["disk", "out", "cpp", "rust", "--pair"]
+            chosen = fixed_run.parse_args([*args, "--case", "rmw/0/1", "--case", "hotread/256/4"])
+            self.assertEqual(chosen[0].cases, [("rmw", 0, 1), ("hotread", 256, 4)])
+            for name in ("read", "read/0/2", "read/uniform/1"):
+                with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                    fixed_run.parse_args([*args, "--case", name])
+
     def test_fixed_run_cli_validation(self):
         out = str(Path(self.tmpdir.name) / "out")
         b = str(self.fake_bin)
@@ -217,6 +262,17 @@ class AffinityAndRunnerTests(unittest.TestCase):
             with contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaises(SystemExit):
                     fixed_run.parse_args(["disk", out, b, b])
+
+    def test_varlen_selects_an_exact_summary_case(self):
+        both = varlen_run.select_cases(None)
+        self.assertEqual(len(both), 12)
+        self.assertEqual(both, varlen_run.select_cases("resident") + varlen_run.select_cases("disk"))
+        for scene, keys, op, threads in both:
+            case = f"{scene}/{op}/{threads}"
+            self.assertEqual(varlen_run.select_cases(case), [(scene, keys, op, threads)])
+        for invalid in ("resident/read", "disk/read/2", "disk/unknown/1"):
+            with self.assertRaises(SystemExit):
+                varlen_run.select_cases(invalid)
 
     def test_varlen_run_rejects_mismatched_io_uring_threads(self):
         out = str(Path(self.tmpdir.name) / "out")

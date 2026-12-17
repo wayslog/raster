@@ -266,9 +266,8 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         }
     }
 
-    /// Reads `[0, min(page_size, end))` of `page` from the backing HLog device
-    /// into a `DIRECT_IO_ALIGN`-aligned buffer (`>= RECORD_ALIGN`).
-    fn read_page_prefix_from_hlog(&self, page: u64, end: Address) -> Result<AlignedBuf, Status> {
+    /// Reads `[0, min(page_size, end))` of `page` from the backing HLog device.
+    fn read_page_prefix_from_hlog(&self, page: u64, end: Address) -> Result<Vec<u8>, Status> {
         let limit = self.page_limit_until(page, end);
         let (tx, rx) = mpsc::channel();
         self.hlog.read_async(
@@ -285,9 +284,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         if bytes.len() != limit {
             return Err(Status::IoError);
         }
-        let mut aligned = AlignedBuf::new_direct(limit.next_multiple_of(SECTOR as usize));
-        aligned.as_mut_slice()[..limit].copy_from_slice(&bytes);
-        Ok(aligned)
+        Ok(bytes)
     }
 
     /// Reads `[0, min(page_size, end))` of `page` (`>= snap_start_page`) from
@@ -327,12 +324,12 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         version: u32,
         replay: &mut Option<&mut ReplayUpdate<'_>>,
     ) -> Result<bool, Status> {
-        let limit = self.page_limit_until(page, end);
-        let mut buf = self.read_page_prefix_from_hlog(page, end)?;
-        let bytes = &mut buf.as_mut_slice()[..limit];
+        let mut input = self.read_page_prefix_from_hlog(page, end)?;
+        let mut aligned = None;
+        let bytes = record_aligned_page(&mut input, Layout::<K, V>::RECORD_ALIGN, &mut aligned);
         let changed = self.recover_page_buffer(page, start, version, bytes, replay)?;
         if changed {
-            self.write_page_prefix(page, bytes)?;
+            self.write_page_prefix(page, aligned.unwrap_or_else(|| padded_page(&input)))?;
         }
         Ok(changed)
     }
@@ -360,7 +357,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         }
         let validate_start = Self::page_valid_start_offset(page, begin);
         self.validate_page_bytes(page, validate_start, bytes)?;
-        self.write_page_prefix(page, bytes)
+        self.write_page_prefix(page, buf)
     }
 
     /// Replays the records in `bytes` (aligned to `>= RECORD_ALIGN`) for `page`
@@ -446,9 +443,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         Ok(changed)
     }
 
-    fn write_page_prefix(&self, page: u64, bytes: &[u8]) -> Result<(), Status> {
-        let mut aligned = AlignedBuf::new_direct(bytes.len().next_multiple_of(SECTOR as usize));
-        aligned.as_mut_slice()[..bytes.len()].copy_from_slice(bytes);
+    fn write_page_prefix(&self, page: u64, aligned: AlignedBuf) -> Result<(), Status> {
         let (tx, rx) = mpsc::channel();
         let data = aligned.as_ptr();
         let len = aligned.len();
@@ -504,12 +499,15 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             .saturating_sub(self.hlog.frames().saturating_sub(4).max(1))
             .max(begin.page());
         for page in start_page..end_page {
-            let limit = self.page_limit_until(page, tail);
-            let mut buf = self.read_page_prefix_from_hlog(page, tail)?;
-            let bytes = &mut buf.as_mut_slice()[..limit];
+            let mut bytes = self.read_page_prefix_from_hlog(page, tail)?;
             let start_offset = Self::page_valid_start_offset(page, begin);
-            self.validate_page_bytes(page, start_offset, bytes)?;
-            self.hlog.load_page(page, bytes);
+            self.validate_page_bytes(page, start_offset, &mut bytes)?;
+            if page == start_page
+                && let Some(cache) = self.cold_blocks.as_mut().and_then(std::sync::Arc::get_mut)
+            {
+                cache.restore_index(begin, start_page, &bytes);
+            }
+            self.hlog.load_page(page, &bytes);
         }
         let head = if start_page == 0 {
             Address::new(0, FIRST_VALID_OFFSET)
@@ -531,6 +529,26 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         let session = Session::try_new(self, guid, serial)?;
         tokens.remove(&guid);
         Some((session, serial))
+    }
+}
+
+fn padded_page(input: &[u8]) -> AlignedBuf {
+    let mut buf = AlignedBuf::new_direct(input.len().next_multiple_of(SECTOR as usize));
+    buf.as_mut_prefix(input.len()).copy_from_slice(input);
+    buf
+}
+
+fn record_aligned_page<'a>(
+    input: &'a mut [u8],
+    align: usize,
+    aligned: &'a mut Option<AlignedBuf>,
+) -> &'a mut [u8] {
+    if input.as_ptr().align_offset(align) == 0 {
+        input
+    } else {
+        aligned
+            .insert(padded_page(input))
+            .as_mut_prefix(input.len())
     }
 }
 
@@ -557,15 +575,7 @@ pub(crate) fn validate_page_bytes_raw<K: Key, V: Value>(
         };
     }
     let mut aligned = None;
-    let bytes: &mut [u8] = if input.as_ptr().align_offset(align) == 0 {
-        input
-    } else {
-        let buffer = aligned.insert(AlignedBuf::new_direct(
-            input.len().next_multiple_of(SECTOR as usize),
-        ));
-        buffer.as_mut_slice()[..input.len()].copy_from_slice(input);
-        &mut buffer.as_mut_slice()[..input.len()]
-    };
+    let bytes = record_aligned_page(input, align, &mut aligned);
     let mut offset = start_offset;
     let len = bytes.len();
     let base_ptr = bytes.as_mut_ptr();
@@ -667,6 +677,26 @@ mod tests {
             self.0.fetch_add(1, Ordering::Relaxed);
             done(Err(std::io::Error::other("segment was truncated")));
         }
+    }
+
+    #[test]
+    fn replay_reuses_aligned_input_and_keeps_changes_in_padded_copy_otherwise() {
+        let mut buf = super::AlignedBuf::new(128, 64);
+        let input = buf.as_mut_slice();
+        let mut aligned = None;
+        super::record_aligned_page(&mut input[..64], 64, &mut aligned)[0] = 1;
+        assert!(aligned.is_none());
+        assert_eq!(input[0], 1);
+
+        input[1..65].fill(2);
+        let bytes = super::record_aligned_page(&mut input[1..65], 64, &mut aligned);
+        assert_eq!(bytes.as_ptr().align_offset(64), 0);
+        assert_eq!(bytes, &[2; 64]);
+        bytes[0] = 3;
+        let page = aligned.unwrap();
+        assert_eq!(page.len(), super::SECTOR as usize);
+        assert_eq!(page.as_slice()[0], 3);
+        assert!(page.as_slice()[64..].iter().all(|&byte| byte == 0));
     }
 
     #[test]

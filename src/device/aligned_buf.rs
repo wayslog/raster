@@ -78,12 +78,6 @@ impl AlignedBuf {
         self.ptr.as_ptr()
     }
 
-    /// Returns a raw `*mut u8` preserving full allocation provenance.
-    #[inline]
-    pub(crate) fn as_mut_ptr(&mut self) -> *mut u8 {
-        self.ptr.as_ptr()
-    }
-
     #[inline]
     #[allow(dead_code)]
     pub(crate) fn as_slice(&self) -> &[u8] {
@@ -134,7 +128,23 @@ unsafe impl Send for UninitAlignedBuf {}
 // mutation requires external synchronization by the caller.
 unsafe impl Sync for UninitAlignedBuf {}
 
+impl From<AlignedBuf> for UninitAlignedBuf {
+    fn from(buffer: AlignedBuf) -> Self {
+        let buffer = std::mem::ManuallyDrop::new(buffer);
+        Self {
+            ptr: buffer.ptr,
+            cap: buffer.len(),
+            align: buffer.align(),
+        }
+    }
+}
+
 impl UninitAlignedBuf {
+    #[inline]
+    pub(crate) fn align(&self) -> usize {
+        self.align
+    }
+
     /// Creates an empty unallocated buffer with minimum alignment `align`.
     #[inline]
     pub(crate) fn empty(align: usize) -> Self {
@@ -204,8 +214,6 @@ impl UninitAlignedBuf {
         unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), len) }
     }
 
-    #[cfg(not(target_endian = "little"))]
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     #[inline]
     pub(crate) fn as_mut_uninit_slice(&mut self, len: usize) -> &mut [MaybeUninit<u8>] {
         assert!(len <= self.cap);

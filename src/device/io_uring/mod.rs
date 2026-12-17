@@ -13,43 +13,51 @@ use super::buffer_pool::{AlignedBufferPool, PooledAlignedBuffer};
 use super::piece_io::{DirectReadPlan, PieceAdvance, SegmentPieceCursor, apply_linux_direct_flag};
 use super::segment_cache::{CachedSegment, DEFAULT_MAX_OPEN_SEGMENTS, SegmentCache};
 use super::{Device, ReadCallback, SECTOR, WriteCallback, validate_device_params};
-use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
-use std::io;
+use std::io::{self, Read};
 use std::os::fd::AsRawFd;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::thread::{JoinHandle, ThreadId};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::thread::JoinHandle;
+use std::time::Duration;
 use sys::{
-    EAGAIN, EBUSY, EINTR, IORING_ENTER_GETEVENTS, IORING_OP_NOP, IORING_OP_READ, IORING_OP_WRITE,
-    IORING_SQ_CQ_OVERFLOW, IoUringCqe, IoUringParams, IoUringSqe, MAX_RW_COUNT, RingMappings,
-    io_uring_enter, io_uring_setup,
+    EAGAIN, EBUSY, EINTR, IORING_ENTER_GETEVENTS, IORING_OP_NOP, IORING_OP_READ,
+    IORING_OP_READ_FIXED, IORING_OP_WRITE, IORING_SQ_CQ_OVERFLOW, IoUringCqe, IoUringParams,
+    IoUringSqe, MAX_RW_COUNT, PollFd, RingMappings, io_uring_enter, io_uring_setup,
 };
 
-/// Submission queue depth requested from `io_uring_setup`.
-const RING_ENTRIES: u32 = 1024;
-/// Sentinel `user_data` used for shutdown and neutralized SQE NOPs.
+const FIXED_READ_SIZE: usize = 4096;
+const RING_COUNT: usize = 4;
+const RING_ENTRIES: u32 = 1024 / RING_COUNT as u32;
+
+thread_local! {
+    static RING_INDEX: usize = {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        NEXT.fetch_add(1, Ordering::Relaxed) % RING_COUNT
+    };
+}
+
+/// Sentinel `user_data` used for the shutdown NOP.
 const SHUTDOWN_USER_DATA: u64 = 0;
 
 struct RingPtrs {
+    sq_flags: *const AtomicU32,
     sq_head: *const AtomicU32,
     sq_tail: *const AtomicU32,
     cq_head: *const AtomicU32,
     cq_tail: *const AtomicU32,
+    cq_flags: *const AtomicU32,
 }
 
 // SAFETY: `RingPtrs` only holds immutable pointers into the kernel ring `mmap`
-// regions owned by `RingInner.mappings`, which drops last.
+// regions owned by `RingInner.mappings`, which outlives the pointers.
 unsafe impl Send for RingPtrs {}
 // SAFETY: See above.
 unsafe impl Sync for RingPtrs {}
 
 struct SqState {
-    flags: *const AtomicU32,
-    ring_mask: u32,
-    ring_entries: u32,
-    array: *mut u32,
     sqes: *mut IoUringSqe,
     local_tail: u32,
 }
@@ -61,25 +69,41 @@ unsafe impl Send for SqState {}
 struct CqState {
     ring_mask: u32,
     cqes: *const IoUringCqe,
-    /// CQEs popped from the kernel ring but not yet dispatched to `handle_cqe`.
-    /// Stored under `self.cq` rather than a stack-local batch so re-entrant
-    /// `reap_cqes_once(false)` from `IoUringDevice::drop` inside a callback
-    /// can drain sibling completions without deadlocking.
-    staged: VecDeque<(u64, i32)>,
 }
 
 // SAFETY: `CqState` is guarded by a `Mutex` and its pointers reference the live
 // `RingMappings` owned by `RingInner`.
 unsafe impl Send for CqState {}
 
+enum ReadOutput {
+    Owned(ReadCallback),
+    Borrowed(super::ReadSliceCallback),
+    Chunks {
+        next: u64,
+        end: u64,
+        emit: super::ReadChunkCallback,
+    },
+}
+
+impl ReadOutput {
+    fn fail(self, error: io::Error) {
+        match self {
+            Self::Owned(cb) => cb(Err(error)),
+            Self::Borrowed(cb) => cb(Err(error)),
+            Self::Chunks { mut emit, .. } => emit(Err(error)),
+        }
+    }
+}
+
 enum OpKind {
     Read {
         buffer: PooledAlignedBuffer,
+        fixed: bool,
         skip: usize,
         requested_len: usize,
         #[cfg(feature = "stats")]
         total_len: usize,
-        done: Option<ReadCallback>,
+        done: Option<ReadOutput>,
     },
     Write {
         data: *const u8,
@@ -94,6 +118,7 @@ struct OpState {
     piece_len: usize,
     /// Keeps the active segment descriptor open until the kernel CQE returns.
     current_file: Option<Arc<CachedSegment>>,
+    last_read: Weak<CachedSegment>,
     kind: OpKind,
 }
 
@@ -109,10 +134,17 @@ impl OpState {
     fn opcode_and_addr(&mut self) -> (u8, u64) {
         let done = self.cursor.bytes_done();
         match &mut self.kind {
-            OpKind::Read { buffer, .. } => {
+            OpKind::Read { buffer, fixed, .. } => {
                 // SAFETY: `done < total_len <= buffer.len()`.
                 let ptr = unsafe { buffer.as_mut_ptr().add(done) };
-                (IORING_OP_READ, ptr as u64)
+                (
+                    if *fixed {
+                        IORING_OP_READ_FIXED
+                    } else {
+                        IORING_OP_READ
+                    },
+                    ptr as u64,
+                )
             }
             OpKind::Write { data, .. } => {
                 // SAFETY: `done < total_len` within the caller-owned write buffer.
@@ -122,42 +154,48 @@ impl OpState {
         }
     }
 
-    fn finish_err(mut self, err: io::Error) {
+    #[inline]
+    fn finish(mut self: Box<Self>, ring: &RingInner, result: io::Result<()>) {
         self.current_file = None;
-        match self.kind {
-            OpKind::Read { buffer, done, .. } => {
-                drop(buffer);
-                if let Some(cb) = done {
-                    cb(Err(err));
-                }
-            }
-            OpKind::Write { done, .. } => {
-                if let Some(cb) = done {
-                    cb(Err(err));
-                }
-            }
-        }
-    }
-
-    fn finish_ok(mut self) {
-        self.current_file = None;
-        match self.kind {
+        match &mut self.kind {
             OpKind::Read {
                 buffer,
+                fixed,
                 skip,
                 requested_len,
                 done,
                 ..
             } => {
-                let out = buffer.as_slice()[skip..skip + requested_len].to_vec();
-                drop(buffer);
-                if let Some(cb) = done {
-                    cb(Ok(out));
+                let bytes = result.map(|()| &buffer.as_slice()[*skip..*skip + *requested_len]);
+                let cb = match done.take() {
+                    Some(ReadOutput::Borrowed(cb)) => {
+                        if !*fixed {
+                            return cb(bytes);
+                        }
+                        let result = catch_unwind(AssertUnwindSafe(|| cb(bytes)));
+                        ring.fixed.put(self);
+                        if let Err(panic) = result {
+                            resume_unwind(panic);
+                        }
+                        return;
+                    }
+                    Some(ReadOutput::Chunks { mut emit, .. }) => return emit(bytes),
+                    Some(ReadOutput::Owned(cb)) => Some(cb),
+                    None => None,
+                };
+                let output = bytes.map(<[u8]>::to_vec);
+                if *fixed {
+                    ring.fixed.put(self);
+                } else {
+                    drop(self);
+                }
+                if let Some(cb) = cb {
+                    cb(output);
                 }
             }
             OpKind::Write { done, .. } => {
-                if let Some(cb) = done {
-                    cb(Ok(()));
+                if let Some(cb) = done.take() {
+                    cb(result);
                 }
             }
         }
@@ -199,27 +237,58 @@ impl Drop for InFlightGuard<'_> {
     }
 }
 
-struct RingInner {
+struct Shared {
     direct: bool,
     segment_bits: u32,
     segments: SegmentCache,
-    ptrs: RingPtrs,
-    sq: Mutex<SqState>,
-    sq_submit: Mutex<()>,
-    cq: Mutex<CqState>,
-    staged_count: AtomicUsize,
-    in_flight: AtomicUsize,
-    closing: AtomicBool,
-    reaper_tid: OnceLock<ThreadId>,
     pool: Arc<AlignedBufferPool>,
+    closing: AtomicBool,
     #[cfg(feature = "stats")]
     io_stats: crate::stats::IoStatsCounters,
-    // Declared last so `ptrs`, `sq`, `sq_submit`, and `cq` drop before `mappings`
-    // unmaps rings and closes `fd`.
-    mappings: RingMappings,
 }
 
-impl RingInner {
+// The kernel keeps this buffer registered until the ring closes. A null slot
+// means registration was unavailable or one request owns the buffer.
+struct RegisteredSlot(AtomicPtr<OpState>);
+
+impl RegisteredSlot {
+    fn new(slot: Option<Box<OpState>>) -> Self {
+        Self(AtomicPtr::new(
+            slot.map_or(std::ptr::null_mut(), Box::into_raw),
+        ))
+    }
+
+    fn take(&self) -> Option<Box<OpState>> {
+        let raw = self.0.swap(std::ptr::null_mut(), Ordering::Acquire);
+        // SAFETY: Only one caller can claim a non-null boxed state until its owner restores it.
+        (!raw.is_null()).then(|| unsafe { Box::from_raw(raw) })
+    }
+
+    fn put(&self, op: Box<OpState>) {
+        debug_assert!(self.0.load(Ordering::Relaxed).is_null());
+        self.0.store(Box::into_raw(op), Ordering::Release);
+    }
+}
+
+impl Drop for RegisteredSlot {
+    fn drop(&mut self) {
+        drop(self.take());
+    }
+}
+
+#[repr(align(64))]
+struct RingInner {
+    shared: Arc<Shared>,
+    ptrs: RingPtrs,
+    sq: Mutex<SqState>,
+    cq: Mutex<CqState>,
+    in_flight: AtomicUsize,
+    // Close the ring before freeing its registered buffer.
+    mappings: RingMappings,
+    fixed: RegisteredSlot,
+}
+
+impl Shared {
     fn open_segment_file(&self, path: &Path, create: bool) -> io::Result<File> {
         let mut options = OpenOptions::new();
         options
@@ -236,10 +305,244 @@ impl RingInner {
             .get_or_open(index, |path| self.open_segment_file(path, create))
     }
 
+    fn reap_notifications(&self, rings: &[RingInner], mut event: File) -> io::Result<()> {
+        const FOREGROUND_BATCH: u32 = 16;
+        const FOREGROUND_SPINS: usize = 24;
+        const REAPER_DELAY: Duration = Duration::from_micros(75);
+        let mut heads = [0; RING_COUNT];
+        let mut foreground = 0u32;
+        let mut muted = false;
+        let mut restoring = false;
+        let can_mute = self.direct && rings.iter().all(|ring| !ring.ptrs.cq_flags.is_null());
+        while !self.closing.load(Ordering::Acquire) {
+            let previous = heads;
+            let active = foreground >= FOREGROUND_BATCH;
+            if can_mute && muted != active {
+                muted = active;
+                for ring in rings {
+                    // SAFETY: Each CQ flags field is supported and mapped for this reaper.
+                    let flags = unsafe { &*ring.ptrs.cq_flags };
+                    const IORING_CQ_EVENTFD_DISABLED: u32 = 1;
+                    if muted {
+                        flags.fetch_or(IORING_CQ_EVENTFD_DISABLED, Ordering::SeqCst);
+                    } else {
+                        flags.fetch_and(!IORING_CQ_EVENTFD_DISABLED, Ordering::SeqCst);
+                    }
+                }
+                // Completions posted while muted may not have signaled the eventfd.
+                // Drain outstanding work before blocking on it again.
+                restoring = !muted;
+                if !muted {
+                    continue;
+                }
+            }
+            if muted {
+                std::thread::sleep(REAPER_DELAY);
+            } else if restoring
+                && rings
+                    .iter()
+                    .any(|ring| ring.in_flight.load(Ordering::Acquire) > 0)
+            {
+                std::thread::sleep(Duration::from_micros(16));
+            } else {
+                restoring = false;
+                if active {
+                    std::thread::sleep(REAPER_DELAY);
+                }
+                event.read_exact(&mut [0; 8])?;
+            }
+            // A single notification can cover more than one batch on several rings.
+            loop {
+                let mut claimed = false;
+                for (ring, last) in rings.iter().zip(&mut heads) {
+                    let head = ring.completion_head();
+                    foreground = foreground.saturating_add(head.wrapping_sub(*last));
+                    if muted && ring.has_completions() {
+                        for _ in 0..FOREGROUND_SPINS {
+                            if head != ring.completion_head() {
+                                break;
+                            }
+                            std::hint::spin_loop();
+                        }
+                    }
+                    if ring.reap_cqes_once() {
+                        claimed = true;
+                        *last = ring.completion_head();
+                    } else {
+                        *last = head;
+                    }
+                }
+                if claimed {
+                    foreground = 0;
+                }
+                if !rings
+                    .iter()
+                    .any(|ring| ring.has_completions() || ring.has_overflow())
+                {
+                    break;
+                }
+                if !claimed {
+                    std::thread::yield_now();
+                }
+            }
+            if muted && previous == heads {
+                foreground = 0;
+            }
+        }
+        Ok(())
+    }
+
+    fn reaper_loop(&self, rings: &[RingInner], event: Option<File>) {
+        if let Some(event) = event
+            && self.reap_notifications(rings, event).is_ok()
+        {
+            return;
+        }
+        let mut entries: Vec<_> = rings
+            .iter()
+            .map(|ring| PollFd::new(ring.mappings.fd))
+            .collect();
+        while !self.closing.load(Ordering::Acquire) {
+            if let Err(err) = PollFd::wait(&mut entries) {
+                if err.kind() != io::ErrorKind::Interrupted {
+                    std::thread::yield_now();
+                }
+                continue;
+            }
+            for (ring, entry) in rings.iter().zip(&entries) {
+                if entry.ready() {
+                    ring.reap_cqes_once();
+                }
+            }
+        }
+    }
+}
+
+impl RingInner {
+    fn new(shared: Arc<Shared>) -> io::Result<Self> {
+        let mut params = IoUringParams::default();
+        let fd = io_uring_setup(RING_ENTRIES, &mut params)?;
+        let mappings = RingMappings::map(fd, &params)?;
+
+        // SAFETY: Offsets in `params.sq_off` and `params.cq_off` were populated by
+        // the kernel for `mappings.sq_ptr` and `mappings.cq_ptr`.
+        let (ptrs, sq_state, cq_state) = unsafe {
+            let sq_head = mappings
+                .sq_ptr
+                .add(params.sq_off.head as usize)
+                .cast::<AtomicU32>();
+            let sq_tail = mappings
+                .sq_ptr
+                .add(params.sq_off.tail as usize)
+                .cast::<AtomicU32>();
+            let sq_flags = mappings
+                .sq_ptr
+                .add(params.sq_off.flags as usize)
+                .cast::<AtomicU32>();
+            let sq_ring_entries = *mappings
+                .sq_ptr
+                .add(params.sq_off.ring_entries as usize)
+                .cast::<u32>();
+            let sq_array = mappings
+                .sq_ptr
+                .add(params.sq_off.array as usize)
+                .cast::<u32>();
+            for idx in 0..sq_ring_entries {
+                sq_array.add(idx as usize).write(0);
+            }
+            let sqes = mappings.sqes_ptr.cast::<IoUringSqe>();
+            std::ptr::write_bytes(sqes, 0, 1);
+            let local_tail = (*sq_tail).load(Ordering::Relaxed);
+
+            let cq_head = mappings
+                .cq_ptr
+                .add(params.cq_off.head as usize)
+                .cast::<AtomicU32>();
+            let cq_tail = mappings
+                .cq_ptr
+                .add(params.cq_off.tail as usize)
+                .cast::<AtomicU32>();
+            let cq_flags = if params.cq_off.flags == 0 {
+                std::ptr::null()
+            } else {
+                mappings
+                    .cq_ptr
+                    .add(params.cq_off.flags as usize)
+                    .cast::<AtomicU32>() as *const AtomicU32
+            };
+            let cq_ring_mask = *mappings
+                .cq_ptr
+                .add(params.cq_off.ring_mask as usize)
+                .cast::<u32>();
+            let cqes = mappings
+                .cq_ptr
+                .add(params.cq_off.cqes as usize)
+                .cast::<IoUringCqe>();
+
+            (
+                RingPtrs {
+                    sq_head,
+                    sq_flags,
+                    sq_tail,
+                    cq_head,
+                    cq_tail,
+                    cq_flags,
+                },
+                SqState { sqes, local_tail },
+                CqState {
+                    ring_mask: cq_ring_mask,
+                    cqes,
+                },
+            )
+        };
+
+        let fixed = if shared.direct {
+            let mut buffer = shared.pool.acquire(FIXED_READ_SIZE);
+            let cursor =
+                SegmentPieceCursor::new(0, FIXED_READ_SIZE, shared.segment_bits, MAX_RW_COUNT)?;
+            sys::register_buffer(fd, buffer.as_mut_slice()).then(|| {
+                Box::new(OpState {
+                    cursor,
+                    piece_len: 0,
+                    current_file: None,
+                    last_read: Weak::new(),
+                    kind: OpKind::Read {
+                        buffer,
+                        fixed: true,
+                        skip: 0,
+                        requested_len: FIXED_READ_SIZE,
+                        #[cfg(feature = "stats")]
+                        total_len: FIXED_READ_SIZE,
+                        done: None,
+                    },
+                })
+            })
+        } else {
+            None
+        };
+        Ok(Self {
+            shared,
+            ptrs,
+            sq: Mutex::new(sq_state),
+            cq: Mutex::new(cq_state),
+            in_flight: AtomicUsize::new(0),
+            fixed: RegisteredSlot::new(fixed),
+            mappings,
+        })
+    }
+
+    fn take_fixed(&self, len: usize) -> Option<Box<OpState>> {
+        if self.shared.direct && len <= FIXED_READ_SIZE {
+            self.fixed.take()
+        } else {
+            None
+        }
+    }
+
     fn backoff_while_submitting(&self) {
         // Never reap CQEs once shutdown is flagged so `Drop`'s shutdown NOP
         // submission cannot steal a wakeup CQE from the reaper thread.
-        if self.closing.load(Ordering::Acquire) || !self.reap_cqes_once(false) {
+        if self.shared.closing.load(Ordering::Acquire) || !self.reap_cqes_once() {
             std::thread::yield_now();
         }
     }
@@ -253,138 +556,57 @@ impl RingInner {
         len: u32,
         user_data: u64,
     ) -> io::Result<()> {
-        let my_tail = {
+        loop {
             let mut sq = self.sq.lock().unwrap_or_else(PoisonError::into_inner);
-            loop {
-                // SAFETY: `ptrs.sq_head` and `sq.flags` point into the live SQ ring mapping.
-                let (khead, flags) = unsafe {
-                    (
-                        (*self.ptrs.sq_head).load(Ordering::Acquire),
-                        (*sq.flags).load(Ordering::Acquire),
-                    )
-                };
-                let pending_sq = sq.local_tail.wrapping_sub(khead);
-                let cq_overflow = (flags & IORING_SQ_CQ_OVERFLOW) != 0;
-                if pending_sq < sq.ring_entries && !cq_overflow {
-                    let tail = sq.local_tail;
-                    let idx = tail & sq.ring_mask;
-                    // SAFETY: `idx < sq.ring_entries`, we hold `self.sq`, and `pending_sq < ring_entries`
-                    // guarantees the kernel has already consumed the previous occupant of slot `idx`.
-                    unsafe {
-                        let sqe = sq.sqes.add(idx as usize);
-                        std::ptr::write_bytes(sqe, 0, 1);
-                        (*sqe).opcode = opcode;
-                        (*sqe).fd = fd;
-                        (*sqe).off = off;
-                        (*sqe).addr = addr;
-                        (*sqe).len = len;
-                        (*sqe).user_data = user_data;
-                        *sq.array.add(idx as usize) = idx;
-                    }
-                    let next_tail = tail.wrapping_add(1);
-                    sq.local_tail = next_tail;
-                    // SAFETY: Release store publishes the initialized SQE and array entry to the kernel.
-                    unsafe { (*self.ptrs.sq_tail).store(next_tail, Ordering::Release) };
-                    break next_tail;
-                }
-                // SQ full or CQ overflow: release `sq` lock before reaping CQEs so completion
-                // callbacks that re-submit retries or continuations cannot deadlock.
+            if self.has_overflow() {
                 drop(sq);
                 self.backoff_while_submitting();
-                sq = self.sq.lock().unwrap_or_else(PoisonError::into_inner);
+                continue;
             }
-        };
-
-        let mut sq_submit = self
-            .sq_submit
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        loop {
-            // SAFETY: `ptrs.sq_head` points into the live SQ ring mapping.
-            let khead = unsafe { (*self.ptrs.sq_head).load(Ordering::Acquire) };
-            // If another submitter already pushed our queued SQE into the kernel,
-            // we are done with zero syscalls.
-            if (khead.wrapping_sub(my_tail) as i32) >= 0 {
+            let tail = sq.local_tail;
+            let next = tail.wrapping_add(1);
+            // SAFETY: With SQPOLL off, the SQ lock is held until consumption
+            // or withdrawal. Every array entry can reuse the same SQE.
+            unsafe {
+                let sqe = sq.sqes;
+                (*sqe).opcode = opcode;
+                (*sqe).fd = fd;
+                (*sqe).off = off;
+                (*sqe).addr = addr;
+                (*sqe).len = len;
+                (*sqe).user_data = user_data;
+                (*self.ptrs.sq_tail).store(next, Ordering::Release);
+            }
+            let result = io_uring_enter(self.mappings.fd, 1, 0, 0);
+            // SAFETY: The kernel publishes SQ consumption through the mapped
+            // head, even if a signal interrupts the submitting syscall.
+            if unsafe { (*self.ptrs.sq_head).load(Ordering::Acquire) } == next {
+                sq.local_tail = next;
                 return Ok(());
             }
-            // SAFETY: `ptrs.sq_tail` points into the live SQ ring mapping.
-            let tail = unsafe { (*self.ptrs.sq_tail).load(Ordering::Acquire) };
-            let to_submit = tail.wrapping_sub(khead);
-            if to_submit == 0 {
-                return Ok(());
-            }
-            match io_uring_enter(self.mappings.fd, to_submit, 0, 0) {
-                Ok(submitted) => {
-                    // SAFETY: `ptrs.sq_head` points into the live SQ ring mapping.
-                    let khead_after = unsafe { (*self.ptrs.sq_head).load(Ordering::Acquire) };
-                    if (khead_after.wrapping_sub(my_tail) as i32) >= 0 {
-                        return Ok(());
-                    }
-                    if submitted == 0 {
-                        drop(sq_submit);
-                        self.backoff_while_submitting();
-                        sq_submit = self
-                            .sq_submit
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner);
-                    }
-                }
-                Err(err) => {
-                    let raw = err.raw_os_error();
-                    if raw == Some(EINTR) {
-                        continue;
-                    }
-                    if raw == Some(EBUSY) || raw == Some(EAGAIN) {
-                        drop(sq_submit);
-                        self.backoff_while_submitting();
-                        sq_submit = self
-                            .sq_submit
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner);
-                        continue;
-                    }
-                    // Strict lock order: `sq_submit` -> `sq`.
-                    let mut sq = self.sq.lock().unwrap_or_else(PoisonError::into_inner);
-                    // SAFETY: `ptrs.sq_head` points into the live SQ ring mapping.
-                    let khead_now = unsafe { (*self.ptrs.sq_head).load(Ordering::Acquire) };
-                    if (khead_now.wrapping_sub(my_tail) as i32) >= 0 {
-                        // Already consumed by the kernel; a CQE will arrive for it.
-                        return Ok(());
-                    }
-                    if sq.local_tail == my_tail {
-                        let prev_tail = my_tail.wrapping_sub(1);
-                        sq.local_tail = prev_tail;
-                        // SAFETY: Without SQPOLL, the kernel only reads `sq_tail` during
-                        // `io_uring_enter`, and we hold both `self.sq_submit` and `self.sq`,
-                        // so rolling back is safe.
-                        unsafe { (*self.ptrs.sq_tail).store(prev_tail, Ordering::Release) };
-                    } else {
-                        // Another thread queued SQEs after ours while `sq` was unlocked.
-                        // Replace our unconsumed slot with an inert NOP (leaving
-                        // `sq.array[idx] == idx`) so reclaiming `OpState` cannot cause a
-                        // use-after-free on a later submit.
-                        let idx = my_tail.wrapping_sub(1) & sq.ring_mask;
-                        // SAFETY: `khead_now` has not reached `my_tail` and we hold both
-                        // `self.sq_submit` and `self.sq`.
-                        unsafe {
-                            let sqe = sq.sqes.add(idx as usize);
-                            std::ptr::write_bytes(sqe, 0, 1);
-                            (*sqe).opcode = IORING_OP_NOP;
-                            (*sqe).user_data = SHUTDOWN_USER_DATA;
-                        }
-                    }
-                    return Err(err);
+            // SAFETY: Without SQPOLL the kernel cannot consume this entry
+            // after enter returns. No other submitter can pass the SQ lock.
+            unsafe { (*self.ptrs.sq_tail).store(tail, Ordering::Release) };
+            drop(sq);
+            if let Err(err) = result {
+                match err.raw_os_error() {
+                    Some(EINTR) => continue,
+                    Some(EBUSY | EAGAIN) => {}
+                    _ => return Err(err),
                 }
             }
+            self.backoff_while_submitting();
         }
     }
 
+    #[inline]
     fn submit_op(&self, op: Box<OpState>) {
         self.in_flight.fetch_add(1, Ordering::AcqRel);
         let guard = InFlightGuard::new(&self.in_flight);
         self.submit_piece(op, guard, false);
     }
 
+    #[inline]
     fn submit_piece(&self, mut op: Box<OpState>, mut guard: InFlightGuard<'_>, reuse_file: bool) {
         let piece = op
             .cursor
@@ -398,14 +620,27 @@ impl RingInner {
             seg.file.as_raw_fd()
         } else {
             let create = matches!(op.kind, OpKind::Write { .. });
-            let seg = match self.segment(seg_idx, create) {
-                Ok(seg) => seg,
-                Err(err) => {
-                    guard.release_now();
-                    op.finish_err(err);
-                    return;
+            let fixed = matches!(op.kind, OpKind::Read { fixed: true, .. });
+            let cached = if fixed {
+                self.shared.segments.cached_read(&op.last_read, seg_idx)
+            } else {
+                None
+            };
+            let seg = if let Some(seg) = cached {
+                seg
+            } else {
+                match self.shared.segment(seg_idx, create) {
+                    Ok(seg) => seg,
+                    Err(err) => {
+                        guard.release_now();
+                        op.finish(self, Err(err));
+                        return;
+                    }
                 }
             };
+            if fixed && op.last_read.as_ptr() != Arc::as_ptr(&seg) {
+                op.last_read = Arc::downgrade(&seg);
+            }
             let fd = seg.file.as_raw_fd();
             op.current_file = Some(seg);
             fd
@@ -428,89 +663,71 @@ impl RingInner {
                 guard.disarm();
             }
             Err(err) => {
-                // SAFETY: `submit_sqe` only returns `Err` when our SQE was rolled back
-                // or neutralized to an inert NOP, so no CQE will reference `raw_op`.
+                // SAFETY: `submit_sqe` only returns `Err` after withdrawing the SQE,
+                // so no CQE will reference `raw_op`.
                 let op = unsafe { Box::from_raw(raw_op) };
                 guard.release_now();
-                op.finish_err(err);
+                op.finish(self, Err(err));
             }
         }
     }
 
-    fn reap_cqes_once(&self, drain_all: bool) -> bool {
+    fn completion_head(&self) -> u32 {
+        // SAFETY: The head belongs to this ring's live CQ mapping.
+        unsafe { (*self.ptrs.cq_head).load(Ordering::Acquire) }
+    }
+
+    fn has_completions(&self) -> bool {
+        // SAFETY: The kernel publishes completed entries through the mapped tail.
+        self.completion_head() != unsafe { (*self.ptrs.cq_tail).load(Ordering::Acquire) }
+    }
+
+    fn has_overflow(&self) -> bool {
+        // SAFETY: The SQ flags remain mapped while the ring is open.
+        unsafe { (*self.ptrs.sq_flags).load(Ordering::Acquire) & IORING_SQ_CQ_OVERFLOW != 0 }
+    }
+
+    #[inline]
+    fn reap_cqes_once(&self) -> bool {
         const MAX_BATCH: usize = 64;
-        let mut processed = 0usize;
-        loop {
-            if !drain_all {
-                if processed >= MAX_BATCH {
-                    break;
+        let mut processed = 0;
+        while processed < MAX_BATCH {
+            if !self.has_completions() {
+                if self.has_overflow() {
+                    let _ = io_uring_enter(self.mappings.fd, 0, 0, IORING_ENTER_GETEVENTS);
                 }
-                // Lock-free empty check: FIRST check `cq_head == cq_tail`, and ONLY
-                // when equal check `staged_count == 0`. Observing `cq_head` via
-                // Acquire synchronizes with the Release store to `staged_count`
-                // published prior to `cq_head` under `self.cq`.
-                // SAFETY: `ptrs.cq_head` and `ptrs.cq_tail` point into the live CQ ring mapping.
-                let ring_empty = unsafe {
-                    (*self.ptrs.cq_head).load(Ordering::Acquire)
-                        == (*self.ptrs.cq_tail).load(Ordering::Acquire)
-                };
-                if ring_empty && self.staged_count.load(Ordering::Acquire) == 0 {
-                    break;
-                }
-            }
-            let next = {
-                let mut cq = if drain_all {
-                    self.cq.lock().unwrap_or_else(PoisonError::into_inner)
-                } else {
-                    match self.cq.try_lock() {
-                        Ok(guard) => guard,
-                        Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner(),
-                        Err(std::sync::TryLockError::WouldBlock) => return processed > 0,
-                    }
-                };
-                let mut head_to_store = None;
-                if cq.staged.is_empty() {
-                    // SAFETY: `ptrs.cq_head` and `ptrs.cq_tail` point into the live CQ ring mapping.
-                    let (mut head, tail) = unsafe {
-                        (
-                            (*self.ptrs.cq_head).load(Ordering::Relaxed),
-                            (*self.ptrs.cq_tail).load(Ordering::Acquire),
-                        )
-                    };
-                    let mut pulled = 0usize;
-                    while head != tail && pulled < MAX_BATCH {
-                        let idx = (head & cq.ring_mask) as usize;
-                        // SAFETY: `idx < cq.ring_entries`, and the kernel published CQE `idx`
-                        // prior to advancing `cq_tail` with Release semantics.
-                        let cqe = unsafe { &*cq.cqes.add(idx) };
-                        cq.staged.push_back((cqe.user_data, cqe.res));
-                        pulled += 1;
-                        head = head.wrapping_add(1);
-                    }
-                    if pulled > 0 {
-                        head_to_store = Some(head);
-                    }
-                }
-                let next = cq.staged.pop_front();
-                self.staged_count.store(cq.staged.len(), Ordering::Release);
-                if let Some(head) = head_to_store {
-                    // SAFETY: Release store publishes consumption of the CQEs to the kernel
-                    // strictly AFTER `staged_count` is updated.
-                    unsafe { (*self.ptrs.cq_head).store(head, Ordering::Release) };
-                }
-                next
-            };
-            let Some((user_data, res)) = next else {
                 break;
+            }
+            let (user_data, res) = {
+                let cq = match self.cq.try_lock() {
+                    Ok(guard) => guard,
+                    Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner(),
+                    Err(std::sync::TryLockError::WouldBlock) => break,
+                };
+                // SAFETY: The CQ lock serializes consumers. Acquire observes the
+                // kernel's entry. Copy it before releasing its slot and leave
+                // siblings on the ring for reentrant callbacks, including drop.
+                unsafe {
+                    let head = (*self.ptrs.cq_head).load(Ordering::Relaxed);
+                    let tail = (*self.ptrs.cq_tail).load(Ordering::Acquire);
+                    if head == tail {
+                        break;
+                    }
+                    let cqe = &*cq.cqes.add((head & cq.ring_mask) as usize);
+                    let event = (cqe.user_data, cqe.res);
+                    (*self.ptrs.cq_head).store(head.wrapping_add(1), Ordering::Release);
+                    event
+                }
             };
             processed += 1;
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = catch_unwind(AssertUnwindSafe(|| {
                 self.handle_cqe(user_data, res);
             }));
         }
         processed > 0
     }
 
+    #[inline]
     fn handle_cqe(&self, user_data: u64, res: i32) {
         if user_data == SHUTDOWN_USER_DATA {
             return;
@@ -526,22 +743,26 @@ impl RingInner {
         }
         if res < 0 {
             guard.release_now();
-            op.finish_err(io::Error::from_raw_os_error(-res));
+            op.finish(self, Err(io::Error::from_raw_os_error(-res)));
             return;
         }
 
         let transferred = res as usize;
-        let step = match op.cursor.advance(
-            op.piece_len,
-            transferred,
-            op.is_read(),
-            self.direct.then_some(SECTOR),
-        ) {
-            Ok(step) => step,
-            Err(err) => {
-                guard.release_now();
-                op.finish_err(err);
-                return;
+        let step = if transferred == op.cursor.total_len() && transferred == op.piece_len {
+            PieceAdvance::Finished
+        } else {
+            match op.cursor.advance(
+                op.piece_len,
+                transferred,
+                op.is_read(),
+                self.shared.direct.then_some(SECTOR),
+            ) {
+                Ok(step) => step,
+                Err(err) => {
+                    guard.release_now();
+                    op.finish(self, Err(err));
+                    return;
+                }
             }
         };
 
@@ -553,7 +774,7 @@ impl RingInner {
                         && let Err(err) = seg.finish_write()
                     {
                         guard.release_now();
-                        op.finish_err(err);
+                        op.finish(self, Err(err));
                         return;
                     }
                     op.current_file = None;
@@ -561,40 +782,48 @@ impl RingInner {
                 self.submit_piece(op, guard, same_segment);
             }
             PieceAdvance::Finished => {
+                if let OpKind::Read {
+                    buffer,
+                    requested_len,
+                    done: Some(ReadOutput::Chunks { next, end, emit }),
+                    ..
+                } = &mut op.kind
+                    && *next < *end
+                {
+                    #[cfg(feature = "stats")]
+                    self.shared.io_stats.record_read(*requested_len as u64);
+                    emit(Ok(buffer.as_slice()));
+                    let offset = *next;
+                    *next += *requested_len as u64;
+                    op.cursor = SegmentPieceCursor::new(
+                        offset,
+                        *requested_len,
+                        self.shared.segment_bits,
+                        MAX_RW_COUNT,
+                    )
+                    .expect("validated chunk range");
+                    self.submit_piece(op, guard, false);
+                    return;
+                }
                 if !op.is_read()
                     && let Some(seg) = op.current_file.as_ref()
                     && let Err(err) = seg.finish_write()
                 {
                     guard.release_now();
-                    op.finish_err(err);
+                    op.finish(self, Err(err));
                     return;
                 }
                 guard.release_now();
                 #[cfg(feature = "stats")]
                 match &op.kind {
                     OpKind::Read { total_len, .. } => {
-                        self.io_stats.record_read(*total_len as u64);
+                        self.shared.io_stats.record_read(*total_len as u64);
                     }
                     OpKind::Write { total_len, .. } => {
-                        self.io_stats.record_write(*total_len as u64);
+                        self.shared.io_stats.record_write(*total_len as u64);
                     }
                 }
-                op.finish_ok();
-            }
-        }
-    }
-
-    fn reaper_loop(&self) {
-        loop {
-            self.reap_cqes_once(true);
-            if self.closing.load(Ordering::Acquire) && self.in_flight.load(Ordering::Acquire) == 0 {
-                break;
-            }
-            if let Err(err) = io_uring_enter(self.mappings.fd, 0, 1, IORING_ENTER_GETEVENTS) {
-                let raw = err.raw_os_error();
-                if raw != Some(EINTR) && raw != Some(EAGAIN) {
-                    std::thread::yield_now();
-                }
+                op.finish(self, Ok(()));
             }
         }
     }
@@ -602,7 +831,8 @@ impl RingInner {
 
 /// Asynchronous segmented file device backed by Linux `io_uring`.
 pub struct IoUringDevice {
-    inner: Arc<RingInner>,
+    inner: Arc<Shared>,
+    rings: Arc<[RingInner]>,
     reaper: Option<JoinHandle<()>>,
 }
 
@@ -643,108 +873,35 @@ impl IoUringDevice {
         let directory = directory.into();
         std::fs::create_dir_all(&directory)?;
 
-        let mut params = IoUringParams::default();
-        let fd = io_uring_setup(RING_ENTRIES, &mut params)?;
-        let mappings = RingMappings::map(fd, &params)?;
-
-        // SAFETY: Offsets in `params.sq_off` and `params.cq_off` were populated by
-        // the kernel for `mappings.sq_ptr` and `mappings.cq_ptr`.
-        let (ptrs, sq_state, cq_state) = unsafe {
-            let sq_head = mappings
-                .sq_ptr
-                .add(params.sq_off.head as usize)
-                .cast::<AtomicU32>();
-            let sq_tail = mappings
-                .sq_ptr
-                .add(params.sq_off.tail as usize)
-                .cast::<AtomicU32>();
-            let sq_flags = mappings
-                .sq_ptr
-                .add(params.sq_off.flags as usize)
-                .cast::<AtomicU32>();
-            let sq_ring_mask = *mappings
-                .sq_ptr
-                .add(params.sq_off.ring_mask as usize)
-                .cast::<u32>();
-            let sq_ring_entries = *mappings
-                .sq_ptr
-                .add(params.sq_off.ring_entries as usize)
-                .cast::<u32>();
-            let sq_array = mappings
-                .sq_ptr
-                .add(params.sq_off.array as usize)
-                .cast::<u32>();
-            let sqes = mappings.sqes_ptr.cast::<IoUringSqe>();
-            let local_tail = (*sq_tail).load(Ordering::Relaxed);
-
-            let cq_head = mappings
-                .cq_ptr
-                .add(params.cq_off.head as usize)
-                .cast::<AtomicU32>();
-            let cq_tail = mappings
-                .cq_ptr
-                .add(params.cq_off.tail as usize)
-                .cast::<AtomicU32>();
-            let cq_ring_mask = *mappings
-                .cq_ptr
-                .add(params.cq_off.ring_mask as usize)
-                .cast::<u32>();
-            let cqes = mappings
-                .cq_ptr
-                .add(params.cq_off.cqes as usize)
-                .cast::<IoUringCqe>();
-
-            (
-                RingPtrs {
-                    sq_head,
-                    sq_tail,
-                    cq_head,
-                    cq_tail,
-                },
-                SqState {
-                    flags: sq_flags,
-                    ring_mask: sq_ring_mask,
-                    ring_entries: sq_ring_entries,
-                    array: sq_array,
-                    sqes,
-                    local_tail,
-                },
-                CqState {
-                    ring_mask: cq_ring_mask,
-                    cqes,
-                    staged: VecDeque::with_capacity(64),
-                },
-            )
-        };
-
-        let inner = Arc::new(RingInner {
+        let inner = Arc::new(Shared {
             direct,
             segment_bits,
             segments: SegmentCache::new(directory, max_open_segments),
-            ptrs,
-            sq: Mutex::new(sq_state),
-            sq_submit: Mutex::new(()),
-            cq: Mutex::new(cq_state),
-            staged_count: AtomicUsize::new(0),
-            in_flight: AtomicUsize::new(0),
-            closing: AtomicBool::new(false),
-            reaper_tid: OnceLock::new(),
             pool: AlignedBufferPool::new(),
+            closing: AtomicBool::new(false),
             #[cfg(feature = "stats")]
             io_stats: crate::stats::IoStatsCounters::default(),
-            mappings,
         });
-
+        let rings: Arc<[RingInner]> = (0..RING_COUNT)
+            .map(|_| RingInner::new(inner.clone()))
+            .collect::<io::Result<_>>()?;
+        let fds: [_; RING_COUNT] = std::array::from_fn(|i| rings[i].mappings.fd);
+        let event = sys::completion_event(&fds);
         let reaper_inner = inner.clone();
+        let reaper_rings = rings.clone();
         let handle = std::thread::Builder::new()
             .name("raster-io-uring".into())
-            .spawn(move || reaper_inner.reaper_loop())?;
-        let _ = inner.reaper_tid.set(handle.thread().id());
+            .spawn(move || reaper_inner.reaper_loop(&reaper_rings, event))?;
 
         Ok(Self {
             inner,
+            rings,
             reaper: Some(handle),
         })
+    }
+
+    fn ring(&self) -> &RingInner {
+        &self.rings[RING_INDEX.with(|&i| i)]
     }
 
     /// Number of segment file descriptors currently retained in this device's LRU cache.
@@ -763,6 +920,71 @@ impl IoUringDevice {
     pub fn reset_io_stats(&self) {
         self.inner.io_stats.reset();
     }
+
+    #[inline]
+    fn submit_read(&self, offset: u64, len: usize, done: ReadOutput) {
+        let (base_offset, skip, total_len) = if self.inner.direct {
+            match DirectReadPlan::compute(offset, len, SECTOR) {
+                Ok(plan) => (plan.aligned_start, plan.head_skip, plan.aligned_len),
+                Err(err) => return done.fail(err),
+            }
+        } else {
+            (offset, 0, len)
+        };
+        let cursor = match SegmentPieceCursor::new(
+            base_offset,
+            total_len,
+            self.inner.segment_bits,
+            MAX_RW_COUNT,
+        ) {
+            Ok(cursor) => cursor,
+            Err(err) => return done.fail(err),
+        };
+        let ring = self.ring();
+        if let Some(mut state) = ring.take_fixed(total_len) {
+            state.cursor = cursor;
+            let OpKind::Read {
+                skip: start,
+                requested_len,
+                #[cfg(feature = "stats")]
+                    total_len: submitted,
+                done: callback,
+                ..
+            } = &mut state.kind
+            else {
+                unreachable!()
+            };
+            *start = skip;
+            *requested_len = len;
+            #[cfg(feature = "stats")]
+            {
+                *submitted = total_len;
+            }
+            *callback = Some(done);
+            return ring.submit_op(state);
+        }
+        let buffer = if matches!(done, ReadOutput::Chunks { .. }) {
+            self.inner.pool.acquire_window(total_len)
+        } else {
+            self.inner.pool.acquire(total_len)
+        };
+        let op = Box::new(OpState {
+            cursor,
+            piece_len: 0,
+            current_file: None,
+            last_read: Weak::new(),
+            kind: OpKind::Read {
+                buffer,
+                fixed: false,
+                skip,
+                requested_len: len,
+                #[cfg(feature = "stats")]
+                total_len,
+                done: Some(done),
+            },
+        });
+        ring.submit_op(op);
+    }
 }
 
 impl Device for IoUringDevice {
@@ -779,6 +1001,7 @@ impl Device for IoUringDevice {
             cursor,
             piece_len: 0,
             current_file: None,
+            last_read: Weak::new(),
             kind: OpKind::Write {
                 data,
                 #[cfg(feature = "stats")]
@@ -786,45 +1009,55 @@ impl Device for IoUringDevice {
                 done: Some(done),
             },
         });
-        self.inner.submit_op(op);
+        self.ring().submit_op(op);
     }
 
     fn read_async(&self, offset: u64, len: usize, done: ReadCallback) {
         if len == 0 {
             return done(Ok(Vec::new()));
         }
-        let (base_offset, skip, total_len) = if self.inner.direct {
-            match DirectReadPlan::compute(offset, len, SECTOR) {
-                Ok(plan) => (plan.aligned_start, plan.head_skip, plan.aligned_len),
-                Err(err) => return done(Err(err)),
-            }
-        } else {
-            (offset, 0, len)
+        self.submit_read(offset, len, ReadOutput::Owned(done))
+    }
+
+    fn read_slice_async(&self, offset: u64, len: usize, done: super::ReadSliceCallback) {
+        if len == 0 {
+            return done(Ok(&[]));
+        }
+        self.submit_read(offset, len, ReadOutput::Borrowed(done))
+    }
+
+    fn read_chunks_async(
+        &self,
+        offset: u64,
+        len: usize,
+        chunk: usize,
+        mut done: super::ReadChunkCallback,
+    ) {
+        if chunk == 0 {
+            return done(Err(io::ErrorKind::InvalidInput.into()));
+        }
+        let Some(end) = offset.checked_add(len as u64) else {
+            return done(Err(io::ErrorKind::InvalidInput.into()));
         };
-        let cursor = match SegmentPieceCursor::new(
-            base_offset,
-            total_len,
-            self.inner.segment_bits,
-            MAX_RW_COUNT,
-        ) {
-            Ok(cursor) => cursor,
-            Err(err) => return done(Err(err)),
-        };
-        let buffer = self.inner.pool.acquire(total_len);
-        let op = Box::new(OpState {
-            cursor,
-            piece_len: 0,
-            current_file: None,
-            kind: OpKind::Read {
-                buffer,
-                skip,
-                requested_len: len,
-                #[cfg(feature = "stats")]
-                total_len,
-                done: Some(done),
+        // A final stream with just one chunk can share the same backing
+        // allocation as the other streams in this read.
+        if len < chunk
+            || chunk <= FIXED_READ_SIZE
+            || !chunk.is_power_of_two()
+            || !len.is_multiple_of(chunk)
+            || !offset.is_multiple_of(SECTOR)
+        {
+            return self.read_slice_async(offset, len, super::split_read(len, chunk, done));
+        }
+        self.submit_read(
+            offset,
+            chunk,
+            ReadOutput::Chunks {
+                next: offset + chunk as u64,
+                end,
+                emit: done,
             },
-        });
-        self.inner.submit_op(op);
+        );
     }
 
     fn sync(&self) -> io::Result<()> {
@@ -839,8 +1072,30 @@ impl Device for IoUringDevice {
         done(first_kept << self.inner.segment_bits);
     }
 
+    #[inline]
     fn try_complete(&self) -> bool {
-        self.inner.reap_cqes_once(false)
+        let local = self.ring();
+        if self.inner.direct
+            && local.in_flight.load(Ordering::Relaxed) != 0
+            && !local.has_overflow()
+        {
+            let head = local.completion_head();
+            for _ in 0..32 {
+                // SAFETY: Only the producer tail is sampled here. Reaping acquires it again.
+                if head != unsafe { (*local.ptrs.cq_tail).load(Ordering::Relaxed) } {
+                    break;
+                }
+                std::hint::spin_loop();
+            }
+        }
+        if local.reap_cqes_once() {
+            return true;
+        }
+        local.in_flight.load(Ordering::Relaxed) == 0
+            && self
+                .rings
+                .iter()
+                .any(|ring| !std::ptr::eq(local, ring) && ring.reap_cqes_once())
     }
 
     fn is_direct(&self) -> bool {
@@ -863,24 +1118,19 @@ impl Drop for IoUringDevice {
         // Drain all user I/Os before signaling shutdown. Do not reap CQEs after
         // storing `closing = true` and submitting the shutdown NOP, so `drop`
         // cannot steal the wakeup CQE from the reaper thread.
-        while self.inner.in_flight.load(Ordering::Acquire) != 0 {
-            if !self.inner.reap_cqes_once(false) {
-                std::thread::yield_now();
+        for ring in &*self.rings {
+            while ring.in_flight.load(Ordering::Acquire) != 0 {
+                if !ring.reap_cqes_once() {
+                    std::thread::yield_now();
+                }
             }
         }
         self.inner.closing.store(true, Ordering::Release);
-        let _ = self
-            .inner
-            .submit_sqe(IORING_OP_NOP, -1, 0, 0, 0, SHUTDOWN_USER_DATA);
-        if let Some(handle) = self.reaper.take() {
-            let is_reaper = self
-                .inner
-                .reaper_tid
-                .get()
-                .is_some_and(|&tid| tid == std::thread::current().id());
-            if !is_reaper {
-                let _ = handle.join();
-            }
+        let _ = self.rings[0].submit_sqe(IORING_OP_NOP, -1, 0, 0, 0, SHUTDOWN_USER_DATA);
+        if let Some(handle) = self.reaper.take()
+            && handle.thread().id() != std::thread::current().id()
+        {
+            let _ = handle.join();
         }
     }
 }
@@ -913,6 +1163,248 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         let err = IoUringDevice::open_with(&dir, 63, false).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn fixed_read_slot_is_exclusive_and_returned_after_open_errors() {
+        if !io_uring_available() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("raster-uring-slot-{}", crate::Guid::new()));
+        let device = IoUringDevice::open_with(&dir, 12, true).unwrap();
+        let ring = device.ring();
+        let identity = |op: &OpState| {
+            let OpKind::Read {
+                buffer,
+                fixed,
+                done,
+                ..
+            } = &op.kind
+            else {
+                unreachable!()
+            };
+            assert!(*fixed && done.is_none() && op.current_file.is_none());
+            (std::ptr::from_ref(op), buffer.as_ptr())
+        };
+        let state = ring.take_fixed(512);
+        let original = state.as_deref().map(identity);
+        assert!(ring.take_fixed(512).is_none());
+        if let Some(state) = state {
+            ring.fixed.put(state);
+        }
+        assert!(ring.take_fixed(FIXED_READ_SIZE + 512).is_none());
+        let (tx, rx) = mpsc::channel();
+        device.read_async(0, 512, Box::new(move |result| tx.send(result).unwrap()));
+        assert_eq!(
+            rx.recv().unwrap().unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        let state = ring.take_fixed(512);
+        assert_eq!(state.as_deref().map(identity), original);
+        if let Some(state) = state {
+            ring.fixed.put(state);
+        }
+        drop(device);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn single_chunk_reads_share_the_active_window() {
+        if !io_uring_available() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("raster-uring-window-{}", crate::Guid::new()));
+        let device = IoUringDevice::open_with(&dir, 14, true).unwrap();
+        let chunk = 8192;
+        std::fs::write(dir.join("log.log0"), vec![17; chunk]).unwrap();
+        drop(device.inner.pool.acquire(4 * chunk));
+        let first = device.inner.pool.acquire_window(chunk);
+        let expected = first.as_slice().as_ptr().addr() + chunk;
+        let (tx, rx) = mpsc::channel();
+        device.read_chunks_async(
+            0,
+            chunk,
+            chunk,
+            Box::new(move |result| {
+                tx.send(result.map(|bytes| (bytes.as_ptr().addr(), bytes.to_vec())))
+                    .unwrap();
+            }),
+        );
+        let (address, bytes) = rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        assert_eq!(address, expected);
+        assert_eq!(bytes, vec![17; chunk]);
+        drop(first);
+        drop(device);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn streamed_direct_reads_reuse_storage_across_segments_and_report_a_missing_suffix() {
+        if !io_uring_available() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("raster-uring-chunks-{}", crate::Guid::new()));
+        let device = IoUringDevice::open_with(&dir, 14, true).unwrap();
+        let chunk = 8192;
+        for segment in 0..2 {
+            let bytes: Vec<u8> = (0..2 * chunk)
+                .map(|i| (segment * 2 + i / chunk) as u8)
+                .collect();
+            std::fs::write(dir.join(format!("log.log{segment}")), bytes).unwrap();
+        }
+        let (tx, rx) = mpsc::channel();
+        device.read_chunks_async(
+            0,
+            5 * chunk,
+            chunk,
+            Box::new(move |r| {
+                tx.send(r.map(|b| (b.as_ptr().addr(), b.to_vec()))).unwrap();
+            }),
+        );
+        let timeout = Duration::from_secs(5);
+        let mut base = None;
+        for i in 0..4 {
+            let (ptr, b) = rx.recv_timeout(timeout).unwrap().unwrap();
+            assert_eq!(ptr, *base.get_or_insert(ptr));
+            assert_eq!(b, vec![i; chunk]);
+        }
+        assert_eq!(
+            rx.recv_timeout(timeout).unwrap().unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert!(rx.recv_timeout(timeout).is_err());
+        drop(device);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn borrowed_reads_deliver_exact_ranges_and_release_the_fixed_slot() {
+        if !io_uring_available() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("raster-uring-slice-{}", crate::Guid::new()));
+        let device = IoUringDevice::open_with(&dir, 12, true).unwrap();
+        std::fs::write(dir.join("log.log0"), [1; 4096]).unwrap();
+        std::fs::write(dir.join("log.log1"), [2; 4096]).unwrap();
+        let read = |offset, len| {
+            let (tx, rx) = mpsc::channel();
+            device.read_slice_async(
+                offset,
+                len,
+                Box::new(move |result| {
+                    tx.send(result.map(<[u8]>::to_vec)).unwrap();
+                }),
+            );
+            rx.recv_timeout(Duration::from_secs(5)).unwrap()
+        };
+        assert_eq!(read(0, 0).unwrap(), []);
+        assert_eq!(read(127, 513).unwrap(), [1; 513]);
+        let bytes = read(63, 8032).unwrap();
+        assert_eq!(bytes.len(), 8032);
+        assert_eq!(bytes[..4096 - 63], [1; 4096 - 63]);
+        assert_eq!(bytes[4096 - 63..], [2; 8032 - 4096 + 63]);
+        assert_eq!(read(8192, 512).unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert_eq!(
+            read(u64::MAX, 2).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let ring = device.ring();
+        let fixed = !ring.fixed.0.load(Ordering::Acquire).is_null();
+        let failure = catch_unwind(AssertUnwindSafe(|| {
+            device.read_slice_async(8192, 512, Box::new(|_| panic!("callback failed")));
+        }));
+        assert!(failure.is_err());
+        assert_eq!(!ring.fixed.0.load(Ordering::Acquire).is_null(), fixed);
+        assert_eq!(read(64, 1).unwrap(), [1]);
+        drop(device);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn direct_reads_complete_after_the_caller_stops_polling() {
+        if !io_uring_available() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("raster-uring-reap-{}", crate::Guid::new()));
+        let device = IoUringDevice::open_with(&dir, 12, true).unwrap();
+        std::fs::write(dir.join("log.log0"), [7; 4096]).unwrap();
+        let timeout = Duration::from_secs(5);
+        let (tx, rx) = mpsc::channel();
+        let submit = || {
+            let tx = tx.clone();
+            device.read_async(0, 512, Box::new(move |r| tx.send(r).unwrap()));
+        };
+        for _ in 0..4 {
+            let deadline = std::time::Instant::now() + timeout;
+            for _ in 0..96 {
+                submit();
+                loop {
+                    device.try_complete();
+                    if let Ok(result) = rx.try_recv() {
+                        assert_eq!(result.unwrap(), [7; 512]);
+                        break;
+                    }
+                    assert!(std::time::Instant::now() < deadline);
+                }
+            }
+            for _ in 0..3 {
+                submit();
+                assert_eq!(rx.recv_timeout(timeout).unwrap().unwrap(), [7; 512]);
+            }
+        }
+        drop(device);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn submissions_make_progress_while_the_reaper_is_in_a_callback() {
+        if !io_uring_available() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("raster-uring-drain-{}", crate::Guid::new()));
+        let device = IoUringDevice::open(&dir, 12).unwrap();
+        std::fs::write(dir.join("log.log0"), [42; 4096]).unwrap();
+        let timeout = std::time::Duration::from_secs(10);
+        let (entered, ready) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        device.read_async(
+            0,
+            1,
+            Box::new(move |r| {
+                entered.send(r).unwrap();
+                blocked.recv_timeout(timeout).unwrap();
+            }),
+        );
+        assert_eq!(ready.recv_timeout(timeout).unwrap().unwrap(), [42]);
+        let (sent, received) = mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                device.read_async(0, 1, Box::new(move |r| sent.send(r).unwrap()));
+            });
+        });
+        let start = std::time::Instant::now();
+        while !device.try_complete() {
+            assert!(start.elapsed() < timeout);
+            std::thread::yield_now();
+        }
+        assert_eq!(received.try_recv().unwrap().unwrap(), [42]);
+        let (tx, rx) = mpsc::channel();
+        let count = RING_ENTRIES as usize * 3;
+        for i in 0..count {
+            let tx = tx.clone();
+            device.read_async(0, 1, Box::new(move |r| tx.send((i, r)).unwrap()));
+        }
+        drop(tx);
+        release.send(()).unwrap();
+        let mut seen = vec![false; count];
+        for _ in 0..count {
+            let (i, result) = rx.recv_timeout(timeout).unwrap();
+            assert_eq!(result.unwrap(), [42]);
+            assert!(!std::mem::replace(&mut seen[i], true));
+        }
+        assert_eq!(device.ring().in_flight.load(Ordering::Acquire), 0);
+        drop(device);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -957,7 +1449,7 @@ mod tests {
             write(u64::MAX).unwrap_err().kind(),
             io::ErrorKind::InvalidInput
         );
-        assert_eq!(device.inner.in_flight.load(Ordering::Acquire), 0);
+        assert_eq!(device.ring().in_flight.load(Ordering::Acquire), 0);
         std::fs::remove_dir(unavailable).unwrap();
         device
             .inner
@@ -965,7 +1457,7 @@ mod tests {
             .get_or_open(1, |_| OpenOptions::new().write(true).open("/dev/full"))
             .unwrap();
         assert_eq!(write(4096).unwrap_err().kind(), io::ErrorKind::StorageFull);
-        assert_eq!(device.inner.in_flight.load(Ordering::Acquire), 0);
+        assert_eq!(device.ring().in_flight.load(Ordering::Acquire), 0);
         assert_eq!(
             std::fs::read(dir.join("log.log0")).unwrap()[4096..],
             data.as_slice()[..4096]
@@ -989,7 +1481,7 @@ mod tests {
             rx.recv().unwrap().unwrap_err().kind(),
             io::ErrorKind::InvalidInput
         );
-        assert_eq!(device.inner.in_flight.load(Ordering::Acquire), 0);
+        assert_eq!(device.ring().in_flight.load(Ordering::Acquire), 0);
 
         // Zero-length read and write short-circuit cleanly.
         let (tx, rx) = mpsc::channel();
@@ -1022,15 +1514,15 @@ mod tests {
         }
         let dir = std::env::temp_dir().join(format!("raster-uring-retry-{}", crate::Guid::new()));
         let device = IoUringDevice::open(&dir, 12).unwrap();
-        let inner = &device.inner;
+        let inner = device.ring();
         for result in [-EAGAIN, -EINTR, 3, 0] {
             let path = dir.join("log.log0");
             std::fs::write(&path, b"raster").unwrap();
-            let segment = inner.segment(0, false).unwrap();
-            inner.segments.clear();
+            let segment = inner.shared.segment(0, false).unwrap();
+            inner.shared.segments.clear();
             std::fs::remove_file(&path).unwrap();
             let (tx, rx) = mpsc::channel();
-            let mut buffer = inner.pool.acquire(6);
+            let mut buffer = inner.shared.pool.acquire(6);
             if result == 3 {
                 buffer.as_mut_slice()[..3].copy_from_slice(b"win");
             }
@@ -1038,13 +1530,15 @@ mod tests {
                 cursor: SegmentPieceCursor::new(0, 6, 12, MAX_RW_COUNT).unwrap(),
                 piece_len: 6,
                 current_file: Some(segment),
+                last_read: Weak::new(),
                 kind: OpKind::Read {
                     buffer,
+                    fixed: false,
                     skip: 0,
                     requested_len: 6,
                     #[cfg(feature = "stats")]
                     total_len: 6,
-                    done: Some(Box::new(move |r| tx.send(r).unwrap())),
+                    done: Some(ReadOutput::Owned(Box::new(move |r| tx.send(r).unwrap()))),
                 },
             });
             inner.in_flight.fetch_add(1, Ordering::AcqRel);
@@ -1071,10 +1565,11 @@ mod tests {
         }
         let dir = std::env::temp_dir().join(format!("raster-uring-evict-{}", crate::Guid::new()));
         let device = IoUringDevice::open_with_options(&dir, 12, false, 1).unwrap();
-        let inner = &device.inner;
+        let inner = device.ring();
         static DATA: [u8; 8192] = [0; 8192];
         for len in [4096, 8192] {
             let segment = inner
+                .shared
                 .segments
                 .get_or_open(0, |_| OpenOptions::new().write(true).open("/dev/null"))
                 .unwrap();
@@ -1083,6 +1578,7 @@ mod tests {
                 cursor: SegmentPieceCursor::new(0, len, 12, MAX_RW_COUNT).unwrap(),
                 piece_len: 4096,
                 current_file: Some(segment),
+                last_read: Weak::new(),
                 kind: OpKind::Write {
                     data: DATA.as_ptr(),
                     #[cfg(feature = "stats")]
@@ -1091,7 +1587,7 @@ mod tests {
                 },
             });
             inner.in_flight.fetch_add(1, Ordering::AcqRel);
-            inner.segment(2, true).unwrap();
+            inner.shared.segment(2, true).unwrap();
             inner.handle_cqe(Box::into_raw(op) as u64, 4096);
             let error = rx
                 .recv_timeout(std::time::Duration::from_secs(5))

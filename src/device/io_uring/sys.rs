@@ -1,10 +1,13 @@
 //! Raw Linux `io_uring` ABI structs, syscall wrappers, and `RingMappings`.
 
 use std::ffi::{c_int, c_long, c_ulong, c_void};
+use std::fs::File;
 use std::io;
+use std::os::fd::FromRawFd;
 
 pub(super) const SYS_IO_URING_SETUP: c_long = 425;
 pub(super) const SYS_IO_URING_ENTER: c_long = 426;
+const SYS_IO_URING_REGISTER: c_long = 427;
 
 pub(super) const EINTR: i32 = 4;
 pub(super) const EAGAIN: i32 = 11;
@@ -26,6 +29,7 @@ pub(super) const IORING_SQ_CQ_OVERFLOW: u32 = 1 << 1;
 
 pub(super) const IORING_OP_NOP: u8 = 0;
 pub(super) const IORING_OP_FSYNC: u8 = 3;
+pub(super) const IORING_OP_READ_FIXED: u8 = 4;
 pub(super) const IORING_OP_READ: u8 = 22;
 pub(super) const IORING_OP_WRITE: u8 = 23;
 
@@ -114,6 +118,8 @@ const _: () = {
 };
 
 unsafe extern "C" {
+    fn eventfd(initial: u32, flags: c_int) -> c_int;
+    fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
     fn syscall(num: c_long, ...) -> c_long;
     fn mmap(
         addr: *mut c_void,
@@ -125,6 +131,36 @@ unsafe extern "C" {
     ) -> *mut c_void;
     fn munmap(addr: *mut c_void, length: usize) -> c_int;
     pub(super) fn close(fd: c_int) -> c_int;
+}
+
+#[repr(C)]
+pub(super) struct PollFd {
+    fd: c_int,
+    events: i16,
+    revents: i16,
+}
+
+impl PollFd {
+    pub(super) fn new(fd: c_int) -> Self {
+        const POLLIN: i16 = 1;
+        Self {
+            fd,
+            events: POLLIN,
+            revents: 0,
+        }
+    }
+
+    pub(super) fn ready(&self) -> bool {
+        self.revents != 0
+    }
+
+    pub(super) fn wait(entries: &mut [Self]) -> io::Result<()> {
+        // SAFETY: The slice supplies exactly the writable Linux pollfd entries passed to poll.
+        if unsafe { poll(entries.as_mut_ptr(), entries.len() as c_ulong, -1) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn io_uring_setup(entries: u32, params: &mut IoUringParams) -> io::Result<c_int> {
@@ -142,6 +178,74 @@ pub(super) fn io_uring_setup(entries: u32, params: &mut IoUringParams) -> io::Re
     } else {
         Ok(ret as c_int)
     }
+}
+
+pub(super) fn completion_event(rings: &[c_int]) -> Option<File> {
+    const EFD_CLOEXEC: c_int = 0o2000000;
+    const IORING_REGISTER_EVENTFD: c_ulong = 4;
+    const IORING_UNREGISTER_EVENTFD: c_ulong = 5;
+
+    // SAFETY: The initial counter and flags are valid scalar inputs.
+    let fd = unsafe { eventfd(0, EFD_CLOEXEC) };
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: eventfd returned a new descriptor owned by this file.
+    let event = unsafe { File::from_raw_fd(fd) };
+    for (i, &ring) in rings.iter().enumerate() {
+        // SAFETY: Registration copies one live descriptor and holds a kernel reference.
+        let rc = unsafe {
+            syscall(
+                SYS_IO_URING_REGISTER,
+                ring as c_long,
+                IORING_REGISTER_EVENTFD,
+                &fd as *const c_int,
+                1 as c_ulong,
+            )
+        };
+        if rc != 0 {
+            for &prior in &rings[..i] {
+                // SAFETY: The preceding registrations belong to these unpublished rings.
+                unsafe {
+                    syscall(
+                        SYS_IO_URING_REGISTER,
+                        prior as c_long,
+                        IORING_UNREGISTER_EVENTFD,
+                        std::ptr::null::<c_void>(),
+                        0 as c_ulong,
+                    );
+                }
+            }
+            return None;
+        }
+    }
+    Some(event)
+}
+
+pub(super) fn register_buffer(fd: c_int, buffer: &mut [u8]) -> bool {
+    const IORING_REGISTER_BUFFERS: c_ulong = 0;
+
+    #[repr(C)]
+    struct IoVec {
+        base: *mut u8,
+        len: usize,
+    }
+    let vec = IoVec {
+        base: buffer.as_mut_ptr(),
+        len: buffer.len(),
+    };
+    // SAFETY: Registration pins the pages of this live iovec. Data transfers
+    // only occur via a later READ_FIXED submitted with the buffer's owner.
+    let ret = unsafe {
+        syscall(
+            SYS_IO_URING_REGISTER,
+            fd as c_long,
+            IORING_REGISTER_BUFFERS,
+            &vec as *const IoVec,
+            1 as c_ulong,
+        )
+    };
+    ret == 0
 }
 
 pub(super) fn io_uring_enter(

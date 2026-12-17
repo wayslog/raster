@@ -59,7 +59,9 @@ matching `disk`. Both drivers assert that every selected sample completes and
 report `pending_samples` separately. Historical synchronous-only samples are retained in the evidence archive;
 they are not end-to-end latency evidence.
 
-`varlen_run.py OUTDIR CPP_BIN RUST_BIN LOG_ROOT [resident|disk] [IO_THREADS]` runs
+Use `fixed_run.py --case` with the exact case name from `summary.json` to rerun a fixed-record regression under the same mode and binding. For example, use `--case read/uniform/1` in memory mode or `--case rmw/0/1 --case hotread/256/4` in disk mode. The manifest lists the selected cases. Each keeps its original measurement order and acceptance thresholds.
+
+`varlen_run.py OUTDIR CPP_BIN RUST_BIN LOG_ROOT [SCENE|CASE] [IO_THREADS] [COUNT]` runs
 three alternating rounds with the mandatory role binding described below. The
 default Rust I/O pool has eight threads; pass `1` for a separate sensitivity
 experiment. It records binary and tool hashes, raw outputs, verified affinities,
@@ -67,6 +69,11 @@ throughput, end-to-end P99 and Pending sample counts. It refuses to record timin
 summaries after a checksum/digest mismatch. The resident case uses 8192 keys
 and requires zero Pending operations; the disk case uses 16 million keys with
 a 256 MiB memory window. Both use payloads from 8 to 256 bytes.
+
+Use `resident` or `disk` to select a scene. To retest a regression, pass the
+exact `case` value from `summary.json`, such as `resident/read/1`. This runs
+only that operation and thread count with the same alternating order, result
+checks and performance thresholds. Omit the selector to run all 12 cases.
 
 The disk and variable-value drivers drain Pending requests every 256 submitted
 operations and once more at the end. End-to-end P99 includes time waiting for
@@ -639,6 +646,8 @@ target/release/examples/f2_bench WORKLOAD DIRECTORY REQUESTS [THREADS]
 For `resident`, `index`, `both`, and `rmw`, `REQUESTS` is split evenly across `THREADS` workers with deterministic disjoint key partitioning (`global_i = worker * per_worker + i`, `key = (global_i * 17) & mask`) so both engines produce identical checksums and expected Pending counts regardless of thread scheduling. For `migrate`, `THREADS` is forwarded to `CompactHotLog` / `compact_hot`.
 
 `tools/performance/f2_run.py` preserves single-worker `--cpu N` usage and adds `--threads`, `--cpus` (`taskset`), `--pin` (`libpin_threads.so` via `RASTER_BENCH_PIN_LIBRARY`), and `--workloads`:
+
+For a regression in one worker configuration, use `--threads 1 --workloads rmw --screen` with the original device settings. This runs one C++/Rust pair per selected workload and writes `screen.json`. Confirm the same workload in a fresh output directory without `--screen` to collect one warmup pair and six alternating pairs in `summary.json`. Run the full matrix after confirming the affected cases.
 
 ```sh
 # Four-worker F2 with libpin_threads.so role pinning (workers 4-7, coordinator 8, aux/IO 9, NUMA 0)

@@ -54,6 +54,10 @@ def parse_args(argv=None):
         default=COUNT,
         help=f"Operation count for memory/disk modes (default {COUNT}, must be a positive multiple of 4).",
     )
+    parser.add_argument(
+        "--case", action="append", metavar="OP/DETAIL/THREADS",
+        help="Run an exact case from summary.json. Repeat to select multiple cases.",
+    )
     parser.add_argument("--log-root", type=Path, default=Path("/dev/shm"))
     args = parser.parse_args(argv)
     if args.pair:
@@ -68,6 +72,20 @@ def parse_args(argv=None):
     io_settings = affinity.bench_io_settings()
     if args.mode != "memory" and io_settings["io_backend"] == "io_uring" and args.rust_io_threads != 1:
         parser.error("RASTER_BENCH_IO_BACKEND=io_uring requires --rust-io-threads 1")
+    if args.mode == "memory":
+        cases = [(op, dist, threads) for op in ("read", "upsert", "rmw")
+                 for dist in ("uniform", "worker-hot", "shared-hot") for threads in (1, 4)]
+    elif args.mode == "disk":
+        cases = [(op, cache, threads) for op, cache in
+                 (("read", 0), ("rmw", 0), ("hotread", 0), ("hotread", 256)) for threads in (1, 4)]
+    else:
+        cases = [("compact", 0, 4)]
+    named = {f"{op}/{detail}/{threads}": (op, detail, threads) for op, detail, threads in cases}
+    if args.case:
+        unknown = set(args.case) - named.keys()
+        if unknown:
+            parser.error(f"unknown {args.mode} cases: {', '.join(sorted(unknown))}")
+    args.cases = [case for name, case in named.items() if not args.case or name in args.case]
     return args, io_settings
 
 
@@ -86,6 +104,7 @@ def main(argv=None):
     manifest = {
         "binding": affinity.manifest(),
         "mode": args.mode,
+        "cases": [f"{op}/{detail}/{threads}" for op, detail, threads in args.cases],
         "pair": args.pair,
         "p99_gate": args.p99_gate,
         "count": count,
@@ -98,17 +117,9 @@ def main(argv=None):
         "affinity_hash": hashlib.sha256(Path(affinity.__file__).read_bytes()).hexdigest(),
     }
     (args.out / "manifest.json").write_text(json.dumps(manifest, indent=2))
-    if args.mode == "memory":
-        cases = [(op, dist, threads) for op in ("read", "upsert", "rmw")
-                 for dist in ("uniform", "worker-hot", "shared-hot") for threads in (1, 4)]
-    elif args.mode == "disk":
-        cases = [(op, cache, threads) for op, cache in
-                 (("read", 0), ("rmw", 0), ("hotread", 0), ("hotread", 256)) for threads in (1, 4)]
-    else:
-        cases = [("compact", 0, 4)]
     summary = []
     target = "rust" if args.pair else "candidate"
-    for op, detail, threads in cases:
+    for op, detail, threads in args.cases:
         case = f"{op}/{detail}/{threads}"
         tag = case.replace("/", "-")
         business = None

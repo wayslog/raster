@@ -21,7 +21,81 @@ use std::sync::atomic::Ordering;
 #[cfg(feature = "stats")]
 use std::time::Instant;
 
+pub(crate) enum IndexHit<R, P = R> {
+    Resident(R),
+    Packed(P),
+}
+
 impl<'a, K: Key, V: Value> Session<'a, K, V> {
+    /// Resolve the chain once. A resident record fills the read context and a
+    /// packed disk head supplies a copied word for deferred delivery.
+    #[inline(always)]
+    pub(crate) fn read_index_head<C: ReadContext<K, V>>(
+        &mut self,
+        ctx: &mut C,
+        slot: usize,
+        serial: u64,
+    ) -> Option<IndexHit<(), u64>> {
+        #[cfg(feature = "stats")]
+        if self.store.stats.enabled() {
+            return None;
+        }
+        if !self.plain
+            || self.phase != Phase::Rest
+            || !self.pending.is_empty()
+            || self.store.state.load().phase != Phase::Rest
+        {
+            return None;
+        }
+        let store = self.store;
+        let hash = ctx.key_hash();
+        let address = match store.internal_read::<false, C>(hash, ctx, self.mode()) {
+            Outcome::Done(Status::Ok) => {
+                self.serial = serial;
+                return Some(IndexHit::Resident(()));
+            }
+            Outcome::Disk {
+                address,
+                observed,
+                marked: false,
+            } if address == observed => address,
+            _ => return None,
+        };
+        let word = self.packed_word(address, hash, slot)?;
+        self.serial = serial;
+        Some(IndexHit::Packed(word))
+    }
+
+    #[inline(never)]
+    fn packed_word(&mut self, address: Address, hash: u64, slot: usize) -> Option<u64> {
+        let store = self.store;
+        let log = &store.hlog;
+        if address.page() >= log.head.load().page() {
+            return None;
+        }
+        let blocks = store.cold_blocks.as_ref()?;
+        let value = blocks.index_word(address, hash, slot)?;
+        // The epoch covers the lookup. Only a copied data address survives it,
+        // so no outstanding I/O or continuation needs the index segment.
+        if address < log.begin.load() {
+            return None;
+        }
+        let mut pattern = self.read_pattern;
+        // Only a direct device enables the packed index. A successful
+        // lookup has already established the device mode.
+        let sequential = pattern.observe(log.device_offset(address), true);
+        if pattern.needs_prefetch(blocks, log.page_size(), sequential) {
+            return None;
+        }
+        self.read_pattern = pattern;
+        Some(value)
+    }
+
+    pub(crate) fn bucket_hint(&self) -> crate::index::BucketHint {
+        let _guard = self.epoch_scope();
+        self.store.index.table().read_hint()
+    }
+
     pub(crate) fn set_disk_pin(&mut self, pin: DiskPin<'a>) {
         self.disk_pin = Some(pin);
     }
@@ -56,6 +130,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         self.store.epoch.unprotect(self.slot());
     }
 
+    #[inline]
     pub(crate) fn epoch_scope(&self) -> EpochGuard<'a> {
         self.store.epoch.scoped_protection(self.slot())
     }
@@ -66,6 +141,23 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
 
     pub(crate) fn phase(&self) -> Phase {
         self.phase
+    }
+
+    /// A parked tier can stay outside its epoch when there is no work to
+    /// drain. Checkpoint participation and user refresh callbacks still run.
+    #[inline]
+    pub(crate) fn idle_while_parked(&self) -> bool {
+        #[cfg(feature = "stats")]
+        if self.store.stats.enabled() {
+            return false;
+        }
+        self.pending.is_empty()
+            && self.retry.is_empty()
+            && !self.in_checkpoint()
+            && !self.is_epoch_protected()
+            && !self.store.epoch.has_deferred_actions()
+            && !self.store.hlog.has_pending_flushes()
+            && !self.store.has_refresh_callback.load(Ordering::Relaxed)
     }
 
     pub(crate) fn in_checkpoint(&self) -> bool {
@@ -330,7 +422,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         F: FnMut(u64, Address, Address, &mut C, Status) + 'static,
     {
         let hash = ctx.key_hash();
-        let mode = self.entry_mode(&self.pending[&id]);
+        let mode = self.entry_mode(self.pending.get(id).expect("pending entry"));
         loop {
             let begin = self.store.hlog.begin.load();
             let head = self.rmw_head(hash);
@@ -361,8 +453,10 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
                 begin,
                 head,
             };
-            self.pending.get_mut(&id).expect("pending entry").op = Box::new(op);
-            self.advance(id, Step::from_pending::<K, V>(outcome));
+            let step = Step::from_pending::<K, V>(outcome);
+            let mut entry = self.pending.remove(id).expect("pending entry");
+            entry.op = Box::new(op);
+            self.advance(id, entry, step);
             return (begin, head, Outcome::Done(Status::Pending));
         }
     }
@@ -402,12 +496,11 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
     /// and any held `old_lock` alive across `Prepare` / `WaitPending`).
     pub(crate) fn park_external(
         &mut self,
+        id: u64,
         hash: u64,
         marked: bool,
         #[cfg(feature = "stats")] tracked: Option<(crate::stats::StatsOpKind, u32)>,
-    ) -> u64 {
-        let id = self.next_id;
-        self.next_id += 1;
+    ) {
         #[cfg(feature = "stats")]
         let tracked = tracked.map(|(kind, invalidations)| {
             self.store.stats.record_pending_start(kind);
@@ -426,17 +519,15 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
             version: self.version,
             marked,
             awaiting_io: false,
-            address: Address::INVALID,
             #[cfg(feature = "stats")]
             tracked,
         };
         self.pending.insert(id, entry);
-        id
     }
 
     #[cfg(feature = "stats")]
     pub(crate) fn add_entry_invalidations(&mut self, id: u64, invalidations: u32) {
-        if let Some(entry) = self.pending.get_mut(&id)
+        if let Some(entry) = self.pending.get_mut(id)
             && let Some(EntryStats::Local {
                 invalidations: inv, ..
             }) = entry.tracked.as_mut()
@@ -446,7 +537,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
     }
 
     pub(crate) fn set_external_parked(&mut self, id: u64, hash: u64) {
-        let entry = self.pending.get_mut(&id).expect("pending entry");
+        let entry = self.pending.get_mut(id).expect("pending entry");
         entry.op = Box::new(PendingExternal {
             hash,
             on_retry: None,
@@ -460,7 +551,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         marked: bool,
         on_retry: Box<dyn FnMut()>,
     ) {
-        let entry = self.pending.get_mut(&id).expect("pending entry");
+        let entry = self.pending.get_mut(id).expect("pending entry");
         entry.op = Box::new(PendingExternal {
             hash,
             on_retry: Some(on_retry),
@@ -470,15 +561,16 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
     }
 
     pub(crate) fn finish_pending_entry(&mut self, id: u64) {
-        self.advance(id, Step::Done);
+        let entry = self.pending.remove(id).expect("pending entry");
+        self.advance(id, entry, Step::Done);
     }
 
     pub(crate) fn entry_mode_by_id(&self, id: u64) -> OpMode {
-        self.entry_mode(&self.pending[&id])
+        self.entry_mode(self.pending.get(id).expect("pending entry"))
     }
 
     pub(crate) fn reset_pending_version(&mut self, id: u64) {
-        let entry = self.pending.get_mut(&id).expect("pending entry");
+        let entry = self.pending.get_mut(id).expect("pending entry");
         if entry.marked {
             let locks = self
                 .store

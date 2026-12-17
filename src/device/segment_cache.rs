@@ -133,9 +133,28 @@ impl SegmentCache {
                 .segments
                 .write()
                 .unwrap_or_else(PoisonError::into_inner);
-            map.drain().map(|(_, seg)| seg).collect()
+            map.drain()
+                .map(|(_, seg)| {
+                    seg.evicted.store(true, Ordering::Release);
+                    seg
+                })
+                .collect()
         };
         drop(removed);
+    }
+
+    #[cfg(any(test, all(target_os = "linux", feature = "io_uring", not(miri))))]
+    pub(crate) fn cached_read(
+        &self,
+        previous: &std::sync::Weak<CachedSegment>,
+        index: u64,
+    ) -> Option<Arc<CachedSegment>> {
+        let seg = previous.upgrade()?;
+        if seg.index != index || seg.evicted.load(Ordering::Acquire) {
+            return None;
+        }
+        self.touch(&seg);
+        Some(seg)
     }
 
     #[inline]
@@ -368,6 +387,7 @@ impl SegmentCache {
             if !map.is_empty() {
                 map.retain(|&idx, seg| {
                     if idx < first_kept {
+                        seg.evicted.store(true, Ordering::Release);
                         out.push(seg.clone());
                         false
                     } else {
@@ -661,6 +681,31 @@ mod tests {
             assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[test]
+    fn read_hint_expires_on_removal_with_an_outstanding_handle() {
+        let dir = temp_dir("read-hint");
+        for i in 0..2 {
+            std::fs::write(dir.join(segment_file_name(i)), [i as u8]).unwrap();
+        }
+        let cache = SegmentCache::new(dir.clone(), 1);
+        let open = |i| cache.get_or_open(i, |p| File::open(p)).unwrap();
+        let first = open(0);
+        let hint = Arc::downgrade(&first);
+        assert!(Arc::ptr_eq(&cache.cached_read(&hint, 0).unwrap(), &first));
+        assert!(cache.cached_read(&hint, 1).is_none());
+        let second = open(1);
+        assert!(cache.cached_read(&hint, 0).is_none());
+        let hint = Arc::downgrade(&second);
+        cache.clear();
+        assert!(cache.cached_read(&hint, 1).is_none());
+        let third = open(0);
+        let hint = Arc::downgrade(&third);
+        cache.truncate(1);
+        assert!(cache.cached_read(&hint, 0).is_none());
+        drop((first, second, third));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

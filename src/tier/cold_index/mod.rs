@@ -97,6 +97,10 @@ impl ColdIndex {
         self.store.prune_checkpoints_except(keep)
     }
 
+    pub(crate) fn pending_read_floor(&self) -> crate::types::address::Address {
+        self.store.pending_index_floor()
+    }
+
     pub(crate) fn log(&self) -> &crate::log::HybridLog {
         self.store.hlog()
     }

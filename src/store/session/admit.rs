@@ -1,11 +1,11 @@
 //! Session admission, timeout wait, pause, and resume (`PausedSession`).
 use super::Session;
+use crate::common::notify::PendingEntries;
 use crate::store::FasterKvCore;
 use crate::store::state::{Action, Phase};
 use crate::types::guid::Guid;
 use crate::types::kv::{Key, Value};
 use crate::types::status::Status;
-use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
 
@@ -150,8 +150,10 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
             version: state.version,
             checkpoint_serial: serial,
             next_id: 0,
-            pending: HashMap::new(),
+            read_pattern: Default::default(),
+            pending: PendingEntries::new(),
             responses: Arc::default(),
+            ready_response: None,
             retry: Vec::new(),
             gc_barrier: 0,
             generation: state.generation,
