@@ -114,7 +114,17 @@ impl HashIndex {
 
     #[inline(always)]
     pub fn find(&self, hash: u64) -> Option<Slot<'_>> {
-        let slot = self.table().find(hash);
+        self.find_for_read::<false>(hash)
+    }
+
+    #[inline(always)]
+    pub(crate) fn find_for_read<const HOT: bool>(&self, hash: u64) -> Option<Slot<'_>> {
+        let table = self.table();
+        let slot = if HOT && !table.may_contain(hash) {
+            None
+        } else {
+            table.find(hash)
+        };
         #[cfg(feature = "stats")]
         {
             self.op_stats.record_find(slot.is_some());

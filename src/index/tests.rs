@@ -469,6 +469,65 @@ mod checkpoint_tests {
     use crate::index::*;
 
     #[test]
+    fn recovered_bucket_mask_preserves_overflow_and_publishes_new_entries() {
+        let dir = std::env::temp_dir().join(format!("raster-index-mask-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (ht, ofb) = (dir.join("ht.dat"), dir.join("ofb.dat"));
+        for count in [32, 128] {
+            let source = HashIndex::new(count);
+            let bucket = count - 1;
+            for tag in 1..=8 {
+                let hash = tag << TAG_SHIFT | bucket;
+                assert!(
+                    source
+                        .find_or_create(hash)
+                        .try_update(Address::new(1, tag * 64))
+                );
+            }
+            // A synchronous checkpoint can retain just the overflow link.
+            for entry in &source.table().buckets[bucket as usize].entries {
+                entry.store(0, Ordering::Relaxed);
+            }
+            source.write_checkpoint(&ht, &ofb, &|a| a).unwrap();
+            let restored = HashIndex::new(1);
+            restored.read_checkpoint(&ht, &ofb).unwrap();
+            let present = 8 << TAG_SHIFT | bucket;
+            assert_eq!(
+                restored
+                    .find_for_read::<true>(present)
+                    .unwrap()
+                    .entry
+                    .address(),
+                Address::new(1, 512)
+            );
+            let absent = 1 << TAG_SHIFT | (count + 5);
+            assert!(restored.find_for_read::<true>(absent).is_none());
+            assert_eq!(
+                restored.table().occupied.load(Ordering::Relaxed) & (1 << 5),
+                0
+            );
+            std::thread::scope(|scope| {
+                for slot in 0..8 {
+                    let index = &restored;
+                    scope.spawn(move || {
+                        let hash = absent + slot;
+                        let value = Address::new(2, 64 + slot * 8);
+                        assert!(index.find_or_create(hash).try_update(value));
+                        assert_eq!(
+                            index.find_for_read::<true>(hash).unwrap().entry.address(),
+                            value
+                        );
+                    });
+                }
+            });
+            for slot in 0..8 {
+                assert!(restored.find_for_read::<true>(absent + slot).is_some());
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn checkpoint_round_trip_with_overflow_and_tentative_entries() {
         let dir = std::env::temp_dir().join(format!("raster-index-ckpt-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

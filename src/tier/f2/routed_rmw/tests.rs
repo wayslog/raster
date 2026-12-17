@@ -38,9 +38,11 @@ fn publish_after(
 ) -> ControlFlow<Status> {
     let previous = session.serial();
     let (begin, head, status) = session.with_hot(|hot| {
+        let hash = ctx.key_hash();
         hot.rmw_routed(
             ctx,
             serial,
+            hash,
             #[cfg(feature = "stats")]
             false,
             #[cfg(feature = "stats")]
@@ -167,5 +169,55 @@ fn hot_migration_between_probe_and_publish_requires_a_fresh_lookup() {
         let mut read = BytesRead::new(b"k");
         assert_eq!(session.read(&mut read, 101), Status::Ok);
         assert_eq!(read.bytes().unwrap(), [5]);
+    });
+}
+
+#[test]
+fn hot_write_after_an_empty_probe_wins_over_the_cold_value() {
+    with_store(|store| {
+        let mut reader = store.start_session();
+        let mut writer = store.start_session();
+        let mut update = BytesRmw::<SpanByte>::new(b"k", [1], |v| vec![v[0] + 1]);
+        let result = publish_after(&mut reader, &mut update, 1, Status::NotFound, || {
+            assert_eq!(
+                writer.upsert(&mut BytesUpsert::<SpanByte>::new(b"k", [8]), 1),
+                Status::Ok
+            );
+        });
+        assert_eq!(result, ControlFlow::Continue(()));
+        assert_eq!(reader.rmw(&mut update, 1), Status::Ok);
+        let mut read = BytesRead::new(b"k");
+        assert_eq!(reader.read(&mut read, 2), Status::Ok);
+        assert_eq!(read.bytes().unwrap(), [9]);
+    });
+}
+
+#[test]
+fn recycled_cold_values_preserve_exact_lengths_and_release_large_buffers() {
+    with_store(|store| {
+        let mut session = store.start_session();
+        let mut serial = 0;
+        for (key, len) in [(1, 11), (2, 3), (3, 193), (4, 7)] {
+            let mut value = vec![key; len];
+            let mut insert = BytesUpsert::<SpanByte>::new([key], value.as_slice());
+            serial += 1;
+            assert_eq!(session.cold_mut().upsert(&mut insert, serial), Status::Ok);
+            let mut update = BytesRmw::<SpanByte>::new([key], [0], |v| {
+                let mut changed = v.to_vec();
+                changed.push(31);
+                changed
+            });
+            serial += 1;
+            assert_eq!(session.rmw(&mut update, serial), Status::Ok);
+            let cache = session.rmw_buffer.as_ref().unwrap();
+            let spare = cache.take();
+            assert_eq!(spare.len(), usize::from(len < 64));
+            cache.set(spare);
+            value.push(31);
+            let mut read = BytesRead::new([key]);
+            serial += 1;
+            assert_eq!(session.read(&mut read, serial), Status::Ok);
+            assert_eq!(read.bytes().unwrap(), value);
+        }
     });
 }

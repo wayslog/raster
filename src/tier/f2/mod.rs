@@ -606,6 +606,7 @@ impl<K: Key, V: Value> F2KvCore<K, V> {
         }
         Ok(F2Session {
             buckets,
+            rmw_buffer: None,
             store: self,
             guid,
             user,

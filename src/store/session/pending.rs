@@ -1122,7 +1122,11 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
             // A competing submission can always take priority over this lane.
             let busy = store.pending_ios.load(Ordering::Acquire);
             let limit = store.max_pending_ios;
-            let extra = if size as u64 == log.page_size() { 3 } else { 1 };
+            let extra = if size as u64 == log.page_size() || store.num_active_sessions() == 1 {
+                3
+            } else {
+                1
+            };
             let split = (limit == 0 || busy + SPAN_READS + extra <= limit)
                 && store
                     .pending_ios
@@ -1556,7 +1560,7 @@ mod disk_record_tests {
 #[cfg(test)]
 mod prefetch_tests {
     use super::*;
-    use crate::device::{Device, DeviceOptions, ReadCallback, WriteCallback};
+    use crate::device::{Device, DeviceOptions, ReadCallback, ReadChunkCallback, WriteCallback};
     use crate::log::LogConfig;
     use crate::store::{FasterKv, StoreConfig};
     use std::sync::Arc;
@@ -1669,65 +1673,151 @@ mod prefetch_tests {
         assert_eq!(store.pending_ios(), 0);
     }
 
-    #[test]
-    fn shared_recovered_reads_respect_demand_and_prefetch_limits() {
-        use crate::device::ReadChunkCallback;
-        type Request = (u64, usize, usize, ReadChunkCallback);
-        #[derive(Default)]
-        struct PageReads(Mutex<Vec<Request>>);
+    type PageRequest = (u64, usize, usize, ReadChunkCallback);
+    #[derive(Default)]
+    struct PageReads(Mutex<Vec<PageRequest>>);
 
-        impl Device for PageReads {
-            fn is_direct(&self) -> bool {
-                true
-            }
-
-            unsafe fn write_async(&self, _: u64, _: *const u8, _: usize, _: WriteCallback) {
-                unreachable!()
-            }
-
-            fn read_async(&self, _: u64, _: usize, _: ReadCallback) {
-                unreachable!()
-            }
-            fn read_chunks_async(
-                &self,
-                offset: u64,
-                len: usize,
-                chunk: usize,
-                done: ReadChunkCallback,
-            ) {
-                self.0.lock().unwrap().push((offset, len, chunk, done));
-            }
+    impl Device for PageReads {
+        fn is_direct(&self) -> bool {
+            true
         }
 
+        unsafe fn write_async(&self, _: u64, _: *const u8, _: usize, _: WriteCallback) {
+            unreachable!()
+        }
+
+        fn read_async(&self, _: u64, _: usize, _: ReadCallback) {
+            unreachable!()
+        }
+        fn read_chunks_async(
+            &self,
+            offset: u64,
+            len: usize,
+            chunk: usize,
+            done: ReadChunkCallback,
+        ) {
+            self.0.lock().unwrap().push((offset, len, chunk, done));
+        }
+    }
+
+    fn recovered_index(page_bits: u32, limit: usize) -> (FasterKv<u64, [u8; 304]>, Arc<PageReads>) {
         let mut sample = vec![0; 128 << 10];
         for row in sample.as_chunks_mut::<320>().0 {
             row[64] = 1;
         }
-        for (limit, expected) in [(3, 2), (4, 3), (5, 4), (128, 8), (0, 8)] {
-            let device = Arc::new(PageReads::default());
-            let mut store = FasterKv::<u64, [u8; 304]>::with_device_cold_index_store(
-                StoreConfig {
-                    index_buckets: 8,
-                    max_sessions: 2,
-                    log: LogConfig {
-                        page_bits: 23,
-                        memory_pages: 32,
-                        mutable_fraction: 0.5,
-                    },
-                    device: DeviceOptions {
-                        max_pending_ios: limit,
-                        direct: true,
-                        pre_allocate: false,
-                        ..Default::default()
-                    },
+        let device = Arc::new(PageReads::default());
+        let mut store = FasterKv::<u64, [u8; 304]>::with_device_cold_index_store(
+            StoreConfig {
+                index_buckets: 8,
+                max_sessions: 2,
+                log: LogConfig {
+                    page_bits,
+                    memory_pages: 1 << (28 - page_bits),
+                    mutable_fraction: 0.5,
+                },
+                device: DeviceOptions {
+                    max_pending_ios: limit,
+                    direct: true,
+                    pre_allocate: false,
                     ..Default::default()
                 },
-                device.clone(),
-            );
-            let core = store.core_mut();
-            let cache = Arc::get_mut(core.cold_blocks.as_mut().unwrap()).unwrap();
-            cache.restore_index(core.hlog.begin.load(), 8, &sample);
-            core.hlog.head.store(Address::new(8, 0));
+                ..Default::default()
+            },
+            device.clone(),
+        );
+        let core = store.core_mut();
+        let cache = Arc::get_mut(core.cold_blocks.as_mut().unwrap()).unwrap();
+        cache.restore_index(core.hlog.begin.load(), 8, &sample);
+        core.hlog.head.store(Address::new(8, 0));
+        (store, device)
+    }
+
+    #[test]
+    fn shared_recovered_reads_keep_one_leading_window_after_the_reserved_prefix() {
+        for bits in 23..=Address::OFFSET_BITS {
+            let (store, device) = recovered_index(bits, 0);
+            let mut session = store.start_session();
+            session.issue_guarded(0, Address::new(0, 64), 320);
+            let requests = std::mem::take(&mut *device.0.lock().unwrap());
+            assert_eq!(requests.len(), 4);
+            let mut next = 0;
+            for ((offset, len, chunk, mut done), count) in requests.into_iter().zip([1, 5, 5, 5]) {
+                assert_eq!(offset, next);
+                assert_eq!(chunk, 1 << (bits - 4));
+                assert_eq!(offset % (128 << 10), 0);
+                assert_eq!(len, count * chunk);
+                next += len as u64;
+                done(Err(std::io::Error::other("read failed")));
+            }
+            assert_eq!(next, 1 << bits);
+            assert_eq!(store.pending_ios(), 0);
+            assert_eq!(store.pending_index_floor(), Address::MAX);
+            assert_eq!(session.responses.lock().unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn shared_recovered_reads_join_reserved_page_rows_in_both_completion_orders() {
+        let mut bytes = vec![0; 1 << 23];
+        for (i, row) in bytes[64..].as_chunks_mut::<320>().0.iter_mut().enumerate() {
+            row[8..16].copy_from_slice(&(i as u64).to_ne_bytes());
+            row[64..72].copy_from_slice(&(i as u64 + 1).to_ne_bytes());
+        }
+        let cuts = [1, 6, 11].map(|i| i << 19);
+        let rows = cuts.map(|cut| 64 + (cut - 64) / 320 * 320);
+        for row in rows {
+            bytes[row + 312..row + 320].copy_from_slice(&17_u64.to_ne_bytes());
+        }
+        for (reverse, fail) in [(false, false), (true, false), (true, true)] {
+            let (store, device) = recovered_index(23, 0);
+            let mut session = store.start_session();
+            let addr = |row: usize| Address::new(0, row as u64);
+            session.issue_guarded(0, addr(rows[1]), 320);
+            let mut requests = std::mem::take(&mut *device.0.lock().unwrap());
+            assert_eq!(requests.len(), 4);
+            if reverse {
+                requests.reverse();
+            }
+            for (offset, len, chunk, mut done) in requests {
+                let start = offset as usize;
+                for at in (start..start + len).step_by(chunk) {
+                    if fail && at == 0 {
+                        done(Err(std::io::Error::other("read failed")));
+                    } else {
+                        done(Ok(&bytes[at..at + chunk]));
+                    }
+                }
+            }
+            assert_eq!(store.pending_ios(), 0);
+            assert_eq!(store.pending_index_floor(), Address::MAX);
+            let mut responses = session.responses.lock().unwrap();
+            assert_eq!(responses.len(), 1);
+            let (id, result) = responses.pop().unwrap();
+            assert_eq!(id, 0);
+            let cache = store.core().cold_blocks.as_ref().unwrap();
+            if fail {
+                assert!(result.is_none());
+                assert!(cache.needs_index_page(addr(rows[1]), addr(64)));
+                assert!(cache.find_index(addr(rows[1]), 320, 64).is_none());
+                continue;
+            }
+            let record = result.unwrap();
+            assert_eq!(record.address, addr(rows[1]));
+            assert_eq!(record.len, (rows[1] + 320).next_multiple_of(512) - rows[1]);
+            for row in rows {
+                for at in [row - 320, row, row + 320] {
+                    let hit = cache.find_index(addr(at), 320, 64).unwrap();
+                    assert_eq!(hit.as_slice(), &bytes[at..at + 320]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shared_recovered_reads_respect_demand_and_prefetch_limits() {
+        for (limit, expected) in [(3, 2), (4, 3), (5, 4), (128, 8), (0, 8)] {
+            let (store, device) = recovered_index(23, limit);
+
             {
                 let mut session = store.start_session();
                 session.issue_guarded(0, Address::new(1, 320), 320);
@@ -1788,6 +1878,53 @@ mod prefetch_tests {
             assert_eq!(store.pending_ios(), 0);
             assert_eq!(store.pending_index_floor(), Address::MAX);
             assert_eq!(session.responses.lock().unwrap().len(), 4);
+            drop(_peer);
+            drop(session);
+            if !matches!(limit, 0 | 3) {
+                continue;
+            }
+            let mut session = store.start_session();
+            let mut bytes = vec![0; 1 << 23];
+            for row in bytes.as_chunks_mut::<320>().0 {
+                row[64] = 1;
+            }
+            for page in [2, 3, 4] {
+                if page == 4 {
+                    store
+                        .core()
+                        .cold_blocks
+                        .as_ref()
+                        .unwrap()
+                        .set_page_latencies(10, 20);
+                }
+                session.issue_guarded(page, Address::new(page, 320), 320);
+                let requests = std::mem::take(&mut *device.0.lock().unwrap());
+                let parallel = limit == 0;
+                let pair = page == 4;
+                let expected = if parallel { 4 } else { 1 };
+                let from = page << 23;
+                let until = from + if pair { 2 << 23 } else { 1 << 23 };
+                assert_eq!(requests.len(), expected);
+                assert_eq!(store.pending_ios(), expected);
+                let mut next = until;
+                for (offset, len, chunk, mut done) in requests.into_iter().rev() {
+                    assert_eq!(offset + len as u64, next);
+                    assert_eq!(len % chunk, 0);
+                    if pair && parallel {
+                        assert_eq!(chunk, 1 << 18);
+                        assert_eq!((offset % (1 << 23)) % 320, 0);
+                    }
+                    next = offset;
+                    for start in (offset..offset + len as u64).step_by(chunk) {
+                        let at = (start % (1 << 23)) as usize;
+                        done(Ok(&bytes[at..at + chunk]));
+                    }
+                }
+                assert_eq!(next, from);
+                assert_eq!(store.pending_ios(), 0);
+                assert_eq!(store.pending_index_floor(), Address::MAX);
+                assert_eq!(session.responses.lock().unwrap().len(), (page - 1) as usize);
+            }
         }
     }
 

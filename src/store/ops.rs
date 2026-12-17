@@ -217,7 +217,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         ctx: &mut C,
         mode: OpMode,
     ) -> Outcome {
-        let Some(slot) = self.index.find(hash) else {
+        let Some(slot) = self.index.find_for_read::<ABORT>(hash) else {
             return Outcome::Done(Status::NotFound);
         };
         let mut entry = slot.entry.address();

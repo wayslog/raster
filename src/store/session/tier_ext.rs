@@ -357,6 +357,7 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         &mut self,
         ctx: &mut C,
         serial: u64,
+        hash: u64,
         #[cfg(feature = "stats")] collect: bool,
         #[cfg(feature = "stats")] invalidations: &mut u32,
         on_fallback: F,
@@ -370,10 +371,12 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
             self.assist_compaction();
         }
         let previous = std::mem::replace(&mut self.serial, serial);
-        let hash = ctx.key_hash();
         loop {
             let begin = self.store.hlog.begin.load();
             let head = self.rmw_head(hash);
+            if self.plain && head == Address::INVALID {
+                return (begin, head, Status::NotFound);
+            }
             match self.store.internal_rmw::<false, true, C>(
                 self.slot(),
                 ctx,
@@ -426,6 +429,9 @@ impl<'a, K: Key, V: Value> Session<'a, K, V> {
         loop {
             let begin = self.store.hlog.begin.load();
             let head = self.rmw_head(hash);
+            if mode.plain && head == Address::INVALID {
+                return (begin, head, Outcome::Done(Status::NotFound));
+            }
             #[cfg(feature = "stats")]
             let mut invalidations = 0u32;
             let outcome = self.store.internal_rmw::<false, true, C>(

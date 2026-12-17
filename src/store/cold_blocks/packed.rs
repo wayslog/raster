@@ -6,9 +6,9 @@ use crate::device::aligned_buf::AlignedBuf;
 use crate::log::{FIRST_VALID_OFFSET, HybridLog};
 use crate::types::address::{Address, AtomicAddress};
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub(in crate::store) const CHUNK_BYTES: usize = 320;
 
@@ -28,6 +28,10 @@ impl PackedRow {
         let tag_slot = tag | (slot as u8) << 3;
         let key_tag = (key & Self::KEY_MASK) | (u32::from(tag_slot) << 24);
         Self((u64::from(key_tag) << 32) | u64::from(low))
+    }
+
+    fn advance(self, step: u64, at: usize) -> Self {
+        Self(self.0.wrapping_add(step.wrapping_mul(at as u64)))
     }
 
     fn toggle_slot_tag(slot: usize, high: u32) -> u32 {
@@ -60,11 +64,49 @@ pub(super) struct PackedBlock {
     start: Address,
     header: [u8; 8],
     upper: u32,
-    rows: Box<[PackedRow]>,
-    additional: Option<Box<AdditionalSlots>>,
+    rows: PackedRows,
+}
+
+enum PackedRows {
+    Series {
+        first: PackedRow,
+        step: u64,
+        count: u16,
+    },
+    Plain(Box<[PackedRow]>),
+    Mixed(Box<AdditionalSlots>),
+}
+
+impl PackedRows {
+    #[inline]
+    fn get(&self, at: usize) -> Option<PackedRow> {
+        match self {
+            Self::Series { first, step, count } => {
+                (at < usize::from(*count)).then(|| first.advance(*step, at))
+            }
+            Self::Plain(rows) => rows.get(at).copied(),
+            Self::Mixed(other) => other.rows.get(at).copied(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Series { count, .. } => usize::from(*count),
+            Self::Plain(rows) => rows.len(),
+            Self::Mixed(other) => other.rows.len(),
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Series { .. } => 2 * size_of::<PackedRow>() + size_of::<u16>(),
+            _ => self.len() * size_of::<PackedRow>(),
+        }
+    }
 }
 
 struct AdditionalSlots {
+    rows: Box<[PackedRow]>,
     key_high: Box<[u8]>,
     extra: Box<[ExtraSlot]>,
 }
@@ -166,25 +208,186 @@ impl PackedBlock {
         budget: usize,
         slots: impl Fn(usize, &[u8; CHUNK_BYTES], &[u8; 8]) -> Option<u32>,
     ) -> Option<Self> {
+        if records.len() >= 3
+            && let Some(block) = Self::series(start, records, budget, &slots)
+        {
+            return Some(block);
+        }
         Self::extend_rows(None, start, records, budget, slots)
     }
 
+    // Validate every row before replacing the array with its first word and
+    // stride. Any change of slot or address prefix uses the general encoder.
     #[inline(always)]
-    fn extend_rows(
-        prefix: Option<Self>,
+    fn series(
         start: Address,
         records: &[[u8; CHUNK_BYTES]],
         budget: usize,
         slots: impl Fn(usize, &[u8; CHUNK_BYTES], &[u8; 8]) -> Option<u32>,
     ) -> Option<Self> {
+        let count = u16::try_from(records.len()).ok()?;
+        if budget < Self::HEADER + records.len() * size_of::<PackedRow>() {
+            return None;
+        }
+        let header = records[0][..8].try_into().unwrap();
+        let used = slots(0, &records[0], &header)?;
+        if !used.is_power_of_two() || slots(1, &records[1], &header)? != used {
+            return None;
+        }
+        let slot = used.trailing_zeros() as usize;
+        let at = 64 + slot * 8;
+        let key = |r: &[u8; CHUNK_BYTES]| u64::from_ne_bytes(r[8..16].try_into().unwrap()) as u32;
+        let word = |r: &[u8; CHUNK_BYTES]| u64::from_ne_bytes(r[at..at + 8].try_into().unwrap());
+        let (a, b) = (&records[0], &records[1]);
+        let upper = (word(a) >> 32) as u32;
+        if a[16..18] != b[16..18] || (word(b) >> 32) as u32 != upper {
+            return None;
+        }
+        // Keys and low address words must stay in their fields. The count
+        // fits in 16 bits, so the signed projection fits in 48 bits.
+        let last = |x: u32, y: u32| {
+            let x = i64::from(x);
+            u32::try_from(x + (i64::from(y) - x) * i64::from(count - 1)).ok()
+        };
+        if key(a) > PackedRow::KEY_MASK || last(key(a), key(b))? > PackedRow::KEY_MASK {
+            return None;
+        }
+        let end = last(word(a) as u32, word(b) as u32)?;
+        if (upper == 0 && end == 0) || !Self::matches_series(records, at) {
+            return None;
+        }
+        let tag = u16::from_ne_bytes(a[16..18].try_into().unwrap()) as u8;
+        let first = PackedRow::new(key(a), tag, slot, word(a) as u32);
+        let second = PackedRow::new(key(b), tag, slot, word(b) as u32);
+        let step = second.0.wrapping_sub(first.0);
+        Some(Self {
+            start,
+            header,
+            upper: PackedRow::toggle_slot_tag(slot, upper),
+            rows: PackedRows::Series { first, step, count },
+        })
+    }
+
+    fn matches_series(records: &[[u8; CHUNK_BYTES]], at: usize) -> bool {
+        #[cfg(all(target_arch = "x86_64", not(miri)))]
+        if std::is_x86_feature_detected!("avx512f") {
+            // SAFETY: The CPU supports AVX-512F for the entire block.
+            return unsafe { Self::matches_lines(records) };
+        }
+        let mut sample = records[1];
+        let read = |row: &[u8; CHUNK_BYTES], pos: usize| {
+            u64::from_ne_bytes(row[pos..pos + 8].try_into().unwrap())
+        };
+        let steps =
+            [8, at].map(|pos| (pos, read(&sample, pos).wrapping_sub(read(&records[0], pos))));
+        for row in &records[2..] {
+            for (pos, step) in steps {
+                let next = read(&sample, pos).wrapping_add(step);
+                sample[pos..pos + 8].copy_from_slice(&next.to_ne_bytes());
+            }
+            if sample != *row {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    #[target_feature(enable = "avx512f")]
+    fn matches_lines(records: &[[u8; CHUNK_BYTES]]) -> bool {
+        use std::arch::x86_64::{
+            _MM_HINT_T0, _mm_prefetch, _mm512_add_epi64, _mm512_loadu_si512, _mm512_or_si512,
+            _mm512_setzero_si512, _mm512_sub_epi64, _mm512_test_epi64_mask, _mm512_xor_si512,
+        };
+        const LINES: usize = CHUNK_BYTES / 64;
+        let load = |row: &[u8; CHUNK_BYTES]| {
+            let lines = row.as_chunks::<64>().0;
+            // SAFETY: Each line is exactly 64 initialized bytes.
+            std::array::from_fn::<_, LINES, _>(|i| unsafe {
+                _mm512_loadu_si512(lines[i].as_ptr().cast())
+            })
+        };
+        // Only the key and one address may change in the first two rows.
+        // Comparing every lane also checks the header, tag, padding and
+        // the other 31 slots, without extracting five masks per row.
+        let base = load(&records[0]);
+        let mut expected = load(&records[1]);
+        let step = std::array::from_fn::<_, LINES, _>(|i| _mm512_sub_epi64(expected[i], base[i]));
+        for (i, row) in records.iter().enumerate().skip(2) {
+            if let Some(next) = records.get(i + 8) {
+                for line in next.as_chunks::<64>().0 {
+                    _mm_prefetch(line.as_ptr().cast(), _MM_HINT_T0);
+                }
+            }
+            let actual = load(row);
+            let mut diff = _mm512_setzero_si512();
+            for n in 0..LINES {
+                expected[n] = _mm512_add_epi64(expected[n], step[n]);
+                diff = _mm512_or_si512(diff, _mm512_xor_si512(expected[n], actual[n]));
+            }
+            if _mm512_test_epi64_mask(diff, diff) != 0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    // A stream boundary can leave just the last row incomplete. Append it
+    // without allocating an array only if every field matches the series.
+    fn append_series(&mut self, row: &[u8; CHUNK_BYTES], budget: usize) -> bool {
+        let PackedRows::Series { first, step, count } = &mut self.rows else {
+            return false;
+        };
+        if *count == u16::MAX
+            || Self::HEADER + (usize::from(*count) + 1) * size_of::<PackedRow>() > budget
+        {
+            return false;
+        }
+        let next = first.advance(*step, usize::from(*count));
+        let (key, tag, slot, word) = next.fields(self.upper, 0);
+        let at = 64 + slot * 8;
+        if next.0 >> 56 != first.0 >> 56
+            || row[8..16] != key.to_ne_bytes()
+            || row[16..18] != tag.to_ne_bytes()
+            || row[at..at + 8] != word.to_ne_bytes()
+            || Self::slot_mask(0, row, &self.header) != Some(1 << slot)
+        {
+            return false;
+        }
+        *count += 1;
+        true
+    }
+
+    #[inline(always)]
+    fn extend_rows(
+        mut prefix: Option<Self>,
+        start: Address,
+        records: &[[u8; CHUNK_BYTES]],
+        budget: usize,
+        slots: impl Fn(usize, &[u8; CHUNK_BYTES], &[u8; 8]) -> Option<u32>,
+    ) -> Option<Self> {
+        if let Some(block) = &mut prefix
+            && let [last] = records
+            && block.append_series(last, budget)
+        {
+            return prefix;
+        }
         let mut key_high = Vec::new();
         let mut extra = Vec::new();
         let (header, mut rows, mut upper) = if let Some(block) = prefix {
-            if let Some(other) = block.additional {
-                key_high = other.key_high.into_vec();
-                extra = other.extra.into_vec();
-            }
-            let mut rows = block.rows.into_vec();
+            let mut rows = match block.rows {
+                PackedRows::Series { first, step, count } => {
+                    let mut data = Vec::with_capacity(usize::from(count) + records.len());
+                    data.extend((0..count).map(|i| first.advance(step, usize::from(i))));
+                    data
+                }
+                PackedRows::Plain(rows) => rows.into_vec(),
+                PackedRows::Mixed(other) => {
+                    key_high = other.key_high.into_vec();
+                    extra = other.extra.into_vec();
+                    other.rows.into_vec()
+                }
+            };
             rows.reserve_exact(records.len());
             (block.header, rows, block.upper)
         } else {
@@ -239,13 +442,15 @@ impl PackedBlock {
             start,
             header,
             upper,
-            rows: rows.into_boxed_slice(),
-            additional: (!key_high.is_empty() || !extra.is_empty()).then(|| {
-                Box::new(AdditionalSlots {
+            rows: if key_high.is_empty() && extra.is_empty() {
+                PackedRows::Plain(rows.into_boxed_slice())
+            } else {
+                PackedRows::Mixed(Box::new(AdditionalSlots {
+                    rows: rows.into_boxed_slice(),
                     key_high: key_high.into_boxed_slice(),
                     extra: extra.into_boxed_slice(),
-                })
-            }),
+                }))
+            },
         })
     }
 
@@ -281,15 +486,21 @@ impl PackedBlock {
             return None;
         }
         let row = pos / CHUNK_BYTES;
-        Some((row, *self.rows.get(row)?))
+        Some((row, self.rows.get(row)?))
     }
 
     fn key_high(&self) -> &[u8] {
-        self.additional.as_ref().map_or(&[], |a| &a.key_high)
+        match &self.rows {
+            PackedRows::Mixed(other) => &other.key_high,
+            _ => &[],
+        }
     }
 
     fn extra(&self) -> &[ExtraSlot] {
-        self.additional.as_ref().map_or(&[], |a| &a.extra)
+        match &self.rows {
+            PackedRows::Mixed(other) => &other.extra,
+            _ => &[],
+        }
     }
 
     fn extra_slots(&self, row: usize) -> &[ExtraSlot] {
@@ -310,8 +521,19 @@ struct PageBuffer {
     stored: bool,
 }
 
+// Only the page with the reserved prefix needs to join rows across streams.
+// Keep the packed tile and one row split between the two adjacent streams.
+#[derive(Default)]
+struct StreamBoundary {
+    leading: PageBuffer,
+    trailing: Box<[u8]>,
+    offset: u64,
+}
+
 struct PageRead {
+    boundaries: Option<Box<[StreamBoundary; 3]>>,
     fill: BlockFill,
+    started: Instant,
     received: usize,
     mask: u64,
 }
@@ -351,7 +573,10 @@ impl BlockFill {
         );
         let single = len as u64 == log.page_size();
         let layout = self.blocks.index.as_ref().expect("index range");
-        let chunk = if single {
+        let divided = !single && guards[3].is_some();
+        let chunk = if divided {
+            (len / 64).min(SPAN as usize / 4)
+        } else if single {
             // Keep four demand streams and optional read-ahead within
             // the same buffer budget. Contiguous reads can use wider I/O.
             let budget = if IndexLayout::scattered(layout.fetched.load(Ordering::Acquire)) {
@@ -363,15 +588,45 @@ impl BlockFill {
         } else {
             SPAN as usize
         };
+        let join_rows = single && offset == 0 && guards[3].is_some();
         let bounds = if guards[1].is_none() {
             [0, len, 0, 0, 0]
+        } else if join_rows {
+            // Issue the leading window once. Each remaining stream spans
+            // five windows, so the three cuts have the same row alignment.
+            let unit = len / 16;
+            [0, unit, 6 * unit, 11 * unit, len]
         } else if single {
             layout.stream_bounds(offset, len)
+        } else if divided {
+            let page = len / 2;
+            let center = |base| {
+                (14..=18)
+                    .map(|part| part * (page / 32))
+                    .find(|cut| layout.first_row(base + *cut as u64).1 == 0)
+                    .expect("aligned record boundary")
+            };
+            [
+                0,
+                center(offset),
+                page,
+                page + center(offset + page as u64),
+                len,
+            ]
         } else {
             [0, len / 2, len, 0, 0]
         };
         let blocks = self.blocks.clone();
-        let pages = Arc::new(Mutex::new(PageRead::new(self)));
+        let trailing = if join_rows {
+            layout.first_row(bounds[1] as u64).1
+        } else {
+            0
+        };
+        let mut read = PageRead::new(self);
+        if join_rows {
+            read.boundaries = Some(Box::default());
+        }
+        let pages = Arc::new(Mutex::new(read));
         for (lane, guard) in guards.into_iter().flatten().enumerate() {
             let blocks = blocks.clone();
             let mut part = PageBuffer::default();
@@ -379,9 +634,11 @@ impl BlockFill {
             let mut at = bounds[lane];
             let end = bounds[lane + 1];
             let stream_len = end - at;
+            let joins_next = join_rows && lane < 3;
+            let first = at;
             // Keep the leading stream at full width. Limit the second
             // stream independently of which waiter reserved the range.
-            let chunk_size = if !single && demand && lane != 0 {
+            let chunk_size = if !single && !divided && demand && lane != 0 {
                 chunk / 2
             } else {
                 chunk
@@ -406,11 +663,23 @@ impl BlockFill {
                     } else {
                         stream = Some((guard, pages.clone()));
                     }
-                    let mask = part.pack(&blocks, offset + start as u64, bytes, at == end);
-                    pages
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .accept(start, bytes, len, mask);
+                    let mask = part.pack(
+                        &blocks,
+                        offset + start as u64,
+                        bytes,
+                        at == end && !joins_next,
+                    );
+                    let mut read = pages.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Some(edges) = &mut read.boundaries {
+                        if lane > 0 && start == first {
+                            edges[lane - 1].trailing = bytes[..trailing].into();
+                        }
+                        if joins_next && at == end {
+                            edges[lane].offset = end as u64;
+                            edges[lane].leading = std::mem::take(&mut part);
+                        }
+                    }
+                    read.accept(start, bytes, len, mask);
                 }),
             );
         }
@@ -418,15 +687,13 @@ impl BlockFill {
 }
 
 impl PageBuffer {
-    fn pack(&mut self, blocks: &ColdBlocks, offset: u64, bytes: &[u8], stream_end: bool) -> u64 {
-        let layout = blocks.index.as_ref().expect("index range");
-        let page = offset >> layout.page_bits;
-        let width = blocks.width as usize;
-        let page_end = (offset + bytes.len() as u64).is_multiple_of(1 << layout.page_bits);
-        let pack = |at: u64, part: &[u8]| {
-            let (address, skip) = layout.first_row(at);
-            blocks.store_rows(layout, page, address.offset() as usize, &part[skip..])
-        };
+    fn complete_row(
+        &mut self,
+        blocks: &ColdBlocks,
+        layout: &IndexLayout,
+        offset: u64,
+        bytes: &[u8],
+    ) {
         // A split row is at most 319 bytes short. Keep only its prefix and
         // the compressed rows, then publish the completed tile exactly once.
         if let Some(block) = self.boundary.take() {
@@ -445,6 +712,18 @@ impl PageBuffer {
             }
             self.partial.clear();
         }
+    }
+
+    fn pack(&mut self, blocks: &ColdBlocks, offset: u64, bytes: &[u8], stream_end: bool) -> u64 {
+        let layout = blocks.index.as_ref().expect("index range");
+        let page = offset >> layout.page_bits;
+        let width = blocks.width as usize;
+        let page_end = (offset + bytes.len() as u64).is_multiple_of(1 << layout.page_bits);
+        let pack = |at: u64, part: &[u8]| {
+            let (address, skip) = layout.first_row(at);
+            blocks.store_rows(layout, page, address.offset() as usize, &part[skip..])
+        };
+        self.complete_row(blocks, layout, offset, bytes);
         if page_end || stream_end {
             self.stored |= pack(offset, bytes);
             let mask = if self.stored {
@@ -476,7 +755,9 @@ impl PageBuffer {
 impl PageRead {
     fn new(fill: BlockFill) -> Self {
         Self {
+            boundaries: None,
             fill,
+            started: Instant::now(),
             received: 0,
             mask: 0,
         }
@@ -490,6 +771,19 @@ impl PageRead {
             self.mask |= mask;
         }
         self.received += bytes.len();
+        if self.received == total
+            && let Some(mut edges) = self.boundaries.take()
+        {
+            // Both halves have arrived, in either order. Install the
+            // completed tiles before publishing the page to its waiters.
+            for edge in edges.iter_mut() {
+                edge.leading
+                    .complete_row(blocks, layout, edge.offset, &edge.trailing);
+                if edge.leading.stored {
+                    self.mask |= 1;
+                }
+            }
+        }
         let mut spans = blocks
             .pending_spans
             .lock()
@@ -500,6 +794,11 @@ impl PageRead {
             .expect("reserved index range");
         spans[i].copy_chunk(start, bytes);
         if self.received == total {
+            if total == 1 << layout.page_bits && self.mask != 0 {
+                let nanos = self.started.elapsed().as_nanos() as u64;
+                layout.fast_page_ns.fetch_min(nanos, Ordering::Relaxed);
+                layout.slow_page_ns.fetch_max(nanos, Ordering::Relaxed);
+            }
             layout.fetched.fetch_or(
                 if self.mask == 0 { u64::MAX } else { self.mask },
                 Ordering::Release,
@@ -536,16 +835,16 @@ impl IndexSlot {
 
     fn put(&mut self, layout: &IndexLayout, offset: u64, tile: usize, block: PackedBlock) {
         self.sizes[tile] = PackedBlock::HEADER
-            + size_of_val(&*block.rows)
+            + block.rows.bytes()
             + block.key_high().len()
             + size_of_val(block.extra());
-        *layout.lock_at(layout.position_in_slot(offset, tile)) = Some(block);
+        layout.replace_tile(layout.position_in_slot(offset, tile), Some(block));
     }
 
     pub(super) fn clear(self, layout: &IndexLayout, offset: u64) {
         for (i, size) in self.sizes.iter().enumerate() {
             if *size != 0 {
-                *layout.lock_at(layout.position_in_slot(offset, i)) = None;
+                layout.replace_tile(layout.position_in_slot(offset, i), None);
             }
         }
     }
@@ -691,11 +990,15 @@ pub(super) struct IndexLayout {
     slot_shift: u32,
     width_shift: u32,
     directory: Box<[IndexTile]>,
+    // Read-ahead only. Row lookups take the tile lock and check the address.
+    occupied: Box<[AtomicBool]>,
     tiles: usize,
     capacity: usize,
     next_page: AtomicU64,
     recovered: std::ops::Range<u64>,
     fetched: AtomicU64,
+    fast_page_ns: AtomicU64,
+    slow_page_ns: AtomicU64,
     spans: Option<Mutex<SpanHistory>>,
 }
 
@@ -720,6 +1023,12 @@ impl IndexLayout {
             .0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn replace_tile(&self, pos: usize, block: Option<PackedBlock>) {
+        let mut guard = self.lock_at(pos);
+        *guard = block;
+        self.occupied[pos].store(guard.is_some(), Ordering::Relaxed);
     }
 
     #[inline(always)]
@@ -813,6 +1122,27 @@ impl IndexLayout {
         (visited & !(visited << 1)).count_ones() > 1
     }
 
+    fn extends_run(&self, page: u64) -> bool {
+        let seen = self.fetched.load(Ordering::Acquire);
+        if seen.count_ones() < 2 || Self::scattered(seen) {
+            return false;
+        }
+        let cost = self
+            .fast_page_ns
+            .load(Ordering::Relaxed)
+            .saturating_mul(PARALLEL_PAGES);
+        if cost > self.slow_page_ns.load(Ordering::Relaxed) {
+            return false;
+        }
+        let position = page - self.recovered.start;
+        let neighbor = position ^ 1;
+        if neighbor == 0 || neighbor + 1 >= self.recovered.end - self.recovered.start {
+            return false;
+        }
+        position == u64::from(u64::BITS - seen.leading_zeros())
+            || position + 1 == u64::from(seen.trailing_zeros())
+    }
+
     fn stream_bounds(&self, offset: u64, len: usize) -> [usize; 5] {
         // A power-of-two chunk visits all five 64-byte positions in a
         // 320-byte record. Each stream starts at a tile and row boundary.
@@ -875,11 +1205,12 @@ impl ColdBlocks {
             .unwrap_or(Address::MAX)
     }
 
+    #[inline]
     pub(in crate::store) fn index_tile_ready(&self, offset: u64) -> bool {
         let Some(layout) = &self.index else {
             return false;
         };
-        layout.lock_at(layout.position(offset)).is_some()
+        layout.occupied[layout.position(offset)].load(Ordering::Relaxed)
     }
 
     pub(in crate::store) fn reserve_adjacent(
@@ -944,6 +1275,9 @@ impl ColdBlocks {
         self.index = Some(IndexLayout {
             page_bits,
             width_shift: self.width.trailing_zeros(),
+            occupied: (0..self.slots.len() * tiles)
+                .map(|_| AtomicBool::new(false))
+                .collect(),
             directory: (0..self.slots.len() * tiles)
                 .map(|_| IndexTile::default())
                 .collect(),
@@ -953,6 +1287,8 @@ impl ColdBlocks {
             next_page: AtomicU64::new(0),
             recovered: 0..0,
             fetched: AtomicU64::new(0),
+            fast_page_ns: AtomicU64::new(u64::MAX),
+            slow_page_ns: AtomicU64::new(0),
             spans: (self.span_limit >= SPAN).then(|| {
                 Mutex::new(SpanHistory::new(
                     tiles * self.slots.len() * self.width as usize / SPAN as usize,
@@ -1014,7 +1350,7 @@ impl ColdBlocks {
         let layout = self.index.as_ref().expect("recovered index");
         let mut first = address.page();
         let mut pages = 1;
-        if parallel {
+        if parallel || layout.extends_run(first) {
             let base = first - (first - layout.recovered.start) % PARALLEL_PAGES;
             let end = (base + PARALLEL_PAGES).min(layout.recovered.end);
             if (base..end).all(|p| self.needs_index_page(Address::new(p, 0), begin)) {
@@ -1237,6 +1573,14 @@ mod tests {
     use crate::log::LogConfig;
     use crate::store::cold_blocks::ReadMode;
 
+    impl ColdBlocks {
+        pub(in crate::store) fn set_page_latencies(&self, fast_ns: u64, slow_ns: u64) {
+            let layout = self.index.as_ref().unwrap();
+            layout.fast_page_ns.store(fast_ns, Ordering::Relaxed);
+            layout.slow_page_ns.store(slow_ns, Ordering::Relaxed);
+        }
+    }
+
     fn chunk(key: u32, tag: u8, pos: u8) -> [u8; CHUNK_BYTES] {
         let mut row = [0; CHUNK_BYTES];
         row[..8].copy_from_slice(&0x8001000000000001u64.to_ne_bytes());
@@ -1255,12 +1599,159 @@ mod tests {
             for tag in 0..8 {
                 let bytes = chunk(0x3fff_ffff, tag, pos);
                 let packed = PackedBlock::encode(Address::new(0, 64), &[bytes], 21).unwrap();
-                let buf =
-                    packed.rows[0].decode(&packed.header, packed.upper, packed.key_high()[0], 64);
+                let buf = packed.rows.get(0).unwrap().decode(
+                    &packed.header,
+                    packed.upper,
+                    packed.key_high()[0],
+                    64,
+                );
                 assert_eq!(buf.as_slice(), bytes);
                 assert_eq!(buf.as_ptr() as usize % 64, 0);
             }
         }
+    }
+
+    #[test]
+    fn packed_series_reconstruct_every_row_and_reject_irregular_values() {
+        let start = Address::new(0, FIRST_VALID_OFFSET);
+        let input: Vec<_> = (0..32u32)
+            .map(|i| {
+                let mut row = chunk(333 - 7 * i, 3, 13);
+                let bytes = ((5u64 << 48) + 64 + u64::from(i) * 24).to_ne_bytes();
+                row[168..176].copy_from_slice(&bytes);
+                row
+            })
+            .collect();
+        let budget = PackedBlock::HEADER + input.len() * size_of::<PackedRow>();
+        let block = PackedBlock::encode(start, &input, budget).unwrap();
+        assert!(matches!(block.rows, PackedRows::Series { .. }));
+        assert!(block.rows.bytes() < input.len() * size_of::<PackedRow>());
+        let compare = |block: &PackedBlock, rows: &[[u8; CHUNK_BYTES]]| {
+            for (i, source) in rows.iter().enumerate() {
+                let address = Address::new(0, FIRST_VALID_OFFSET + (i * CHUNK_BYTES) as u64);
+                let (at, row) = block.locate(address).unwrap();
+                assert_eq!(at, i);
+                let decoded = row.decode(&block.header, block.upper, 0, 64);
+                assert_eq!(decoded.as_slice(), source);
+            }
+            assert!(block.rows.get(rows.len()).is_none());
+        };
+        compare(&block, &input);
+        let complete = |last, limit| {
+            let prefix = PackedBlock::encode(start, &input[..31], budget)?;
+            PackedBlock::extend_rows(
+                Some(prefix),
+                start,
+                std::slice::from_ref(last),
+                limit,
+                PackedBlock::slot_mask,
+            )
+        };
+        let joined = complete(&input[31], budget).unwrap();
+        assert!(matches!(joined.rows, PackedRows::Series { .. }));
+        compare(&joined, &input);
+        assert!(complete(&input[31], budget - 1).is_none());
+        let mut mismatch = input[31];
+        mismatch[168] ^= 1;
+        assert!(matches!(
+            complete(&mismatch, budget).unwrap().rows,
+            PackedRows::Plain(_)
+        ));
+        let mut two = input[31];
+        two[64] = 31;
+        assert!(matches!(
+            complete(&two, budget + size_of::<ExtraSlot>())
+                .unwrap()
+                .rows,
+            PackedRows::Mixed(_)
+        ));
+        let mut bad = input[31];
+        bad[40] = 1;
+        assert!(complete(&bad, budget).is_none());
+        let mut changed = input.clone();
+        changed[23][168] ^= 1;
+        let other = PackedBlock::encode(start, &changed, budget).unwrap();
+        assert!(matches!(other.rows, PackedRows::Plain(_)));
+        compare(&other, &changed);
+        let prefix = PackedBlock::encode(start, &changed[..23], budget).unwrap();
+        let extended = PackedBlock::extend_rows(
+            Some(prefix),
+            start,
+            &changed[23..],
+            budget,
+            PackedBlock::slot_mask,
+        )
+        .unwrap();
+        compare(&extended, &changed);
+        changed[23][22] = 1;
+        assert!(PackedBlock::encode(start, &changed, budget).is_none());
+    }
+
+    #[test]
+    fn packed_series_check_every_line_and_keep_key_and_address_bits_separate() {
+        let start = Address::new(0, FIRST_VALID_OFFSET);
+        let encode = |rows: &[[u8; CHUNK_BYTES]]| PackedBlock::encode(start, rows, usize::MAX);
+        for pos in 0..32 {
+            let at = 64 + usize::from(pos) * 8;
+            let mut rows: Vec<_> = (0..9u32)
+                .map(|i| {
+                    let mut row = chunk(8 - i, 7, pos);
+                    let word = (3u64 << 32) + u64::from(8 - i) * 64;
+                    row[at..at + 8].copy_from_slice(&word.to_ne_bytes());
+                    row
+                })
+                .collect();
+            let block = encode(&rows).unwrap();
+            assert!(matches!(block.rows, PackedRows::Series { .. }));
+            for (i, row) in rows.iter().enumerate() {
+                let packed = block.rows.get(i).unwrap();
+                assert_eq!(
+                    packed.decode(&block.header, block.upper, 0, 64).as_slice(),
+                    row
+                );
+            }
+            for offset in [0, 8, 16, 32, 64, 128, 192, 256, 319] {
+                rows[8][offset] ^= 1;
+                assert!(!matches!(
+                    encode(&rows).map(|b| b.rows),
+                    Some(PackedRows::Series { .. })
+                ));
+                rows[8][offset] ^= 1;
+            }
+        }
+
+        let row = |key, word: u64| {
+            let mut row = chunk(key, 0, 0);
+            row[64..72].copy_from_slice(&word.to_ne_bytes());
+            row
+        };
+        let high = PackedRow::KEY_MASK;
+        let keys = [row(high - 1, 1), row(high, 2), row(high + 1, 3)];
+        assert!(matches!(encode(&keys).unwrap().rows, PackedRows::Mixed(_)));
+        let addresses = [row(1, 0xffff_fffe), row(2, 0xffff_ffff), row(3, 1 << 32)];
+        assert!(matches!(
+            encode(&addresses).unwrap().rows,
+            PackedRows::Mixed(_)
+        ));
+        assert!(encode(&[row(1, 2), row(2, 1), row(3, 0)]).is_none());
+    }
+
+    #[test]
+    fn packed_series_preserve_exceptions_in_the_last_record() {
+        let mut rows: Vec<_> = (1..=16).map(|key| chunk(key, 2, 8)).collect();
+        rows[15][8..16].copy_from_slice(&0x0200_0010_u64.to_ne_bytes());
+        rows[15][64..72].copy_from_slice(&41u64.to_ne_bytes());
+        let mut cache = ColdBlocks::new(LogConfig::default(), 30);
+        cache.enable_index(25);
+        assert!(cache.store_rows(cache.index.as_ref().unwrap(), 0, 64, rows.as_flattened()));
+        let tail = Address::new(0, 64 + 15 * CHUNK_BYTES as u64);
+        assert_eq!(
+            cache.find_index(tail, CHUNK_BYTES, 64).unwrap().as_slice(),
+            rows[15]
+        );
+        let hash = (2 << Address::ADDRESS_BITS) | 0x0200_0010;
+        assert_eq!(cache.index_word(tail, hash, 0), Some(41));
+        assert_eq!(cache.index_word(tail, hash, 8), Some(0x12345678a0));
     }
 
     #[test]
@@ -1278,7 +1769,12 @@ mod tests {
         let block = PackedBlock::encode(start, &rows, budget).unwrap();
         assert_eq!(block.key_high(), &[0, 255]);
         for (i, bytes) in rows.iter().enumerate() {
-            let buf = block.rows[i].decode(&block.header, block.upper, block.key_high()[i], 64);
+            let buf = block.rows.get(i).unwrap().decode(
+                &block.header,
+                block.upper,
+                block.key_high()[i],
+                64,
+            );
             assert_eq!(buf.as_slice(), bytes);
         }
     }
@@ -1298,8 +1794,8 @@ mod tests {
         assert_eq!(block.upper, scalar.upper);
         assert_eq!(block.rows.len(), scalar.rows.len());
         assert_eq!(block.extra().len(), scalar.extra().len());
-        for (row, reference) in block.rows.iter().zip(&scalar.rows) {
-            assert_eq!(row.0, reference.0);
+        for i in 0..block.rows.len() {
+            assert_eq!(block.rows.get(i).unwrap().0, scalar.rows.get(i).unwrap().0);
         }
         for (slot, reference) in block.extra().iter().zip(scalar.extra()) {
             assert_eq!(
@@ -1321,7 +1817,7 @@ mod tests {
             let actual = PackedBlock::encode(first, &rows, 128);
             assert_eq!(scalar.is_some(), actual.is_some(), "prefix bit {bit}");
             if let Some(block) = actual {
-                let decoded = block.rows[1].decode(
+                let decoded = block.rows.get(1).unwrap().decode(
                     &block.header,
                     block.upper,
                     block.key_high().get(1).copied().unwrap_or(0),
@@ -1347,7 +1843,9 @@ mod tests {
         for address in positions {
             assert!(read(address).is_some());
         }
+        assert!(cache.index_tile_ready(0));
         cache.insert(0, vec![0; cache.width as usize]);
+        assert!(!cache.index_tile_ready(0));
         for address in positions {
             assert!(read(address).is_none());
             assert!(cache.find_index(address, CHUNK_BYTES, 64).is_none());
@@ -1416,8 +1914,12 @@ mod tests {
             };
             let block = join(4096).unwrap();
             for (row, original) in [first, tail].into_iter().enumerate() {
-                let decoded =
-                    block.rows[row].decode(&block.header, block.upper, block.key_high()[row], 64);
+                let decoded = block.rows.get(row).unwrap().decode(
+                    &block.header,
+                    block.upper,
+                    block.key_high()[row],
+                    64,
+                );
                 let mut bytes = decoded.as_slice().to_vec();
                 for item in block.extra_slots(row) {
                     let start = 64 + item.slot as usize * 8;
@@ -1426,7 +1928,7 @@ mod tests {
                 assert_eq!(bytes, original);
             }
             let bytes = PackedBlock::HEADER
-                + size_of_val(&*block.rows)
+                + block.rows.bytes()
                 + block.key_high().len()
                 + size_of_val(block.extra());
             assert!(join(bytes).is_some());
@@ -1739,6 +2241,51 @@ mod tests {
     }
 
     #[test]
+    fn recovered_scan_pairs_only_missing_neighbors_in_the_current_run() {
+        let mut cache = ColdBlocks::new(LogConfig::default(), 30);
+        cache.enable_index(25);
+        cache.index.as_mut().unwrap().recovered = 2..10;
+        let size = 1 << 25;
+        let first = Address::new(2, 0);
+        let read = |seen, page, begin| {
+            cache
+                .index
+                .as_ref()
+                .unwrap()
+                .fetched
+                .store(seen, Ordering::Release);
+            let BlockRead::Read { prefix, len } =
+                cache.index_page_read(Address::new(page, 320), begin, false)
+            else {
+                panic!("expected recovered scan")
+            };
+            (prefix, len)
+        };
+        assert_eq!(read(0b0011, 4, first), (320, size));
+        cache.set_page_latencies(10, 19);
+        assert_eq!(read(0b0011, 4, first), (320, size));
+        cache.set_page_latencies(10, 20);
+        assert_eq!(read(0b0001, 3, first), (320, size));
+        assert_eq!(read(0b0011, 4, first), (320, size * 2));
+        assert_eq!(read(0b1100, 3, first), (320, size));
+        assert_eq!(read(0b110000, 5, first), (size + 320, size * 2));
+        assert_eq!(read(0b110000, 5, Address::new(4, 320)), (320, size));
+        assert_eq!(read(0b0011, 6, first), (320, size));
+        assert_eq!(read(0b1001, 6, first), (320, size));
+        assert_eq!(read(0b0110, 5, first), (320, size));
+        assert_eq!(read(0b00111111, 8, first), (320, size));
+        cache.index.as_mut().unwrap().recovered = 0..64;
+        cache
+            .index
+            .as_ref()
+            .unwrap()
+            .fetched
+            .store(3 << 58, Ordering::Release);
+        assert!(cache.index.as_ref().unwrap().extends_run(60));
+        assert!(!cache.index.as_ref().unwrap().extends_run(63));
+    }
+
+    #[test]
     fn shared_recovered_reads_keep_independent_streams_on_record_boundaries() {
         use crate::store::cold_blocks::Fill;
         let mut cache = ColdBlocks::new(
@@ -1759,6 +2306,7 @@ mod tests {
                 assert_eq!(bounds[4], len);
                 for pair in bounds.windows(2) {
                     assert!(pair[1] > pair[0]);
+                    assert_eq!(pair[1] % MAX_READ as usize, 0);
                     assert_eq!(pair[1] % (len / 16), 0);
                     if pair[0] != 0 {
                         assert_eq!(layout.first_row((start + pair[0]) as u64).1, 0);

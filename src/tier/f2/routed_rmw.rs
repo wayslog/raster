@@ -8,8 +8,9 @@ use crate::store::{FasterKvCore, Status};
 use crate::types::address::Address;
 use crate::types::kv::{Key, KeyContext, ReadContext, RmwContext, Value, delegate_key_context};
 use crate::types::record::AlignedUninitBlock;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ops::ControlFlow;
+use std::rc::Rc;
 use std::sync::PoisonError;
 
 #[cfg(test)]
@@ -41,6 +42,7 @@ enum AsyncRmwStep {
 #[derive(Clone)]
 struct ColdValueRead<C, F> {
     ctx: C,
+    spare: Rc<Cell<Vec<AlignedUninitBlock>>>,
     words: Vec<AlignedUninitBlock>,
     complete: F,
 }
@@ -57,7 +59,10 @@ impl<K: Key, V: Value, C: KeyContext<K>, F: FnMut(&mut C, Vec<AlignedUninitBlock
     unsafe fn get_from_log(&mut self, value: *const V, _: bool) {
         // SAFETY: The caller protects the complete initialized value.
         let len = unsafe { V::size_ptr(value) } as usize;
-        self.words = AlignedUninitBlock::alloc_bytes(len);
+        self.words = self.spare.take();
+        if self.words.len() != len.div_ceil(size_of::<AlignedUninitBlock>()) {
+            self.words = AlignedUninitBlock::alloc_bytes(len);
+        }
         if len > 0 {
             // SAFETY: The cold store only appends values. The complete immutable
             // allocation is readable during this callback and the buffers are disjoint.
@@ -136,6 +141,8 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
         let started = collect.then(std::time::Instant::now);
         #[cfg(feature = "stats")]
         let mut invalidations = 0u32;
+        let hash = ctx.key_hash();
+        self.buckets.prefetch(hash);
         let prev_serial = self.hot().serial();
         loop {
             let ready = self.ready.clone();
@@ -143,6 +150,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
                 hot.rmw_routed(
                     ctx,
                     serial,
+                    hash,
                     #[cfg(feature = "stats")]
                     collect,
                     #[cfg(feature = "stats")]
@@ -253,6 +261,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
         let ready = self.ready.clone();
         let entry_id = self.hot_mut().reserve_pending_id();
         let mut read = ColdValueRead {
+            spare: self.rmw_buffer.get_or_insert_default().clone(),
             ctx: ctx.clone(),
             words: Vec::new(),
             complete: move |ctx: &mut C, words: Vec<AlignedUninitBlock>, status| {
@@ -317,6 +326,15 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
         flow
     }
 
+    fn recycle_rmw_buffer(&self, words: Option<Vec<AlignedUninitBlock>>) {
+        if let Some(words) = words
+            && words.capacity() <= size_of::<V>().div_ceil(size_of::<AlignedUninitBlock>())
+            && let Some(cache) = &self.rmw_buffer
+        {
+            cache.set(words);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn try_publish_rmw_sync<C>(
         &mut self,
@@ -365,6 +383,9 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
             })
         };
         // `_cut` is released before any shift, suspension, or retry.
+        if matches!(outcome, Outcome::Done(_)) {
+            self.recycle_rmw_buffer(words.take());
+        }
         match outcome {
             Outcome::Done(Status::Aborted) => ControlFlow::Continue(()),
             Outcome::Done(status) => ControlFlow::Break(status),
@@ -482,6 +503,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
                         self.with_hot(|hot| hot.set_external_parked(entry_id, hash));
                         let ready = self.ready.clone();
                         let mut read = ColdValueRead {
+                            spare: self.rmw_buffer.get_or_insert_default().clone(),
                             ctx: ctx.clone(),
                             words: Vec::new(),
                             complete: move |ctx: &mut C, words: Vec<AlignedUninitBlock>, status| {
@@ -607,6 +629,9 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
                         outcome
                     };
                     // `_cut` is released before any retry, shift, or hot restart.
+                    if matches!(outcome, Outcome::Done(_)) {
+                        self.recycle_rmw_buffer(words.take());
+                    }
                     match outcome {
                         Outcome::Done(Status::Aborted) => {
                             next = Some(AsyncRmwStep::RestartHot);

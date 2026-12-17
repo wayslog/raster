@@ -15,6 +15,8 @@ use crate::types::kv::{
 };
 use crate::types::options::DeleteOptions;
 use crate::types::record::AlignedUninitBlock;
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::task::Waker;
 use std::time::Duration;
@@ -75,6 +77,7 @@ pub struct F2Session<'a, K: Key, V: Value> {
     pub(super) guid: Guid,
     pub(super) user: bool,
     pub(super) buckets: crate::index::BucketHint,
+    pub(super) rmw_buffer: Option<Rc<Cell<Vec<AlignedUninitBlock>>>>,
     pub(super) hot: Option<Session<'a, K, V>>,
     pub(super) cold: Option<ColdStoreSession<'a, K, V>>,
     pub(super) hot_cut: &'a RwLock<()>,
@@ -180,7 +183,11 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
         C: ReadContext<K, V> + Clone + 'static,
     {
         let hash = ctx.key_hash();
-        self.buckets.prefetch(hash);
+        if self.buckets.may_contain(hash) {
+            self.buckets.prefetch(hash);
+        } else {
+            self.cold().buckets.prefetch(hash);
+        }
         let cache_cold = self.hot().store().has_read_cache();
         let ready = self.ready.clone();
         let (snapshot, status) = self.with_hot(|hot| {

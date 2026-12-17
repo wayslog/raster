@@ -35,7 +35,7 @@ type PendingIndexOp<K, V> = Box<dyn FnOnce(&mut ColdStoreSession<'_, K, V>, Cold
 
 pub struct ColdStoreSession<'a, K: Key, V: Value> {
     index: ColdIndexSession<'a>,
-    buckets: crate::index::BucketHint,
+    pub(in crate::tier) buckets: crate::index::BucketHint,
     data: Session<'a, K, V>,
     ready: ContinuationQueue<Continuation<K, V>>,
     pending_index_ops: PendingEntries<PendingIndexOp<K, V>>,

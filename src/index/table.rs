@@ -11,6 +11,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub struct Table {
     pub(super) buckets: Box<[Bucket]>,
     pub(super) mask: u64,
+    // Each bit covers buckets with the same low six index bits. Only
+    // exclusive checkpoint loading can clear bits. Growth starts dense.
+    pub(super) occupied: AtomicU64,
     pub(super) overflow_buckets: AtomicU64,
 }
 
@@ -19,10 +22,17 @@ pub struct Table {
 #[derive(Clone, Copy)]
 pub(crate) struct BucketHint {
     base: *const Bucket,
+    // A snapshot may become stale. It only selects a prefetch address.
+    occupied: u64,
     mask: u64,
 }
 
 impl BucketHint {
+    #[inline(always)]
+    pub(crate) fn may_contain(self, hash: u64) -> bool {
+        self.occupied & (1 << (hash & self.mask & 63)) != 0
+    }
+
     #[inline(always)]
     pub(crate) fn prefetch(self, hash: u64) {
         crate::common::prefetch_read(self.base.wrapping_add((hash & self.mask) as usize).cast());
@@ -33,6 +43,7 @@ impl Table {
     pub(crate) fn read_hint(&self) -> BucketHint {
         BucketHint {
             base: self.buckets.as_ptr(),
+            occupied: self.occupied.load(Ordering::Relaxed),
             mask: self.mask,
         }
     }
@@ -81,6 +92,7 @@ impl Table {
         Some(Self {
             buckets: storage.into_boxed_slice(),
             mask: len - 1,
+            occupied: AtomicU64::new(u64::MAX),
             overflow_buckets: AtomicU64::new(0),
         })
     }
@@ -111,6 +123,11 @@ impl Table {
     #[inline(always)]
     pub(super) fn next(bucket: &Bucket) -> Option<&Bucket> {
         Self::decode_next(bucket.overflow.load(Ordering::Acquire))
+    }
+
+    #[inline(always)]
+    pub(super) fn may_contain(&self, hash: u64) -> bool {
+        self.occupied.load(Ordering::Acquire) & (1 << (hash & self.mask & 63)) != 0
     }
 
     /// Finds the non-tentative entry for `hash`'s tag.
@@ -173,6 +190,11 @@ impl Table {
             if self.has_conflict(head, tag, free) {
                 free.store(0, Ordering::Release);
                 continue;
+            }
+            // Publish the stripe before making the tentative slot visible.
+            let bit = 1 << (hash & self.mask & 63);
+            if self.occupied.load(Ordering::Relaxed) & bit == 0 {
+                self.occupied.fetch_or(bit, Ordering::Release);
             }
             let entry = Entry::new(Address::INVALID, tag, false);
             free.store(entry.0, Ordering::Release);
