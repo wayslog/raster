@@ -107,7 +107,11 @@ fn request(key: u64, value: u64) -> Request {
     }
 }
 
-fn finish(session: &mut ColdStoreSession<'_, u64, u64>, op: &Request, status: Status) -> Status {
+fn finish<V: Value>(
+    session: &mut ColdStoreSession<'_, u64, V>,
+    op: &Request,
+    status: Status,
+) -> Status {
     if status == Status::Pending {
         assert!(session.complete_pending(true));
         op.completion.take().expect("deferred result").0
@@ -644,6 +648,8 @@ fn standalone_checkpoint_failure_cleans_up_orphan_index_checkpoint_dir() {
 }
 
 struct InMemFaultDevice {
+    direct: bool,
+    short_read: std::sync::atomic::AtomicBool,
     data: Mutex<Vec<u8>>,
     defer: std::sync::atomic::AtomicBool,
     queued: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -658,6 +664,8 @@ struct InMemFaultDevice {
 impl InMemFaultDevice {
     fn new() -> Self {
         Self {
+            direct: false,
+            short_read: false.into(),
             data: Mutex::new(Vec::new()),
             defer: false.into(),
             queued: Mutex::new(None),
@@ -681,6 +689,10 @@ impl InMemFaultDevice {
 }
 
 impl Device for InMemFaultDevice {
+    fn is_direct(&self) -> bool {
+        self.direct
+    }
+
     unsafe fn write_async(&self, offset: u64, data: *const u8, len: usize, done: WriteCallback) {
         if self.fail_writes.load(std::sync::atomic::Ordering::Acquire) {
             done(Err(io::Error::other("injected in-mem write failure")));
@@ -720,6 +732,12 @@ impl Device for InMemFaultDevice {
             out[..copy_end - start].copy_from_slice(&buf[start..copy_end]);
         }
         drop(buf);
+        if self
+            .short_read
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            out.pop();
+        }
         if self.defer.swap(false, std::sync::atomic::Ordering::AcqRel) {
             let job = Box::new(move || done(Ok(out)));
             assert!(self.queued.lock().unwrap().replace(job).is_none());
@@ -833,6 +851,35 @@ fn evict_first_key(session: &mut ColdStoreSession<'_, u64, u64>) {
         let status = session.upsert(&mut op, key);
         assert_eq!(finish(session, &op, status), Status::Ok);
     }
+}
+
+#[test]
+fn delayed_index_read_keeps_its_own_continuation() {
+    let index = Arc::new(InMemFaultDevice::new());
+    let store = ColdStore::with_devices(
+        test_config(2048),
+        None,
+        index.clone(),
+        Arc::new(InMemFaultDevice::new()),
+    )
+    .unwrap();
+    let mut session = store.start_session();
+    evict_first_key(&mut session);
+    let mut first = request(1, 0);
+    let mut second = request(1, 0);
+    index.defer_read();
+    assert_eq!(session.read(&mut first, 2049), Status::Pending);
+    assert_eq!(session.read(&mut second, 2050), Status::Pending);
+    assert!(!session.complete_pending(false));
+    #[cfg(feature = "stats")]
+    assert!(!session.complete_pending(false));
+    assert!(first.completion.get().is_none());
+    assert_eq!(second.completion.take(), Some((Status::Ok, 1)));
+    index.resume_read();
+    assert!(session.complete_pending(true));
+    assert_eq!(first.completion.take(), Some((Status::Ok, 1)));
+    assert!(second.completion.get().is_none());
+    assert_eq!(store.pending_ios(), 0);
 }
 
 #[test]
@@ -1403,3 +1450,5 @@ fn recover_cold_index_read_failure_during_replay_leaves_store_unready() {
     drop(fresh);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+mod cache_tests;

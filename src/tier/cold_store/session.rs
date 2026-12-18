@@ -7,32 +7,38 @@ use super::super::cold_index::{
 use super::contexts::ColdReadCallback;
 use super::contexts::{ColdRmwRead, Mutation, Presence, Tombstone};
 use crate::common::notify::{
-    __sealed::PendingDriver, CompletePendingFuture, ContinuationQueue, PendingNotifier,
-    drive_pending_wait,
+    __sealed::PendingDriver, CompletePendingFuture, ContinuationQueue, PendingEntries,
+    PendingNotifier, drive_pending_wait,
 };
 use crate::common::reclaim::{DiskPin, pin_log};
+use crate::store::session::tier_ext::IndexHit;
 use crate::store::{Session, Status};
 use crate::types::address::Address;
 use crate::types::guid::Guid;
 use crate::types::kv::{DeleteContext, Key, ReadContext, RmwContext, UpsertContext, Value};
 use crate::types::options::{DeleteOptions, RmwOptions};
-use crate::types::record::AlignedUninitBlock;
-use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use crate::types::record::{AlignedUninitBlock, Layout};
 use std::ops::ControlFlow;
+#[cfg(feature = "stats")]
 use std::rc::Rc;
 use std::sync::Arc;
 use std::task::Waker;
 use std::time::Duration;
 
-type Continuation<K, V> = Box<dyn FnOnce(&mut ColdStoreSession<'_, K, V>)>;
+type ColdCallback<K, V> = Box<dyn FnOnce(&mut ColdStoreSession<'_, K, V>)>;
+
+enum Continuation<K: Key, V: Value> {
+    Index(u64, ColdIndexResult),
+    Callback(ColdCallback<K, V>),
+}
 type PendingIndexOp<K, V> = Box<dyn FnOnce(&mut ColdStoreSession<'_, K, V>, ColdIndexResult)>;
 
 pub struct ColdStoreSession<'a, K: Key, V: Value> {
     index: ColdIndexSession<'a>,
+    pub(in crate::tier) buckets: crate::index::BucketHint,
     data: Session<'a, K, V>,
     ready: ContinuationQueue<Continuation<K, V>>,
-    pending_index_ops: Rc<RefCell<HashMap<u64, PendingIndexOp<K, V>>>>,
+    pending_index_ops: PendingEntries<PendingIndexOp<K, V>>,
     next_index_op: u64,
     cold_data_pin: Option<DiskPin<'a>>,
     notifier: Arc<PendingNotifier>,
@@ -45,10 +51,11 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
         notifier: Arc<PendingNotifier>,
     ) -> Self {
         Self {
+            buckets: index.bucket_hint(),
             index,
             data,
             ready: ContinuationQueue::default(),
-            pending_index_ops: Rc::default(),
+            pending_index_ops: PendingEntries::new(),
             next_index_op: 0,
             cold_data_pin: None,
             notifier,
@@ -83,7 +90,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
         self.index.pending_count() != 0
             || self.data.pending_count() != 0
             || !self.ready.is_empty()
-            || !self.pending_index_ops.borrow().is_empty()
+            || !self.pending_index_ops.is_empty()
     }
 
     pub(crate) fn in_checkpoint(&self) -> bool {
@@ -134,66 +141,96 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
             // Snapshot `begin` before `index.lookup` so that even if compaction
             // advances `begin` before `read_cold`, `read_from_entry` enters the
             // slow path instead of returning a premature `NotFound`.
+            let hash = ctx.key_hash();
+            self.buckets.prefetch(hash);
             let begin_before = self.data.store().hlog().begin.load();
-            let needs_retry = Rc::new(Cell::new(false));
-            let retry_flag = needs_retry.clone();
-            let ready = self.ready.clone();
-            let mut pending = ctx.clone();
-            #[cfg(feature = "stats")]
-            let cb_tracker = tracker.clone();
-            let result = self.with_index(|index| {
-                index.lookup(ctx.key_hash(), serial, move |result| {
-                    ready.push(Box::new(move |session| {
-                        let status = if retry_flag.get() {
-                            session.read_inner(
-                                &mut pending,
-                                serial,
-                                #[cfg(feature = "stats")]
-                                cb_tracker.clone(),
-                            )
+            enum Completion {
+                Buffered { resident: bool },
+                Awaiting(u64),
+            }
+            let (completion, result) = {
+                let _guard = self.index.epoch_scope();
+                match self.index.cached_lookup(hash, serial) {
+                    Some(IndexHit::Resident(result)) => (None, result),
+                    Some(IndexHit::Packed(result)) => {
+                        let log = self.data.store().hlog();
+                        let resident = if let Ok(ColdIndexOutcome::Entry(
+                            ColdIndexEntry::Published(address),
+                        )) = result
+                            && address >= log.head.load()
+                        {
+                            log.prefetch_for_read(address, Layout::<K, V>::min_io_size());
+                            true
                         } else {
-                            match Self::read_index_result(
-                                &mut session.data,
-                                &mut pending,
-                                result,
-                                begin_before,
-                                #[cfg(feature = "stats")]
-                                &session.ready,
-                                #[cfg(feature = "stats")]
-                                cb_tracker.clone(),
-                            ) {
-                                ControlFlow::Break(status) => status,
-                                ControlFlow::Continue(()) => session.read_inner(
-                                    &mut pending,
-                                    serial,
-                                    #[cfg(feature = "stats")]
-                                    cb_tracker.clone(),
-                                ),
-                            }
+                            false
                         };
-                        if status != Status::Pending {
-                            #[cfg(feature = "stats")]
-                            if let Some(ref tracker) = cb_tracker {
-                                tracker.finish(session.data.store().stats_counters(), false);
-                            }
-                            pending.on_complete(status);
-                        }
-                    }));
-                })
-            });
-            if result == Err(Status::Pending) {
+                        (Some(Completion::Buffered { resident }), result)
+                    }
+                    None => {
+                        let (id, callback) = self.index_op_callback();
+                        let result = self.index.lookup(hash, serial, callback);
+                        let completion =
+                            (result == Err(Status::Pending)).then_some(Completion::Awaiting(id));
+                        (completion, result)
+                    }
+                }
+            };
+            if let Some(completion) = completion {
                 #[cfg(feature = "stats")]
                 if let Some(ref tracker) = tracker {
                     tracker.mark_pending(self.data.store().stats_counters());
                 }
-                if let Some(pin) = self.cold_data_pin {
-                    let (b_data, freshly_pinned) = pin_log(pin, &self.data.store().hlog().begin);
-                    if freshly_pinned
-                        && (self.data.store().hlog().begin.load() != b_data
-                            || b_data != begin_before)
-                    {
-                        needs_retry.set(true);
+                // A resident target leaves only its logical address in the queue.
+                // If it moves to disk before the callback, read_cold takes the
+                // pin and restarts the lookup if compaction advanced begin.
+                let needs_retry = !matches!(completion, Completion::Buffered { resident: true })
+                    && self.cold_data_pin.is_some_and(|pin| {
+                        let begin = &self.data.store().hlog().begin;
+                        let (pinned, fresh) = pin_log(pin, begin);
+                        fresh && (begin.load() != pinned || pinned != begin_before)
+                    });
+                let mut pending = ctx.clone();
+                let mut resume = move |session: &mut ColdStoreSession<'_, K, V>, result| {
+                    let outcome = if needs_retry {
+                        ControlFlow::Continue(())
+                    } else {
+                        Self::read_index_result(
+                            &mut session.data,
+                            &mut pending,
+                            result,
+                            begin_before,
+                            #[cfg(feature = "stats")]
+                            &session.ready,
+                            #[cfg(feature = "stats")]
+                            tracker.clone(),
+                        )
+                    };
+                    let status = match outcome {
+                        ControlFlow::Break(status) => status,
+                        ControlFlow::Continue(()) => session.read_inner(
+                            &mut pending,
+                            serial,
+                            #[cfg(feature = "stats")]
+                            tracker.clone(),
+                        ),
+                    };
+                    if status != Status::Pending {
+                        #[cfg(feature = "stats")]
+                        if let Some(ref tracker) = tracker {
+                            tracker.finish(session.data.store().stats_counters(), false);
+                        }
+                        pending.on_complete(status);
                     }
+                };
+                if let Completion::Awaiting(id) = completion {
+                    self.pending_index_ops.insert(id, Box::new(resume));
+                } else {
+                    // The copied index entry needs one deferred callback, but
+                    // no completion ID or pending table slot.
+                    self.ready
+                        .push(Continuation::Callback(Box::new(move |session| {
+                            resume(session, result)
+                        })));
                 }
                 return Status::Pending;
             }
@@ -213,6 +250,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
         }
     }
 
+    #[inline]
     fn read_index_result<C>(
         data: &mut Session<'_, K, V>,
         ctx: &mut C,
@@ -236,10 +274,10 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
                             ctx: Some(ctx.clone()),
                             complete: move |mut pending: C, status| {
                                 let cb_tracker = cb_tracker.clone();
-                                ready.push(Box::new(move |session| {
+                                ready.push(Continuation::Callback(Box::new(move |session| {
                                     cb_tracker.finish(session.data.store().stats_counters(), false);
                                     pending.on_complete(status);
-                                }));
+                                })));
                             },
                         };
                         let flow = data.read_cold(&mut probe, entry, begin, Some(tracker));
@@ -346,7 +384,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
         let cb_tracker = tracker.clone();
         let result = self.with_index(|index| {
             index.lookup(ctx.key_hash(), serial, move |result| {
-                ready.push(Box::new(move |session| {
+                ready.push(Continuation::Callback(Box::new(move |session| {
                     let status = session.rmw_after_index(
                         &mut pending,
                         serial,
@@ -363,7 +401,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
                         }
                         pending.on_complete(status);
                     }
-                }));
+                })));
             })
         });
         self.rmw_after_index(
@@ -436,7 +474,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
                             let mut pending = ctx.clone();
                             #[cfg(feature = "stats")]
                             let cb_tracker = cb_tracker.clone();
-                            ready.push(Box::new(move |session| {
+                            ready.push(Continuation::Callback(Box::new(move |session| {
                                 let status = session.rmw_after_read(
                                     &mut pending,
                                     expected,
@@ -455,7 +493,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
                                     }
                                     pending.on_complete(status);
                                 }
-                            }));
+                            })));
                         },
                     };
                     let read_flow = self.with_data(|data| {
@@ -630,7 +668,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
                 ColdIndexUpdate::CompareExchange { expected, address },
                 serial,
                 move |result| {
-                    ready.push(Box::new(move |session| {
+                    ready.push(Continuation::Callback(Box::new(move |session| {
                         let status = match session.finish_publication(
                             address,
                             result,
@@ -658,7 +696,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
                             }
                             pending.on_complete(status);
                         }
-                    }));
+                    })));
                 },
             )
         });
@@ -770,19 +808,23 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
         &self.data
     }
 
+    fn resume_ready(&mut self, action: Continuation<K, V>) {
+        match action {
+            Continuation::Index(id, result) => {
+                if let Some(op) = self.pending_index_ops.remove(id) {
+                    op(self, result);
+                }
+            }
+            Continuation::Callback(resume) => resume(self),
+        }
+    }
+
     fn index_op_callback(&mut self) -> (u64, impl FnOnce(ColdIndexResult) + Clone + 'static) {
         let op_id = self.next_index_op;
         self.next_index_op = self.next_index_op.wrapping_add(1);
         let ready = self.ready.clone();
-        let pending_ops = self.pending_index_ops.clone();
         let callback = move |result| {
-            let pending_ops_exec = pending_ops.clone();
-            ready.push(Box::new(move |session| {
-                let op = pending_ops_exec.borrow_mut().remove(&op_id);
-                if let Some(op) = op {
-                    op(session, result);
-                }
-            }));
+            ready.push(Continuation::Index(op_id, result));
         };
         (op_id, callback)
     }
@@ -805,7 +847,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
                 tracker.mark_pending(self.data.store().stats_counters());
             }
             let mut pending = ctx.clone();
-            self.pending_index_ops.borrow_mut().insert(
+            self.pending_index_ops.insert(
                 op_id,
                 Box::new(move |session, result| {
                     let status = session.apply_mutation(
@@ -920,7 +962,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
                 let mut pending = ctx.clone();
                 #[cfg(feature = "stats")]
                 let cb_tracker = cb_tracker.clone();
-                ready.push(Box::new(move |session| {
+                ready.push(Continuation::Callback(Box::new(move |session| {
                     let status = if status == Status::Ok {
                         let mutation = Mutation::Delete { force: false };
                         match session.publish_record(
@@ -951,7 +993,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
                         }
                         pending.on_complete(status);
                     }
-                }));
+                })));
             },
         };
         self.with_data(|data| {
@@ -1014,7 +1056,7 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
                 tracker.mark_pending(self.data.store().stats_counters());
             }
             let mut pending = ctx.clone();
-            self.pending_index_ops.borrow_mut().insert(
+            self.pending_index_ops.insert(
                 op_id,
                 Box::new(move |session, result| {
                     let status = match session.finish_publication(
@@ -1105,15 +1147,20 @@ impl<'a, K: Key, V: Value> ColdStoreSession<'a, K, V> {
         loop {
             let index_before = self.index.pending_count();
             let data_before = self.data.pending_count();
-            let index_done = self.with_index(|index| index.complete_pending(false));
-            let ran_ready = self.ready.clone().drain_with(|resume| resume(self));
-            let data_done = self.with_data(|data| data.complete_pending(false));
+            let index_done = self.index.idle_while_parked()
+                || self.with_index(|index| index.complete_pending(false));
+            let ran_ready = self
+                .ready
+                .clone()
+                .drain_with(|action| self.resume_ready(action));
+            let data_done = self.data.idle_while_parked()
+                || self.with_data(|data| data.complete_pending(false));
             if index_done
                 && self.index.pending_count() == 0
                 && data_done
                 && self.data.pending_count() == 0
                 && self.ready.is_empty()
-                && self.pending_index_ops.borrow().is_empty()
+                && self.pending_index_ops.is_empty()
             {
                 return true;
             }
@@ -1154,7 +1201,7 @@ impl<K: Key, V: Value> Drop for ColdStoreSession<'_, K, V> {
     fn drop(&mut self) {
         if std::thread::panicking() {
             self.ready.clear();
-            self.pending_index_ops.borrow_mut().clear();
+            drop(self.pending_index_ops.drain());
         } else {
             self.complete_pending(true);
         }

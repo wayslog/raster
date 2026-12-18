@@ -2689,3 +2689,31 @@ fn catalog_less_latest_checkpoint_skips_corrupt_or_truncated_tokens() {
         }
     }
 }
+
+#[test]
+fn idle_tier_polls_preserve_refresh_callbacks_and_deferred_reclamation() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let mut session = store.start_session();
+    let observed = Arc::new(AtomicU64::new(0));
+    let callback = observed.clone();
+    store.set_refresh_callback(Some(Arc::new(move || {
+        callback.fetch_add(1, Ordering::Relaxed);
+    })));
+    assert!(session.complete_pending(false));
+    assert_eq!(observed.load(Ordering::Relaxed), 1);
+    store.set_refresh_callback(None);
+    let epoch = store.hot_store().epoch();
+    let slot = epoch.reserve_helper().unwrap();
+    epoch.protect(&slot);
+    let deferred = observed.clone();
+    epoch.bump_with_action(move || {
+        deferred.fetch_add(1, Ordering::Relaxed);
+    });
+    assert!(session.complete_pending(false));
+    assert_eq!(observed.load(Ordering::Relaxed), 1);
+    epoch.release(slot);
+    assert!(session.complete_pending(false));
+    assert_eq!(observed.load(Ordering::Relaxed), 2);
+    assert!(!session.hot().is_epoch_protected());
+}

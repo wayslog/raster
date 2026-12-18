@@ -131,9 +131,15 @@ def parse_args(argv=None):
         default=None,
         help="Optional comma-separated subset of migrate,resident,index,both,rmw.",
     )
+    parser.add_argument(
+        "--screen", action="store_true",
+        help="Measure one pair per explicit workload without warmup and write screen.json.",
+    )
     parser.add_argument("--log-root", type=Path, default=Path("/tmp"))
     args = parser.parse_args(argv)
 
+    if args.screen and args.workloads is None:
+        parser.error("--screen requires --workloads")
     if args.threads < 1:
         parser.error("--threads must be at least 1")
     if not 1 <= args.rust_io_threads <= 256:
@@ -168,6 +174,7 @@ def main(argv=None):
     manifest = {
         "threads": args.threads,
         "workloads": [name for name, _ in selected],
+        "screen": args.screen,
         "direct": io_settings["direct"],
         "io_backend": io_settings["io_backend"],
         "rust_io_threads": args.rust_io_threads,
@@ -185,9 +192,10 @@ def main(argv=None):
     (args.output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
 
     results = {}
+    report = args.output / ("screen.json" if args.screen else "summary.json")
     for workload, requests in selected:
         pairs = []
-        for index in range(WARMUP_AND_PAIRS):
+        for index in range(1 if args.screen else WARMUP_AND_PAIRS):
             pair = {}
             order = ("cpp", "rust") if index % 2 == 0 else ("rust", "cpp")
             for engine in order:
@@ -217,14 +225,14 @@ def main(argv=None):
                     row["requests"] == requests and row["pending"] == expected
                     for row in pair.values()
                 )
-            if index:
+            if index or args.screen:
                 pairs.append(pair)
         results[workload] = {
             "threads": args.threads,
             "ratios": ratios(workload, pairs),
             "pairs": pairs,
         }
-        (args.output / "summary.json").write_text(json.dumps(results, indent=2) + "\n")
+        report.write_text(json.dumps(results, indent=2) + "\n")
         print(workload, results[workload]["ratios"], flush=True)
 
 

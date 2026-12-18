@@ -659,6 +659,18 @@ impl Table {
             Ok(())
         };
 
+        // An empty primary with an overflow link still counts as occupied.
+        // The order of the primary buckets is the same in both readers.
+        let mut occupied = 0u64;
+        let mut stripe = 1u64;
+        let mut load_primary = |bucket: &'a Bucket, bytes: &[u8; 64]| -> io::Result<()> {
+            if occupied != u64::MAX && *bytes != [0; 64] {
+                occupied |= stripe;
+            }
+            stripe = stripe.rotate_left(1);
+            follow_chain(bucket, load_bytes(bucket, bytes)?)
+        };
+
         // On Linux, read sector-aligned `ht.dat` using `O_DIRECT` in 4 MiB chunks
         // when `buckets >= 64` (`buckets * 64` is a multiple of 4096).
         if cfg!(all(target_os = "linux", not(miri)))
@@ -688,11 +700,11 @@ impl Table {
                 }
                 offset += byte_len as u64;
                 for (bucket, bytes) in buckets.iter().zip(slice.as_chunks::<64>().0) {
-                    let next_addr = load_bytes(bucket, bytes)?;
-                    follow_chain(bucket, next_addr)?;
+                    load_primary(bucket, bytes)?;
                 }
             }
             if !direct_failed {
+                self.occupied.store(occupied, Ordering::Release);
                 return Ok(());
             }
         }
@@ -703,10 +715,10 @@ impl Table {
             let bytes = &mut chunk[..buckets.len() * 64];
             ht_file.read_exact(bytes)?;
             for (bucket, bytes) in buckets.iter().zip(bytes.as_chunks::<64>().0) {
-                let next_addr = load_bytes(bucket, bytes)?;
-                follow_chain(bucket, next_addr)?;
+                load_primary(bucket, bytes)?;
             }
         }
+        self.occupied.store(occupied, Ordering::Release);
         Ok(())
     }
 

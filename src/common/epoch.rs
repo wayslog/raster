@@ -95,16 +95,13 @@ unsafe impl Send for LightEpoch {}
 pub struct SlotId(usize);
 
 /// Protection for one operation of a session that is parked between calls.
-pub(crate) struct EpochGuard<'a> {
-    epoch: &'a LightEpoch,
-    slot: usize,
-    unprotect_on_drop: bool,
-}
+pub(crate) struct EpochGuard<'a>(Option<&'a AtomicU64>);
 
 impl Drop for EpochGuard<'_> {
+    #[inline]
     fn drop(&mut self) {
-        if self.unprotect_on_drop {
-            self.epoch.unprotect(&SlotId(self.slot));
+        if let Some(slot) = self.0 {
+            slot.store(UNPROTECTED, Ordering::Release);
         }
     }
 }
@@ -295,12 +292,9 @@ impl LightEpoch {
         epoch
     }
 
+    #[inline]
     pub(crate) fn scoped_protection(&self, id: &SlotId) -> EpochGuard<'_> {
-        let guard = EpochGuard {
-            epoch: self,
-            slot: id.0,
-            unprotect_on_drop: true,
-        };
+        let guard = EpochGuard(Some(&self.slots[id.0].local_epoch));
         self.protect_and_drain(id);
         guard
     }
@@ -322,11 +316,7 @@ impl LightEpoch {
         if !was_protected {
             self.protect(&id);
         }
-        EpochGuard {
-            epoch: self,
-            slot: slot_index,
-            unprotect_on_drop: !was_protected,
-        }
+        EpochGuard((!was_protected).then_some(&self.slots[slot_index].local_epoch))
     }
 
     #[inline]
@@ -339,6 +329,11 @@ impl LightEpoch {
     #[inline]
     pub fn is_protected(&self, id: &SlotId) -> bool {
         self.slots[id.0].local_epoch.load(Ordering::Relaxed) != UNPROTECTED
+    }
+
+    #[inline]
+    pub(crate) fn has_deferred_actions(&self) -> bool {
+        self.drain_count.0.load(Ordering::Acquire) != 0
     }
 
     pub fn bump_current_epoch(&self) -> u64 {
@@ -646,6 +641,19 @@ impl LightEpoch {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn scoped_protection_parks_the_slot_after_unwind() {
+        let epoch = LightEpoch::new();
+        let slot = epoch.reserve().unwrap();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = epoch.scoped_protection(&slot);
+            panic!("unwind");
+        }));
+        assert!(result.is_err());
+        assert!(!epoch.is_protected(&slot));
+        epoch.release(slot);
+    }
 
     #[test]
     fn teardown_drains_overflow_once_after_the_last_protection_ends() {

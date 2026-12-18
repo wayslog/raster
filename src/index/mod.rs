@@ -19,7 +19,7 @@ pub(crate) use bucket::{Entry, Resolve, RetiredBuckets, Slot};
 pub(crate) use checkpoint::async_uring::AsyncDirectIndexCheckpoint;
 pub(crate) use checkpoint::{CheckpointVerify, IndexBucketFormat, IndexCheckpointSummary};
 pub(crate) use grow::{Growth, Route};
-pub(crate) use table::Table;
+pub(crate) use table::{BucketHint, Table};
 
 use crate::common::epoch::LightEpoch;
 use crate::types::address::Address;
@@ -114,7 +114,17 @@ impl HashIndex {
 
     #[inline(always)]
     pub fn find(&self, hash: u64) -> Option<Slot<'_>> {
-        let slot = self.table().find(hash);
+        self.find_for_read::<false>(hash)
+    }
+
+    #[inline(always)]
+    pub(crate) fn find_for_read<const CHECK_OCCUPIED: bool>(&self, hash: u64) -> Option<Slot<'_>> {
+        let table = self.table();
+        let slot = if CHECK_OCCUPIED && !table.may_contain(hash) {
+            None
+        } else {
+            table.find(hash)
+        };
         #[cfg(feature = "stats")]
         {
             self.op_stats.record_find(slot.is_some());

@@ -8,6 +8,7 @@ use super::chunk::{
 };
 use crate::common::notify::{__sealed::PendingDriver, CompletePendingFuture, PendingNotifier};
 use crate::common::reclaim::DiskPin;
+use crate::store::session::tier_ext::IndexHit;
 use crate::store::{Session, Status};
 use crate::types::address::Address;
 use crate::types::guid::Guid;
@@ -68,12 +69,21 @@ impl<'a> ColdIndexSession<'a> {
         self.session.park_epoch();
     }
 
+    pub(in crate::tier) fn bucket_hint(&self) -> crate::index::BucketHint {
+        self.session.bucket_hint()
+    }
+
+    #[inline]
     pub(crate) fn epoch_scope(&self) -> crate::common::epoch::EpochGuard<'a> {
         self.session.epoch_scope()
     }
 
     pub(crate) fn pending_count(&self) -> usize {
         self.session.pending_count()
+    }
+
+    pub(in crate::tier) fn idle_while_parked(&self) -> bool {
+        self.session.idle_while_parked()
     }
 
     pub(crate) fn in_checkpoint(&self) -> bool {
@@ -118,6 +128,32 @@ impl<'a> ColdIndexSession<'a> {
         CompletePendingFuture::new(self)
     }
 
+    /// Try a complete in-memory lookup before building an asynchronous request.
+    #[inline(always)]
+    pub(in crate::tier) fn cached_lookup(
+        &mut self,
+        hash: u64,
+        serial: u64,
+    ) -> Option<IndexHit<ColdIndexResult>> {
+        #[cfg(feature = "stats")]
+        if self.stats.enabled() {
+            return None;
+        }
+        let mut probe = Request::new(hash, self.mask, Change::Read, |_| {
+            unreachable!("cache probe cannot suspend")
+        });
+        let slot = slot_for_hash(hash);
+        Some(
+            match self.session.read_index_head(&mut probe, slot, serial)? {
+                IndexHit::Resident(()) => IndexHit::Resident(probe.read_result()),
+                IndexHit::Packed(word) => IndexHit::Packed(
+                    ColdIndexEntry::decode_for_slot(word, slot)
+                        .map(super::chunk::ColdIndexOutcome::Entry),
+                ),
+            },
+        )
+    }
+
     /// Returns the outcome immediately or calls `complete` once after Pending.
     pub fn lookup<F>(&mut self, hash: u64, serial: u64, complete: F) -> ColdIndexResult
     where
@@ -145,9 +181,10 @@ impl<'a> ColdIndexSession<'a> {
             }
         };
         let mut request = Request::new(hash, self.mask, Change::Read, complete);
-        let status = self.session.read_configured::<false, true, _, _>(
+        let status = self.session.read_configured::<false, true, false, _, _>(
             &mut request,
             serial,
+            None,
             ReadContext::on_complete,
         );
         let res = request.result(status);

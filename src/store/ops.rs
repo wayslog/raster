@@ -81,12 +81,12 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         ctx: &C,
         mut address: Address,
         head: Address,
-    ) -> Address {
+    ) -> (Address, Option<Record<K, V>>) {
         while address >= head {
             let record = self.record(address);
             // SAFETY: published records have initialized keys.
             if unsafe { ctx.key_equals_ptr(record.key_ptr()) } {
-                break;
+                return (address, Some(record));
             }
             let Some(prev) = self.prev_in_chain(record, address) else {
                 address = Address::INVALID;
@@ -94,7 +94,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             };
             address = prev;
         }
-        address
+        (address, None)
     }
 
     #[cfg(test)]
@@ -127,7 +127,13 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             } {
                 Allocation::Ok(address) => return Ok((address, refreshed)),
                 Allocation::PageFull(page) | Allocation::Retry(page) => loop {
-                    match self.hlog.new_page(page) {
+                    let result = match &self.cold_blocks {
+                        Some(cache) => self.hlog.new_page_with(page, |from, to| {
+                            cache.retain_flushed(&self.hlog, from, to)
+                        }),
+                        _ => self.hlog.new_page(page),
+                    };
+                    match result {
                         NewPageResult::Opened => break,
                         NewPageResult::Exhausted => return Err(Status::OutOfMemory),
                         NewPageResult::Wait => {
@@ -178,38 +184,49 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
     }
 
     #[inline(always)]
-    pub(super) fn internal_read<const ABORT: bool, C: ReadContext<K, V>>(
+    pub(super) fn internal_read<
+        const ABORT: bool,
+        const CHECK_OCCUPIED: bool,
+        C: ReadContext<K, V>,
+    >(
         &self,
+        hash: u64,
         ctx: &mut C,
         mode: OpMode,
     ) -> Outcome {
         if mode.plain {
-            self.read_attempt::<false, ABORT, C>(ctx, mode)
+            self.read_attempt::<false, ABORT, CHECK_OCCUPIED, C>(hash, ctx, mode)
         } else {
-            self.read_general::<ABORT, C>(ctx, mode)
+            self.read_general::<ABORT, CHECK_OCCUPIED, C>(hash, ctx, mode)
         }
     }
 
     /// Reads outside the plain fast path, kept out of line so the fast path
     /// stays small enough to inline fully.
     #[inline(never)]
-    fn read_general<const ABORT: bool, C: ReadContext<K, V>>(
+    fn read_general<const ABORT: bool, const CHECK_OCCUPIED: bool, C: ReadContext<K, V>>(
         &self,
+        hash: u64,
         ctx: &mut C,
         mode: OpMode,
     ) -> Outcome {
-        self.read_attempt::<true, ABORT, C>(ctx, mode)
+        self.read_attempt::<true, ABORT, CHECK_OCCUPIED, C>(hash, ctx, mode)
     }
 
     /// `RC`: index entries may point into the read cache.
     #[inline(always)]
-    fn read_attempt<const RC: bool, const ABORT: bool, C: ReadContext<K, V>>(
+    fn read_attempt<
+        const RC: bool,
+        const ABORT: bool,
+        const CHECK_OCCUPIED: bool,
+        C: ReadContext<K, V>,
+    >(
         &self,
+        hash: u64,
         ctx: &mut C,
         mode: OpMode,
     ) -> Outcome {
-        let hash = ctx.key_hash();
-        let Some(slot) = self.index.find(hash) else {
+        let Some(slot) = self.index.find_for_read::<CHECK_OCCUPIED>(hash) else {
             return Outcome::Done(Status::NotFound);
         };
         let mut entry = slot.entry.address();
@@ -251,9 +268,8 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         {
             return Outcome::Shift;
         }
-        let address = self.trace_back(ctx, entry, head);
-        if address >= head {
-            let record = self.record(address);
+        let (address, record) = self.trace_back(ctx, entry, head);
+        if let Some(record) = record {
             if record.info().tombstone() {
                 return Outcome::Done(if ABORT {
                     Status::Aborted
@@ -401,9 +417,11 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             Gate::Shift => return Attempt::Shift,
             Gate::RetryLater => return Attempt::RetryLater(mode.holds_old),
         }
-        let address = self.trace_back(ctx, entry, head);
-        if gate == Gate::Normal && address >= read_only {
-            let record = self.record(address);
+        let (address, record) = self.trace_back(ctx, entry, head);
+        if gate == Gate::Normal
+            && address >= read_only
+            && let Some(record) = record
+        {
             let info = record.info();
             if !info.tombstone()
                 && (REST || self.cpr_allows_in_place(mode, address, info))
@@ -825,6 +843,7 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         #[cfg(feature = "stats")] invalidations: &mut u32,
     ) -> Attempt {
         let slot = self.index.find_or_create(hash);
+        #[cfg(not(target_arch = "aarch64"))]
         self.hlog.prefetch_for_write(slot.entry.address());
         let head = self.hlog.head.load();
         let read_only = self.hlog.read_only.load();
@@ -845,6 +864,10 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
         }
         let mut address = entry;
         while address >= head {
+            #[cfg(target_arch = "aarch64")]
+            if address >= read_only && gate == Gate::Normal {
+                self.hlog.prefetch_for_write(address);
+            }
             let record = self.record(address);
             // SAFETY: published record protected by the session's epoch.
             if unsafe { ctx.key_equals_ptr(record.key_ptr()) } {
@@ -1002,9 +1025,11 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
                     };
                 }
             }
-            let address = self.trace_back(ctx, entry, head);
-            if gate == Gate::Normal && address >= read_only {
-                let record = self.record(address);
+            let (address, record) = self.trace_back(ctx, entry, head);
+            if gate == Gate::Normal
+                && address >= read_only
+                && let Some(record) = record
+            {
                 let info = record.info();
                 if mode.phase == Phase::Rest || self.cpr_allows_in_place(mode, address, info) {
                     let previous = info.previous();

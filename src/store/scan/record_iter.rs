@@ -8,6 +8,7 @@ use crate::common::epoch::SlotId;
 use crate::store::FasterKv;
 use crate::types::address::Address;
 use crate::types::kv::{Key, Value};
+use crate::types::record::Layout;
 use crate::types::status::Status;
 use std::io;
 use std::sync::mpsc;
@@ -19,7 +20,11 @@ enum FrameState {
         len: usize,
         rx: mpsc::Receiver<io::Result<Vec<u8>>>,
     },
-    Ready {
+    DeviceBuffer {
+        base: Address,
+        bytes: Vec<u8>,
+    },
+    ScanBuffer {
         base: Address,
         valid_bytes: usize,
     },
@@ -125,35 +130,37 @@ impl<'a, K: Key, V: Value> LogRecordIterator<'a, K, V> {
             self.prime_frames()?;
         }
         loop {
-            match self.frames[self.active].state {
+            let (base, valid_bytes, ptr) = match self.frames[self.active].state {
                 FrameState::Error(status) => return Err(status),
                 FrameState::Empty => return Ok(None),
                 FrameState::Pending { .. } => {
                     self.await_active_frame()?;
+                    continue;
                 }
-                FrameState::Ready { base, valid_bytes } => {
-                    let ptr = self.frames[self.active].buf.as_ptr();
-                    // SAFETY: `ptr` is 64-byte aligned with SRW provenance over
-                    // `valid_bytes` initialized bytes owned by `self.frames[self.active]`.
-                    // The returned record borrows `&mut self`, preventing mutation or
-                    // reuse of the active frame while the record is live.
-                    match unsafe {
-                        decode_next_record::<K, V>(ptr, base, valid_bytes, &mut self.offset)
-                    } {
-                        DecodeStep::Record(record) => return Ok(Some(record)),
-                        DecodeStep::Corruption => {
-                            self.frames[self.active].state = FrameState::Error(Status::Corruption);
-                            return Err(Status::Corruption);
-                        }
-                        DecodeStep::EndOfPage => {
-                            self.offset = 0;
-                            self.frames[self.active].state = FrameState::Empty;
-                            if self.next_issue < self.until {
-                                self.fill_frame(self.active)?;
-                            }
-                            self.active = (self.active + 1) % self.frames.len();
-                        }
+                FrameState::ScanBuffer { base, valid_bytes } => {
+                    (base, valid_bytes, self.frames[self.active].buf.as_ptr())
+                }
+                FrameState::DeviceBuffer {
+                    base,
+                    ref mut bytes,
+                } => (base, bytes.len(), bytes.as_mut_ptr()),
+            };
+            // SAFETY: Both buffers are record-aligned and expose a raw pointer
+            // without creating a slice over the interior-mutable record bytes.
+            // The record borrows the iterator, so its frame cannot be reused.
+            match unsafe { decode_next_record::<K, V>(ptr, base, valid_bytes, &mut self.offset) } {
+                DecodeStep::Record(record) => return Ok(Some(record)),
+                DecodeStep::Corruption => {
+                    self.frames[self.active].state = FrameState::Error(Status::Corruption);
+                    return Err(Status::Corruption);
+                }
+                DecodeStep::EndOfPage => {
+                    self.offset = 0;
+                    self.frames[self.active].state = FrameState::Empty;
+                    if self.next_issue < self.until {
+                        self.fill_frame(self.active)?;
                     }
+                    self.active = (self.active + 1) % self.frames.len();
                 }
             }
         }
@@ -193,7 +200,7 @@ impl<'a, K: Key, V: Value> LogRecordIterator<'a, K, V> {
         );
         self.store.epoch().unprotect(slot);
         if resident {
-            self.frames[idx].state = FrameState::Ready {
+            self.frames[idx].state = FrameState::ScanBuffer {
                 base: start,
                 valid_bytes: len,
             };
@@ -218,20 +225,24 @@ impl<'a, K: Key, V: Value> LogRecordIterator<'a, K, V> {
             return Ok(());
         };
         let bytes = match self.store.hlog().device.wait_for_completion(rx) {
-            Ok(Ok(bytes)) => bytes,
+            Ok(Ok(bytes)) if bytes.len() == len => bytes,
             _ => {
                 self.frames[self.active].state = FrameState::Error(Status::IoError);
                 return Err(Status::IoError);
             }
         };
+        self.offset = 0;
+        if bytes.as_ptr().align_offset(Layout::<K, V>::RECORD_ALIGN) == 0 {
+            self.frames[self.active].state = FrameState::DeviceBuffer { base, bytes };
+            return Ok(());
+        }
         let page_size = self.store.hlog().page_size() as usize;
         if let Err(err) = copy_disk_slice(&mut self.frames[self.active].buf, &bytes, len, page_size)
         {
             self.frames[self.active].state = FrameState::Error(err);
             return Err(err);
         }
-        self.offset = 0;
-        self.frames[self.active].state = FrameState::Ready {
+        self.frames[self.active].state = FrameState::ScanBuffer {
             base,
             valid_bytes: len,
         };
@@ -244,5 +255,56 @@ impl<K: Key, V: Value> Drop for LogRecordIterator<'_, K, V> {
         if let Some(slot) = self.slot.take() {
             self.store.epoch().release(slot);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::log::LogConfig;
+    use crate::store::StoreConfig;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn disk_scan_reuses_aligned_buffer_and_preserves_atomic_access() {
+        let store = FasterKv::<u64, AtomicU64>::new(StoreConfig {
+            index_buckets: 16,
+            log: LogConfig {
+                page_bits: 12,
+                memory_pages: 4,
+                mutable_fraction: 0.5,
+            },
+            ..Default::default()
+        });
+        let base = Address::new(0, 64);
+        let mut iter = store.scan_records(base, base, LogBuffering::UnBuffered);
+        iter.prime_frames().unwrap();
+        let bytes: Vec<u8> = [1u64 << 48, 7, 42, 1u64 << 48, 8, 43]
+            .into_iter()
+            .flat_map(u64::to_ne_bytes)
+            .collect();
+        let ptr = bytes.as_ptr();
+        let len = bytes.len();
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(bytes)).unwrap();
+        iter.frames[0].state = FrameState::Pending { base, len, rx };
+
+        let record = iter.next_record().unwrap().unwrap();
+        if ptr.align_offset(8) == 0 {
+            assert_eq!(record.raw_ptr().0.cast::<u8>(), ptr);
+        }
+        assert_eq!(*record.key, 7);
+        let value = record.value.unwrap();
+        assert_eq!(value.fetch_add(1, Ordering::Relaxed), 42);
+        assert_eq!(value.load(Ordering::Relaxed), 43);
+        let next = iter.next_record().unwrap().unwrap();
+        assert_eq!(*next.key, 8);
+        assert_eq!(next.value.unwrap().load(Ordering::Relaxed), 43);
+        assert!(iter.next_record().unwrap().is_none());
+
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(vec![0; len - 1])).unwrap();
+        iter.frames[0].state = FrameState::Pending { base, len, rx };
+        assert_eq!(iter.next_record().err(), Some(Status::IoError));
     }
 }

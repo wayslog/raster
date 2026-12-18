@@ -525,14 +525,18 @@ pub fn faster_hash(bytes: &[u8]) -> u64 {
 #[inline]
 pub fn faster_hash_u64(input: u64) -> u64 {
     const MAGIC: u64 = 40343;
-    let mut state = 8u64;
-    state = MAGIC.wrapping_mul(state).wrapping_add(input & 0xFFFF);
-    state = MAGIC
-        .wrapping_mul(state)
-        .wrapping_add((input >> 16) & 0xFFFF);
-    state = MAGIC
-        .wrapping_mul(state)
-        .wrapping_add((input >> 32) & 0xFFFF);
-    state = MAGIC.wrapping_mul(state).wrapping_add(input >> 48);
-    MAGIC.wrapping_mul(state).rotate_right(43)
+    const SECOND: u64 = MAGIC * MAGIC;
+    const THIRD: u64 = SECOND * MAGIC;
+    const FOURTH: u64 = SECOND * SECOND;
+    const INITIAL: u64 = 8u64.wrapping_mul(FOURTH).wrapping_mul(MAGIC);
+    let low = (input & 0xffff).wrapping_mul(FOURTH);
+    let mid_low = ((input >> 16) & 0xffff).wrapping_mul(THIRD);
+    let mid_high = ((input >> 32) & 0xffff).wrapping_mul(SECOND);
+    let high = (input >> 48).wrapping_mul(MAGIC);
+    INITIAL
+        .wrapping_add(low)
+        .wrapping_add(mid_low)
+        .wrapping_add(mid_high)
+        .wrapping_add(high)
+        .rotate_right(43)
 }

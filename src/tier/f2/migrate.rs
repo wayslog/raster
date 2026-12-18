@@ -369,7 +369,7 @@ impl<K: Key, V: Value> MigrationRecord<K, V> {
     }
 
     fn record(&self) -> Record<K, V> {
-        // SAFETY: `as_ptr()` yields a 64-byte-aligned pointer with `SharedReadWrite`
+        // SAFETY: `as_ptr()` yields a record-aligned pointer with `SharedReadWrite`
         // provenance over the complete borrowed or owned record allocation.
         unsafe { Record::from_ptr(self.as_ptr()) }
     }

@@ -2,6 +2,7 @@
 //! bounded condition-variable wait, and unwind-safe continuation queue.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
@@ -13,6 +14,7 @@ use std::time::{Duration, Instant};
 #[derive(Default)]
 struct NotifyState {
     seq: u64,
+    waiters: usize,
     waker: Option<Waker>,
 }
 
@@ -40,9 +42,10 @@ impl PendingNotifier {
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             guard.seq = guard.seq.wrapping_add(1);
             self.seq.store(guard.seq, Ordering::Release);
-            let w = guard.waker.take();
-            self.cvar.notify_all();
-            w
+            if guard.waiters != 0 {
+                self.cvar.notify_all();
+            }
+            guard.waker.take()
         };
         if let Some(waker) = waker {
             waker.wake();
@@ -77,25 +80,24 @@ impl PendingNotifier {
         if timeout == Some(Duration::ZERO) || self.seq() != seen_seq {
             return;
         }
-        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if guard.seq != seen_seq {
             return;
         }
-        match timeout {
+        guard.waiters += 1;
+        let mut guard = match timeout {
             Some(dur) => {
-                let _ = self
-                    .cvar
+                self.cvar
                     .wait_timeout(guard, dur)
-                    .unwrap_or_else(PoisonError::into_inner);
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0
             }
-            None => {
-                drop(
-                    self.cvar
-                        .wait(guard)
-                        .unwrap_or_else(PoisonError::into_inner),
-                );
-            }
-        }
+            None => self
+                .cvar
+                .wait(guard)
+                .unwrap_or_else(PoisonError::into_inner),
+        };
+        guard.waiters -= 1;
     }
 }
 
@@ -213,6 +215,94 @@ impl<S: PendingSession + ?Sized> Drop for CompletePendingFuture<'_, S> {
     }
 }
 
+/// Sessions assign a unique id to each outstanding operation. Keep one
+/// operation inline so a serial caller never allocates or hashes a table.
+pub(crate) struct PendingEntries<T> {
+    first: Option<(u64, T)>,
+    others: HashMap<u64, T>,
+}
+
+impl<T> PendingEntries<T> {
+    pub(crate) fn new() -> Self {
+        Self {
+            first: None,
+            others: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        usize::from(self.first.is_some()) + self.others.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.first.is_none() && self.others.is_empty()
+    }
+
+    pub(crate) fn insert(&mut self, id: u64, value: T) {
+        if let Some((key, existing)) = &mut self.first
+            && *key == id
+        {
+            *existing = value;
+            return;
+        }
+        if self.first.is_none() && !self.others.contains_key(&id) {
+            self.first = Some((id, value));
+        } else {
+            self.others.insert(id, value);
+        }
+    }
+
+    pub(crate) fn get(&self, id: u64) -> Option<&T> {
+        if let Some((key, value)) = &self.first
+            && *key == id
+        {
+            return Some(value);
+        }
+        self.others.get(&id)
+    }
+
+    pub(crate) fn get_mut(&mut self, id: u64) -> Option<&mut T> {
+        if let Some((key, value)) = &mut self.first
+            && *key == id
+        {
+            return Some(value);
+        }
+        self.others.get_mut(&id)
+    }
+
+    pub(crate) fn remove(&mut self, id: u64) -> Option<T> {
+        self.first
+            .take_if(|(key, _)| *key == id)
+            .map(|(_, value)| value)
+            .or_else(|| self.others.remove(&id))
+    }
+
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &u64> {
+        self.first
+            .iter()
+            .map(|(id, _)| id)
+            .chain(self.others.keys())
+    }
+
+    pub(crate) fn values(&self) -> impl Iterator<Item = &T> {
+        self.first
+            .iter()
+            .map(|(_, v)| v)
+            .chain(self.others.values())
+    }
+
+    pub(crate) fn values_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        self.first
+            .iter_mut()
+            .map(|(_, v)| v)
+            .chain(self.others.values_mut())
+    }
+
+    pub(crate) fn drain(&mut self) -> impl Iterator<Item = (u64, T)> + '_ {
+        self.first.take().into_iter().chain(self.others.drain())
+    }
+}
+
 /// Single-threaded deferred continuation queue that preserves unexecuted
 /// continuations if an earlier callback unwinds.
 pub(crate) struct ContinuationQueue<C> {
@@ -255,28 +345,92 @@ impl<C> ContinuationQueue<C> {
     /// unexecuted suffix back into the queue if `run` unwinds.
     /// Returns `true` if at least one item ran.
     pub(crate) fn drain_with(&self, mut run: impl FnMut(C)) -> bool {
-        let ready = std::mem::take(&mut *self.queue.borrow_mut());
-        let ran = !ready.is_empty();
-        if ran {
-            struct RestoreReady<T> {
-                queue: Rc<RefCell<Vec<T>>>,
-                remaining: std::vec::IntoIter<T>,
+        let mut queue = self.queue.borrow_mut();
+        match queue.len() {
+            0 => return false,
+            1 => {
+                let item = queue.pop().unwrap();
+                drop(queue);
+                run(item);
+                return true;
             }
-            impl<T> Drop for RestoreReady<T> {
-                fn drop(&mut self) {
-                    if self.remaining.len() > 0 {
-                        self.queue.borrow_mut().extend(&mut self.remaining);
-                    }
+            _ => {}
+        }
+        let ready = std::mem::take(&mut *queue);
+        drop(queue);
+        struct RestoreReady<T> {
+            queue: Rc<RefCell<Vec<T>>>,
+            remaining: std::vec::IntoIter<T>,
+        }
+        impl<T> Drop for RestoreReady<T> {
+            fn drop(&mut self) {
+                if self.remaining.len() > 0 {
+                    self.queue.borrow_mut().extend(&mut self.remaining);
                 }
             }
-            let mut cursor = RestoreReady {
-                queue: Rc::clone(&self.queue),
-                remaining: ready.into_iter(),
-            };
-            for item in cursor.remaining.by_ref() {
-                run(item);
-            }
         }
-        ran
+        let mut cursor = RestoreReady {
+            queue: Rc::clone(&self.queue),
+            remaining: ready.into_iter(),
+        };
+        for item in cursor.remaining.by_ref() {
+            run(item);
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ContinuationQueue, PendingEntries, PendingNotifier};
+    use std::time::Duration;
+
+    #[test]
+    fn pending_entries_reuse_the_first_slot_while_older_operations_remain() {
+        let mut entries = PendingEntries::new();
+        entries.insert(1, 10);
+        entries.insert(2, 20);
+        assert_eq!(entries.remove(1), Some(10));
+        entries.insert(3, 30);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries.keys().min(), Some(&2));
+        for value in entries.values_mut() {
+            *value += 1;
+        }
+        assert_eq!(entries.values().sum::<i32>(), 52);
+        *entries.get_mut(3).unwrap() += 2;
+        assert_eq!(entries.get(3), Some(&33));
+        assert_eq!(entries.remove(2), Some(21));
+        entries.insert(4, 40);
+        let mut drained = entries.drain().collect::<Vec<_>>();
+        drained.sort_unstable();
+        assert_eq!(drained, [(3, 33), (4, 40)]);
+        assert!(entries.is_empty());
+    }
+
+    #[test]
+    fn timed_out_waiter_unregisters_before_the_next_notification() {
+        let notifier = PendingNotifier::default();
+        notifier.wait_timeout(0, Some(Duration::from_millis(1)));
+        assert_eq!(notifier.state.lock().unwrap().waiters, 0);
+        notifier.notify();
+        assert_eq!(notifier.seq(), 1);
+        notifier.wait_timeout(0, None);
+        assert_eq!(notifier.state.lock().unwrap().waiters, 0);
+    }
+
+    #[test]
+    fn single_continuation_reuses_storage_and_defers_nested_work() {
+        let queue = ContinuationQueue::default();
+        queue.push(1);
+        let capacity = queue.queue.borrow().capacity();
+        assert!(queue.drain_with(|item| {
+            assert_eq!(item, 1);
+            assert_eq!(queue.queue.borrow().capacity(), capacity);
+            queue.push(2);
+        }));
+        assert!(queue.drain_with(|item| assert_eq!(item, 2)));
+        assert!(!queue.drain_with(|_| unreachable!()));
+        assert_eq!(queue.queue.borrow().capacity(), capacity);
     }
 }

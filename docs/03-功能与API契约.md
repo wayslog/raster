@@ -51,7 +51,7 @@ DeleteContext 不携带 V 参数，因此用 None 表达固定头默认值。变
 
 非零日志预算会使该 store 的会话持续使用配置路径，即使当前处于 REST、未超预算或没有压缩任务；不会回到无缓存且预算为零的 plain 快路径。已有用户 Pending 的会话跳过写侧协助，避免在 Upsert/RMW 内触发其他请求的回调。每批协助只等待本批拷贝，不等待 CPR／GC 回到 Rest。
 
-压缩 `until` 落在记录内部时，在任何复制前返回 InvalidArgument；复制或扫描失败仍不会截断。协助扫描复用现有会话的 epoch 保护；工作线程无法取得会话时由协调器接手。`try_start_session` 在状态机非 Rest 或槽满时返回 None；独立扫描无可用槽时由 `next_page` 返回 OutOfMemory，可稍后重试。自定义 Device 必须返回请求长度的字节；短读会终止为 I/O 错误，不会不断重读同一前缀。缓存页小于记录时跳过缓存插入。
+压缩 `until` 落在记录内部时，在任何复制前返回 InvalidArgument；复制或扫描失败仍不会截断。协助扫描复用现有会话的 epoch 保护；工作线程无法取得会话时由协调器接手。`try_start_session` 在状态机非 Rest 或槽满时返回 None；独立扫描无可用槽时由 `next_page` 返回 OutOfMemory，可稍后重试。自定义 Device 必须返回请求长度的字节（含可选覆盖的 `read_slice_async` 借用切片回调与 `read_chunks_async` 顺序流式分块回调，两者默认委托 `read_async`）；短读会终止为 I/O 错误，不会不断重读同一前缀。缓存页小于记录时跳过缓存插入。
 
 恢复须先用 `let mut store` 创建独占实例。索引开始加载前的元数据失败可重试；加载开始后的失败会保留 `Action::Recover`，必须重建实例。
 

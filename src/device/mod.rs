@@ -27,6 +27,21 @@ use std::time::Duration;
 
 pub type WriteCallback = Box<dyn FnOnce(io::Result<()>) + Send>;
 pub type ReadCallback = Box<dyn FnOnce(io::Result<Vec<u8>>) + Send>;
+pub type ReadSliceCallback = Box<dyn FnOnce(io::Result<&[u8]>) + Send>;
+pub type ReadChunkCallback = Box<dyn FnMut(io::Result<&[u8]>) + Send>;
+
+fn split_read(len: usize, chunk: usize, mut done: ReadChunkCallback) -> ReadSliceCallback {
+    Box::new(move |result| match result {
+        Ok(bytes) if bytes.len() != len => done(Err(io::ErrorKind::UnexpectedEof.into())),
+        Ok(bytes) if bytes.is_empty() => done(Ok(bytes)),
+        Ok(bytes) => {
+            for part in bytes.chunks(chunk) {
+                done(Ok(part));
+            }
+        }
+        Err(error) => done(Err(error)),
+    })
+}
 
 pub trait Device: Send + Sync + 'static {
     /// Writes `len` bytes from `data` at `offset`.
@@ -37,6 +52,31 @@ pub trait Device: Send + Sync + 'static {
     /// Completes with exactly `len` initialized bytes, or an I/O error. The
     /// engine treats a successful short read as `UnexpectedEof`, not a retry.
     fn read_async(&self, offset: u64, len: usize, done: ReadCallback);
+    /// Reads the same range as `read_async`. The slice is valid until the callback returns.
+    fn read_slice_async(&self, offset: u64, len: usize, done: ReadSliceCallback) {
+        self.read_async(
+            offset,
+            len,
+            Box::new(move |result| match result {
+                Ok(bytes) => done(Ok(&bytes)),
+                Err(err) => done(Err(err)),
+            }),
+        );
+    }
+    /// Reads consecutive chunks in order. A short final chunk is allowed only at
+    /// the end of the requested range. An error terminates the stream.
+    fn read_chunks_async(
+        &self,
+        offset: u64,
+        len: usize,
+        chunk: usize,
+        mut done: ReadChunkCallback,
+    ) {
+        if chunk == 0 {
+            return done(Err(io::ErrorKind::InvalidInput.into()));
+        }
+        self.read_slice_async(offset, len, split_read(len, chunk, done));
+    }
     /// Makes completed writes durable before publishing a joint checkpoint.
     fn sync(&self) -> io::Result<()> {
         Err(io::Error::new(

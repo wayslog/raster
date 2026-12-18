@@ -52,6 +52,19 @@ impl<K: Key, V: Value> FasterKv<K, V> {
         self.inner.dirs.as_ref()
     }
 
+    pub(crate) fn pending_index_floor(&self) -> Address {
+        self.inner
+            .cold_blocks
+            .as_ref()
+            .map_or(Address::MAX, |cache| cache.pending_floor())
+    }
+
+    pub(crate) fn defer_cold_index_truncate_to(&self, target: Address) {
+        if let Some(cache) = &self.inner.cold_blocks {
+            cache.defer_truncate_to(target);
+        }
+    }
+
     /// Reconciles `hlog.begin` against the oldest entry still present in the
     /// in-memory hash index (used by `ColdIndex::reclaim_prefix` in tests).
     #[cfg(test)]

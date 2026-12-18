@@ -88,7 +88,8 @@
 //!    safe trait.
 //! 4. [`Device`] is a **safe** trait whose `write_async` is an `unsafe fn`
 //!    (callers keep `data..data + len` valid until the callback runs); implementations
-//!    must return exactly `len` initialized bytes or `Err` from `read_async`.
+//!    must return exactly `len` initialized bytes or `Err` from `read_async` (and
+//!    any overridden `read_slice_async` / `read_chunks_async` fast paths).
 
 pub(crate) mod codec;
 pub(crate) mod common;
@@ -130,7 +131,7 @@ pub use {
     device::{
         DEFAULT_MAX_OPEN_SEGMENTS, DEFAULT_MAX_PENDING_IOS, Device, DeviceOptions, FileDevice,
         IoBackend, MAX_IO_THREADS, MAX_SEGMENT_BITS, MIN_SEGMENT_BITS, NullDevice, ReadCallback,
-        SECTOR, WriteCallback,
+        ReadChunkCallback, ReadSliceCallback, SECTOR, WriteCallback,
     },
     inspect::{
         ArtifactKind, ArtifactReport, IndexMetadata, InspectReport, LogMetadata, SessionRecord,

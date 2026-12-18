@@ -7,6 +7,7 @@
 pub mod auto_compact;
 pub mod checkpoint_dirs;
 pub(crate) mod checkpoint_locks;
+mod cold_blocks;
 pub mod compact;
 pub mod config;
 pub mod cpr;
@@ -45,7 +46,7 @@ use self::grow_driver::GrowRun;
 use self::maintenance::Maintenance;
 use self::state::AtomicSystemState;
 use crate::common::epoch::LightEpoch;
-use crate::device::{Device, NullDevice, open_device};
+use crate::device::{Device, IoBackend, NullDevice, open_device};
 use crate::index::{HashIndex, IndexBucketFormat, IndexStats};
 use crate::log::read_cache::{ReadCache, ReadCacheConfig};
 use crate::log::{FIRST_VALID_OFFSET, HybridLog};
@@ -77,6 +78,7 @@ pub(crate) struct FasterKvCore<K: Key, V: Value> {
     pub(in crate::store) hlog: HybridLog,
     /// Boxed so that a store without a read cache keeps its hot fields packed.
     pub(in crate::store) read_cache: Option<Box<ReadCache>>,
+    pub(in crate::store) cold_blocks: Option<Arc<cold_blocks::ColdBlocks>>,
     pub(in crate::store) index: HashIndex,
     pub(in crate::store) epoch: Arc<LightEpoch>,
     pub(in crate::store) state: AtomicSystemState,
@@ -523,7 +525,26 @@ impl<K: Key, V: Value> FasterKv<K, V> {
         let auto_compaction_config = config.auto_compaction;
         let auto_budget = auto_compaction_config.map_or(0, |c| c.log_size_budget);
         let record_align = Layout::<K, V>::RECORD_ALIGN as u64;
+        let cold =
+            bucket_format == IndexBucketFormat::Cold8NoOverflow || external_index_buckets.is_some();
+        let cold_blocks = (cold
+            && (device.is_direct() || config.device.io_backend == IoBackend::IoUring))
+            .then(|| {
+                let mut cache =
+                    cold_blocks::ColdBlocks::new(config.log, config.device.segment_bits);
+                if bucket_format == IndexBucketFormat::Cold8NoOverflow
+                    && device.is_direct()
+                    && Layout::<K, V>::min_io_size() == cold_blocks::CHUNK_BYTES
+                {
+                    cache.enable_index(config.log.page_bits);
+                    cache.set_index_device(device.clone());
+                } else if external_index_buckets.is_some() && device.is_direct() {
+                    cache.enable_columns(Layout::<K, V>::min_io_size());
+                }
+                Arc::new(cache)
+            });
         let inner = Arc::new(FasterKvCore {
+            cold_blocks,
             hlog: HybridLog::with_alignment(
                 config.log,
                 config.device.pre_allocate,
@@ -770,6 +791,13 @@ impl<K: Key, V: Value> FasterKvCore<K, V> {
             .unwrap_or_else(PoisonError::into_inner);
         *seq = seq.wrapping_add(1);
         self.admission_wait.1.notify_all();
+    }
+
+    #[inline]
+    pub(in crate::store) fn has_background_reads(&self) -> bool {
+        self.cold_blocks
+            .as_ref()
+            .is_some_and(|cache| cache.has_active_reservations())
     }
 }
 

@@ -376,6 +376,27 @@ fn paged_store() -> (rasterkv::FasterKv<u64, AtomicU64>, Arc<QueuedMemoryDevice>
 }
 
 #[test]
+fn idle_session_polls_only_while_a_log_flush_is_in_flight() {
+    let (store, device) = paged_store();
+    let mut session = store.start_session();
+    let end = rasterkv::Address::new(store.tail_address().page(), 0);
+    device.defer_writes.store(true, Ordering::Release);
+    store.shift_read_only_to(end);
+    session.refresh();
+    let writes = device.pending_writes.lock().unwrap().len();
+    assert!(writes > 0);
+    assert_eq!(session.pending_count(), 0);
+    for _ in 0..writes {
+        assert!(session.complete_pending(false));
+    }
+    assert!(device.pending_writes.lock().unwrap().is_empty());
+    assert_eq!(store.flushed_until_address(), end);
+    let polls = device.try_complete_calls.load(Ordering::Acquire);
+    assert!(session.complete_pending(false));
+    assert_eq!(device.try_complete_calls.load(Ordering::Acquire), polls);
+}
+
+#[test]
 fn polling_device_scans_and_recovers_every_record_without_a_worker_thread() {
     use rasterkv::{FasterKv, LogBuffering};
     let dir = common::varlen::TestDirectory::new("polling-recovery");
@@ -1506,6 +1527,63 @@ mod disk_tests {
         }
 
         #[test]
+        fn reaper_drains_coalesced_completions_without_foreground_polling() {
+            if !io_uring_available() {
+                return;
+            }
+            for direct in [false, true] {
+                let dir = TempDir::new("uring-batches");
+                if direct && !supports_o_direct(&dir.0) {
+                    continue;
+                }
+                let device = IoUringDevice::open_with(&dir.0, 12, direct).unwrap();
+                let contents: Vec<_> = (0..4096).map(|i| (i % 251) as u8).collect();
+                std::fs::write(dir.0.join("log.log0"), &contents).unwrap();
+                let timeout = std::time::Duration::from_secs(10);
+                let (entered, first) = mpsc::channel();
+                let (release, gate) = mpsc::channel();
+                device.read_async(
+                    0,
+                    1,
+                    Box::new(move |r| {
+                        entered.send(r).unwrap();
+                        gate.recv_timeout(timeout).unwrap();
+                    }),
+                );
+                assert_eq!(first.recv_timeout(timeout).unwrap().unwrap(), [0]);
+
+                const WORKERS: usize = 3;
+                const READS: usize = 130;
+                let (tx, rx) = mpsc::channel();
+                std::thread::scope(|scope| {
+                    for worker in 0..WORKERS {
+                        let tx = tx.clone();
+                        let device = &device;
+                        scope.spawn(move || {
+                            for i in 0..READS {
+                                let offset = worker * READS + i;
+                                let done = tx.clone();
+                                device.read_async(
+                                    offset as u64,
+                                    1,
+                                    Box::new(move |r| done.send((offset, r)).unwrap()),
+                                );
+                            }
+                        });
+                    }
+                });
+                drop(tx);
+                release.send(()).unwrap();
+                let mut seen = [false; WORKERS * READS];
+                for _ in 0..seen.len() {
+                    let (offset, bytes) = rx.recv_timeout(timeout).unwrap();
+                    assert_eq!(bytes.unwrap(), [contents[offset]]);
+                    assert!(!std::mem::replace(&mut seen[offset], true));
+                }
+            }
+        }
+
+        #[test]
         fn io_uring_truncate_with_inflight_reads_and_callback_self_drop() {
             if !io_uring_available() {
                 return;
@@ -1549,7 +1627,7 @@ mod disk_tests {
             }
 
             // Callback dropping the last Arc<IoUringDevice> on the reaper thread while
-            // multiple concurrent operations are in flight / staged in the CQ batch must
+            // multiple queues have outstanding operations must
             // drain every sibling completion without deadlocking.
             let drop_dir = TempDir::new("uring-self-drop");
             let dev = Arc::new(IoUringDevice::open_with(&drop_dir.0, 12, false).unwrap());
@@ -1569,38 +1647,43 @@ mod disk_tests {
             let armed = Arc::new(AtomicBool::new(false));
             let dropped_in_cb = Arc::new(AtomicBool::new(false));
             let mut done_rxs = Vec::new();
-            for i in 0..8usize {
-                let (done_tx, done_rx) = mpsc::channel();
-                let shared_dev = shared_dev.clone();
-                let armed = armed.clone();
-                let dropped_in_cb = dropped_in_cb.clone();
-                let off = (i * 256) as u64;
-                dev.read_async(
-                    off,
-                    256,
-                    Box::new(move |res| {
-                        while !armed.load(Ordering::Acquire) {
-                            std::thread::yield_now();
-                        }
-                        // Bind on its own statement so the MutexGuard drops BEFORE `drop(last)`
-                        // re-entrantly dispatches sibling callbacks on the same reaper thread.
-                        let last = shared_dev.lock().unwrap().take();
-                        if let Some(last) = last {
-                            dropped_in_cb.store(true, Ordering::Release);
-                            // Drop the last `Arc<IoUringDevice>` on the reaper thread
-                            // while sibling ops remain in flight / staged in `CqState`.
-                            drop(last);
-                        }
-                        done_tx.send((i, res)).unwrap();
-                    }),
-                );
-                done_rxs.push(done_rx);
-            }
+            std::thread::scope(|scope| {
+                let dev = &dev;
+                for i in 0..8usize {
+                    let (done_tx, done_rx) = mpsc::channel();
+                    let shared_dev = shared_dev.clone();
+                    let armed = armed.clone();
+                    let dropped_in_cb = dropped_in_cb.clone();
+                    let off = (i * 256) as u64;
+                    scope.spawn(move || {
+                        dev.read_async(
+                            off,
+                            256,
+                            Box::new(move |res| {
+                                while !armed.load(Ordering::Acquire) {
+                                    std::thread::yield_now();
+                                }
+                                // Bind on its own statement so the MutexGuard drops BEFORE `drop(last)`
+                                // re-entrantly dispatches sibling callbacks on the same reaper thread.
+                                let last = shared_dev.lock().unwrap().take();
+                                if let Some(last) = last {
+                                    dropped_in_cb.store(true, Ordering::Release);
+                                    // Drop the last `Arc<IoUringDevice>` on the reaper thread
+                                    // while sibling operations remain in flight.
+                                    drop(last);
+                                }
+                                done_tx.send((i, res)).unwrap();
+                            }),
+                        )
+                    });
+                    done_rxs.push(done_rx);
+                }
+            });
             // Drop the caller's handle so `shared_dev` owns the last `Arc`, then arm.
             drop(dev);
             armed.store(true, Ordering::Release);
             for rx in done_rxs {
-                let (i, res) = rx.recv().unwrap();
+                let (i, res) = rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
                 let bytes = res.unwrap();
                 let start = i * 256;
                 assert_eq!(bytes, &payload.as_slice()[start..start + 256]);

@@ -15,6 +15,8 @@ use crate::types::kv::{
 };
 use crate::types::options::DeleteOptions;
 use crate::types::record::AlignedUninitBlock;
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::task::Waker;
 use std::time::Duration;
@@ -74,6 +76,8 @@ pub struct F2Session<'a, K: Key, V: Value> {
     pub(super) store: &'a F2KvCore<K, V>,
     pub(super) guid: Guid,
     pub(super) user: bool,
+    pub(super) buckets: crate::index::BucketHint,
+    pub(super) rmw_buffer: Option<Rc<Cell<Vec<AlignedUninitBlock>>>>,
     pub(super) hot: Option<Session<'a, K, V>>,
     pub(super) cold: Option<ColdStoreSession<'a, K, V>>,
     pub(super) hot_cut: &'a RwLock<()>,
@@ -178,6 +182,12 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
     where
         C: ReadContext<K, V> + Clone + 'static,
     {
+        let hash = ctx.key_hash();
+        if self.buckets.may_contain(hash) {
+            self.buckets.prefetch(hash);
+        } else {
+            self.cold().buckets.prefetch(hash);
+        }
         let cache_cold = self.hot().store().has_read_cache();
         let ready = self.ready.clone();
         let (snapshot, status) = self.with_hot(|hot| {
@@ -186,14 +196,17 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
                 // precede `read_configured`, so no unpublished writer can
                 // sneak past the ABA boundary before being observed.
                 let safe_read_only = hot.store().hlog().safe_read_only();
-                let expected = hot.raw_head(ctx.key_hash());
+                let expected = hot.raw_head(hash);
                 HotReadSnapshot {
                     safe_read_only,
                     expected,
                 }
             });
-            let status =
-                hot.read_configured::<true, true, _, _>(ctx, serial, move |ctx, status| {
+            let status = hot.read_configured::<true, true, true, _, _>(
+                ctx,
+                serial,
+                Some(hash),
+                move |ctx, status| {
                     if status != Status::NotFound {
                         ctx.on_complete(if status == Status::Aborted {
                             Status::NotFound
@@ -214,7 +227,8 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
                             pending.on_complete(status);
                         }
                     }));
-                });
+                },
+            );
             (snapshot, status)
         });
         let result = match status {
@@ -351,6 +365,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
 
     pub fn complete_pending(&mut self, wait: bool) -> bool {
         const MAX_SPIN_ITERS: u32 = 32;
+        const POLL_INTERVAL: Duration = Duration::from_micros(200);
         struct CompletePendingGuard<'s, 'a, K: Key, V: Value>(&'s mut F2Session<'a, K, V>);
         impl<K: Key, V: Value> Drop for CompletePendingGuard<'_, '_, K, V> {
             fn drop(&mut self) {
@@ -361,20 +376,27 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
         let guard = CompletePendingGuard(self);
         let mut spins = 0u32;
         let done = loop {
-            // Drain hot disk responses and hand off any parked routed RMWs to
-            // `cold.read` BEFORE `hot.refresh_and_retry()` so `WaitPending`
-            // never observes a transiently empty `hot.pending`.
-            let hot_drained = guard.0.with_hot(|hot| hot.drain_responses());
-            let ready1 = guard.0.drain_ready();
-            let hot_pending_before = guard.0.hot().pending_count();
-            let hot_done = guard.0.with_hot(|hot| hot.refresh_and_retry());
-            let ready2 = guard.0.drain_ready();
+            let ticket = (spins == MAX_SPIN_ITERS).then(|| guard.0.notifier.seq());
+            let (hot_progress, hot_pending_before) =
+                if guard.0.ready.is_empty() && guard.0.hot().idle_while_parked() {
+                    (false, 0)
+                } else {
+                    // Drain hot disk responses and hand off any parked routed RMWs to
+                    // `cold.read` BEFORE `hot.refresh_and_retry()` so `WaitPending`
+                    // never observes a transiently empty `hot.pending`.
+                    let hot_drained = guard.0.with_hot(|hot| hot.drain_responses());
+                    let ready1 = guard.0.drain_ready();
+                    let hot_pending_before = guard.0.hot().pending_count();
+                    guard.0.with_hot(|hot| hot.refresh_and_retry());
+                    let ready2 = guard.0.drain_ready();
+                    (hot_drained || ready1 || ready2, hot_pending_before)
+                };
             let cold_pending_before = guard.0.cold().has_pending();
             let cold_done = guard.0.cold_mut().complete_pending(false);
             let ready3 = guard.0.drain_ready();
             guard.0.heavy_enter();
-            if hot_done
-                && guard.0.hot().pending_count() == 0
+            if guard.0.hot().pending_count() == 0
+                && !guard.0.hot().in_checkpoint()
                 && cold_done
                 && guard.0.ready.is_empty()
                 && (!guard.0.user || !guard.0.store.checkpoint.is_pending_for(guard.0.guid))
@@ -384,9 +406,7 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
             if !wait {
                 break false;
             }
-            let progressed = hot_drained
-                || ready1
-                || ready2
+            let progressed = hot_progress
                 || ready3
                 || guard.0.hot().pending_count() != hot_pending_before
                 || guard.0.cold().has_pending() != cold_pending_before;
@@ -396,6 +416,12 @@ impl<'a, K: Key, V: Value> F2Session<'a, K, V> {
             if spins < MAX_SPIN_ITERS {
                 spins += 1;
                 std::hint::spin_loop();
+            } else if let Some(seq) = ticket
+                && !guard.0.should_yield_immediately()
+                && !guard.0.in_phase_barrier()
+                && guard.0.has_in_flight_disk_io()
+            {
+                guard.0.notifier.wait_timeout(seq, Some(POLL_INTERVAL));
             } else {
                 std::thread::yield_now();
             }
