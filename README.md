@@ -40,6 +40,13 @@ cargo test --locked
 cargo test --locked --release
 cargo run --locked --example basic
 cargo run --locked --example variable
+cargo run --locked --example async_pending
+cargo run --locked --example cpr_recovery
+cargo run --locked --example log_scan
+cargo run --locked --example online_maintenance
+cargo run --locked --example custom_types
+cargo run --locked --features stats --example observability
+cargo run --locked --example f2_tiered
 cargo run --locked --bin raster-inspect -- --help
 ```
 
@@ -75,6 +82,12 @@ A session protects log memory until its next `refresh`. Call `refresh` periodica
 
 - [Minimal fixed-size example](https://github.com/wayslog/raster/blob/main/examples/basic.rs)
 - [Minimal variable-value example](https://github.com/wayslog/raster/blob/main/examples/variable.rs)
+- [Disk spill, ReadCache, and async Pending adapters](https://github.com/wayslog/raster/blob/main/examples/async_pending.rs)
+- [Concurrent CPR checkpoint, offline inspect, and session recovery](https://github.com/wayslog/raster/blob/main/examples/cpr_recovery.rs)
+- [Sequential, prefetched, and concurrent log scanning](https://github.com/wayslog/raster/blob/main/examples/log_scan.rs)
+- [Online index growth, session pause/resume, and compaction](https://github.com/wayslog/raster/blob/main/examples/online_maintenance.rs)
+- [Custom inline Key/Value types, operation options, and Device wrapper](https://github.com/wayslog/raster/blob/main/examples/custom_types.rs)
+- [Structural diagnostics and opt-in runtime telemetry (`--features stats`)](https://github.com/wayslog/raster/blob/main/examples/observability.rs)
 - [API and configuration contract](https://github.com/wayslog/raster/blob/main/docs/03-功能与API契约.md)
 - [Architecture and terminology](https://github.com/wayslog/raster/blob/main/CONTEXT.md)
 - [Implementation and acceptance plan](https://github.com/wayslog/raster/blob/main/docs/06-变长键值与收尾计划.md)
@@ -96,6 +109,7 @@ cargo run --example f2 -- /tmp/raster-f2-example
 Joint checkpoints support both quiescent (`F2Kv::checkpoint(&mut self)`, requiring drained sessions and stopped background compaction) and concurrent non-blocking (`F2Kv::checkpoint_async` / `checkpoint_async_with_wait`, running alongside active `F2Session`s and background `AutoCompaction` with an optional lazy compaction window) modes. On reopen, obtain the token with `latest_checkpoint`, then call `recover` before starting sessions. `continue_session` returns the serial recorded for a recovered session (`SessionHistory` carries forward un-resumed recovered sessions alongside completed sessions up to the configurable `F2Config::max_completed_sessions` cap, defaulting to 1,024, with eviction telemetry exposed via `F2Kv::session_history_evictions()`). The catalog keeps the current and previous complete generations and cleans up retired or orphan checkpoint directories after commit; uncheckpointed compacted segments and the cold index prefix are reclaimed safely via slow-path session pinning. When `hot_read_cache` is enabled, cold-store read hits are cached in the hot read cache (`in_cold_hlog`). Recovering the previous token makes it current before new writes can reuse log space. See [ADR 0004](https://github.com/wayslog/raster/blob/main/docs/adr/0004-f2-quiescent-checkpoints.md) for the joint checkpoint and catalog design.
 
 - [Minimal F2 counter example](https://github.com/wayslog/raster/blob/main/examples/f2.rs)
+- [F2 TOML configuration, hot-to-cold migration, and concurrent joint checkpoint](https://github.com/wayslog/raster/blob/main/examples/f2_tiered.rs)
 - [Paired F2 benchmark driver](https://github.com/wayslog/raster/blob/main/examples/f2_bench.rs)
 
 F2 devices are configured through `F2Config` / `DeviceOptions`, supporting buffered `FileDevice` (`direct = false`), `O_DIRECT` (Linux) or Windows IOCP `FILE_FLAG_NO_BUFFERING` (`direct = true`), and Linux `IoBackend::IoUring` (`--features io_uring`).
