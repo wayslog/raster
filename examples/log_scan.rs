@@ -8,50 +8,11 @@
 //! 3. `FasterKv::scan_concurrent` (`ConcurrentLogPageIterator`): multi-threaded
 //!    parallel page scanning across worker threads.
 
-use rasterkv::{LogBuffering, prelude::*};
-use std::path::{Path, PathBuf};
+mod example_support;
+
+use example_support::TempDir;
+use rasterkv::{prelude::*, scan::LogBuffering};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
-
-struct TempDir {
-    path: PathBuf,
-    cleanup: bool,
-}
-
-impl TempDir {
-    fn from_args_or_temp(prefix: &str) -> Self {
-        if let Some(arg) = std::env::args_os().nth(1) {
-            let path = PathBuf::from(arg);
-            std::fs::create_dir_all(&path).expect("create user directory");
-            return Self {
-                path,
-                cleanup: false,
-            };
-        }
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()));
-        std::fs::create_dir_all(&path).expect("create temp directory");
-        Self {
-            path,
-            cleanup: true,
-        }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        if self.cleanup {
-            let _ = std::fs::remove_dir_all(&self.path);
-        }
-    }
-}
 
 fn fnv1a(bytes: &[u8]) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;

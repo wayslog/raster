@@ -9,62 +9,24 @@
 //! - Offline checkpoint verification via `rasterkv::inspect::inspect_path`.
 //! - Reopening, `recover(token, token)`, `continue_session(guid)`, and pruning old tokens.
 
+mod example_support;
+
+use example_support::{TempDir, read_session_bytes, toml_path};
 use rasterkv::{
-    Phase,
     inspect::{ArtifactKind, inspect_path},
     prelude::*,
+    store::Phase,
 };
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
-
-struct TempDir {
-    path: PathBuf,
-    cleanup: bool,
-}
-
-impl TempDir {
-    fn from_args_or_temp(prefix: &str) -> Self {
-        if let Some(arg) = std::env::args_os().nth(1) {
-            let path = PathBuf::from(arg);
-            std::fs::create_dir_all(&path).expect("create user directory");
-            return Self {
-                path,
-                cleanup: false,
-            };
-        }
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()));
-        std::fs::create_dir_all(&path).expect("create temp directory");
-        Self {
-            path,
-            cleanup: true,
-        }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        if self.cleanup {
-            let _ = std::fs::remove_dir_all(&self.path);
-        }
-    }
-}
 
 fn build_config(root: &Path) -> StoreConfig {
     let toml_text = format!(
         r#"
 [faster]
-filepath = '{}'
-checkpoint_dir = '{}'
+filepath = {}
+checkpoint_dir = {}
 io_threads = 2
 
 [faster.index]
@@ -74,8 +36,8 @@ table_size = 256
 in_mem_size_mb = 128
 mutable_fraction = 0.5
 "#,
-        root.join("hlog").display(),
-        root.join("checkpoints").display(),
+        toml_path(&root.join("hlog")),
+        toml_path(&root.join("checkpoints")),
     );
     let mut config = StoreConfig::from_toml_str(&toml_text).expect("valid TOML store config");
     // Shrink pages to 4 KiB so the example flushes and recovers in milliseconds.
@@ -85,28 +47,6 @@ mutable_fraction = 0.5
         mutable_fraction: 0.5,
     };
     config
-}
-
-fn read_bytes(
-    session: &mut Session<'_, SpanByteKey, SpanByte>,
-    key: &[u8],
-    serial: u64,
-) -> Option<Vec<u8>> {
-    let mut read = BytesRead::<SpanByte>::new(key);
-    match session.read(&mut read, serial) {
-        Status::Ok => read.bytes().map(<[u8]>::to_vec),
-        Status::NotFound => None,
-        Status::Pending => {
-            assert!(session.complete_pending(true));
-            let (status, bytes) = read.take_result().expect("pending read result");
-            match status {
-                Status::Ok => bytes,
-                Status::NotFound => None,
-                other => panic!("unexpected pending read status: {other:?}"),
-            }
-        }
-        other => panic!("unexpected read status: {other:?}"),
-    }
 }
 
 fn main() {
@@ -224,16 +164,16 @@ fn main() {
     drop(resumed_b);
 
     assert_eq!(
-        read_bytes(&mut resumed_a, b"acct:a:25", serial_a + 1).as_deref(),
+        read_session_bytes(&mut resumed_a, b"acct:a:25", serial_a + 1).as_deref(),
         Some(b"balance-a-250".as_slice())
     );
     assert_eq!(
-        read_bytes(&mut resumed_a, b"acct:b:25", serial_a + 2).as_deref(),
+        read_session_bytes(&mut resumed_a, b"acct:b:25", serial_a + 2).as_deref(),
         Some(b"balance-b-2500".as_slice())
     );
     // Post-checkpoint v+1 mutation was rolled back cleanly.
     assert_eq!(
-        read_bytes(&mut resumed_a, b"acct:uncommitted", serial_a + 3),
+        read_session_bytes(&mut resumed_a, b"acct:uncommitted", serial_a + 3),
         None
     );
 

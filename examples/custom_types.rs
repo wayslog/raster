@@ -7,55 +7,21 @@
 //! This example shows how to uphold the safety contracts when implementing your
 //! own zero-heap composite `Key`, lock-free atomic `Value`, and `Device` wrapper.
 
+mod example_support;
+
+use example_support::TempDir;
 use rasterkv::{
-    DeleteOptions, Device, FileDevice, Key, ReadCallback, ReadOptions, RmwOptions, Value,
-    WriteCallback, faster_hash, prelude::*,
+    device::{
+        Device, FileDevice, ReadCallback, ReadChunkCallback, ReadSliceCallback, WriteCallback,
+    },
+    prelude::*,
+    types::{DeleteOptions, Key, ReadOptions, RmwOptions, Value, faster_hash},
 };
+use std::cell::Cell;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
-
-struct TempDir {
-    path: PathBuf,
-    cleanup: bool,
-}
-
-impl TempDir {
-    fn from_args_or_temp(prefix: &str) -> Self {
-        if let Some(arg) = std::env::args_os().nth(1) {
-            let path = PathBuf::from(arg);
-            std::fs::create_dir_all(&path).expect("create user directory");
-            return Self {
-                path,
-                cleanup: false,
-            };
-        }
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()));
-        std::fs::create_dir_all(&path).expect("create temp directory");
-        Self {
-            path,
-            cleanup: true,
-        }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        if self.cleanup {
-            let _ = std::fs::remove_dir_all(&self.path);
-        }
-    }
-}
 
 /// Composite 16-byte fixed-layout inline key with no padding or heap pointers.
 #[repr(C)]
@@ -104,11 +70,16 @@ struct Snapshot {
     max: u64,
 }
 
+type CompletedMetricRead = Rc<Cell<Option<(Status, Option<Snapshot>)>>>;
+
 #[derive(Clone)]
 struct MetricOp {
     key: MetricKey,
     sample: u64,
     out: Option<Snapshot>,
+    /// Shared completion slot so `Status::Pending` clones deliver their result
+    /// back through `ReadContext::on_complete`.
+    completed: CompletedMetricRead,
 }
 
 impl MetricOp {
@@ -120,7 +91,12 @@ impl MetricOp {
             },
             sample,
             out: None,
+            completed: Rc::new(Cell::new(None)),
         }
+    }
+
+    fn take_pending_result(&self) -> Option<(Status, Option<Snapshot>)> {
+        self.completed.take()
     }
 }
 
@@ -182,6 +158,11 @@ unsafe impl RmwContext<MetricKey, MetricSummary> for MetricOp {
 unsafe impl DeleteContext<MetricKey> for MetricOp {}
 
 impl ReadContext<MetricKey, MetricSummary> for MetricOp {
+    fn clear_read_result(&mut self) {
+        self.out = None;
+        self.completed.set(None);
+    }
+
     fn get(&mut self, value: &MetricSummary) {
         self.out = Some(Snapshot {
             count: value.count.load(Ordering::Relaxed),
@@ -189,9 +170,20 @@ impl ReadContext<MetricKey, MetricSummary> for MetricOp {
             max: value.max.load(Ordering::Relaxed),
         });
     }
+
+    fn on_complete(&mut self, status: Status) {
+        let snap = if status == Status::Ok {
+            self.out.take()
+        } else {
+            self.out = None;
+            None
+        };
+        self.completed.set(Some((status, snap)));
+    }
 }
 
-/// Custom `Device` decorator wrapping `FileDevice` to count physical page writes and reads.
+/// Custom `Device` decorator wrapping `FileDevice` to count physical page writes and reads
+/// while preserving zero-copy slice/chunk read paths and `IoStats` forwarding.
 struct CountingDevice {
     inner: FileDevice,
     writes: AtomicU64,
@@ -220,6 +212,16 @@ impl Device for CountingDevice {
         self.inner.read_async(offset, len, done);
     }
 
+    fn read_slice_async(&self, offset: u64, len: usize, done: ReadSliceCallback) {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        self.inner.read_slice_async(offset, len, done);
+    }
+
+    fn read_chunks_async(&self, offset: u64, len: usize, chunk: usize, done: ReadChunkCallback) {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        self.inner.read_chunks_async(offset, len, chunk, done);
+    }
+
     fn sync(&self) -> io::Result<()> {
         self.inner.sync()
     }
@@ -234,6 +236,16 @@ impl Device for CountingDevice {
 
     fn is_direct(&self) -> bool {
         self.inner.is_direct()
+    }
+
+    #[cfg(feature = "stats")]
+    fn io_stats(&self) -> Option<rasterkv::stats::IoStats> {
+        Some(self.inner.io_stats())
+    }
+
+    #[cfg(feature = "stats")]
+    fn reset_io_stats(&self) {
+        Device::reset_io_stats(&self.inner);
     }
 }
 
@@ -335,17 +347,38 @@ fn main() {
     store.wait_for_flushes().expect("flushes complete");
 
     let mut cold_metric = MetricOp::new(2, 1000, 0);
-    let st = session.read(&mut cold_metric, 2000);
-    if st == Status::Pending {
-        assert!(session.complete_pending(true));
-    } else {
-        assert_eq!(st, Status::Ok);
-    }
+    let cold_snap = match session.read(&mut cold_metric, 2000) {
+        Status::Ok => cold_metric.out.expect("synchronous snapshot"),
+        Status::Pending => {
+            assert!(session.complete_pending(true));
+            let (status, snap) = cold_metric
+                .take_pending_result()
+                .expect("on_complete delivers pending MetricOp result");
+            assert_eq!(status, Status::Ok);
+            snap.expect("on-disk metric snapshot")
+        }
+        other => panic!("unexpected read status: {other:?}"),
+    };
+    assert_eq!(
+        cold_snap,
+        Snapshot {
+            count: 1,
+            sum: 1000,
+            max: 1000
+        }
+    );
     assert!(device.writes.load(Ordering::Relaxed) > 0);
     assert!(device.reads.load(Ordering::Relaxed) > 0);
+    #[cfg(feature = "stats")]
+    assert!(
+        store
+            .io_stats()
+            .is_some_and(|io| io.write_count > 0 && io.read_count > 0)
+    );
     println!(
-        "CountingDevice intercepted {} page writes and {} reads; tombstone_aware status=Aborted",
+        "CountingDevice intercepted {} page writes and {} reads (recovered {:?}); tombstone_aware status=Aborted",
         device.writes.load(Ordering::Relaxed),
-        device.reads.load(Ordering::Relaxed)
+        device.reads.load(Ordering::Relaxed),
+        cold_snap
     );
 }

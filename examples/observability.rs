@@ -8,54 +8,16 @@
 //! - Multi-threaded mixed read/upsert/RMW/delete workload across `AtomicSpanByte`.
 //! - Inspecting hybrid-log address boundaries, `index_stats()`, `index_distribution()`,
 //!   and `epoch_diagnostics(min_lag)`.
-//! - Snapshot & JSON/percentile reporting of `StoreStats`, `LatencyHistogram`,
-//!   `ReadCacheStats`, `HashIndexOpStats`, and `IoStats` when `--features stats` is enabled.
+//! - Snapshot, `serde::Serialize` (TOML), and percentile reporting of `StoreStats`,
+//!   `LatencyHistogram`, `ReadCacheStats`, `HashIndexOpStats`, and `IoStats` when
+//!   `--features stats` is enabled.
 
+mod example_support;
+
+use example_support::TempDir;
 use rasterkv::{ReadCacheConfig, prelude::*};
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
-
-struct TempDir {
-    path: PathBuf,
-    cleanup: bool,
-}
-
-impl TempDir {
-    fn from_args_or_temp(prefix: &str) -> Self {
-        if let Some(arg) = std::env::args_os().nth(1) {
-            let path = PathBuf::from(arg);
-            std::fs::create_dir_all(&path).expect("create user directory");
-            return Self {
-                path,
-                cleanup: false,
-            };
-        }
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()));
-        std::fs::create_dir_all(&path).expect("create temp directory");
-        Self {
-            path,
-            cleanup: true,
-        }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        if self.cleanup {
-            let _ = std::fs::remove_dir_all(&self.path);
-        }
-    }
-}
 
 fn main() {
     let dir = TempDir::from_args_or_temp("rasterkv-observability");
@@ -118,13 +80,20 @@ fn main() {
                     let key = format!("user:{key_id:04}").into_bytes();
                     let serial = step + 1;
                     match step % 8 {
-                        0..=4 => {
+                        0..=3 => {
                             let mut read = BytesRead::<AtomicSpanByte>::new(key);
                             let st = session.read(&mut read, serial);
                             assert!(matches!(
                                 st,
                                 Status::Ok | Status::NotFound | Status::Pending
                             ));
+                        }
+                        4 => {
+                            let val = format!("hits={step};pad={}", "u".repeat(48)).into_bytes();
+                            let mut put =
+                                BytesUpsert::<AtomicSpanByte>::new(key, val).with_min_capacity(80);
+                            let st = session.upsert(&mut put, serial);
+                            assert!(matches!(st, Status::Ok | Status::Pending));
                         }
                         5 | 6 => {
                             let mut rmw = BytesRmw::<AtomicSpanByte>::new(key, b"hits=1", |old| {
@@ -189,7 +158,7 @@ fn main() {
     #[cfg(feature = "stats")]
     {
         let stats = store.stats();
-        assert!(stats.reads.total > 0 && stats.upserts.total >= 200);
+        assert!(stats.reads.total > 0 && stats.upserts.total > 200);
         println!("=== Runtime Telemetry (--features stats) ===");
         println!(
             "ops: reads={} (sync={}, pending={}) upserts={} rmws={} deletes={}",
@@ -207,6 +176,14 @@ fn main() {
             stats.latency.p95_us(),
             stats.latency.p99_us()
         );
+        println!(
+            "hash_index_ops: find={} (hits={}) find_or_create={} try_update={} (ok={})",
+            stats.hash_index.find_entry_calls,
+            stats.hash_index.find_entry_success_count,
+            stats.hash_index.find_or_create_entry_calls,
+            stats.hash_index.try_update_entry_calls,
+            stats.hash_index.try_update_entry_success_count
+        );
         if let Some(rc) = stats.read_cache {
             println!(
                 "read_cache: lookups={} hits={} inserts={}",
@@ -219,6 +196,13 @@ fn main() {
                 io.write_count, io.bytes_written, io.read_count, io.bytes_read
             );
         }
+        // All snapshot types derive `serde::Serialize` for structured export.
+        let serialized_toml = toml::to_string(&stats).expect("StoreStats serializes to TOML");
+        assert!(serialized_toml.contains("[reads]") && serialized_toml.contains("[hash_index]"));
+        println!(
+            "serialized StoreStats via serde ({} bytes of TOML)",
+            serialized_toml.len()
+        );
     }
 
     #[cfg(not(feature = "stats"))]

@@ -8,53 +8,15 @@
 //! - Synchronous `ReadCache` hits on repeated reads of cold on-disk keys.
 //! - Runtime-agnostic `Future` integration (`complete_pending_future`) on `!Send` sessions.
 
+mod example_support;
+
+use example_support::TempDir;
 use rasterkv::{ReadCacheConfig, prelude::*};
 use std::future::Future;
-use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-struct TempDir {
-    path: PathBuf,
-    cleanup: bool,
-}
-
-impl TempDir {
-    fn from_args_or_temp(prefix: &str) -> Self {
-        if let Some(arg) = std::env::args_os().nth(1) {
-            let path = PathBuf::from(arg);
-            std::fs::create_dir_all(&path).expect("create user directory");
-            return Self {
-                path,
-                cleanup: false,
-            };
-        }
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()));
-        std::fs::create_dir_all(&path).expect("create temp directory");
-        Self {
-            path,
-            cleanup: true,
-        }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        if self.cleanup {
-            let _ = std::fs::remove_dir_all(&self.path);
-        }
-    }
-}
+use std::time::Duration;
 
 /// Minimal single-threaded `block_on` executor using std's safe `Wake` trait,
 /// illustrating how any local async executor (e.g., Tokio `LocalSet`, `smol`,

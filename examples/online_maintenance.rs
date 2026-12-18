@@ -9,73 +9,16 @@
 //! - Reclaiming superseded and deleted records via lookup-based `Session::compact`.
 //! - Running background `AutoCompaction` on an `Arc<FasterKv<...>>`.
 
-use rasterkv::{AutoCompactionConfig, Phase, prelude::*};
-use std::path::{Path, PathBuf};
+mod example_support;
+
+use example_support::{TempDir, read_session_bytes};
+use rasterkv::{
+    prelude::*,
+    store::{AutoCompactionConfig, Phase},
+};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-struct TempDir {
-    path: PathBuf,
-    cleanup: bool,
-}
-
-impl TempDir {
-    fn from_args_or_temp(prefix: &str) -> Self {
-        if let Some(arg) = std::env::args_os().nth(1) {
-            let path = PathBuf::from(arg);
-            std::fs::create_dir_all(&path).expect("create user directory");
-            return Self {
-                path,
-                cleanup: false,
-            };
-        }
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()));
-        std::fs::create_dir_all(&path).expect("create temp directory");
-        Self {
-            path,
-            cleanup: true,
-        }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        if self.cleanup {
-            let _ = std::fs::remove_dir_all(&self.path);
-        }
-    }
-}
-
-fn read_value(
-    session: &mut Session<'_, SpanByteKey, AtomicSpanByte>,
-    key: &[u8],
-    serial: u64,
-) -> Option<Vec<u8>> {
-    let mut read = BytesRead::<AtomicSpanByte>::new(key);
-    match session.read(&mut read, serial) {
-        Status::Ok => read.bytes().map(<[u8]>::to_vec),
-        Status::NotFound => None,
-        Status::Pending => {
-            assert!(session.complete_pending(true));
-            let (status, bytes) = read.take_result().expect("pending read result");
-            match status {
-                Status::Ok => bytes,
-                Status::NotFound => None,
-                other => panic!("unexpected pending status: {other:?}"),
-            }
-        }
-        other => panic!("unexpected status: {other:?}"),
-    }
-}
+use std::time::{Duration, Instant};
 
 fn main() {
     let dir = TempDir::from_args_or_temp("rasterkv-online-maintenance");
@@ -191,37 +134,69 @@ fn main() {
         store.log_size()
     );
 
-    // 6. Start background AutoCompaction while generating one more wave of updates.
-    let auto_guard = store.spawn_auto_compaction(AutoCompactionConfig {
-        log_size_budget: 16 * 1024,
-        check_interval: Duration::from_millis(20),
-        trigger_fraction: 0.5,
-        compact_fraction: 0.5,
-        max_compacted_bytes: 64 * 1024,
-        threads: 2,
-    });
-    for id in 0..100u32 {
+    // 6. Generate another wave of disk-spilling updates, then run background AutoCompaction.
+    for id in 0..220u32 {
         let key = format!("k:{id:04}");
         let val = format!("v3-{id:04}-{}", "c".repeat(56));
         let mut put = BytesUpsert::<AtomicSpanByte>::new(key.into_bytes(), val.into_bytes());
         assert_eq!(worker.upsert(&mut put, serial), Status::Ok);
         serial += 1;
         if id % 16 == 15 {
-            worker.complete_pending(false);
+            worker.refresh();
         }
     }
-    worker.complete_pending_compactions();
+    worker.complete_pending(true);
+    store.wait_for_flushes().expect("flushes finish");
+
+    let begin_before_auto = store.begin_address();
+    assert!(
+        store.safe_head_address() > begin_before_auto,
+        "evicted pages are ready for background auto-compaction"
+    );
+    let auto_guard = store.spawn_auto_compaction(AutoCompactionConfig {
+        log_size_budget: 8 * 1024,
+        check_interval: Duration::from_millis(10),
+        trigger_fraction: 0.5,
+        compact_fraction: 0.5,
+        max_compacted_bytes: 64 * 1024,
+        threads: 2,
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while store.begin_address() == begin_before_auto {
+        assert!(
+            Instant::now() < deadline,
+            "background auto-compaction must advance begin_address"
+        );
+        worker.complete_pending(false);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    worker.complete_pending(true);
+    // Detach the active session on this thread BEFORE joining `auto_guard` so an
+    // in-flight background GC phase barrier can never wait on an unrefreshed session.
+    let paused_worker = worker
+        .pause()
+        .map_err(|(_, status)| status)
+        .expect("park worker before stopping auto_compaction");
     drop(auto_guard);
+    let mut worker = paused_worker
+        .resume_timeout(Duration::from_secs(5))
+        .map_err(|(_, status)| status)
+        .expect("resume worker after stopping auto_compaction");
+    println!(
+        "auto_compaction advanced begin {:?} -> {:?}",
+        begin_before_auto,
+        store.begin_address()
+    );
 
     // Verify surviving, updated, and deleted keys after growth + compactions.
     assert_eq!(
-        read_value(&mut worker, b"pooled:meta", serial).as_deref(),
+        read_session_bytes(&mut worker, b"pooled:meta", serial).as_deref(),
         Some(b"conn-1-resumed".as_slice())
     );
     assert_eq!(
-        read_value(&mut worker, b"k:0010", serial + 1).as_deref(),
+        read_session_bytes(&mut worker, b"k:0010", serial + 1).as_deref(),
         Some(format!("v3-0010-{}", "c".repeat(56)).as_bytes())
     );
-    assert_eq!(read_value(&mut worker, b"k:0200", serial + 2), None);
+    assert_eq!(read_session_bytes(&mut worker, b"k:0230", serial + 2), None);
     println!("verified live, updated, and tombstoned keys after online maintenance");
 }
